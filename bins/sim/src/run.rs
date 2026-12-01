@@ -468,6 +468,26 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
             CampSlices::default()
         }
     };
+    content.seasonal_spawns = match nw_world::seasonal_spawns::SeasonalSpawns::load(&layout) {
+        Ok(spawns) => {
+            tracing::info!(groups = spawns.groups.len(), "seasonal spawn groups");
+            spawns
+        }
+        Err(error) => {
+            tracing::warn!(%error, "no seasonal spawn groups: no seasonal object spawns");
+            nw_world::seasonal_spawns::SeasonalSpawns::default()
+        }
+    };
+    content.structure_boxes = match nw_world::structure_boxes::StructureBoxes::load(&layout) {
+        Ok(boxes) => {
+            tracing::info!(boxes = boxes.boxes.len(), "structure hit boxes");
+            boxes
+        }
+        Err(error) => {
+            tracing::warn!(%error, "no structure hit boxes: structures take hits at their spawn");
+            nw_world::structure_boxes::StructureBoxes::default()
+        }
+    };
     content.claim_plots = match ClaimPlots::load(&layout) {
         Ok(plots) => {
             let placed = plots.placed(&world_file.capitals);

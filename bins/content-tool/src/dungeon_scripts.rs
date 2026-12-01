@@ -388,7 +388,7 @@ fn is_catacomb_tile(path: &str) -> bool {
 }
 
 /// The file name of the pak path `path`.
-fn file_name(path: &str) -> &str {
+pub(crate) fn file_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
@@ -404,7 +404,7 @@ const NAMED_EVENT_GROUP_PREFIX: &str = "enc_worldevent_";
 const NAMED_EVENT_GROUP_SUFFIX: &str = "_spawngroup.dynamicslice";
 
 /// Whether the slice at `path` is a spawn group of the open world.
-fn is_spawn_group(path: &str) -> bool {
+pub(crate) fn is_spawn_group(path: &str) -> bool {
     let file = file_name(path);
     let named_event = file.starts_with(NAMED_EVENT_GROUP_PREFIX)
         && file.ends_with(NAMED_EVENT_GROUP_SUFFIX)
@@ -429,7 +429,7 @@ fn is_capitals_of(path: &str, folder: &str) -> bool {
 
 /// The levels of every capital of `paths` whose slice is a level script of `wanted`, as
 /// (script path, placement).
-fn script_placements(
+pub(crate) fn script_placements(
     index: &PakIndex,
     folder: &str,
     wanted: impl Fn(&str) -> bool,
@@ -1115,7 +1115,7 @@ fn spawn_points(script: &SliceScript, spawner: u64) -> impl Iterator<Item = u64>
 
 /// The entries of the alias asset at `path`; none (and the path noted in `missing`) when it is
 /// not there.
-fn read_alias(
+pub(crate) fn read_alias(
     source: &mut impl SliceSource,
     path: &str,
     missing: &mut Vec<String>,

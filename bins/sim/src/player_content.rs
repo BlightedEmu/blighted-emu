@@ -88,7 +88,7 @@ use crate::shop::ShopCatalog;
 use crate::trading_post::{Settlements, TradingCatalog, TradingPostConfig};
 use crate::travel_rules::TravelRules;
 use crate::world::day_night::TimedPlaces;
-use nw_world::capitals::capital_id;
+use nw_world::capitals::{PLOT_SLICE, capital_id};
 
 /// The tutorial quest's objective id (`Objectives`).
 pub const TUTORIAL_OBJECTIVE: &str = "01_SoleSurvivor2";
@@ -1128,6 +1128,11 @@ pub struct PlayerContent {
     /// The camp slices, for a placed camp's spawn group; empty until the sim loads the camp
     /// slice file.
     pub camp_slices: CampSlices,
+    /// The seasonal spawn groups of the open world; empty until the sim loads their file.
+    pub seasonal_spawns: nw_world::seasonal_spawns::SeasonalSpawns,
+    /// The hit boxes of the open world's damageable structures; empty until the sim loads their
+    /// file.
+    pub structure_boxes: nw_world::structure_boxes::StructureBoxes,
     /// The catacombs tiles, for the tile entities of a run; empty until the sim loads the
     /// catacombs tile file.
     pub catacomb_tiles: nw_world::catacomb_tiles::CatacombTiles,
@@ -1782,7 +1787,18 @@ impl QuestObjects {
                         .to_lowercase()
                         .contains(DAMAGEABLE_SLICE_MARK)
                 });
-                let capital = damageable.or_else(|| on_point.first().copied());
+                // A plot on the point is not the object: its own capital is (Observed: the
+                // point of a corruption nodule of `12_survivors` at 7131.53, 3258.50 holds a
+                // plot and the nodule's capital, and retail's card, 2071 and loot tracker
+                // entry name the nodule's, `1bd1f62a3e1373b0`).
+                let capital = damageable
+                    .or_else(|| {
+                        on_point
+                            .iter()
+                            .copied()
+                            .find(|capital| capital.slice_name != PLOT_SLICE)
+                    })
+                    .or_else(|| on_point.first().copied());
                 let drops =
                     damageable.is_some() && drop_sources.contains(&gatherable.id.to_lowercase());
                 (drops || counted.contains(&event.to_lowercase())).then(|| {
@@ -1995,6 +2011,8 @@ impl PlayerContent {
             structure_costs: StructureCosts::from_tables(tables),
             camps: CampRules::from_tables(tables),
             camp_slices: CampSlices::default(),
+            seasonal_spawns: nw_world::seasonal_spawns::SeasonalSpawns::default(),
+            structure_boxes: nw_world::structure_boxes::StructureBoxes::default(),
             catacomb_tiles: nw_world::catacomb_tiles::CatacombTiles::default(),
             catacomb_solids: nw_world::catacomb_tiles::CatacombSolids::default(),
             claim_plots: Vec::new(),
@@ -2653,6 +2671,8 @@ mod tests {
         const EVENT: &str = "MSQ_CorruptedNodule_1_interact";
         const PLACED: &str = "aaaaaaaa-0000-0000-0000-000000000001";
         const MASTER: &str = "bbbbbbbb-0000-0000-0000-000000000002";
+        const PLOT: &str = "cccccccc-0000-0000-0000-000000000003";
+        const ON_PLOT: &str = "dddddddd-0000-0000-0000-000000000004";
         let gatherables = Gatherables::build([nw_content::gathering::Gatherable {
             id: NODULE.to_owned(),
             gather_ms: 0,
@@ -2677,11 +2697,13 @@ mod tests {
             ..Capital::default()
         };
         let objects = QuestObjects::build(
-            &[point(0.0), point(10.0)],
+            &[point(0.0), point(10.0), point(20.0)],
             &gatherables,
             &DetectionSpheres::default(),
             &HashSet::from([EVENT.to_lowercase()]),
             &[
+                capital(PLOT, PLOT_SLICE, 20.0),
+                capital(ON_PLOT, "slices/IO_Custom_MSQ_CorruptedNodule_A", 20.0),
                 capital(PLACED, "slices/IO_Custom_MSQ_CorruptedNodule_A", 0.0),
                 capital(
                     MASTER,
@@ -2698,6 +2720,11 @@ mod tests {
             objects.get(1).and_then(|object| object.id),
             None,
             "a spawn master is not the object"
+        );
+        assert_eq!(
+            objects.get(2).and_then(|object| object.id),
+            capital_id(ON_PLOT),
+            "a plot on the point is not the object"
         );
     }
 

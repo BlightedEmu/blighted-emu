@@ -761,10 +761,13 @@ impl SimWorld {
         std::mem::take(&mut self.spell_area_mob_hits)
     }
 
-    /// The living mobs within `radius` of `centre`.
+    /// The living mobs within `radius` of `centre` (a damageable structure: its hit box,
+    /// [`crate::mobs::Mobs::distance_from`]).
     fn living_mobs_within(&self, centre: Position, radius: f32) -> Vec<u64> {
         self.mob_states()
-            .filter(|(_, at, state)| state.health > 0 && at.horizontal_distance(centre) <= radius)
+            .filter(|(mob, at, state)| {
+                state.health > 0 && self.mobs.distance_from(*mob, *at, centre) <= radius
+            })
             .map(|(mob, _, _)| mob)
             .collect()
     }

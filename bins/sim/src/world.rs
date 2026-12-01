@@ -164,6 +164,7 @@ mod run_plan;
 mod salvage;
 mod schedule_gate;
 mod scripts;
+mod seasonal_spawns;
 mod seasons;
 mod shot_entity;
 mod siege_areas;
@@ -1312,6 +1313,8 @@ pub struct SimWorld {
     /// The schedules a game master opened on this sim, by lower case id: until when, Unix ms
     /// ([`schedule_gate`]).
     schedule_openings: std::collections::HashMap<String, u64>,
+    /// The seasonal spawn groups this sim runs ([`seasonal_spawns`]).
+    seasonal: seasonal_spawns::SeasonalRuns,
     /// Which kinds of spawn count as each enemy of a quest plan ([`quest_walk`]).
     enemy_spawns: quest_walk::EnemySpawns,
     /// Which loot tables give each item a quest plan asked about ([`quest_walk`]).
@@ -1595,6 +1598,8 @@ impl SimWorld {
         );
         stations.add_level(dungeon_entrances::stations(&content.entrance_entities));
         level_doors::add_to(&mut stations, &content.level_doors);
+        let mut mobs = Mobs::new(Arc::clone(&combat.spawns), &combat);
+        mobs.set_structure_boxes(&content.structure_boxes);
         level_boards::add_to(&mut stations, &content.war_boards, &content.town_boards);
         // Only an instance sim names the levels of the game modes.
         let (instance_levels, war_levels) = if settings.instance_role {
@@ -1644,7 +1649,7 @@ impl SimWorld {
             unnumbered_actions: HashSet::new(),
             guard_segments_shown: HashMap::new(),
             content,
-            mobs: Mobs::new(Arc::clone(&combat.spawns), &combat),
+            mobs,
             raw_ids: IdHolder::new(),
             ghost_ids: HashSet::new(),
             mob_changes: MobChanges::default(),
@@ -1692,6 +1697,7 @@ impl SimWorld {
             dungeon_gates: None,
             world_events: None,
             schedule_openings: std::collections::HashMap::new(),
+            seasonal: seasonal_spawns::SeasonalRuns::default(),
             enemy_spawns: quest_walk::EnemySpawns::default(),
             item_tables: quest_walk::ItemTables::default(),
             encounter_roots: encounter_roots::EncounterRoots::default(),
@@ -3062,6 +3068,7 @@ impl SimWorld {
         self.tick_war_fight();
         self.tick_control_points();
         self.tick_town_stations();
+        self.tick_seasonal_spawns(now_ms);
         self.tick_invasion();
         player_attacks.extend(self.tick_turrets(now_ms));
         self.tick_queue();
@@ -5251,6 +5258,10 @@ impl SimWorld {
             let owner = self.mobs.owner(entity);
             let mut card = card_of(entity, position, state, owner);
             card.asset = self.mobs.asset(entity);
+            card.rotation = self
+                .mobs
+                .hit_box(entity)
+                .map(|hit_box| hit_box.spawn_rotation());
             card.server_ms = server_time;
             // Only the tutorial's own mobs: every retail tutorial creature has its look target on
             // component 4; other prefabs use that component for other states.
@@ -10279,7 +10290,7 @@ mod tests {
         const X: f32 = CELL_M / 2.0 + 1.0;
         const BLUNDERBUSS: &str = "BlunderbussT2";
         const BLUNDERBUSS_STANCE: &str = "2H_Ranged,Blunderbuss";
-        /// The input counters of the two swings.
+        /// The input counters of the swing that breaks the nodule and of a swing at it broken.
         const FIRST_PRESS: u16 = 10;
         const SECOND_PRESS: u16 = 20;
         let gatherable = |id: &str, event: &str, gather_ms, respawn_ms| Gatherable {
@@ -10510,7 +10521,7 @@ mod tests {
             "the whisper plays: {read:?}"
         );
 
-        // Two swings break the nodule; a shot breaks it again once it is back. The client
+        // One swing breaks the nodule; a shot breaks it again once it is back. The client
         // repeats the first press in its next input: it does not count again.
         let here = InputPosition::from_metres(X, 10.0, 50.0).expect("finite");
         let press = |counter| nw_messages::ClientInputMsg::attack(here, counter).records;
@@ -10521,24 +10532,7 @@ mod tests {
                 .run
                 .counts_game_event(NODULE_EVENT)
         );
-        assert!(!done(&world, "Nodules"), "one swing so far");
-        let (hit, at) = step(&mut world, SWING_GAP_MS);
-        let hit = messages_to(&hit, 1);
-        assert!(
-            hit.iter().any(|message| matches!(message,
-                ServerMessage::DamageDealt(dealt) if dealt.u64_c == NODULE_ID)),
-            "the swing's 2071 names the nodule: {hit:?}"
-        );
-        assert!(
-            hit.iter().any(|message| matches!(message,
-            ServerMessage::GatheringInterrupted(ended) if ended.header
-                == FacetHeader {
-                    target: 0x21a8_8912_921f_9348,
-                    entity: NODULE_ID,
-                })),
-            "the retail 2724 of nodule A: {hit:?}"
-        );
-        world.swing_at_quest_objects(&who, &press(SECOND_PRESS), at);
+        assert!(!done(&world, "Nodules"), "one break so far");
         let tracked = world
             .world
             .get::<Player>(entity)
@@ -10563,6 +10557,24 @@ mod tests {
             names_the_nodule,
             "retail 12-5: the break's gather state names the nodule"
         );
+        let (hit, at) = step(&mut world, SWING_GAP_MS);
+        let hit = messages_to(&hit, 1);
+        assert!(
+            hit.iter().any(|message| matches!(message,
+                ServerMessage::DamageDealt(dealt) if dealt.u64_c == NODULE_ID)),
+            "the swing's 2071 names the nodule: {hit:?}"
+        );
+        assert!(
+            hit.iter().any(|message| matches!(message,
+            ServerMessage::GatheringInterrupted(ended) if ended.header
+                == FacetHeader {
+                    target: 0x21a8_8912_921f_9348,
+                    entity: NODULE_ID,
+                })),
+            "the retail 2724 of nodule A: {hit:?}"
+        );
+        world.swing_at_quest_objects(&who, &press(SECOND_PRESS), at);
+        assert!(!done(&world, "Nodules"), "a broken nodule takes no hit");
         let (_, at) = step(&mut world, SWING_GAP_MS);
         world.shoot_at_quest_objects(&who, at);
         assert!(!done(&world, "Nodules"), "broken until it grows back");

@@ -75,20 +75,75 @@ pub async fn character_position(
     .bind(character_id)
     .fetch_optional(world)
     .await?;
-    match row.ok_or(DbError::NoSuchCharacter)? {
-        (Some(level), Some(x), Some(y), Some(z), Some(yaw), Some(saved_at_ms)) => {
-            Ok(Some(SavedPosition {
-                level,
-                x,
-                y,
-                z,
-                yaw,
-                // A stored time before 1970 cannot come from a save; it reads as 0.
-                saved_at_ms: u64::try_from(saved_at_ms).unwrap_or_default(),
-            }))
-        }
-        _ => Ok(None),
-    }
+    Ok(position_of(row.ok_or(DbError::NoSuchCharacter)?))
+}
+
+/// A character of a world with its saved position, for the staff's character list.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SavedCharacter {
+    /// The character.
+    pub character_id: Uuid,
+    /// Its account.
+    pub account_id: Uuid,
+    /// Its name.
+    pub name: String,
+    /// Its saved position; `None` for a character that was never in the world.
+    pub position: Option<SavedPosition>,
+}
+
+type SavedCharacterRow = (
+    Uuid,
+    Uuid,
+    String,
+    Option<String>,
+    Option<f64>,
+    Option<f64>,
+    Option<f64>,
+    Option<f32>,
+    Option<i64>,
+);
+
+/// The position of the six position cells of a row; `None` when one is not set.
+fn position_of((level, x, y, z, yaw, saved_at_ms): PositionRow) -> Option<SavedPosition> {
+    Some(SavedPosition {
+        level: level?,
+        x: x?,
+        y: y?,
+        z: z?,
+        yaw: yaw?,
+        // A stored time before 1970 cannot come from a save; it reads as 0.
+        saved_at_ms: u64::try_from(saved_at_ms?).unwrap_or_default(),
+    })
+}
+
+/// The characters of a world whose name holds `search` (any case; every character for an empty
+/// text), by name, `limit` at most, each with its saved position.
+pub async fn saved_characters(
+    world: &PgPool,
+    search: &str,
+    limit: i64,
+) -> Result<Vec<SavedCharacter>, DbError> {
+    let rows: Vec<SavedCharacterRow> = sqlx::query_as(
+        "SELECT character_id, account_id, name, level_name, pos_x, pos_y, pos_z, yaw, \
+         (EXTRACT(EPOCH FROM position_saved_at) * 1000)::BIGINT FROM player_character \
+         WHERE position(lower($1) in lower(name)) > 0 OR $1 = '' \
+         ORDER BY lower(name), character_id LIMIT $2",
+    )
+    .bind(search)
+    .bind(limit)
+    .fetch_all(world)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(
+            |(character_id, account_id, name, level, x, y, z, yaw, saved_at_ms)| SavedCharacter {
+                character_id,
+                account_id,
+                name,
+                position: position_of((level, x, y, z, yaw, saved_at_ms)),
+            },
+        )
+        .collect())
 }
 
 /// Saves the position of a character when no newer position is stored.
@@ -168,6 +223,30 @@ mod tests {
         .await
         .expect("insert")
         .id
+    }
+
+    #[tokio::test]
+    async fn the_character_list_finds_names_in_any_case_with_their_positions() {
+        const ROWS: i64 = 10;
+        let (placed, all, by_part, none) = with_test_schema(async |pool| {
+            WORLD_MIGRATOR.run(pool).await.expect("migrate");
+            let placed = new_character(pool).await;
+            save_character_position(pool, placed, &spot())
+                .await
+                .expect("save");
+            let all = saved_characters(pool, "", ROWS).await.expect("all");
+            let by_part = saved_characters(pool, "aD", ROWS).await.expect("part");
+            let none = saved_characters(pool, "no such name", ROWS)
+                .await
+                .expect("none");
+            (placed, all, by_part, none)
+        })
+        .await;
+        assert_eq!(all.len(), 1);
+        assert_eq!(all, by_part, "a part of the name in another case finds it");
+        assert_eq!(all[0].character_id, placed);
+        assert_eq!(all[0].position, Some(spot()));
+        assert!(none.is_empty());
     }
 
     #[test]

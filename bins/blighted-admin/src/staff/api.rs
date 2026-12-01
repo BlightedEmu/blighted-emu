@@ -23,10 +23,12 @@ use uuid::Uuid;
 
 use crate::access::session::Actor;
 use crate::gm::api::{Gm, gm, kick_account, send_to_every_sim};
+use crate::live::lock;
 use crate::server::AppState;
 use crate::staff::{
-    ACTION_ROLES, ActionRole, JAIL, KICK, MUTE, PERM_BAN, REPORTS, ROLLBACK, ReportFilter,
-    ReportStateFilter, Staff, TEMP_BAN, WARN, WORLD_AUDIT, role_name, rollback_change,
+    ACTION_ROLES, ActionRole, JAIL, KICK, MOVE_OFFLINE, MUTE, PERM_BAN, REPORTS, ROLLBACK,
+    ReportFilter, ReportStateFilter, Staff, TEMP_BAN, WARN, WORLD_AUDIT, role_name,
+    rollback_change,
 };
 
 /// `GET`: the reports queue.
@@ -55,6 +57,10 @@ pub const JAIL_ROUTE: &str = "/api/staff/jail";
 pub const BAN_ROUTE: &str = "/api/staff/ban";
 /// `POST`: rolls back economy rows of a character.
 pub const ROLLBACK_ROUTE: &str = "/api/staff/rollback";
+/// `GET`: the world's characters, in the game or not, by a part of their name.
+pub const CHARACTERS_ROUTE: &str = "/api/staff/characters";
+/// `POST`: moves a character that is not in the game to another place.
+pub const MOVE_OFFLINE_ROUTE: &str = "/api/staff/move-offline";
 
 /// Rows a list gives by default, and at most.
 const DEFAULT_ROWS: i64 = 100;
@@ -88,6 +94,8 @@ pub fn staff_routes() -> Router<AppState> {
         .route(JAIL_ROUTE, post(jail))
         .route(BAN_ROUTE, post(ban))
         .route(ROLLBACK_ROUTE, post(rollback))
+        .route(CHARACTERS_ROUTE, get(characters))
+        .route(MOVE_OFFLINE_ROUTE, post(move_offline))
 }
 
 /// The query of the reports queue.
@@ -136,6 +144,52 @@ struct EconomyParams {
     character: Uuid,
     before: Option<i64>,
     limit: Option<i64>,
+}
+
+/// The query of the character list.
+#[derive(Debug, Deserialize)]
+struct CharactersParams {
+    /// A part of the name, in any letter case; every character without one.
+    #[serde(default)]
+    search: String,
+    limit: Option<i64>,
+}
+
+/// A character of the world as the character list shows it.
+#[derive(Debug, Serialize)]
+struct CharacterView {
+    character: Uuid,
+    name: String,
+    /// It is in the game now (a sim's newest snapshot holds a player of its name); `None`
+    /// without a live link to the sims.
+    online: Option<bool>,
+    /// Its saved place; `None` for a character that was never in the world.
+    place: Option<PlaceView>,
+}
+
+/// A saved place.
+#[derive(Debug, Serialize)]
+struct PlaceView {
+    level: String,
+    x: f64,
+    y: f64,
+    z: f64,
+    saved_at_ms: u64,
+}
+
+/// A move of a character that is not in the game.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MoveOfflineRequest {
+    /// The character.
+    pub character: Uuid,
+    /// East, metres.
+    pub x: f64,
+    /// North, metres.
+    pub y: f64,
+    /// Up, metres.
+    pub z: f64,
+    /// Why, for the audit log.
+    pub reason: String,
 }
 
 /// A report's close.
@@ -394,6 +448,160 @@ async fn economy(
     {
         Ok(rows) => Json(rows).into_response(),
         Err(error) => failed(&error),
+    }
+}
+
+/// Whether a player named `name` is in the game; `None` without a live link to the sims.
+fn in_game(state: &AppState, name: &str) -> Option<bool> {
+    state
+        .live
+        .as_ref()
+        .map(|live| lock(live.state()).has_player_named(name))
+}
+
+async fn characters(
+    State(state): State<AppState>,
+    Extension(actor): Extension<Actor>,
+    Query(params): Query<CharactersParams>,
+) -> Response {
+    if let Some(refused) = read_refused(&actor, MOVE_OFFLINE) {
+        return refused;
+    }
+    let Some(staff) = &state.staff else {
+        return no_staff();
+    };
+    match staff
+        .characters(params.search.trim(), rows(params.limit))
+        .await
+    {
+        Ok(found) => Json(
+            found
+                .into_iter()
+                .map(|saved| CharacterView {
+                    character: saved.character_id,
+                    online: in_game(&state, &saved.name),
+                    name: saved.name,
+                    place: saved.position.map(|position| PlaceView {
+                        level: position.level,
+                        x: position.x,
+                        y: position.y,
+                        z: position.z,
+                        saved_at_ms: position.saved_at_ms,
+                    }),
+                })
+                .collect::<Vec<_>>(),
+        )
+        .into_response(),
+        Err(error) => failed(&error),
+    }
+}
+
+/// Moves the saved place of a character that is not in the game: a player locked out by its
+/// place (a client fault at one spot) comes back somewhere else. A character in the game is
+/// refused (its sim saves its place again: the GM teleport moves it), and so is one without a
+/// live link to the sims (whether it is in the game is not known) and one that was never in the
+/// world (it has no level to stand in).
+async fn move_offline(
+    State(state): State<AppState>,
+    Extension(actor): Extension<Actor>,
+    Json(request): Json<MoveOfflineRequest>,
+) -> Response {
+    let gm = gm(
+        &state,
+        &actor,
+        MOVE_OFFLINE.action,
+        character_target(request.character),
+        &request,
+    );
+    let staff = match target(
+        &gm,
+        &state,
+        MOVE_OFFLINE,
+        request.character,
+        &request.reason,
+    )
+    .await
+    {
+        Ok((staff, _)) => staff,
+        Err(response) => return response,
+    };
+    if ![request.x, request.y, request.z]
+        .iter()
+        .all(|axis| axis.is_finite())
+    {
+        return bad_request(&gm, "the place is not three numbers".to_owned()).await;
+    }
+    let (status, result) = move_saved(&state, staff, &request).await;
+    gm.audit(&result).await;
+    (status, result).into_response()
+}
+
+/// The move of `request` and its answer.
+async fn move_saved(
+    state: &AppState,
+    staff: &Staff,
+    request: &MoveOfflineRequest,
+) -> (StatusCode, String) {
+    let saved = match staff.saved_character(request.character).await {
+        Ok(Some(saved)) => saved,
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                "the world has no such character".to_owned(),
+            );
+        }
+        Err(error) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed: {error}"),
+            );
+        }
+    };
+    match in_game(state, &saved.name) {
+        Some(false) => {}
+        Some(true) => {
+            return (
+                StatusCode::CONFLICT,
+                "the character is in the game: move it with the GM teleport".to_owned(),
+            );
+        }
+        None => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                "no live link to the sims: whether the character is in the game is not known"
+                    .to_owned(),
+            );
+        }
+    }
+    let Some(stored) = saved.position else {
+        return (
+            StatusCode::CONFLICT,
+            "the character was never in the world: it has no place to move".to_owned(),
+        );
+    };
+    let moved = nw_db::SavedPosition {
+        x: request.x,
+        y: request.y,
+        z: request.z,
+        saved_at_ms: unix_ms(),
+        ..stored
+    };
+    match staff.move_saved(request.character, &moved).await {
+        Ok(nw_db::SaveOutcome::Saved) => (
+            StatusCode::OK,
+            format!(
+                "done; moved to {:.1}, {:.1}, {:.1}",
+                moved.x, moved.y, moved.z
+            ),
+        ),
+        Ok(nw_db::SaveOutcome::Older) => (
+            StatusCode::CONFLICT,
+            "a newer place is stored: the character joined the game".to_owned(),
+        ),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed: {error}"),
+        ),
     }
 }
 
@@ -1341,6 +1549,96 @@ mod tests {
         let missing = json!({ "character": CHARACTER, "rows": [99], "reason": "dupe" });
         let (status, _) = send(&staffed, post(ROLLBACK_ROUTE, &missing)).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    /// The character list shows who is in the game (a sim shows a player of the name), and a
+    /// game master moves one that is not: its saved place changes, its level and facing stay.
+    #[tokio::test]
+    async fn the_character_list_shows_who_is_in_the_game_and_an_offline_one_moves() {
+        const ONLINE: Uuid = Uuid::from_u128(0x300);
+        const OFFLINE: Uuid = Uuid::from_u128(0x301);
+        const NEVER_PLACED: Uuid = Uuid::from_u128(0x302);
+        /// The first live player of the fixture.
+        const ONLINE_NAME: &str = "Bot41";
+        const OFFLINE_NAME: &str = "Mara";
+        const NEW_NAME: &str = "Nell";
+        const LEVEL: &str = "newworld_vitaeeterna";
+        const YAW: f32 = 0.5;
+        const TO: [f64; 3] = [7131.725, 2392.5615, 80.686615];
+        let staffed = staffed();
+        let stored = nw_db::SavedPosition {
+            level: LEVEL.to_owned(),
+            x: 6856.9,
+            y: 2217.6,
+            z: 41.7,
+            yaw: YAW,
+            saved_at_ms: 1,
+        };
+        {
+            let mut memory = lock(&staffed.staff);
+            for (character, name, position) in [
+                (ONLINE, ONLINE_NAME, Some(stored.clone())),
+                (OFFLINE, OFFLINE_NAME, Some(stored.clone())),
+                (NEVER_PLACED, NEW_NAME, None),
+            ] {
+                memory.characters.insert(character, ACCOUNT);
+                memory.places.push(nw_db::SavedCharacter {
+                    character_id: character,
+                    account_id: ACCOUNT,
+                    name: name.to_owned(),
+                    position,
+                });
+            }
+        }
+        let (status, all) = send(&staffed, get(CHARACTERS_ROUTE)).await;
+        assert_eq!(status, StatusCode::OK);
+        let all = json_of(&all);
+        let online_of = |name: &str| {
+            all.as_array()
+                .expect("rows")
+                .iter()
+                .find(|row| row["name"] == name)
+                .map(|row| row["online"].clone())
+        };
+        assert_eq!(online_of(ONLINE_NAME), Some(json!(true)));
+        assert_eq!(online_of(OFFLINE_NAME), Some(json!(false)));
+        let (_, found) = send(&staffed, get(&format!("{CHARACTERS_ROUTE}?search=mA"))).await;
+        let found = json_of(&found);
+        assert_eq!(found.as_array().expect("rows").len(), 1, "a part of a name");
+        assert_eq!(found[0]["character"], json!(OFFLINE));
+        assert_eq!(found[0]["place"]["x"], json!(stored.x));
+        let to = |character: Uuid| {
+            let [x, y, z] = TO;
+            json!({ "character": character, "x": x, "y": y, "z": z, "reason": REASON })
+        };
+        for (rank, character, wanted) in [
+            (MODERATOR, OFFLINE, StatusCode::FORBIDDEN),
+            (GAME_MASTER, ONLINE, StatusCode::CONFLICT),
+            (GAME_MASTER, NEVER_PLACED, StatusCode::CONFLICT),
+            (GAME_MASTER, OFFLINE, StatusCode::OK),
+        ] {
+            assert_eq!(
+                send_as(&staffed, rank, post(MOVE_OFFLINE_ROUTE, &to(character))).await,
+                wanted
+            );
+        }
+        let moved = lock(&staffed.staff)
+            .places
+            .iter()
+            .find(|saved| saved.character_id == OFFLINE)
+            .and_then(|saved| saved.position.clone())
+            .expect("a place");
+        assert_eq!([moved.x, moved.y, moved.z], TO);
+        assert_eq!((moved.level.as_str(), moved.yaw), (LEVEL, YAW));
+        assert_eq!(
+            results(&staffed.fixture),
+            [
+                "refused: rank",
+                "the character is in the game: move it with the GM teleport",
+                "the character was never in the world: it has no place to move",
+                "done; moved to 7131.7, 2392.6, 80.7",
+            ]
+        );
     }
 
     #[tokio::test]

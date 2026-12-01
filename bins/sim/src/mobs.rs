@@ -287,6 +287,175 @@ pub const DEFAULT_MOB_CAPSULE: Capsule = Capsule {
     height_m: 1.8,
 };
 
+/// How far a structure box's spawn place may be from the level's vitals spawn it belongs to
+/// (Observed: the two Demon Storm veils stand 0.00 m from their spawn groups' capitals).
+const SAME_SPAWN_M: f32 = 1.0;
+/// Milliseconds per second.
+const MS_PER_S: f32 = 1_000.0;
+/// The radius of the body that stands for a hit box ([`HitBox::stand_in`]): a point, with a
+/// millimetre for the rounding of a point that lies on a shot's line (our engineering limit).
+const STAND_IN_RADIUS_M: f32 = 0.001;
+/// Half of a whole.
+const HALF: f32 = 0.5;
+
+/// The hit box of a damageable structure spawn ([`nw_world::structure_boxes`]): the box its rigid
+/// body of filter `DamageableStructure` takes hits on. Its spawn point is not inside it (the
+/// Demon Storm veil's box stands 1.67 m off its spawn point), so a hit tests the box, not a
+/// capsule at the spawn point.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HitBox {
+    /// Its middle.
+    pub centre: Position,
+    /// Its half size along its own x, y and z.
+    pub half_extents: [f32; 3],
+    /// Its turn about the vertical, radians counter-clockwise from the x axis.
+    pub yaw_rad: f32,
+    /// The turn of its structure's slice about the vertical, radians counter-clockwise from the
+    /// x axis.
+    pub spawn_yaw_rad: f32,
+}
+
+impl HitBox {
+    /// The box of `found`.
+    pub fn of(found: &nw_world::structure_boxes::StructureBox) -> Self {
+        let [x, y, z] = found.centre;
+        Self {
+            centre: Position { x, y, z },
+            half_extents: found.half_extents,
+            yaw_rad: found.yaw_deg.to_radians(),
+            spawn_yaw_rad: found.spawn_yaw_deg.to_radians(),
+        }
+    }
+
+    /// Its own x and y axes on the ground plane.
+    fn axes(&self) -> ([f32; 2], [f32; 2]) {
+        let (sin, cos) = self.yaw_rad.sin_cos();
+        ([cos, sin], [-sin, cos])
+    }
+
+    /// `at` in its frame (x and y along its axes, z from its middle).
+    fn local(&self, at: Position) -> [f32; 3] {
+        let (x_axis, y_axis) = self.axes();
+        let (dx, dy) = (at.x - self.centre.x, at.y - self.centre.y);
+        [
+            dx * x_axis[0] + dy * x_axis[1],
+            dx * y_axis[0] + dy * y_axis[1],
+            at.z - self.centre.z,
+        ]
+    }
+
+    /// The world point of `local` (its frame).
+    fn world(&self, local: [f32; 3]) -> Position {
+        let (x_axis, y_axis) = self.axes();
+        Position {
+            x: self.centre.x + local[0] * x_axis[0] + local[1] * y_axis[0],
+            y: self.centre.y + local[0] * x_axis[1] + local[1] * y_axis[1],
+            z: self.centre.z + local[2],
+        }
+    }
+
+    /// The height of its floor.
+    pub fn floor_z(&self) -> f32 {
+        self.centre.z - self.half_extents[2]
+    }
+
+    /// The body that stands for it seen from `toward`: a capsule of almost no radius
+    /// ([`STAND_IN_RADIUS_M`]), as tall as the
+    /// box, on the point of its footprint nearest `toward` (at its floor). A player there or
+    /// within its own radius touches it; a homing turns toward it.
+    pub fn stand_in(&self, toward: Position) -> (Position, Capsule) {
+        let local = self.local(toward);
+        let near = [
+            local[0].clamp(-self.half_extents[0], self.half_extents[0]),
+            local[1].clamp(-self.half_extents[1], self.half_extents[1]),
+            -self.half_extents[2],
+        ];
+        (
+            self.world(near),
+            Capsule {
+                radius_m: STAND_IN_RADIUS_M,
+                height_m: 2.0 * self.half_extents[2],
+            },
+        )
+    }
+
+    /// The point of the box farthest along `direction` (world).
+    pub fn support(&self, direction: [f32; 3]) -> [f32; 3] {
+        let (x_axis, y_axis) = self.axes();
+        let along_x = direction[0] * x_axis[0] + direction[1] * x_axis[1];
+        let along_y = direction[0] * y_axis[0] + direction[1] * y_axis[1];
+        let signed = |half: f32, along: f32| if along < 0.0 { -half } else { half };
+        let at = self.world([
+            signed(self.half_extents[0], along_x),
+            signed(self.half_extents[1], along_y),
+            signed(self.half_extents[2], direction[2]),
+        ]);
+        [at.x, at.y, at.z]
+    }
+
+    /// The point of its footprint (at its floor) that a line on the ground plane from `from`
+    /// along the direction `(east, north)` (a unit vector) first enters; else the point of the
+    /// footprint nearest that line ahead of `from`. A shot tests it as a body of no radius
+    /// ([`Self::stand_in`]'s capsule).
+    pub fn on_line(&self, from: Position, (east, north): (f32, f32)) -> Position {
+        let (x_axis, y_axis) = self.axes();
+        let start = self.local(from);
+        let dir = [
+            east * x_axis[0] + north * x_axis[1],
+            east * y_axis[0] + north * y_axis[1],
+        ];
+        let half = [self.half_extents[0], self.half_extents[1]];
+        // The slabs of its two axes (Ericson, Real-Time Collision Detection, 5.3.3).
+        let mut enter = 0.0_f32;
+        let mut leave = f32::INFINITY;
+        for axis in 0..2 {
+            if dir[axis].abs() <= f32::EPSILON {
+                if start[axis].abs() > half[axis] {
+                    leave = -1.0;
+                }
+                continue;
+            }
+            let near = (-half[axis] - start[axis]) / dir[axis];
+            let far = (half[axis] - start[axis]) / dir[axis];
+            enter = enter.max(near.min(far));
+            leave = leave.min(near.max(far));
+        }
+        let floor = -self.half_extents[2];
+        if enter <= leave {
+            return self.world([start[0] + dir[0] * enter, start[1] + dir[1] * enter, floor]);
+        }
+        // Missed: the corner nearest the line ahead of its start.
+        let corners = [[-1.0, -1.0], [-1.0, 1.0], [1.0, -1.0], [1.0, 1.0]];
+        let aside = |corner: &[f32; 2]| {
+            let (cx, cy) = (
+                corner[0] * half[0] - start[0],
+                corner[1] * half[1] - start[1],
+            );
+            let along = (cx * dir[0] + cy * dir[1]).max(0.0);
+            (cx - dir[0] * along).hypot(cy - dir[1] * along)
+        };
+        let nearest = corners
+            .iter()
+            .min_by(|a, b| aside(a).total_cmp(&aside(b)))
+            .copied()
+            .unwrap_or([0.0, 0.0]);
+        self.world([nearest[0] * half[0], nearest[1] * half[1], floor])
+    }
+
+    /// The turn of its structure's slice as a quaternion (x, y, z, w) about the vertical.
+    pub fn spawn_rotation(&self) -> [f32; 4] {
+        let (sin, cos) = (self.spawn_yaw_rad * HALF).sin_cos();
+        [0.0, 0.0, sin, cos]
+    }
+}
+
+/// A damageable structure spawn's hit box and its spawner's respawn time.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct StructureSpawn {
+    hit_box: HitBox,
+    respawn_ms: Option<u64>,
+}
+
 /// How a mob's swing reaches its target (collision note, section 3: each retail creature lunged
 /// forward in its swing, and every retail mob hit landed 0.79 to 1.65 m from the player).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -467,6 +636,8 @@ pub struct Mobs {
     paths: Option<PathPool>,
     /// The mobs that take no hits now, by spawn index ([`Mobs::set_invulnerable`]).
     invulnerable: FxHashMap<u32, Invulnerable>,
+    /// The damageable structure spawns, by spawn index ([`Mobs::set_structure_boxes`]).
+    structures: FxHashMap<u32, StructureSpawn>,
 }
 
 /// How a mob that takes no hits shows it: its vitals send `invulnerability` 1, and
@@ -792,7 +963,61 @@ impl Mobs {
             casts: Vec::new(),
             paths: None,
             invulnerable: FxHashMap::default(),
+            structures: FxHashMap::default(),
         }
+    }
+
+    /// Gives each spawn of `boxes` its hit box and its spawner's respawn time: the spawn of the
+    /// same vitals row within [`SAME_SPAWN_M`] of the box's spawn place. Returns how many
+    /// spawns took one.
+    pub fn set_structure_boxes(
+        &mut self,
+        boxes: &nw_world::structure_boxes::StructureBoxes,
+    ) -> usize {
+        let mut found = FxHashMap::default();
+        for structure in &boxes.boxes {
+            let vitals_id = nw_formats::objectstream::lowercase_crc32(&structure.vitals_id);
+            let [x, y, z] = structure.spawn;
+            let place = Position { x, y, z };
+            let index = self.spawns.iter().position(|spawn| {
+                spawn.vitals_id == vitals_id
+                    && position_of(spawn).horizontal_distance(place) <= SAME_SPAWN_M
+            });
+            let Some(index) = index.and_then(|index| u32::try_from(index).ok()) else {
+                continue;
+            };
+            // The middle of the spawner's respawn range, seconds.
+            #[allow(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "ms"
+            )]
+            let respawn_ms = structure
+                .respawn_s
+                .map(|[min, max]| ((min + max) * HALF * MS_PER_S).round() as u64);
+            found.insert(
+                index,
+                StructureSpawn {
+                    hit_box: HitBox::of(structure),
+                    respawn_ms,
+                },
+            );
+        }
+        self.structures = found;
+        self.structures.len()
+    }
+
+    /// The hit box of mob `entity`, when it is a damageable structure spawn.
+    pub fn hit_box(&self, entity: u64) -> Option<HitBox> {
+        Some(self.structures.get(&spawn_index(entity)?)?.hit_box)
+    }
+
+    /// How far mob `entity` standing at `at` is from `from` on the ground plane: to its hit box
+    /// when it has one ([`HitBox::stand_in`]), else to its place.
+    pub fn distance_from(&self, entity: u64, at: Position, from: Position) -> f32 {
+        self.hit_box(entity)
+            .map_or(at, |hit_box| hit_box.stand_in(from).0)
+            .horizontal_distance(from)
     }
 
     /// Mob `entity` takes no hits while `state` is set ([`Self::hurt`] refuses them), or takes
@@ -1764,12 +1989,14 @@ impl Mobs {
         }
     }
 
-    /// The respawn time of spawn `index`: its design override's, else the sim's.
+    /// The respawn time of spawn `index`: its design override's, else its structure spawner's
+    /// ([`Mobs::set_structure_boxes`]), else the sim's.
     fn respawn_ms_of(&self, index: u32) -> u64 {
         self.overrides
             .get(index as usize)
             .and_then(Option::as_ref)
             .and_then(|overrides| overrides.respawn_ms)
+            .or_else(|| self.structures.get(&index)?.respawn_ms)
             .unwrap_or(self.respawn_ms)
     }
 
@@ -3143,6 +3370,130 @@ mod tests {
         );
     }
 
+    /// The Demon Storm veil's box: half size 1.6 x 2.5 x 4, turned 60 degrees.
+    fn veil_box(centre: Position) -> HitBox {
+        HitBox {
+            centre,
+            half_extents: [1.6, 2.5, 4.0],
+            yaw_rad: 60.0_f32.to_radians(),
+            spawn_yaw_rad: 60.0_f32.to_radians(),
+        }
+    }
+
+    #[test]
+    fn a_hit_box_stands_in_at_its_nearest_face_and_a_line_enters_it() {
+        const CLOSE: f32 = 1e-3;
+        let centre = Position {
+            x: SPAWN_X,
+            y: ROW_Y,
+            z: HEIGHT + 4.0,
+        };
+        let veil = veil_box(centre);
+        let (x_axis, _) = veil.axes();
+        // 3 m out along the box's x: the stand-in is on its face, 1.6 m from the middle, at its
+        // floor, with the box's height.
+        let out = Position {
+            x: centre.x + 3.0 * x_axis[0],
+            y: centre.y + 3.0 * x_axis[1],
+            z: HEIGHT,
+        };
+        let (at, body) = veil.stand_in(out);
+        assert!(
+            (at.horizontal_distance(centre) - 1.6).abs() < CLOSE,
+            "{at:?}"
+        );
+        assert!((at.z - HEIGHT).abs() < CLOSE);
+        assert!((body.height_m - 8.0).abs() < CLOSE);
+        // A line from there back toward the middle enters at the same face point.
+        let entered = veil.on_line(out, (-x_axis[0], -x_axis[1]));
+        assert!(entered.horizontal_distance(at) < CLOSE, "{entered:?}");
+        // A line away from it: the nearest corner, 1.6 m and more from the middle.
+        let away = veil.on_line(out, (x_axis[0], x_axis[1]));
+        assert!(away.horizontal_distance(centre) > 1.6, "{away:?}");
+        // Its slice's turn as a quaternion about z.
+        let [x, y, z, w] = veil.spawn_rotation();
+        assert!(x == 0.0 && y == 0.0 && (z - 0.5).abs() < CLOSE && (w - 0.866).abs() < CLOSE);
+    }
+
+    #[test]
+    fn a_structure_box_goes_to_its_spawn_with_its_spawner_s_respawn_time() {
+        const RESPAWN_S: f32 = 10.0;
+        let mut mobs = Mobs::new(
+            vec![
+                spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL),
+                spawn_at(SPAWN_X + 50.0, TEST_MOB, TEST_LEVEL),
+            ]
+            .into(),
+            &test_combat(),
+        );
+        let spawn = position_of(&spawn_at(SPAWN_X + 50.0, TEST_MOB, TEST_LEVEL));
+        let boxes = nw_world::structure_boxes::StructureBoxes::of([
+            nw_world::structure_boxes::StructureBox {
+                vitals_id: TEST_MOB.to_owned(),
+                spawn: [spawn.x, spawn.y, spawn.z],
+                centre: [spawn.x, spawn.y, spawn.z + 4.0],
+                half_extents: [1.6, 2.5, 4.0],
+                respawn_s: Some([RESPAWN_S, RESPAWN_S]),
+                ..nw_world::structure_boxes::StructureBox::default()
+            },
+            nw_world::structure_boxes::StructureBox {
+                vitals_id: "Another_Mob".to_owned(),
+                spawn: [SPAWN_X, ROW_Y, HEIGHT],
+                ..nw_world::structure_boxes::StructureBox::default()
+            },
+        ]);
+        assert_eq!(
+            mobs.set_structure_boxes(&boxes),
+            1,
+            "only the same vitals row"
+        );
+        assert!(mobs.hit_box(mob_entity(0)).is_none());
+        assert!(mobs.hit_box(mob_entity(1)).is_some());
+        assert_eq!(mobs.respawn_ms_of(1), 10_000);
+        assert_eq!(mobs.respawn_ms_of(0), test_combat().mob_respawn_ms);
+    }
+
+    #[test]
+    fn a_shared_target_is_not_shared_on() {
+        // Live 2026-11-30 16:55:29: one hit gave 15 beach boars up to 98 m away the player, each
+        // boar's share reaching the next boar within the group distance.
+        const SHARE_SPACING: f32 = 0.6;
+        const RUN_MS: u64 = 2_000;
+        let passive = || {
+            Some(AiProfile {
+                behaviour: AiBehaviour::Idle,
+                ..AiProfile::default()
+            })
+        };
+        let mut mobs = designed(
+            vec![
+                spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL),
+                // Within the group distance of the first.
+                spawn_at(
+                    SPAWN_X - SHARE_SPACING * TEST_GROUP_AGGRO_M,
+                    TEST_MOB,
+                    TEST_LEVEL,
+                ),
+                // Within the group distance of the second only.
+                spawn_at(
+                    SPAWN_X - 2.0 * SHARE_SPACING * TEST_GROUP_AGGRO_M,
+                    TEST_MOB,
+                    TEST_LEVEL,
+                ),
+            ],
+            vec![None, passive(), passive()],
+        );
+        let player = player_at(SPAWN_X + TEST_SIGHT_M / 2.0);
+        run(&mut mobs, &[player], 0, RUN_MS);
+        assert_eq!(
+            mobs.target(mob_entity(0)),
+            Some(PLAYER),
+            "it sees the player"
+        );
+        assert_eq!(mobs.target(mob_entity(1)), Some(PLAYER), "shared");
+        assert_eq!(mobs.target(mob_entity(2)), None, "not shared on");
+    }
+
     /// The common slice vision (`undead_berserker`, `risen_right_arm`, wolves: 556 of the 922
     /// archetypes of the build 25810808 `mobs/ai-data.bin`): ambient 75 deg to each side and 12 m, combat 180
     /// deg and 30 m.
@@ -4470,17 +4821,21 @@ mod retail_tests {
 
     /// The mob of vitals id `vitals_id`, shown with slice asset `slice`, on the level spawn of
     /// the open world at `place`, with the path and profile of that spawn; then what it plays
-    /// in `idle_ms` with no player near.
+    /// in `idle_ms` with no player near and in `near_ms` more with a player in its sight.
     fn idle_at_its_spawn(
         ground: &RealGround,
         vitals_id: &str,
         slice: &str,
         place: [f32; 2],
-        idle_ms: u64,
+        (idle_ms, near_ms): (u64, u64),
     ) -> Vec<String> {
         const SAME_PLACE_M: f32 = 1.0;
         /// How far the player is: out of every sense of the mob.
         const FAR_M: f32 = 40.0;
+        /// Where the player then is from the spawn: where a sleeping navigator of this server
+        /// saw a player (live 2026-11-30 19:28:09 UTC: the player at 6857.0, 2217.0, 41.84 and
+        /// the mob at 6861.80, 2208.43, 43.11).
+        const NEAR_OFFSET_M: [f32; 3] = [-4.80, 8.57, -1.27];
         let world = ground.ground().terrain();
         let id = lowercase_crc32(vitals_id);
         let index = world
@@ -4521,10 +4876,20 @@ mod retail_tests {
         let mut mobs = Mobs::new(vec![spawn].into(), &combat);
         mobs.set_ai(vec![overrides[index].clone()].into());
         mobs.set_cells(every);
+        let [east_m, north_m, up_m] = NEAR_OFFSET_M;
+        let near = Seen {
+            position: Position {
+                x: far.position.x - FAR_M + east_m,
+                y: far.position.y + north_m,
+                z: far.position.z + up_m,
+            },
+            ..far
+        };
         let mut fragments = Vec::new();
         let mut serial = None;
-        for now in (0..idle_ms).step_by(TICK_MS as usize) {
-            mobs.tick(&[far], now, ground, 1);
+        for now in (0..idle_ms + near_ms).step_by(TICK_MS as usize) {
+            let seen = if now < idle_ms { far } else { near };
+            mobs.tick(&[seen], now, ground, 1);
             played(&mobs, mob_entity(0), &mut serial, &mut fragments);
         }
         fragments
@@ -4555,11 +4920,46 @@ mod retail_tests {
                 "POI_LookAround",
             ),
         ] {
-            let fragments = idle_at_its_spawn(&ground, vitals_id, slice, place, IDLE_MS);
+            let fragments = idle_at_its_spawn(&ground, vitals_id, slice, place, (IDLE_MS, 0));
             assert_eq!(
                 fragments.last().map(String::as_str),
                 Some(task),
                 "{vitals_id}: {fragments:?}"
+            );
+        }
+    }
+
+    /// A mob at its place's task wakes with the alert of the place (the game's
+    /// `damned_poi_alert` tree, [`nw_ai::keys::PLAYING_TASK_STATE`]).
+    /// - Retail (own capture of 2026-11-30): a sleeping navigator at (6780.0, 2192.0) played
+    ///   `POI_Sleep` (fragment 48, action `POI_Waypoint`), then `Alert_Sleep` (fragment 322,
+    ///   action 11), then its blade combo 1.93 s later.
+    /// - Live 2026-11-30 19:11:47 and 19:28:09 UTC: the sleeping navigator at
+    ///   (6861.80, 2208.43) took a player by sight, this server played the plain `Alert`, and
+    ///   the game client of each of the two players failed about one second later.
+    #[test]
+    fn a_navigator_at_its_place_task_wakes_with_the_alert_of_that_task() {
+        const NAVIGATOR: &str = "Undead_Navigator_23";
+        const SLICE: &str = "c50eb4e1d9075f23b8bb57fe52888a6f";
+        const IDLE_MS: u64 = 20_000;
+        const NEAR_MS: u64 = 4_000;
+        let ground = real_ground();
+        // The sleeper of the live fault, and a navigator that bends down: the tree names its
+        // task `POI_Interact_LOW`, its spawner `POI_Interact_Low` (retail: the mob at
+        // 6878.78, 2231.98 played `Alert_Interact_Low`, fragment 324, action 13).
+        for (place, task, alert) in [
+            ([6861.80, 2208.43], "POI_Sleep", "Alert_Sleep"),
+            ([6878.78, 2231.98], "POI_Interact_Low", "Alert_Interact_Low"),
+        ] {
+            let fragments = idle_at_its_spawn(&ground, NAVIGATOR, SLICE, place, (IDLE_MS, NEAR_MS));
+            let at_task = fragments
+                .iter()
+                .rposition(|fragment| fragment == task)
+                .unwrap_or_else(|| panic!("it plays {task}: {fragments:?}"));
+            assert_eq!(
+                fragments.get(at_task + 1).map(String::as_str),
+                Some(alert),
+                "the alert of its place comes first: {fragments:?}"
             );
         }
     }
@@ -4630,6 +5030,113 @@ mod retail_tests {
         }
         assert!(charged.contains(&true), "no boar charged");
         assert_eq!(struck, charged, "each charge strikes its player");
+    }
+
+    /// The content's structure boxes go to their level spawns: the Monarch's Bluffs veil (spawn
+    /// at 7347.94, 2887.39, `Darkness_Hive_Membrane_5`) has its box around 7346.71, 2886.25,
+    /// 1.67 m off its spawn point, and the place where the live player stood to hit it
+    /// (7346.30, 2884.60) is at its face.
+    #[test]
+    fn the_content_s_veil_box_goes_to_its_level_spawn() {
+        const VEIL_SPAWN: [f32; 2] = [7347.94, 2887.39];
+        const LIVE_PLAYER: Position = Position {
+            x: 7346.30,
+            y: 2884.60,
+            z: 64.19,
+        };
+        let layout = nw_content::layout::repo_layout();
+        let world = nw_world::WorldFile::load(&layout, OPEN_WORLD_LEVEL).expect("world file");
+        let boxes =
+            nw_world::structure_boxes::StructureBoxes::load(&layout).expect("structure boxes");
+        let index = world
+            .vitals
+            .iter()
+            .position(|spawn| {
+                spawn.vitals_id == lowercase_crc32("Darkness_Hive_Membrane_5")
+                    && (spawn.position[0] - VEIL_SPAWN[0]).hypot(spawn.position[1] - VEIL_SPAWN[1])
+                        < 1.0
+            })
+            .and_then(|index| u32::try_from(index).ok())
+            .expect("the veil's spawn");
+        let mut mobs = Mobs::new(world.vitals.into(), &test_combat());
+        assert_eq!(mobs.set_structure_boxes(&boxes), boxes.boxes.len());
+        let veil = mobs.hit_box(mob_entity(index)).expect("its box");
+        let spawn = Position {
+            x: VEIL_SPAWN[0],
+            y: VEIL_SPAWN[1],
+            z: veil.centre.z,
+        };
+        assert!((veil.centre.horizontal_distance(spawn) - 1.67).abs() < 0.01);
+        let (face, _) = veil.stand_in(LIVE_PLAYER);
+        assert!(face.horizontal_distance(LIVE_PLAYER) < 0.1, "{face:?}");
+        assert_eq!(mobs.respawn_ms_of(index), 10_000);
+    }
+
+    #[test]
+    fn a_charging_and_goring_boar_stops_in_front_of_its_player() {
+        // Live 2026-11-30 16:55:54 to 16:56:03 (a player blocking): a beach boar ended its charge
+        // 0.04 m from the player, went on 5 m past it, ran back and gored from 0.21 and 0.34 m;
+        // the player saw it jump back and forth through its body. Retail beach boars (newchar
+        // 2026-09-18, Windsward 2026-11-30) played every `Attack_Gore` 1.60 m or more from the
+        // player. The boar tree's charge comes for a target 3 to 7 m away
+        // ([`a_boar_charge_strikes_the_player_it_runs_into`]).
+        const ID: &str = "Boar_Named_00";
+        const ASSET: &str = "60c339cf008e57d0822fa82fd9472955";
+        /// Boars far apart, each with its own player standing still north of it.
+        const BOARS: u32 = 30;
+        const APART_M: f32 = 60.0;
+        const CLOSE_M: f32 = 2.0;
+        const CLOSE_MS: u64 = 9_000;
+        const BACK_M: f32 = 5.5;
+        const FIGHT_MS: u64 = 40_000;
+        /// Our engineering margin on the stop distance.
+        const SLACK_M: f32 = 0.05;
+        // A row of a few boars.
+        #[allow(clippy::cast_precision_loss)]
+        let spawns: Vec<VitalsSpawn> = (0..BOARS)
+            .map(|boar| spawn_at(SPAWN_X + APART_M * boar as f32, ID, TEST_LEVEL))
+            .collect();
+        let mut mobs = retail_mobs(spawns, &[(ID, asset(ASSET))]);
+        let homes: Vec<Position> = (0..BOARS).map(|boar| at(&mobs, boar)).collect();
+        let stop_m = crate::mob_ai::TARGET_STOP_M;
+        let mut nearest = f32::INFINITY;
+        let mut beyond = Vec::new();
+        let mut struck = 0;
+        for now in (0..FIGHT_MS).step_by(TICK_MS as usize) {
+            let ahead_m = if now < CLOSE_MS { CLOSE_M } else { BACK_M };
+            let seen: Vec<Seen> = (0..BOARS)
+                .zip(&homes)
+                .map(|(boar, home)| Seen {
+                    entity: PLAYER + u64::from(boar),
+                    position: Position {
+                        y: home.y + ahead_m,
+                        ..*home
+                    },
+                })
+                .collect();
+            struck += mobs
+                .tick(&seen, now, &Flat, 1)
+                .iter()
+                .filter(|hit| hit.strike.is_some())
+                .count();
+            for (boar, player) in (0..BOARS).zip(&seen) {
+                let place = at(&mobs, boar);
+                nearest = nearest.min(place.horizontal_distance(player.position));
+                // North of its player: it went through the player's body.
+                if place.y > player.position.y + stop_m {
+                    beyond.push((boar, now, place.y - player.position.y));
+                }
+            }
+        }
+        assert!(struck > 0, "the boars fight");
+        assert!(
+            nearest >= stop_m - SLACK_M,
+            "a boar came {nearest} m near its player"
+        );
+        assert!(
+            beyond.is_empty(),
+            "boars went through their players: {beyond:?}"
+        );
     }
 
     #[test]

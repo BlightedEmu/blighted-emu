@@ -139,7 +139,7 @@ pub enum Topic {
     Mobs,
     /// Dungeons, breaches and the catacombs.
     Instances,
-    /// Towns, encounters, claims and camps.
+    /// Towns, encounters, claims, camps, seasonal spawns and structure hit boxes.
     OpenWorld,
     /// Wars, invasions and Outpost Rush.
     Wars,
@@ -192,7 +192,10 @@ impl Topic {
             Self::Combat => "player attacks, abilities, sequences, spells, shots and effect areas",
             Self::Mobs => "mob looks, creature animations and the AI data",
             Self::Instances => "dungeon scripts, gates, entrances, breach tiers and catacomb tiles",
-            Self::OpenWorld => "town props and stations, encounters, claim plots and camps",
+            Self::OpenWorld => {
+                "town props and stations, encounters, claim plots, camps, seasonal spawns and \
+                 structure hit boxes"
+            }
             Self::Wars => "war forts, invasion forts and Outpost Rush structures",
             Self::Activities => "music charts and quick courses",
             Self::Services => {
@@ -371,6 +374,10 @@ content_files! {
     CLAIM_PLOTS: BuildFile = "claim-plots", OpenWorld, "claim-plots.json", Scope::Build, Install;
     /// The camp slices.
     CAMP_SLICES: BuildFile = "camp-slices", OpenWorld, "camp-slices.json", Scope::Build, Install;
+    /// The seasonal spawn groups.
+    SEASONAL_SPAWNS: BuildFile = "seasonal-spawns", OpenWorld, "seasonal-spawns.json", Scope::Build, Install;
+    /// The hit boxes of the damageable structures that the open world's spawn groups spawn.
+    STRUCTURE_BOXES: BuildFile = "structure-boxes", OpenWorld, "structure-boxes.json", Scope::Build, Install;
     /// The war instances of every fort.
     WAR_FORTS: BuildFile = "war-forts", Wars, "war-forts.json", Scope::Build, Pack;
     /// The invasions of every fort.
@@ -450,6 +457,10 @@ pub enum Step {
     MusicCharts,
     /// `camp-slices`.
     CampSlices,
+    /// `seasonal-spawns`.
+    SeasonalSpawns,
+    /// `structure-boxes`.
+    StructureBoxes,
     /// `quick-courses`.
     QuickCourses,
     /// `store`.
@@ -554,7 +565,7 @@ const fn install_step(
 }
 
 /// Every step, in build order: each step's inputs come from steps before it or the pack.
-pub const STEPS: [StepSpec; 23] = [
+pub const STEPS: [StepSpec; 25] = [
     install_step(
         Step::RetailBundle,
         "build",
@@ -667,6 +678,20 @@ pub const STEPS: [StepSpec; 23] = [
         "camp-slices",
         StepLevels::None,
         &[StepFile::Build(CAMP_SLICES)],
+        &[],
+    ),
+    install_step(
+        Step::SeasonalSpawns,
+        "seasonal-spawns",
+        StepLevels::None,
+        &[StepFile::Build(SEASONAL_SPAWNS)],
+        &[],
+    ),
+    install_step(
+        Step::StructureBoxes,
+        "structure-boxes",
+        StepLevels::None,
+        &[StepFile::Build(STRUCTURE_BOXES)],
         &[],
     ),
     install_step(

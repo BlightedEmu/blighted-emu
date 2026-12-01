@@ -3,8 +3,9 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-  MAX_BAN_HOURS, MAX_HOLD_MINUTES, MAX_ROLLBACK_ROWS, MAX_TEXT_CHARS, banRequest, characterId, closeRequest, coinsText,
-  economyChange, economyUrl, holdRequest, kickRequest, mayDo, reportsUrl, rollbackRequest, warnRequest, worldAuditUrl,
+  MAX_BAN_HOURS, MAX_HOLD_MINUTES, MAX_ROLLBACK_ROWS, MAX_TEXT_CHARS, banRequest, characterId, charactersUrl,
+  closeRequest, coinsText, economyChange, economyUrl, holdRequest, kickRequest, mayDo, moveOfflineRequest, reportsUrl,
+  rollbackRequest, warnRequest, worldAuditUrl,
 } from './staff.js';
 
 const CHARACTER = '0B1C2D3E-0000-4000-8000-000000000001';
@@ -70,4 +71,16 @@ test('an economy row shows its coins in whole coins and its item change', () => 
   assert.equal(coinsText(5), '0.05');
   assert.equal(economyChange({ coins: -1000, item: 'OreT1', quantity: 5 }), '-10.00 coins, +5 OreT1');
   assert.equal(economyChange({ coins: 0, item: null, quantity: 0 }), 'nothing');
+});
+
+test('the character list takes a part of a name, and an offline move needs a place and a reason', () => {
+  assert.equal(charactersUrl(''), '/api/staff/characters');
+  assert.equal(charactersUrl(' ma '), '/api/staff/characters?search=ma');
+  assert.match(moveOfflineRequest('', ['1', '2', '3'], 'stuck').error, /character id/);
+  assert.match(moveOfflineRequest(CHARACTER, ['1', '2', '3'], ' ').error, /reason/);
+  assert.match(moveOfflineRequest(CHARACTER, ['1', '', '3'], 'stuck').error, /numbers/);
+  assert.match(moveOfflineRequest(CHARACTER, ['1', 'north', '3'], 'stuck').error, /numbers/);
+  assert.deepEqual(moveOfflineRequest(CHARACTER, [' 7131.7', '2392.6', '80.7 '], ' stuck at a spot '), {
+    request: { character: CHARACTER.toLowerCase(), reason: 'stuck at a spot', x: 7131.7, y: 2392.6, z: 80.7 },
+  });
 });

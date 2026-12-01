@@ -43,10 +43,12 @@ pub mod quest_volumes;
 pub mod quick_courses;
 pub mod realm_pack;
 pub mod roads;
+pub mod seasonal_spawns;
 pub mod slice_meta;
 pub mod source;
 pub mod stand_in_trees;
 pub mod store;
+pub mod structure_boxes;
 pub mod water;
 pub mod world;
 

@@ -129,6 +129,21 @@ pub const CYLINDER_SHAPE_TYPE: [u8; UUID_SIZE] = [
 pub const CAPSULE_SHAPE_TYPE: [u8; UUID_SIZE] = [
     0x96, 0x7e, 0xc1, 0x3d, 0x36, 0x4d, 0x46, 0x96, 0xab, 0x5c, 0xc0, 0x0c, 0xc0, 0x5a, 0x23, 0x05,
 ];
+/// `{5BA2D1FC-DB9D-4B81-88C9-89787D5C19F1}` the game's rigid body component: its
+/// `m_configuration` holds a collision filter (`m_strFilter`), an own query shape
+/// (`m_collisionShape`) and that shape's offset (`m_center`) (`content-tool` collision build).
+pub const GAME_RIGID_BODY_TYPE: [u8; UUID_SIZE] = [
+    0x5b, 0xa2, 0xd1, 0xfc, 0xdb, 0x9d, 0x4b, 0x81, 0x88, 0xc9, 0x89, 0x78, 0x7d, 0x5c, 0x19, 0xf1,
+];
+/// `{C6651A66-23D4-4508-B4AD-180C516655A8}` `QueryShapeBox`: `m_box`, its half size (the client
+/// builds it from bounds as `(max - min) * 0.5`, `FUN_143534110`).
+pub const QUERY_SHAPE_BOX_TYPE: [u8; UUID_SIZE] = [
+    0xc6, 0x65, 0x1a, 0x66, 0x23, 0xd4, 0x45, 0x08, 0xb4, 0xad, 0x18, 0x0c, 0x51, 0x66, 0x55, 0xa8,
+];
+/// The collision filter of the rigid body that a damageable structure takes its hits on
+/// (Observed: the `Collision` entity of `worldevent_destr_starterbeach_cave_veil_00`, the Demon
+/// Storm veil).
+pub const DAMAGEABLE_STRUCTURE_FILTER: &str = "DamageableStructure";
 /// The full size field of [`BOX_SHAPE_TYPE`] (`Dimensions`).
 pub const SHAPE_DIMENSIONS_NAME: u32 = 0xe27d_8ba5;
 /// The radius field of the engine's round shapes (`Radius`).
@@ -705,6 +720,18 @@ pub struct ScriptEntity {
     /// The [`SCHEDULE_CONSTRAINT_TYPE`] element inside one of its components; `None` without
     /// one.
     pub schedule: Option<ScheduleConstraint>,
+    /// The box its [`GAME_RIGID_BODY_TYPE`] of filter [`DAMAGEABLE_STRUCTURE_FILTER`] takes hits
+    /// on; `None` without one.
+    pub damage_box: Option<DamageBox>,
+}
+
+/// The hit box of a damageable structure, in its entity's frame.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct DamageBox {
+    /// Its middle (`m_center`), metres.
+    pub centre: [f32; 3],
+    /// Its half size along its x, y and z (`m_box`), metres.
+    pub half_extents: [f32; 3],
 }
 
 /// The schedule a spawner spawns in ([`SCHEDULE_CONSTRAINT_TYPE`]).
@@ -996,6 +1023,11 @@ struct Names {
     schedule_id: u32,
     value: u32,
     invert: u32,
+    rigid_configuration: u32,
+    collision_shape: u32,
+    collision_filter: u32,
+    shape_centre: u32,
+    half_box: u32,
 }
 
 impl Names {
@@ -1070,6 +1102,11 @@ impl Names {
             schedule_id: lowercase_crc32("m_scheduleId"),
             value: lowercase_crc32("Value"),
             invert: lowercase_crc32("m_invert"),
+            rigid_configuration: lowercase_crc32("m_configuration"),
+            collision_shape: lowercase_crc32("m_collisionShape"),
+            collision_filter: lowercase_crc32("m_strFilter"),
+            shape_centre: lowercase_crc32("m_center"),
+            half_box: lowercase_crc32("m_box"),
         }
     }
 }
@@ -1168,6 +1205,43 @@ pub fn engine_shape(component: &Element) -> Result<Option<Geometry>, LevelScript
         },
         _ => None,
     })
+}
+
+/// The hit box of the rigid body `component`: its configuration's own query box when its
+/// collision filter is [`DAMAGEABLE_STRUCTURE_FILTER`]; `None` for another filter or shape.
+fn damage_box(component: &Element, names: &Names) -> Result<Option<DamageBox>, LevelScriptError> {
+    let Some(config) = component.child(names.rigid_configuration) else {
+        return Ok(None);
+    };
+    let filter = config
+        .child(names.collision_filter)
+        .map_or(Ok(""), Element::as_string)?;
+    if filter != DAMAGEABLE_STRUCTURE_FILTER {
+        return Ok(None);
+    }
+    let Some(shape) = config
+        .child(names.collision_shape)
+        .and_then(|shapes| shapes.children.first())
+        .filter(|shape| shape.type_id == QUERY_SHAPE_BOX_TYPE)
+    else {
+        return Ok(None);
+    };
+    let Some(half_extents) = shape
+        .child(names.half_box)
+        .map(Element::as_vec3)
+        .transpose()?
+    else {
+        return Ok(None);
+    };
+    let centre = config
+        .child(names.shape_centre)
+        .map(Element::as_vec3)
+        .transpose()?
+        .unwrap_or_default();
+    Ok(Some(DamageBox {
+        centre,
+        half_extents,
+    }))
 }
 
 fn flag(element: &Element, name_crc: u32) -> Result<bool, LevelScriptError> {
@@ -1705,6 +1779,7 @@ fn entity(element: &Element, names: &Names) -> Result<ScriptEntity, LevelScriptE
                     .flatten();
             }
             TIMELINE_TYPE => read.timeline_layers = timeline_layers(component, names)?,
+            GAME_RIGID_BODY_TYPE => read.damage_box = damage_box(component, names)?,
             PREFAB_SPAWN_RANDOMIZER_TYPE => {
                 read.randomizer = Some(RandomizerRules {
                     picks: [
@@ -1901,6 +1976,69 @@ mod tests {
             }))
         );
         assert_eq!(engine_shape(&named("element", Vec::new())), Ok(None));
+    }
+
+    /// The Demon Storm veil's `Collision` entity
+    /// (`worldevent_destr_starterbeach_cave_veil_00`): a rigid body whose own filter is
+    /// `Structure` and whose `m_configuration` is a `DamageableStructure` box of half size
+    /// 1.6 x 2.5 x 4 m, its middle at -1.6, 0.5, 4.
+    #[test]
+    fn a_damageable_structure_rigid_body_gives_its_hit_box() {
+        let floats = |values: &[f32]| {
+            values
+                .iter()
+                .flat_map(|v| v.to_be_bytes())
+                .collect::<Vec<_>>()
+        };
+        let body = |filter: &str, shape_type: [u8; UUID_SIZE]| {
+            typed(
+                named(
+                    "element",
+                    vec![
+                        value("m_strFilter", b"Structure"),
+                        named(
+                            "m_configuration",
+                            vec![
+                                value("m_center", &floats(&[-1.6, 0.5, 4.0])),
+                                named(
+                                    "m_collisionShape",
+                                    vec![typed(
+                                        named(
+                                            "element",
+                                            vec![value("m_box", &floats(&[1.6, 2.5, 4.0]))],
+                                        ),
+                                        shape_type,
+                                    )],
+                                ),
+                                value("m_strFilter", filter.as_bytes()),
+                            ],
+                        ),
+                    ],
+                ),
+                GAME_RIGID_BODY_TYPE,
+            )
+        };
+        let script = slice_script(&slice(vec![entity(
+            1,
+            "Collision",
+            vec![body(DAMAGEABLE_STRUCTURE_FILTER, QUERY_SHAPE_BOX_TYPE)],
+        )]))
+        .expect("script");
+        assert_eq!(
+            script.entities[0].damage_box,
+            Some(DamageBox {
+                centre: [-1.6, 0.5, 4.0],
+                half_extents: [1.6, 2.5, 4.0],
+            })
+        );
+        for other in [
+            body("Structure", QUERY_SHAPE_BOX_TYPE),
+            body(DAMAGEABLE_STRUCTURE_FILTER, BOX_SHAPE_TYPE),
+        ] {
+            let script =
+                slice_script(&slice(vec![entity(1, "Collision", vec![other])])).expect("script");
+            assert_eq!(script.entities[0].damage_box, None);
+        }
     }
 
     fn named(name: &str, children: Vec<Element>) -> Element {

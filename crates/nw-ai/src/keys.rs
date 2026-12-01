@@ -17,6 +17,18 @@
 /// `CAGE_Move_Combat_CAGE_Task` in Turn.behaviortree and `CAGE_Reset_Idle_CAGE_Task`; Inferred
 /// from their use with `VariableExistsCondition`).
 pub const CAGE_TASK_PREFIX: &str = "CAGE_";
+/// The end of a CAGE task's name. A key with a task's own name holds the task's state while the
+/// task plays ([`PLAYING_TASK_STATE`]).
+pub const CAGE_TASK_SUFFIX: &str = "_CAGE_Task";
+/// The value of a task's own key while the task plays. Observed (AI data of build 25810808): 13
+/// trees test `POI_Waypoint_CAGE_Task Equal 2` ("IsWaypointTask?", "CheckFor_POI") and one tests
+/// that the key does not exist ("NotPlaying_POI"); `damned_poi_alert` then picks the alert of
+/// the place by `WAYPOINT_TASK` (`POI_Sleep`: `Alert_Sleep_CAGE_Task`). Retail played
+/// `Alert_Sleep` after `POI_Sleep` and `Alert_Interact_Low` after `POI_Interact_Low` of a
+/// `POI_Waypoint` task (own retail capture of 2026-11-30 and a shared retail capture of
+/// `12a_msq_22_destroyshrine`), and the plain `Alert` after a `POI_Waypoint_Loop` task.
+/// Inferred: 2 is the playing state; the other states are Unknown.
+pub const PLAYING_TASK_STATE: f32 = 2.0;
 /// Prefix of a status effect key.
 pub const STATUS_EFFECT_PREFIX: &str = "SE_";
 /// Prefix of a status effect category key.

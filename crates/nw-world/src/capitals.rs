@@ -7,6 +7,9 @@ use serde::Deserialize;
 use crate::height::TerrainCookie;
 use crate::records::Capital;
 
+/// The slice name of a capital that is a plot, not a slice (`<PLOT>`). Observed: a plot often
+/// stands on the point of an object's own capital (497 of 576 open world chest points).
+pub const PLOT_SLICE: &str = "<PLOT>";
 /// The tag of a capital's entity id: its low 3 bits (GDE id note, section 3).
 const CAPITAL_TAG: u64 = 3;
 /// The bit a capital's id clears before its tag.

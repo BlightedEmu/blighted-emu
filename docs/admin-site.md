@@ -42,6 +42,13 @@ The world map with every sim, player, bot and mob, live.
 - The tool column (left): Selected, Events, Players, GM tools, Server and Key. One opens at a time.
 - Click a player, bot or mob on the map (or a row of Players) to select it. Selected then shows it
   and the GM controls for it.
+- Players has two tabs. "In the game" shows the players on the sims now. "All characters" shows
+  every character of the world, in the game or not: type a part of a name to find one. It needs
+  `[staff]` in the configuration. Pick a character that is not in the game to move it: click a
+  place (or type x, y and z), give a reason and press Move. The character starts at that place
+  at its next login. Use it for a player whose game cannot load its place. A character in the
+  game does not move here: use the GM controls. The move needs the game master role and writes
+  an audit row.
 - Right-click the map to put that point in the GM mob spawn fields.
 - Bots (bottom): start test bots in batches of 1, 10, 100 or 1000, or stop them all.
 

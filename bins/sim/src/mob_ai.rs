@@ -109,13 +109,17 @@ const CLOSE_TARGET_M: f32 = IMMEDIATE_VICINITY_M;
 const MAX_STEP_MS: u64 = 1_000;
 /// A smaller step of a root motion is no move (our engineering limit).
 const ROOT_STEP_EPSILON_M: f32 = 1e-4;
-/// A mob's root motion takes it no nearer its target than this. Observed: over 699 retail attack
-/// starts within 3 m of the own player (13 ledgers, 2026-11-26), the least distance between the
-/// mob and the player in the attack was p1 0.67, p5 0.79, p10 0.82 and p50 1.01 m (the sailors'
-/// collider radius is 0.41 m, the player's 0.41 m); the undead officer's
-/// `Attack_Close_2H_Axe_04`, whose root goes 2.19 m forward, moved 0.05 to 0.73 m in 9 starts
-/// 1.05 to 1.94 m from the player. Inferred: the bodies stop the root; the value is p5.
-const ROOT_TARGET_STOP_M: f32 = 0.79;
+/// A mob's root motion and its moves take it no nearer its target than this, and never through
+/// it ([`short_of_target`]). Observed: over 699 retail attack starts within 3 m of the own player
+/// (13 ledgers, 2026-11-26), the least distance between the mob and the player in the attack was
+/// p1 0.67, p5 0.79, p10 0.82 and p50 1.01 m (the sailors' collider radius is 0.41 m, the
+/// player's 0.41 m); the undead officer's `Attack_Close_2H_Axe_04`, whose root goes 2.19 m
+/// forward, moved 0.05 to 0.73 m in 9 starts 1.05 to 1.94 m from the player; the beach boars of
+/// two retail ledgers (newchar 2026-09-18, Windsward 2026-11-30) played 312 `Attack_Gore`
+/// samples 1.60 m or more from the player. Live 2026-11-30 16:55:54 to 16:56:03: our beach boar
+/// ended its charge 0.04 m from the player, went on 5 m past it and gored from 0.21 and 0.34 m.
+/// Inferred: the bodies stop the root and the move; the value is p5.
+pub(crate) const TARGET_STOP_M: f32 = 0.79;
 /// The step of a floor check along a line (our engineering limit: half a body).
 const FLOOR_STEP_M: f32 = 0.5;
 /// How far over closed cells of the walk map a line goes to an open place (our engineering
@@ -1009,6 +1013,39 @@ fn height_over(floor: Option<f32>, z: f32) -> f32 {
     }
 }
 
+/// The end of a mob's step from `from` to `to` with its target at `target`: `to`, unless the
+/// step comes nearer the target than [`TARGET_STOP_M`] (on the ground plane) and nearer than
+/// `from` is; then the first place of the step at that distance, or `from` when it already
+/// stands nearer. A step away from the target, or past it out of reach, is kept.
+fn short_of_target(from: Position, to: Position, target: Position) -> Position {
+    let (dx, dy) = (to.x - from.x, to.y - from.y);
+    let (fx, fy) = (from.x - target.x, from.y - target.y);
+    let length_sq = dx * dx + dy * dy;
+    if length_sq <= f32::EPSILON {
+        return to;
+    }
+    let nearest_share = (-(fx * dx + fy * dy) / length_sq).clamp(0.0, 1.0);
+    let nearest_m = (fx + dx * nearest_share).hypot(fy + dy * nearest_share);
+    let from_m = fx.hypot(fy);
+    if nearest_m >= TARGET_STOP_M || nearest_m >= from_m {
+        return to;
+    }
+    if from_m <= TARGET_STOP_M {
+        return from;
+    }
+    // The first share of the step at the stop distance: the smaller root of
+    // |from - target + share * step|² = stop².
+    let half_b = fx * dx + fy * dy;
+    let c = from_m * from_m - TARGET_STOP_M * TARGET_STOP_M;
+    let share = (-half_b - (half_b * half_b - length_sq * c).max(0.0).sqrt()) / length_sq;
+    let share = share.clamp(0.0, 1.0);
+    Position {
+        x: from.x + dx * share,
+        y: from.y + dy * share,
+        z: from.z + (to.z - from.z) * share,
+    }
+}
+
 /// The end of the straight line from `from` to `to` on floor: at each step of [`FLOOR_STEP_M`]
 /// the body stands as [`height_after_move`] puts it (on the floor near its height; where the
 /// level has no height or its ground lies far below, it keeps its height), and the rise between
@@ -1460,7 +1497,7 @@ pub struct Thought {
     pub hits: Vec<WindowHit>,
     /// The spells whose clips came.
     pub casts: Vec<SpellCast>,
-    /// The target it took this step, when it had none.
+    /// The target it took this step, when it had none and its group did not give it.
     pub acquired: Option<u64>,
     /// A reset that heals ended: refill its health (Inferred: the `ResetAI` row of
     /// `javelindata_statuseffects_ai` has health columns that `ResetAINoHeal` lacks).
@@ -1621,6 +1658,9 @@ struct MindState {
     target: Option<u64>,
     target_at: Option<Position>,
     threat: Threat,
+    /// Its group gave it a target to take ([`TreeMind::share_target`]): a target taken so is
+    /// not shared on ([`Thought::acquired`]).
+    shared: bool,
     locked: bool,
     manual: Option<Position>,
     last_damage: Option<Position>,
@@ -2155,8 +2195,8 @@ impl MindState {
     ///
     /// The root moves the mob in the steps that no homing clip moves it, by the same floor rule
     /// (`floor_line` on its ground: no solid, no ledge, no place the walk map closes); a step the
-    /// floor stops ends the root motion, and a step that would take it nearer its target than
-    /// [`ROOT_TARGET_STOP_M`] is not taken. Inferred from the retail knife attacks of the chaplain
+    /// floor stops ends the root motion, and a step stops [`TARGET_STOP_M`] short of its target
+    /// ([`short_of_target`]). Inferred from the retail knife attacks of the chaplain
     /// (`Playthrough_Part_01`, `Attack_Close_1H_Knife_01`): in 3 of its 5 starts the body went
     /// 1.06 to 2.08 m in its homing clip's move (from 0.15 s, over 0.33 to 0.5 s), then drifted
     /// 0.5 to 0.8 m more at the slow pace of its root up to 0.8 to 1.3 s; a homing move that also
@@ -2189,16 +2229,14 @@ impl MindState {
         let homed = body.position != *at;
         if let Some(run) = self.root.as_mut() {
             let [east, north] = run.step(now_ms, body.yaw);
-            let goal = Position {
+            let step = Position {
                 x: body.position.x + east,
                 y: body.position.y + north,
                 z: body.position.z,
             };
-            let into_target = target.is_some_and(|target| {
-                let after = goal.horizontal_distance(target);
-                after < ROOT_TARGET_STOP_M && after < body.position.horizontal_distance(target)
-            });
-            if !rooted && !homed && !into_target && east.hypot(north) > ROOT_STEP_EPSILON_M {
+            let goal = target.map_or(step, |target| short_of_target(body.position, step, target));
+            let moves = goal.horizontal_distance(body.position) > ROOT_STEP_EPSILON_M;
+            if !rooted && !homed && moves {
                 match floor(body.position, goal) {
                     Some(end) => body.position = end,
                     None => self.root = None,
@@ -2918,6 +2956,24 @@ impl MindState {
                 },
             },
         };
+        // A move to a place or to the target stops at the target's body: a run to the target
+        // arrives there.
+        let outcome = match (motion.kind, target) {
+            (MotionKind::To(_) | MotionKind::Follow { .. }, Some(target)) => {
+                let stop = short_of_target(*at, mover.position, target.position);
+                if stop == mover.position {
+                    outcome
+                } else {
+                    mover.position = stop;
+                    mover.speed_mps = 0.0;
+                    match motion.kind {
+                        MotionKind::Follow { .. } => Some(MotionOutcome::Arrived),
+                        _ => outcome,
+                    }
+                }
+            }
+            _ => outcome,
+        };
         let goal = match motion.kind {
             MotionKind::To(goal) => Some(goal),
             MotionKind::Follow { goal, .. } => goal.map(|(point, _)| point),
@@ -3071,6 +3127,7 @@ impl TreeMind {
                 target: None,
                 target_at: None,
                 threat: Threat::default(),
+                shared: false,
                 locked: false,
                 manual: None,
                 last_damage: None,
@@ -3798,6 +3855,7 @@ impl TreeMind {
     pub fn share_target(&mut self, target: u64) {
         if self.state.target.is_none() {
             self.state.threat.add(target, 0);
+            self.state.shared = true;
             self.state.next_tick_ms = 0;
         }
     }
@@ -3929,7 +3987,14 @@ impl TreeMind {
         if self.state.target.is_none() && !self.state.resetting(ai) {
             self.state.trail.clear();
         }
-        if had.is_none() {
+        // A target its group gave it is not shared on: one mob's aggro reaches its own group
+        // only (Inferred from the slice's share distance and cap, which bound one share).
+        // Observed: live 2026-11-30 16:55:28.98 to 16:55:29.22 one hit gave 15 beach boars up to
+        // 98 m away the player, each boar's share reaching the next; in nine retail starts of a
+        // beach boar's fight with a player (newchar 2026-09-18, Windsward 2026-11-30) no other
+        // boar went into combat within 20 m in the 3 s after.
+        let shared = std::mem::take(&mut self.state.shared);
+        if had.is_none() && !shared {
             thought.acquired = self.state.target;
         }
         self.state
@@ -5876,8 +5941,75 @@ mod tests {
         let stopped = after_root(&FlatGround(GROUND_Z), (START, 0.0), 1.0, Some(target));
         let left = stopped.horizontal_distance(target);
         assert!(
-            (ROOT_TARGET_STOP_M - 0.1..=ROOT_TARGET_STOP_M + 0.1).contains(&left),
+            (TARGET_STOP_M - 0.1..=TARGET_STOP_M + 0.1).contains(&left),
             "{left}"
+        );
+    }
+
+    #[test]
+    fn a_root_motion_in_one_long_step_does_not_go_through_its_target() {
+        // Live 2026-11-30 16:55:54: a beach boar's charge carried it on 5 m past the player. One
+        // step of the whole 2 m root over a target 1 m ahead stops in front of it.
+        const ONE_STEP_MS: u64 = 1_500;
+        let target = Position {
+            y: START.y + 1.0,
+            ..START
+        };
+        let ai = test_ai(&[]);
+        let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
+        mind.state.root = Some(RootRun::new(forward_root(), 1.0, 0));
+        let mut at = START;
+        let ground = FlatGround(GROUND_Z);
+        mind.state
+            .home_in(&ai, &mut at, Some(target), &ground, 0, false);
+        mind.state
+            .home_in(&ai, &mut at, Some(target), &ground, ONE_STEP_MS, false);
+        assert!(at.y < target.y, "in front of it: {at:?}");
+        assert!(
+            (at.horizontal_distance(target) - TARGET_STOP_M).abs() < 1e-3,
+            "at the stop distance: {at:?}"
+        );
+    }
+
+    #[test]
+    fn a_step_stops_short_of_its_target_and_keeps_a_step_away() {
+        let target = Position {
+            y: START.y + 2.0,
+            ..START
+        };
+        let through = Position {
+            y: START.y + 4.0,
+            ..START
+        };
+        let stop = short_of_target(START, through, target);
+        assert!(
+            (stop.horizontal_distance(target) - TARGET_STOP_M).abs() < 1e-3,
+            "{stop:?}"
+        );
+        assert!(stop.y < target.y, "{stop:?}");
+        let away = Position {
+            y: START.y - 1.0,
+            ..START
+        };
+        assert_eq!(short_of_target(START, away, target), away, "a step away");
+        let beside = Position {
+            x: START.x + 2.0,
+            y: START.y + 4.0,
+            ..START
+        };
+        assert_eq!(
+            short_of_target(START, beside, target),
+            beside,
+            "a step past it out of reach"
+        );
+        let inside = Position {
+            y: target.y - TARGET_STOP_M / 2.0,
+            ..START
+        };
+        assert_eq!(
+            short_of_target(inside, through, target),
+            inside,
+            "a body already nearer stays"
         );
     }
 

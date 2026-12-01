@@ -101,6 +101,12 @@ pub enum ToolError {
     /// The camp slice file cannot be written.
     #[error(transparent)]
     CampSlices(#[from] nw_world::camps::CampSlicesError),
+    /// The seasonal spawn group file cannot be written.
+    #[error(transparent)]
+    SeasonalSpawns(#[from] nw_world::seasonal_spawns::SeasonalSpawnsError),
+    /// The structure hit box file cannot be written.
+    #[error(transparent)]
+    StructureBoxes(#[from] nw_world::structure_boxes::StructureBoxesError),
     /// The claim plot file cannot be written.
     #[error(transparent)]
     ClaimPlots(#[from] nw_world::claim_plots::ClaimPlotsError),

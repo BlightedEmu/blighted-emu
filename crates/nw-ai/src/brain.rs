@@ -37,7 +37,8 @@ use crate::data::{
     AiData, Archetype, CageAction, FacingMode, FragmentLength, NO_FACING_RAD, TagEffect,
 };
 use crate::keys::{
-    CAGE_TASK_PREFIX, EngineKey, KeySource, STATUS_CATEGORY_PREFIX, STATUS_EFFECT_PREFIX,
+    CAGE_TASK_PREFIX, CAGE_TASK_SUFFIX, EngineKey, KeySource, PLAYING_TASK_STATE,
+    STATUS_CATEGORY_PREFIX, STATUS_EFFECT_PREFIX,
 };
 use crate::node::{
     EntityQueryParams, FactOp, NodeId, NodeKind, PositionType, SelectPositionParams,
@@ -254,6 +255,11 @@ pub struct Runtime {
     selected_pos: Option<KeyId>,
     /// `CAGE_<task>` keys by task, sorted by task.
     task_keys: Vec<(NameId, KeyId)>,
+    /// The keys with a task's own name ([`CAGE_TASK_SUFFIX`]) by task, sorted by task.
+    task_state_keys: Vec<(NameId, KeyId)>,
+    /// For each name, the first name of the data with the same text in any letter case
+    /// ([`Blackboard::text_of`]).
+    one_case: Vec<NameId>,
 }
 
 impl Runtime {
@@ -290,6 +296,24 @@ impl Runtime {
             })
             .collect();
         task_keys.sort_unstable();
+        let mut task_state_keys: Vec<(NameId, KeyId)> = (0..data.keys.len())
+            .filter_map(|key| {
+                let key = KeyId::try_from(key).ok()?;
+                let name = data.key_name(key);
+                let own_name =
+                    name.ends_with(CAGE_TASK_SUFFIX) && !name.starts_with(CAGE_TASK_PREFIX);
+                Some((own_name.then(|| name_id(name)).flatten()?, key))
+            })
+            .collect();
+        task_state_keys.sort_unstable();
+        let mut first_of: HashMap<String, NameId> = HashMap::new();
+        let one_case = data
+            .names
+            .iter()
+            .enumerate()
+            .filter_map(|(id, name)| Some((NameId::try_from(id).ok()?, name)))
+            .map(|(id, name)| *first_of.entry(name.to_lowercase()).or_insert(id))
+            .collect();
         let selected_pos = data.key(EngineKey::SelectedPos.name());
         Self {
             data,
@@ -297,6 +321,8 @@ impl Runtime {
             sources,
             selected_pos,
             task_keys,
+            task_state_keys,
+            one_case,
         }
     }
 
@@ -305,12 +331,23 @@ impl Runtime {
         self.name_ids.get(text).copied()
     }
 
-    /// The `CAGE_<task>` key of `task`, when a tree reads one.
-    fn task_key(&self, task: NameId) -> Option<KeyId> {
-        self.task_keys
-            .binary_search_by_key(&task, |(known, _)| *known)
-            .ok()
-            .map(|index| self.task_keys[index].1)
+    /// The keys a playing `task` sets, with their values, when a tree reads them: `CAGE_<task>`
+    /// exists, and the key of the task's own name holds [`PLAYING_TASK_STATE`].
+    fn running_task_facts(&self, task: NameId) -> impl Iterator<Item = (KeyId, Value)> {
+        let key_of = |keys: &[(NameId, KeyId)]| {
+            keys.binary_search_by_key(&task, |(known, _)| *known)
+                .ok()
+                .map(|index| keys[index].1)
+        };
+        [
+            (key_of(&self.task_keys), Value::Bool(true)),
+            (
+                key_of(&self.task_state_keys),
+                Value::Float(PLAYING_TASK_STATE),
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(key, value)| Some((key?, value)))
     }
 
     /// The data.
@@ -774,6 +811,10 @@ impl<W: World> Blackboard for Board<'_, W> {
             )),
         };
         from_world.or_else(|| self.arch.config_value(key))
+    }
+
+    fn text_of(&self, name: NameId) -> NameId {
+        self.rt.one_case.get(name as usize).copied().unwrap_or(name)
     }
 
     fn dynamic_scale(&self) -> Option<f64> {
@@ -2056,16 +2097,16 @@ impl<'a, W: World> Ctx<'a, '_, W> {
             .map(|seconds| self.now + ms_of(seconds))
     }
 
-    /// Marks `task` as running (`CAGE_<task>` exists while it runs; Inferred from the trees:
-    /// Turn.behaviortree does not turn while `CAGE_Move_Combat_CAGE_Task` exists).
+    /// Marks `task` as running: `CAGE_<task>` exists while it runs (Inferred from the trees:
+    /// Turn.behaviortree does not turn while `CAGE_Move_Combat_CAGE_Task` exists), and the key
+    /// of the task's own name holds its playing state ([`PLAYING_TASK_STATE`]).
     fn task_running(&mut self, task: NameId, running: bool) {
-        let Some(key) = self.rt.task_key(task) else {
-            return;
-        };
-        if running {
-            self.set_fact(key, Value::Bool(true));
-        } else {
-            self.brain.facts.retain(|(known, _)| *known != key);
+        for (key, value) in self.rt.running_task_facts(task) {
+            if running {
+                self.set_fact(key, value);
+            } else {
+                self.brain.facts.retain(|(known, _)| *known != key);
+            }
         }
     }
 
@@ -2597,6 +2638,75 @@ mod tests {
             spec.min = Param::literal(Value::Float(1.0));
             spec.max = Param::literal(Value::Float(1.0));
         }
+    }
+
+    /// The game's `POIOrAlert`: a mob that plays its place's task wakes with the alert of the
+    /// place, any other mob with the plain alert (retail: `Alert_Sleep` after `POI_Sleep`; live
+    /// 2026-11-30: this server played the plain `Alert` on a sleeping navigator and the game
+    /// client failed about one second later, twice).
+    #[test]
+    fn a_mob_that_plays_its_place_task_wakes_with_the_alert_of_the_place() {
+        const PLACE_TASK: &str = "POI_Waypoint_CAGE_Task";
+        const RESTING_MS: u64 = 1_000;
+        const WAKING_MS: u64 = 500;
+        let woken_from = |resting: &str| {
+            let mut build = Build::default();
+            let own = build.gore("Alert_Sleep");
+            let playing = build.gate(PLACE_TASK, CompareOp::Equal, PLAYING_TASK_STATE, own);
+            let plain = build.gore("Alert");
+            // The game's alert leaves cannot be interrupted (`Stand_Up`, `Alerted`).
+            for leaf in [own, plain] {
+                build.data.nodes[leaf as usize].interruptable = false;
+            }
+            let alert = build.selector(&[playing, plain]);
+            let seen = build.gate("Target_Dist", CompareOp::LessThanOrEqual, NEAR_M, alert);
+            let rest = build.idle(resting);
+            let root = build.selector(&[seen, rest]);
+            let data = build.finish(root);
+            let mut world = TestWorld::default();
+            let mut mob = brain(&data);
+            let mut tasks = run(&data, &mut mob, &mut world, RESTING_MS);
+            world.set(EngineKey::TargetDist, Value::Float(NEAR_M));
+            // The first alert only: it has not ended yet.
+            tasks.extend(run(&data, &mut mob, &mut world, RESTING_MS + WAKING_MS));
+            tasks
+        };
+        assert_eq!(woken_from(PLACE_TASK), [PLACE_TASK, "Alert_Sleep"]);
+        assert_eq!(woken_from("Idle"), ["Idle", "Alert"]);
+    }
+
+    /// A text compares equal to the same text in another letter case (the trees'
+    /// `POI_Interact_LOW` against a spawner's `POI_Interact_Low`).
+    #[test]
+    fn a_condition_compares_texts_in_any_letter_case() {
+        let woken_at = |place: &str| {
+            let mut build = Build::default();
+            let tree_text = build.name("POI_Interact_LOW");
+            let own = build.gore("Alert_Interact_Low");
+            let mut names_place =
+                build.condition(EngineKey::WaypointTask.name(), CompareOp::Equal, 0.0);
+            names_place.right = Param::literal(Value::Text(tree_text));
+            let at_place = build.node(NodeKind::BlackboardCondition {
+                child: Some(own),
+                gates: Box::new(Gates {
+                    entry: ConditionGroup {
+                        any: false,
+                        conditions: vec![names_place],
+                    },
+                    ..Gates::default()
+                }),
+            });
+            let plain = build.gore("Alert");
+            let root = build.selector(&[at_place, plain]);
+            let level_text = build.name(place);
+            let data = build.finish(root);
+            let mut world = TestWorld::default();
+            world.set(EngineKey::WaypointTask, Value::Text(level_text));
+            let mut mob = brain(&data);
+            run(&data, &mut mob, &mut world, 0)
+        };
+        assert_eq!(woken_at("POI_Interact_Low"), ["Alert_Interact_Low"]);
+        assert_eq!(woken_at("POI_Sleep"), ["Alert"]);
     }
 
     #[test]

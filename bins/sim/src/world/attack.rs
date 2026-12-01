@@ -525,8 +525,18 @@ impl AttackKeys {
             && self
                 .combo
                 .is_some_and(|combo| combo.kind == AttackKind::Charged);
-        let next = if pressed || held_on {
+        // The held key presses again only once the link's instant clip has come (a charge with
+        // no buffered start): a release before it ends the hold with the charged attack alone
+        // (Observed, retail sequence mining 2026-11-17, own war hammer charged attacks `587`:
+        // every key let go 450 to 966 ms after the charged start was followed by no attack; a
+        // key still held at the link's instant clip (1000 ms) started the next charge `5055` at
+        // 998 to 1052 ms, and its release then started the light `4603`. Live 2026-11-30: a
+        // release 270 ms after a war hammer's charged start queued that light and it hit 1 s
+        // after the charged hit with no second press).
+        let next = if pressed {
             next_charge(stance, self.combo, counter, record_ms)
+        } else if held_on {
+            next_charge(stance, self.combo, counter, record_ms).filter(|next| next.from_ms == 0)
         } else {
             None
         };
@@ -1349,9 +1359,23 @@ impl SimWorld {
 
     /// Everything an attack of player `entity` can meet: the mobs ([`SimWorld::target_places`])
     /// and its PvP foes ([`SimWorld::foe_places`]), and in a war the siege structures of the
-    /// other side ([`SimWorld::structure_places`]).
+    /// other side ([`SimWorld::structure_places`]). A mob with a hit box (a damageable
+    /// structure, [`crate::mobs::HitBox`]) stands as the point of its box nearest the player
+    /// ([`crate::mobs::HitBox::stand_in`]), so a homing turns and a lunge goes to its face; a
+    /// swing and a shot then test the box itself ([`SimWorld::sweep`], [`SimWorld::shot_places`]).
     pub(super) fn attack_places(&mut self, entity: Entity) -> Vec<(u64, Position, Capsule)> {
         let mut places = self.target_places();
+        if let Some(from) = self
+            .world
+            .get::<Body>(entity)
+            .map(|body| body.motion.position())
+        {
+            for (mob, at, body) in &mut places {
+                if let Some(hit_box) = self.mobs.hit_box(*mob) {
+                    (*at, *body) = hit_box.stand_in(from);
+                }
+            }
+        }
         places.extend(self.foe_places(entity));
         places.extend(self.structure_places(entity));
         places
@@ -3355,7 +3379,10 @@ impl SimWorld {
                     if !swing.hits.contains(mob)
                         && !touched.iter().any(|(hit, _)| hit == mob)
                         && (bodies_overlap(*own, PLAYER_CAPSULE, *at, *body)
-                            || swept.touches(*at, *body))
+                            || self.mobs.hit_box(*mob).map_or_else(
+                                || swept.touches(*at, *body),
+                                |hit_box| swept.touches_box(&hit_box),
+                            ))
                     {
                         touched.push((*mob, row));
                     }
@@ -4827,6 +4854,79 @@ mod tests {
         assert_eq!(started.len(), 1, "{started:?}");
     }
 
+    /// The attacks of one hold of the attack key over `hold_records` records after its press,
+    /// then its release, with a keyboard (press bit) or a controller (trigger held bit).
+    fn hold_then_release(stance: &Stance, hold_records: u16, pad: bool) -> Vec<KeyAttack> {
+        let ms = |counter: u16| NOW + u64::from(counter) * u64::from(INPUT_RECORD_MS);
+        let (first, held) = if pad {
+            (Key::PadHold, Key::PadHold)
+        } else {
+            (Key::Press, Key::Hold)
+        };
+        let mut keys = AttackKeys::NONE;
+        let mut started = Vec::new();
+        for counter in 1..=hold_records {
+            let key = if counter == 1 { first } else { held };
+            let record = message(counter, &[key]).remove(0);
+            started.extend(keys.record(Some(stance), &record, at_30_hz(ms(counter)), true));
+        }
+        let release_counter = hold_records + 1;
+        let release = message(release_counter, &[Key::Release]).remove(0);
+        started.extend(keys.record(Some(stance), &release, at_30_hz(ms(release_counter)), true));
+        // The records after the release (no key bit), until any buffered step is due.
+        for counter in release_counter + 1..release_counter + HOLD_AFTER_RELEASE_RECORDS {
+            let idle = message(counter, &[Key::Hold]).remove(0);
+            started.extend(keys.record(Some(stance), &idle, at_30_hz(ms(counter)), true));
+        }
+        started
+    }
+
+    /// Records read after a release in [`hold_then_release`]: past any buffered step.
+    const HOLD_AFTER_RELEASE_RECORDS: u16 = 90;
+
+    /// Live 2026-11-30: a heavy swing of a war hammer and of a great axe landed twice: the key let
+    /// go after the charged attack started queued the next step's light, which hit about 1 s
+    /// later with no second press. Retail (sequence mining 2026-11-17, own war hammer charged
+    /// attacks): a release before the charged attack's link instant clip starts nothing; a key
+    /// still held then charges the next step, and its release starts that step's light.
+    #[test]
+    fn a_release_before_the_charged_attack_s_link_starts_nothing_with_keyboard_and_pad() {
+        let stance = sword();
+        let charged_at_ms = stance.charged_at_ms.expect("charge");
+        let charged = stance
+            .schedule(0)
+            .and_then(|schedule| schedule.charged)
+            .expect("charged attack");
+        let link = charged.links[0];
+        let instant_clip_ms = link.starts_at_ms.expect("buffered link");
+        let records_of =
+            |ms: u64| u16::try_from(ms.div_ceil(u64::from(INPUT_RECORD_MS))).expect("records");
+        let charged_records = records_of(charged_at_ms);
+        let before_clip = charged_records + records_of(link.from_ms) + 1;
+        let after_clip = charged_records + records_of(instant_clip_ms) + 2;
+        assert!(
+            before_clip < charged_records + records_of(instant_clip_ms),
+            "the early release lies inside the buffered link"
+        );
+        for pad in [false, true] {
+            let early = hold_then_release(&stance, before_clip, pad);
+            assert_eq!(
+                early.iter().map(|attack| attack.kind).collect::<Vec<_>>(),
+                [AttackKind::Charged],
+                "pad {pad}: one charged attack and nothing at its release: {early:?}"
+            );
+            let late = hold_then_release(&stance, after_clip, pad);
+            assert_eq!(
+                late.iter()
+                    .map(|attack| (attack.step, attack.kind))
+                    .collect::<Vec<_>>(),
+                [(0, AttackKind::Charged), (link.step, AttackKind::Light)],
+                "pad {pad}: the key held past the link's instant clip charges the next step and \
+                 its release starts that step's light: {late:?}"
+            );
+        }
+    }
+
     /// Live 2026-11-17: a controller player's block button set the attack press bit in its block
     /// start and the server started a charged heavy attack in the block.
     #[test]
@@ -5050,6 +5150,188 @@ mod tests {
             point: None,
             camera: None,
         }
+    }
+
+    /// The Demon Storm veil of the live run of 2026-11-30, put next to player 1 at (`x`, 10,
+    /// 50): its spawn point (`Darkness_Hive_Membrane_5`, here the test mob) 1.64 m east and
+    /// 2.79 m north of the player and 0.82 m below it (live: the player at 7346.30, 2884.60, 64.19
+    /// for the spawn at 7347.94, 2887.39, 63.37), its hit box as `content-tool structure-boxes`
+    /// placed it (half size 1.6 x 2.5 x 4 m around -1.6, 0.5, 4 of the slice, turned 60 degrees).
+    /// The player stands at the box's face: 3.24 m from the spawn point, where 161 live swings
+    /// touched nothing. The veil is awake after one tick.
+    fn veil_fight(player: [f32; 2]) -> SimWorld {
+        const SPAWN_OFFSET: [f32; 3] = [1.64, 2.79, -0.82];
+        const TURN_DEG: f32 = 60.0;
+        const BOX_CENTRE: [f32; 3] = [-1.6, 0.5, 4.0];
+        const HALF_EXTENTS: [f32; 3] = [1.6, 2.5, 4.0];
+        const PLAYER_Z: f32 = 50.0;
+        let face = [MOB_X, 10.0];
+        let spawn = [
+            face[0] + SPAWN_OFFSET[0],
+            face[1] + SPAWN_OFFSET[1],
+            PLAYER_Z + SPAWN_OFFSET[2],
+        ];
+        let (sin, cos) = TURN_DEG.to_radians().sin_cos();
+        let centre = [
+            spawn[0] + BOX_CENTRE[0] * cos - BOX_CENTRE[1] * sin,
+            spawn[1] + BOX_CENTRE[0] * sin + BOX_CENTRE[1] * cos,
+            spawn[2] + BOX_CENTRE[2],
+        ];
+        let veil = VitalsSpawn {
+            position: spawn,
+            ..test_spawn(MOB_X)
+        };
+        let mut world = world_with_spawns(vec![veil]);
+        let boxes = nw_world::structure_boxes::StructureBoxes::of([
+            nw_world::structure_boxes::StructureBox {
+                vitals_id: crate::combat::test_support::TEST_MOB.to_owned(),
+                slice: "worldevent_destr_starterbeach_cave_veil_00.dynamicslice".to_owned(),
+                spawn,
+                spawn_yaw_deg: TURN_DEG,
+                centre,
+                half_extents: HALF_EXTENTS,
+                yaw_deg: TURN_DEG,
+                respawn_s: Some([10.0, 10.0]),
+            },
+        ]);
+        assert_eq!(
+            world.mobs.set_structure_boxes(&boxes),
+            1,
+            "the veil spawn takes the box"
+        );
+        let mut world = fight_in(world, face[0]);
+        let entity = world.player_by_number(1).expect("player");
+        let place = Position {
+            x: player[0],
+            y: player[1],
+            z: PLAYER_Z,
+        };
+        let limits = world.settings.limits;
+        world.world.get_mut::<Body>(entity).expect("body").motion =
+            nw_sim_core::Motion::new(place, NOW, &limits);
+        tick(&mut world, NOW);
+        world
+    }
+
+    /// Live 2026-11-30 17:15:20 to 17:16:07: at the veil's face the warhammer's swings touched it
+    /// 4 times in 165 (each time a lunge's end reached the 0.5 m capsule on its spawn point), and
+    /// it never broke. Every swing toward the face hits its box now; a swing 3 m behind its back
+    /// face or 3 m beside its side does not.
+    #[test]
+    fn a_swing_at_the_veil_s_face_hits_its_box_and_none_from_behind_or_beside() {
+        const LIVE_FACINGS: [f32; 3] = [-0.53, -0.30, -0.80];
+        const AWAY_M: f32 = 3.0;
+        let face = [MOB_X, 10.0];
+        for yaw in LIVE_FACINGS {
+            let mut world = veil_fight(face);
+            let landed = swing(&mut world, 1, facing(yaw), AttackKind::Light, NOW);
+            assert!(
+                matches!(landed.as_slice(), [Ok(AttackOutcome::Hit { target, .. })] if *target == mob()),
+                "a swing at yaw {yaw} hits the veil: {landed:?}"
+            );
+        }
+        // The slice's frame: its x axis is turned 60 degrees; the back face is its x 0 (on the
+        // spawn point), the sides its y -2 and 3.
+        let (sin, cos) = 60.0_f32.to_radians().sin_cos();
+        let spawn = [face[0] + 1.64, face[1] + 2.79];
+        let slice_point =
+            |x: f32, y: f32| [spawn[0] + x * cos - y * sin, spawn[1] + x * sin + y * cos];
+        // A metre off its face, out of the bodies' touch: the swing's shape reaches the box.
+        let off_face = slice_point(-4.2, 0.5);
+        let mut world = veil_fight(off_face);
+        let toward_box = yaw_toward(
+            Position {
+                x: off_face[0],
+                y: off_face[1],
+                z: 0.0,
+            },
+            Position {
+                x: spawn[0],
+                y: spawn[1],
+                z: 0.0,
+            },
+        );
+        let landed = swing(&mut world, 1, facing(toward_box), AttackKind::Light, NOW);
+        assert!(
+            matches!(landed.as_slice(), [Ok(AttackOutcome::Hit { .. })]),
+            "a swing a metre off the face hits: {landed:?}"
+        );
+        for (name, at) in [
+            ("behind", slice_point(AWAY_M, 0.5)),
+            ("beside", slice_point(-1.6, 3.0 + AWAY_M)),
+        ] {
+            let mut world = veil_fight(at);
+            let toward_box = yaw_toward(
+                Position {
+                    x: at[0],
+                    y: at[1],
+                    z: 0.0,
+                },
+                Position {
+                    x: spawn[0],
+                    y: spawn[1],
+                    z: 0.0,
+                },
+            );
+            let landed = swing(&mut world, 1, facing(toward_box), AttackKind::Light, NOW);
+            assert!(
+                !landed
+                    .iter()
+                    .any(|result| matches!(result, Ok(AttackOutcome::Hit { .. }))),
+                "a swing from {name} misses: {landed:?}"
+            );
+        }
+    }
+
+    /// A shot along the face of the veil's box, or at its middle from in front of it, meets the
+    /// box; a shot past its side does not.
+    #[test]
+    fn a_shot_meets_the_veil_s_box_where_its_line_enters_it() {
+        let face = [MOB_X, 10.0];
+        let world = veil_fight(face);
+        let hit_box = world.mobs.hit_box(mob()).expect("the veil's box");
+        let from = Position {
+            x: face[0],
+            y: face[1],
+            z: 50.0,
+        };
+        let toward = |yaw: f32| crate::world::projectile::AimLine { yaw, pitch: 0.0 };
+        let places = vec![(mob(), from, crate::mobs::DEFAULT_MOB_CAPSULE)];
+        let at_middle = yaw_toward(from, hit_box.centre);
+        let met = world.shot_places(&places, from, toward(at_middle));
+        assert!(
+            met[0].1.horizontal_distance(hit_box.stand_in(from).0) < 1.0,
+            "it enters at the face: {:?}",
+            met[0]
+        );
+        let shot = Shot::hit_scan(30.0);
+        assert!(
+            crate::world::projectile::first_on_line(&shot, from, toward(at_middle), &met).is_some()
+        );
+        let past = at_middle + std::f32::consts::FRAC_PI_2;
+        let met = world.shot_places(&places, from, toward(past));
+        assert_eq!(
+            crate::world::projectile::first_on_line(&shot, from, toward(past), &met),
+            None
+        );
+    }
+
+    /// The veil comes back after its spawn group's respawn time (data: 10 to 10 s; retail
+    /// Windsward 2026-11-30: a new veil at its place 13.07 s after the kill at 556.91 s), not the
+    /// sim's 62 s.
+    #[test]
+    fn a_broken_veil_comes_back_after_its_spawner_s_respawn_time() {
+        const VEIL_RESPAWN_MS: u64 = 10_000;
+        let mut world = veil_fight([MOB_X, 10.0]);
+        world.mobs.get_mut(mob()).expect("veil").health.take(LETHAL);
+        world.mobs.died(mob(), NOW);
+        tick(&mut world, NOW + VEIL_RESPAWN_MS - TICK_MS);
+        assert_eq!(world.mobs.health(mob()), Some(0), "still broken");
+        tick(&mut world, NOW + VEIL_RESPAWN_MS);
+        assert!(
+            world.mobs.health(mob()).is_some_and(|health| health > 0),
+            "back after its spawner's time"
+        );
     }
 
     /// A fight after one tick, which wakes the mob.

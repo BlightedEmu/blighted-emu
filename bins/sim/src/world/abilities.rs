@@ -2302,6 +2302,7 @@ impl SimWorld {
         let Some(aim) = AimLine::of(caster.from, point, yaw, Some(pitch)) else {
             return vec![Err(AttackRefusal::NoAim)];
         };
+        let places = self.shot_places(&places, caster.from, aim);
         let splash_m = spell.radius_m.unwrap_or_default();
         let shot = projectile
             .flight

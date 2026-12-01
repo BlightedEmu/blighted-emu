@@ -17,8 +17,8 @@ use std::collections::BTreeMap;
 
 use nw_db::{
     AccountHold, AccountHolds, AdminRank, DbError, Delivery, DeliveryNotice, EconomyRow, PgPool,
-    PlayerReportRow, ReportQuery, ReportReview, ReportState, SavedItemRolls, SavedTake,
-    WorldAuditQuery, WorldAuditRow,
+    PlayerReportRow, ReportQuery, ReportReview, ReportState, SaveOutcome, SavedCharacter,
+    SavedItemRolls, SavedPosition, SavedTake, WorldAuditQuery, WorldAuditRow,
 };
 use serde::Serialize;
 use uuid::Uuid;
@@ -93,8 +93,14 @@ pub const ROLLBACK: ActionRole = ActionRole {
     action: "staff_rollback",
     rank: ADMIN,
 };
+/// List the world's characters, in the game or not, and move one that is not in the game to
+/// another place (the rank of the GM page's teleport).
+pub const MOVE_OFFLINE: ActionRole = ActionRole {
+    action: "staff_move_offline",
+    rank: GAME_MASTER,
+};
 /// Every staff action, for the page.
-pub const ACTION_ROLES: [ActionRole; 9] = [
+pub const ACTION_ROLES: [ActionRole; 10] = [
     REPORTS,
     WARN,
     MUTE,
@@ -104,6 +110,7 @@ pub const ACTION_ROLES: [ActionRole; 9] = [
     TEMP_BAN,
     PERM_BAN,
     ROLLBACK,
+    MOVE_OFFLINE,
 ];
 
 /// A report with its staff state.
@@ -455,6 +462,65 @@ impl Staff {
         }
     }
 
+    /// The world's characters whose name holds `search` (any case; every one for an empty
+    /// text), by name, `limit` at most, each with its saved position
+    /// ([`nw_db::saved_characters`]).
+    pub async fn characters(
+        &self,
+        search: &str,
+        limit: i64,
+    ) -> Result<Vec<SavedCharacter>, DbError> {
+        match &self.store {
+            StaffStore::Postgres { world, .. } => {
+                nw_db::saved_characters(world, search, limit).await
+            }
+            #[cfg(test)]
+            StaffStore::Memory(memory) => Ok(memory::lock(memory).characters_named(search, limit)),
+        }
+    }
+
+    /// The name and the saved position of `character`, when the world has the character.
+    pub async fn saved_character(
+        &self,
+        character: Uuid,
+    ) -> Result<Option<SavedCharacter>, DbError> {
+        match &self.store {
+            StaffStore::Postgres { world, .. } => {
+                let Some(found) = nw_db::character_by_id(world, character).await? else {
+                    return Ok(None);
+                };
+                Ok(Some(SavedCharacter {
+                    character_id: found.id,
+                    account_id: found.account_id,
+                    name: found.name,
+                    position: nw_db::character_position(world, character).await?,
+                }))
+            }
+            #[cfg(test)]
+            StaffStore::Memory(memory) => Ok(memory::lock(memory)
+                .places
+                .iter()
+                .find(|saved| saved.character_id == character)
+                .cloned()),
+        }
+    }
+
+    /// Saves `position` as the place of `character`, which is not in the game
+    /// ([`nw_db::save_character_position`]: a newer stored position stays).
+    pub async fn move_saved(
+        &self,
+        character: Uuid,
+        position: &SavedPosition,
+    ) -> Result<SaveOutcome, DbError> {
+        match &self.store {
+            StaffStore::Postgres { world, .. } => {
+                nw_db::save_character_position(world, character, position).await
+            }
+            #[cfg(test)]
+            StaffStore::Memory(memory) => memory::lock(memory).move_saved(character, position),
+        }
+    }
+
     /// Bans `account` until `until_unix_ms`, or for good with `None`; false for an unknown
     /// account.
     pub async fn ban(&self, account: Uuid, until_unix_ms: Option<u64>) -> Result<bool, DbError> {
@@ -621,9 +687,45 @@ pub mod memory {
         pub saved: HashMap<Uuid, SavedGoods>,
         /// The deliveries owed.
         pub owed: Vec<Delivery>,
+        /// The world's characters with their saved positions.
+        pub places: Vec<SavedCharacter>,
     }
 
     impl MemoryStaff {
+        pub(super) fn characters_named(&self, search: &str, limit: i64) -> Vec<SavedCharacter> {
+            let wanted = search.to_lowercase();
+            let mut found: Vec<SavedCharacter> = self
+                .places
+                .iter()
+                .filter(|saved| saved.name.to_lowercase().contains(&wanted))
+                .cloned()
+                .collect();
+            found.sort_by_key(|saved| saved.name.to_lowercase());
+            found.truncate(usize::try_from(limit).unwrap_or_default());
+            found
+        }
+
+        pub(super) fn move_saved(
+            &mut self,
+            character: Uuid,
+            position: &SavedPosition,
+        ) -> Result<SaveOutcome, DbError> {
+            let saved = self
+                .places
+                .iter_mut()
+                .find(|saved| saved.character_id == character)
+                .ok_or(DbError::NoSuchCharacter)?;
+            let newer = saved
+                .position
+                .as_ref()
+                .is_some_and(|stored| stored.saved_at_ms >= position.saved_at_ms);
+            if newer {
+                return Ok(SaveOutcome::Older);
+            }
+            saved.position = Some(position.clone());
+            Ok(SaveOutcome::Saved)
+        }
+
         pub(super) fn reports(&self, filter: &ReportFilter) -> Vec<ReportView> {
             let closed = |id: i64| self.reviews.iter().any(|review| review.report_id == id);
             let rows: Vec<PlayerReportRow> = self

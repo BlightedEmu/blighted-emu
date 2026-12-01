@@ -50,8 +50,16 @@ pub mod component {
     pub const TUTORIAL_AI_CHILD: u64 = 0x37 << 32;
     /// `CraftingComponent` (beach-quests note: the 2993 and 2997 target less the Soul entity).
     pub const CRAFTING: u64 = 0xf7e4_6d7c_2327_3ef2;
-    /// `WhisperPlayerComponent` (retail 2026-09-18: the 5070 target less the player entity).
-    pub const WHISPER_PLAYER: u64 = 0x5442_5e1a_b303_2637;
+    /// `WhisperPlayerComponent`, on a child entity of the player ([`WHISPER_CHILD`]). Observed:
+    /// the 5070 targets of 12 retail characters (the own captures and 129 shared retail
+    /// ledgers) all fit `(player entity ^ child) + component` with these two values; the plain
+    /// difference of target and entity is another number for each character
+    /// (`0x5442_5e1a_b303_2637` for the character of 2026-09-18 alone, which this server sent
+    /// to every player until 2026-11-30: the client of another character answered no 5235 and
+    /// played no whisper).
+    pub const WHISPER_PLAYER: u64 = 0xfd5c_a09d_7b3c_c6fb;
+    /// The XOR of the player prefab's main entity and its child that holds the whisper player.
+    pub const WHISPER_CHILD: u64 = 0x5aee_4e85_78d9_e0c4;
     /// `ActionListComponent` (retail newchar 2026-09-18: the 998 target less the player entity).
     pub const ACTION_LIST: u64 = 0x3c59_1a4e_a3c2_ad75;
     /// `HomingComponent` (retail newchar 2026-09-18: the 1790 target less the player entity).
@@ -1739,7 +1747,11 @@ impl StartWhisperMsg {
     /// Player `player` hears the whisper of CRC `whisper`.
     pub fn to(player: u64, whisper: u32) -> Self {
         Self {
-            header: FacetHeader::of(component::WHISPER_PLAYER, player),
+            header: FacetHeader::of_child(
+                component::WHISPER_PLAYER,
+                component::WHISPER_CHILD,
+                player,
+            ),
             whisper,
         }
     }
@@ -2176,6 +2188,15 @@ mod tests {
         let whisper = StartWhisperMsg::to(player, 0x52f3_6e05);
         assert_eq!(whisper.encode().expect("encode"), hex(WHISPER));
         assert_eq!(StartWhisperMsg::decode(&hex(WHISPER)), Ok(whisper));
+        // Another retail character (a shared retail capture of `12_demonstorm2`): its whisper
+        // player is the same child and component of its own entity.
+        const OTHER_ENTITY: u64 = 0x650f_7a09_cf50_b550;
+        const OTHER_WHISPER: &str = "3d3dd52a32c61c8f650f7a09cf50b55069128a14";
+        let other = StartWhisperMsg::to(
+            crate::entity_ids::number_of_facet(OTHER_ENTITY),
+            0x6912_8a14,
+        );
+        assert_eq!(other.encode().expect("encode"), hex(OTHER_WHISPER));
         assert_eq!(
             GameModeSchedulerRefreshedMsg::to(player)
                 .encode()

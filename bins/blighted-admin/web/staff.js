@@ -129,6 +129,24 @@ export function economyUrl(character) {
   return withQuery(`${STAFF_PREFIX}economy`, { character });
 }
 
+/** The address of the character list for a part of a name (every character for an empty text). */
+export function charactersUrl(search) {
+  return withQuery(`${STAFF_PREFIX}characters`, { search });
+}
+
+/**
+ * The request that moves a character that is not in the game to the x, y and z of `placeTexts`
+ * (metres), or an error text.
+ */
+export function moveOfflineRequest(characterText, placeTexts, reasonText) {
+  const checked = target(characterText, reasonText);
+  if (checked.error) return checked;
+  const values = placeTexts.map((text) => (String(text).trim() === '' ? Number.NaN : Number(text)));
+  if (!values.every(Number.isFinite)) return { error: 'x, y and z must be numbers (metres).' };
+  const [x, y, z] = values;
+  return { request: { ...checked, x, y, z } };
+}
+
 /** Coins of `hundredths` as the game shows them, with the sign of a change. */
 export function coinsText(hundredths) {
   const sign = hundredths < 0 ? '-' : '';

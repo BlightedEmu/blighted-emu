@@ -18,6 +18,7 @@ use nw_content::combat::MobGuard;
 use nw_content::mob_prefabs::{ASSET_ID_LEN, PrefabPlace};
 use nw_messages::items::FullList;
 use nw_messages::list_delta::ReplicatedList;
+use nw_messages::position::Rotation;
 use nw_messages::temporary_affiliation::Affiliation;
 use nw_messages::{
     AlcPosture, AlcStamp, AlcState, AssetId, BOSS_PHASE_TYPE_INDEX, BundleGroup, BundleMember,
@@ -122,6 +123,12 @@ pub(super) struct MobCard {
     /// The temporary affiliations (3563) of an Outpost Rush summon: its team's pair, in place
     /// of its prefab's recorded list ([`summon_affiliations`]).
     pub(super) affiliations: Option<Vec<Affiliation>>,
+    /// The turn (quaternion x, y, z, w) a mob that stands sends in its position state, in place
+    /// of its prefab's recorded one: a damageable structure's slice turn
+    /// ([`crate::mobs::HitBox::spawn_rotation`]). Observed: retail sent each Windsward veil with
+    /// its own spawn group's turn (z 0.99994 for the one turned 179 degrees), where a prefab
+    /// holds the turn of the one veil it was recorded from.
+    pub(super) rotation: Option<[f32; 4]>,
 }
 
 impl MobCard {
@@ -160,6 +167,7 @@ pub(super) const fn card_of(
         guard_segments: None,
         guard_segments_changed: false,
         affiliations: None,
+        rotation: None,
         asset: None,
         server_ms: 0,
         look_target: None,
@@ -439,6 +447,10 @@ pub(super) fn mob_group(
                     card.position.y,
                     card.position.z,
                 ),
+                rotation: card
+                    .rotation
+                    .map(Rotation::of_quaternion)
+                    .or_else(|| look.position.as_ref().and_then(|place| place.rotation)),
                 ..look.position.unwrap_or_default()
             }),
         })
@@ -1653,6 +1665,24 @@ mod tests {
             .flat_map(|group| group.members)
             .any(|member| member.component == POSITION_COMPONENT);
         assert!(!later, "no place after the card");
+        // A damageable structure sends its own slice's turn, not its prefab's.
+        const VEIL_TURN: [f32; 4] = [0.0, 0.0, 0.5, 0.866_025_4];
+        let turned = MobCard {
+            rotation: Some(VEIL_TURN),
+            ..card_of(MOB, at(), state, None)
+        };
+        let place = mob_group(FIRST_REMOTE_INTEREST, &turned, Some(&look), true)
+            .expect("encode")
+            .expect("group")
+            .members
+            .into_iter()
+            .find_map(|member| match member.state {
+                MemberState::Position(place) => Some(place),
+                _ => None,
+            })
+            .expect("its place");
+        assert_eq!(place.rotation, Some(Rotation::of_quaternion(VEIL_TURN)));
+        assert_eq!(place.scale, Some(nw_messages::Scale::Uniform(SCALE_BITS)));
     }
 
     #[test]

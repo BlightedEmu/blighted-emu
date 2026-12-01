@@ -26,7 +26,7 @@ use nw_formats::rigid::{
 use nw_sim_core::Position;
 
 use super::mob_timeline::yaw_toward;
-use crate::mobs::Capsule;
+use crate::mobs::{Capsule, HitBox};
 
 /// The player's body (collision note: the player slice's capsule).
 pub(super) const PLAYER_CAPSULE: Capsule = Capsule {
@@ -164,6 +164,14 @@ impl SweptShape {
         let distance =
             gjk_distance(|direction| sub(self.support(direction), segment(scale(direction, -1.0))));
         distance <= round_radius(self.shape) + body.radius_m
+    }
+
+    /// Whether the hit box `hit` touches the shape anywhere between its two poses.
+    pub(super) fn touches_box(&self, hit: &HitBox) -> bool {
+        let distance = gjk_distance(|direction| {
+            sub(self.support(direction), hit.support(scale(direction, -1.0)))
+        });
+        distance <= round_radius(self.shape)
     }
 }
 
@@ -570,5 +578,34 @@ mod tests {
             ..at(0.0, 1.0)
         };
         assert!(!wedge.touches(above, BODY));
+    }
+
+    /// A box 2 m deep (x), 4 m wide (y) and 4 m high, its middle 3 m north of the origin, turned
+    /// a quarter turn: a sphere swept toward it touches it once it reaches its face, not before.
+    #[test]
+    fn a_swept_shape_touches_a_turned_box_at_its_face() {
+        let hit = HitBox {
+            centre: at(0.0, 3.0),
+            half_extents: [1.0, 2.0, 2.0],
+            yaw_rad: FRAC_PI_2,
+            spawn_yaw_rad: FRAC_PI_2,
+        };
+        // Turned a quarter, the box's x runs north: its south face is at y 2.
+        let sphere = |to_y: f32| SweptShape {
+            shape: ShapeKind::Sphere { radius_m: 0.3 },
+            from: body_frame(at(0.0, 0.0), NORTH),
+            to: body_frame(at(0.0, to_y), NORTH),
+        };
+        assert!(
+            sphere(1.8).touches_box(&hit),
+            "0.3 m round, 0.2 m short of the face"
+        );
+        assert!(!sphere(1.5).touches_box(&hit), "0.5 m short of the face");
+        let beside = SweptShape {
+            shape: ShapeKind::Sphere { radius_m: 0.3 },
+            from: body_frame(at(3.0, 0.0), NORTH),
+            to: body_frame(at(3.0, 4.0), NORTH),
+        };
+        assert!(!beside.touches_box(&hit), "past its side");
     }
 }

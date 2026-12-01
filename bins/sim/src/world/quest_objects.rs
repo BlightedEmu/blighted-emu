@@ -45,14 +45,6 @@ const LORE_REFUSED: u8 = 2;
 /// How far from the player a lore note it reads may be, metres, across the ground (Inferred:
 /// the client's interaction reach is Unknown; generous for a position a moment old).
 const LORE_REACH_M: f32 = 15.0;
-/// Swing hits that break a quest object (Observed: each of Grace's nodules broke on the
-/// greatsword's second 2071, 0.8 s after the first).
-const HITS_TO_BREAK: u32 = 2;
-/// Hits that break a damageable quest object (`DamageableGatherable` slices such as
-/// `Master_Quest_Damageable_Instanced`). Observed: `12a_msq_08_destroyrune`, the tablet broke on
-/// its only 2071 (133.92 s, flags `0x68`, a crit). Inferred: every damageable drop object breaks
-/// on one hit, as this one did.
-const DAMAGEABLE_HITS_TO_BREAK: u32 = 1;
 /// The game events one way into a detection sphere sets off.
 const ONE_DETECTION: u32 = 1;
 /// How far from the player a swing breaks a quest object (Inferred: about a greatsword's reach
@@ -100,30 +92,25 @@ pub(super) fn group(objects: &QuestObjects, number: u64, slot: Slot) -> Option<B
     })
 }
 
-/// A weapon attack that can break quest objects.
+/// A weapon attack that can break quest objects: one hit on the nearest object in reach breaks
+/// it. Observed: the loot tracker entry of a broken nodule came 38 ms after its first 2071
+/// (own retail capture of 2026-09-18, 1043.623 s and 1043.661 s; the second 2071 of that swing
+/// came 0.72 s after the entry), each of the four growths of a shared retail capture of
+/// `12_survivors` took one 2071 (156.5 s to 169.6 s), and the tablet of `12a_msq_08_destroyrune`
+/// broke on its only 2071 (133.92 s).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Strike {
-    /// A melee swing: one hit on the nearest object in reach.
+    /// A melee swing.
     Swing,
-    /// A spread shot: it breaks the nearest object in its reach (Observed: one blunderbuss shot
-    /// broke the fourth nodule).
+    /// A spread shot (Observed: one blunderbuss shot broke the fourth nodule).
     Shot,
-}
-
-impl Strike {
-    const fn hits(self) -> u32 {
-        match self {
-            Self::Swing => 1,
-            Self::Shot => HITS_TO_BREAK,
-        }
-    }
 }
 
 /// One player's hits on the level's quest objects.
 #[derive(Debug, Default)]
 pub(super) struct Strikes {
-    /// Hits so far on each object, by its index, and until when a broken one stays broken.
-    objects: HashMap<usize, (u32, Option<u64>)>,
+    /// Until when each broken object stays broken, by its index.
+    objects: HashMap<usize, u64>,
     /// The counter of the newest input record its swings were read from: the client repeats a
     /// record in the older copies of its next inputs (swing note: counters 7290, 7289, 7288), so
     /// a press counts in the first input that carries it only.
@@ -439,8 +426,7 @@ impl SimWorld {
                     .strikes
                     .objects
                     .get(&index)
-                    .and_then(|(_, until)| *until)
-                    .is_some_and(|until| now_ms < until);
+                    .is_some_and(|until| now_ms < *until);
                 let puzzle = puzzle_objects
                     .iter()
                     .any(|gatherable| gatherable.eq_ignore_ascii_case(&object.gatherable));
@@ -500,19 +486,10 @@ impl SimWorld {
             self.puzzle_struck(number, gatherable, now_ms);
             return;
         }
-        let (hits, until) = player.strikes.objects.entry(index).or_default();
-        *hits = if until.is_some() { 0 } else { *hits } + strike.hits();
-        *until = None;
-        let needed = if drops.is_some() {
-            DAMAGEABLE_HITS_TO_BREAK
-        } else {
-            HITS_TO_BREAK
-        };
-        if *hits < needed {
-            return;
-        }
-        *hits = 0;
-        *until = Some(now_ms.saturating_add(respawn_ms));
+        player
+            .strikes
+            .objects
+            .insert(index, now_ms.saturating_add(respawn_ms));
         // The break's whole gather (retail: with the break's 2724); an instanced object stays
         // broken for the player as long as its lock.
         let locked_ms = known.and_then(|_| self.quest_object_gathered(entity, index, at));
@@ -522,7 +499,7 @@ impl SimWorld {
             player
                 .strikes
                 .objects
-                .insert(index, (0, Some(now_ms.saturating_add(locked_ms))));
+                .insert(index, now_ms.saturating_add(locked_ms));
         }
         tracing::info!(player = number, object = index, %event, "quest object broken");
         if let Some(gatherable) = drops

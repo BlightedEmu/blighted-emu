@@ -309,6 +309,15 @@ impl LiveState {
             .map(|(sim, _)| sim.clone())
     }
 
+    /// Whether a sim's newest snapshot holds a player named `name` (any letter case: a world's
+    /// character names differ in more than case).
+    pub fn has_player_named(&self, name: &str) -> bool {
+        self.snapshots
+            .values()
+            .flat_map(|snapshots| &snapshots.players)
+            .any(|player| player.name.eq_ignore_ascii_case(name))
+    }
+
     /// The sim whose newest snapshot holds the awake mob `entity`.
     pub fn sim_of_mob(&self, entity: u64) -> Option<BusId> {
         self.snapshots

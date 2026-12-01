@@ -54,8 +54,10 @@ use content_tool::quick_courses::build_quick_courses;
 use content_tool::realm_pack::install::{TableOutcome, install_pack};
 use content_tool::realm_pack::make::make_pack;
 use content_tool::roads::{RoadsReport, build_level_roads};
+use content_tool::seasonal_spawns::build_seasonal_spawns;
 use content_tool::source::GameSource;
 use content_tool::store::write_store_table;
+use content_tool::structure_boxes::build_structure_boxes;
 use content_tool::water::build_level_water;
 use content_tool::world::{LevelReport, UnmatchedIds, run_world, world_totals};
 use nw_capture::{CLIENT_TO_SERVER, CaptureError, SERVER_TO_CLIENT, TypeNames};
@@ -70,8 +72,8 @@ use nw_content::layout::{
     DEFAULT_CONTENT_DIR, DUNGEON_GATES, DUNGEON_SCRIPTS, EFFECT_AREAS, FTUE_ENTITIES, FileRef,
     LEADERBOARDS, LEVEL_DOORS, LEVEL_DOORS_LEVELS, LevelFile, MOB_PREFABS, MUSIC_CHARTS,
     OPEN_WORLD_LEVEL, PLAYER_ABILITIES, PLAYER_ATTACKS, QUEST_VOLUMES, QUEST_VOLUMES_LEVELS,
-    QUICK_COURSES, RETAIL_BUNDLE, RETAIL_WORLD, ROADS, ROADS_LEVELS, STEPS, STORE, Step,
-    StepLevels, StepSpec, WATER, WATER_LEVELS,
+    QUICK_COURSES, RETAIL_BUNDLE, RETAIL_WORLD, ROADS, ROADS_LEVELS, SEASONAL_SPAWNS, STEPS, STORE,
+    STRUCTURE_BOXES, Step, StepLevels, StepSpec, WATER, WATER_LEVELS,
 };
 use nw_content::manifest::{record, record_made_from};
 use nw_content::mob_prefabs::MobPrefabs;
@@ -307,6 +309,14 @@ enum Command {
     /// Writes the camp slice file: the spawn group components, asset id and respawn point of
     /// every camp slice, from the game paks.
     CampSlices,
+    /// Writes the seasonal spawn group file: the area spawner, the spawned slice and the world
+    /// place of each location of every seasonal spawn group capital of the open world (the
+    /// Winter Convergence lost presents), from the game paks.
+    SeasonalSpawns,
+    /// Writes the structure hit box file: the `DamageableStructure` box of every structure that
+    /// a spawn group of the open world spawns (the Demon Storm veil), placed in the world, with
+    /// its vitals row and its spawner's respawn time, from the game paks.
+    StructureBoxes,
     /// Writes the catacombs tile file: the gameplay and art slice, the slots and the encounters
     /// of every tile variation of the catacombs generation rules, and the power-up slices, from
     /// the game paks (reads the mob prefab table), and the catacombs level's collision file.
@@ -707,6 +717,31 @@ fn run_step(
             );
             vec![FileRef::build(CAMP_SLICES)]
         }
+        Step::SeasonalSpawns => {
+            let report = build_seasonal_spawns(&paks()?, layout)?;
+            println!(
+                "{}: {} groups, {} locations of {} seasonal capitals ({} skipped, missing {:?})",
+                report.path.display(),
+                report.groups,
+                report.locations,
+                report.capitals,
+                report.skipped,
+                report.missing_slices
+            );
+            vec![FileRef::build(SEASONAL_SPAWNS)]
+        }
+        Step::StructureBoxes => {
+            let report = build_structure_boxes(&paks()?, layout)?;
+            println!(
+                "{}: {} boxes of {} spawn group capitals ({} leaning left out, missing {:?})",
+                report.path.display(),
+                report.boxes,
+                report.groups,
+                report.leaning,
+                report.missing_slices
+            );
+            vec![FileRef::build(STRUCTURE_BOXES)]
+        }
         Step::QuickCourses => {
             let report = build_quick_courses(&source()?, layout)?;
             println!(
@@ -874,6 +909,8 @@ fn run(cli: Cli) -> Result<(), ToolError> {
         Command::MusicCharts => with_build_levels(Step::MusicCharts)?,
         Command::CatacombTiles => with_build_levels(Step::CatacombTiles)?,
         Command::CampSlices => with_build_levels(Step::CampSlices)?,
+        Command::SeasonalSpawns => with_build_levels(Step::SeasonalSpawns)?,
+        Command::StructureBoxes => with_build_levels(Step::StructureBoxes)?,
         Command::ClaimPlots => with_build_levels(Step::ClaimPlots)?,
         Command::AbilityInstances => with_build_levels(Step::AbilityInstances)?,
         Command::QuickCourses => with_build_levels(Step::QuickCourses)?,

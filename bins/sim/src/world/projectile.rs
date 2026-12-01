@@ -357,6 +357,8 @@ impl SimWorld {
         places: &[(u64, Position, Capsule)],
         now_ms: u64,
     ) -> Vec<Result<AttackOutcome, AttackRefusal>> {
+        let shot_places = self.shot_places(places, position, aim);
+        let places = shot_places.as_slice();
         let met = first_on_line(&shot, position, aim, places);
         let end = self.shot_stop(&shot, (position, aim), met, places);
         tracing::debug!(attacker = ?attacker, damage_id = ?hit.damage_id, ?aim, end = ?end, "player cast");
@@ -379,6 +381,31 @@ impl SimWorld {
             }
             ShotEnd::Free => vec![Ok(AttackOutcome::Missed)],
         }
+    }
+
+    /// `places` as a shot from a shooter at `from` along `aim` meets them: a mob with a hit box
+    /// (a damageable structure) stands at the point of its box's footprint where the shot's line
+    /// enters it, else at the point nearest that line ([`crate::mobs::HitBox::on_line`]), as a
+    /// body of no radius as tall as the box; the others as they are.
+    pub(super) fn shot_places(
+        &self,
+        places: &[(u64, Position, Capsule)],
+        from: Position,
+        aim: AimLine,
+    ) -> Vec<(u64, Position, Capsule)> {
+        // Yaw 0 faces +y; yaw grows toward -x (see `yaw_toward`).
+        let direction = (-aim.yaw.sin(), aim.yaw.cos());
+        places
+            .iter()
+            .map(|(mob, at, body)| match self.mobs.hit_box(*mob) {
+                Some(hit_box) => (
+                    *mob,
+                    hit_box.on_line(from, direction),
+                    hit_box.stand_in(from).1,
+                ),
+                None => (*mob, *at, *body),
+            })
+            .collect()
     }
 
     /// The first solid of the level on the straight line from `from` to `to` (module doc
@@ -656,13 +683,14 @@ impl SimWorld {
         let mobs = self
             .mob_states()
             .filter(|(_, _, state)| state.health > 0)
-            .map(|(mob, at, _)| (mob, at));
-        mobs.chain(foes.into_iter().map(|(foe, at, _)| (foe, at)))
-            .filter(|(other, at)| {
-                Some(*other) != flown_to && at.horizontal_distance(centre) <= flight.splash_m
-            })
-            .map(|(other, _)| other)
-            .collect()
+            .map(|(mob, at, _)| (mob, self.mobs.distance_from(mob, at, centre)));
+        mobs.chain(
+            foes.into_iter()
+                .map(|(foe, at, _)| (foe, at.horizontal_distance(centre))),
+        )
+        .filter(|(other, distance)| Some(*other) != flown_to && *distance <= flight.splash_m)
+        .map(|(other, _)| other)
+        .collect()
     }
 
     /// Puts the spell `effects` of player `source`, whose connection is `attacker`, on the

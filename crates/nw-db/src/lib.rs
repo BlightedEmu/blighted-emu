@@ -120,7 +120,10 @@ pub use mounts::{DYE_LEN, SavedMount, SavedMounts};
 pub use music::SavedMusic;
 pub use notifications::SavedNotifications;
 pub use player_raids::{PlayerRaidRecord, delete_player_raid, load_player_raids, save_player_raid};
-pub use position::{SaveOutcome, SavedPosition, character_position, save_character_position};
+pub use position::{
+    SaveOutcome, SavedCharacter, SavedPosition, character_position, save_character_position,
+    saved_characters,
+};
 pub use privacy::{
     AccountPrivacySetting, PRIVACY_EVERYONE, PRIVACY_FRIEND_REQUESTS, PRIVACY_FRIENDS,
     PRIVACY_NO_ONE, PRIVACY_ONLINE_STATUS, PRIVACY_ONLY_ME, PRIVACY_PRIVATE_CHAT,

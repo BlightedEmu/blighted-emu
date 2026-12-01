@@ -41,6 +41,7 @@ pub fn asset(name: &str) -> Option<Asset> {
         "gm.html" => (HTML, include_str!("../web/gm.html")),
         "gm-page.js" => (JS, include_str!("../web/gm-page.js")),
         "gm-player.js" => (JS, include_str!("../web/gm-player.js")),
+        "characters.js" => (JS, include_str!("../web/characters.js")),
         "staff.html" => (HTML, include_str!("../web/staff.html")),
         "staff.js" => (JS, include_str!("../web/staff.js")),
         "staff-page.js" => (JS, include_str!("../web/staff-page.js")),
@@ -93,6 +94,7 @@ mod tests {
             "tables.js",
             "slots.js",
             "captures.js",
+            "characters.js",
         ] {
             assert_eq!(asset(script).map(|file| file.content_type), Some(JS));
         }

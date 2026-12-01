@@ -486,6 +486,10 @@
             {
               "check": "`!gearup` gives only a weapon that can attack (2026-11-28, bots). Bug: a destroyer got the two-handed axe and hammer with the highest gear score, two mob weapons whose stance has no attack, and landed no hit in two story passes. Now, of a kind that has a weapon with a light attack, only such a weapon is taken; a kind with none (tools, shields) takes its best item. A character that already wears a weapon with no attack gets one that attacks. Bots on the PC: a new destroyer ended 29 story quests with hits, and an old destroyer that wore the mob axe (0 hits before) landed 8 hits and ended its quest.",
               "proof": "bots"
+            },
+            {
+              "check": "All characters on the Live page (2026-11-30, tests): a game master finds every character of the world by a part of its name, in the game or not, and moves one that is not in the game to another place, with an audit row. For a player whose game cannot load its place.",
+              "proof": "tests"
             }
           ]
         },
@@ -2123,6 +2127,10 @@
             {
               "check": "A mob's vitals row `DifficultyTierOverride` is the difficulty tier its trees read, over its slice's own (2026-11-30, tests only). Valoth's slice says tier 3 and his row 1; with tier 3 he cast `Cultist_CorruptingLight` every 20 to 25 s, which he never did in two retail fights. This changes the tier of every mob whose row sets an override; only Valoth is checked against retail.",
               "proof": "tests"
+            },
+            {
+              "check": "A mob that plays the task of its place (it sleeps, sits, bends over a box) wakes with the alert move of that place (2026-11-30, tests). Bug, seen live on 2026-11-30: a sleeping navigator at a pirate camp woke with the plain alert move, and the game client of two players closed at that camp. Retail plays the wake-up move of the sleep there (own retail capture of the same camp). Cause: the server did not set the tree key that says the place task plays, and it compared tree texts with exact letter case where the game data mixes cases. That the client no longer closes at the camp is not played yet.",
+              "proof": "tests"
             }
           ]
         },
@@ -2252,8 +2260,44 @@
               "proof": "none"
             },
             {
-              "check": "Not done: the lost presents of the winter event. Retail showed two in Windsward town on 2026-11-30 that are not among the level's fixed present points; the server has no presents and no loot for them.",
+              "check": "The lost presents of the winter event: while the schedule `EventWinter` is open (a remote config override or the game master line `!schedule EventWinter <hours>`), each territory's present group keeps its live count of presents at places picked among its retail places, a gathered present goes and another comes after 180 s, and all go when the schedule closes. Retail's own present of 2026-11-30 stood exactly on one of these places. Not done: the gather of a present and its item were not played, and the rare present groups (an encounter) are not built.",
+              "proof": "tests"
+            },
+            {
+              "check": "The corruption growths of Amidst the Wreckage (the corrupted crows): the server names the growth's own level object, not the plot on the same point, and a growth breaks on its first hit as on retail (the loot tracker entry came 38 ms after the first hit; four growths took four hits). With the right object the growth is an instanced object, so its break leaves the retail loot tracker entry. Not done: the break effect was not seen in the game after this fix.",
+              "proof": "tests"
+            },
+            {
+              "check": "Story voice lines (whispers): the server now sends a whisper to the player's whisper child entity, as 12 retail characters show. Before, the address was right for one retail character only, so the client of any other character played no voice line (three whispers of a play test on 2026-11-30 got no answer from the client). The guard hint at the first shield mob is such a whisper (`12A_MB_Whisper_03`, `06A_WW_whisper_03`). Not done: not heard in the game after this fix.",
+              "proof": "tests"
+            },
+            {
+              "check": "A charged heavy attack lands once: a key that is still held after the charged hit starts the next charge only when that charge has no buffered start, so a release before the next step queues no extra light attack (play test 2026-11-30: 8 of 82 charged attacks of a war hammer and a great axe had an extra light hit; retail's sequence tables show none for a release in the first second). Keyboard and pad.",
+              "proof": "tests"
+            },
+            {
+              "check": "A mob's move and its attack steps stop in front of the player's body and never cross it (play test 2026-11-30: a charging beach boar ended 0.04 m from a blocking player, ran 5 m past and gored from 0.2 m; retail boars gore from 1.6 m or more). Not done: ours stops at 0.79 m, not at retail's 1.6 m.",
+              "proof": "tests"
+            },
+            {
+              "check": "Group aggro does not chain: a mob that got its target from its group does not share it on (play test 2026-11-30: one hit gave 15 beach boars up to 98 m away the player; in 9 retail boar fights no other boar within 20 m joined).",
+              "proof": "tests"
+            },
+            {
+              "check": "Character XP per gain against retail (a study of the play test of 2026-11-30, no code change): every quest, kill and charting gain equals retail, and retail's own remote config has the character XP multiplier 2. Not done: a territory standing rank up gives 376 where retail gives 375 (rounding), and a lore read gives 4 where retail gives 200 (the source of retail's amount is not known).",
+              "proof": "code"
+            },
+            {
+              "check": "Not done: the server's place of a player after a camera zoom during a fight. In the play test of 2026-11-30 the server held a camera distance of 2.5 m after a zoom in and out (true 7.1 m), put the player 3.5 m short of its real place, and ten swings behind a boar hit nothing until the player stood still for 12 s. The correction runs only at rest and every attack blocks it.",
               "proof": "none"
+            },
+            {
+              "check": "Not done: mob respawn time per spawn. Every world spawn comes back after one fixed time (129 s since 2026-11-30, the middle value of retail; 62 s before). Retail: 105 kills at spawners whose data says 360 s came back after 90 s or more in 82 cases (median 129 s), the same spawn always after the same time; the beach's first mate came back after 62 s on retail too. The rule that gives each spawn its time is not known.",
+              "proof": "none"
+            },
+            {
+              "check": "The Demon Storm veil takes hits on its real hit box (play test 2026-11-30: the veil could not be broken; the server tested hits against a small body at the veil's spawn point, 3.2 m behind its face, and 161 swings at the face touched nothing). The box of a damageable structure comes from its slice, turned and scaled by its placement (`open-world/structure-boxes.json`); melee swings, shots and area hits use it; the veil comes back after its spawner's 10 s (retail: 13 s). Not done: a player breaking the veil and walking through was not played; the second veil of the Monarch's Bluffs cave has a mesh body, not a box, and still uses the small body.",
+              "proof": "tests"
             }
           ]
         },

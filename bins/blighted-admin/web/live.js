@@ -4,6 +4,7 @@
 
 import { KINDS, mobEntity, playerEntity, selectionRows } from './entity.js';
 import { eventStartRequest, eventStopRequest, sendGmAndSay, spawnRequest } from './gm.js';
+import { mountCharacters } from './characters.js';
 import { mountPlayerControls } from './gm-player.js';
 import { WorldMap } from './map.js';
 import { SERIES, SIGNAL } from './palette.js';
@@ -673,6 +674,24 @@ for (const header of document.querySelectorAll('th.sortable')) {
     }
     header.dataset.sorted = sortDescending ? 'down' : 'up';
     showPlayers();
+  });
+}
+
+// The players drawer shows the players in the game or every character of the world.
+const allCharacters = mountCharacters(document.getElementById('players-all'));
+const playerTabs = [
+  [document.getElementById('players-tab-online'), document.getElementById('players-online')],
+  [document.getElementById('players-tab-all'), document.getElementById('players-all')],
+];
+for (const [tab, panel] of playerTabs) {
+  tab.addEventListener('click', () => {
+    for (const [otherTab, otherPanel] of playerTabs) {
+      otherTab.setAttribute('aria-pressed', String(otherTab === tab));
+      otherPanel.hidden = otherPanel !== panel;
+    }
+    if (panel.id === 'players-all') {
+      allCharacters.show();
+    }
   });
 }
 

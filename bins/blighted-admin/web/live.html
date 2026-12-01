@@ -80,7 +80,12 @@
           <summary><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M4 21c1.2-5 14.8-5 16 0"/></svg><span>Players</span> <span class="status" id="players-count"></span></summary>
             <div class="drawer-body">
             <h2 class="drawer-title">Players</h2>
-          <div class="table-scroll">
+          <div class="place-chips" role="group" aria-label="Which players">
+            <button type="button" class="chip" id="players-tab-online" aria-pressed="true">In the game</button>
+            <button type="button" class="chip" id="players-tab-all" aria-pressed="false">All characters</button>
+          </div>
+          <div id="players-all" hidden></div>
+          <div class="table-scroll" id="players-online">
             <table class="grid">
               <thead>
                 <tr>
