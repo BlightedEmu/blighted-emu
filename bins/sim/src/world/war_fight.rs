@@ -590,6 +590,14 @@ impl SimWorld {
         self.side_in(self.war_fight()?, entity)
     }
 
+    /// Whether `entity`'s player takes part in the war this sim runs, and whether that war is
+    /// an invasion; `None` when it takes part in none.
+    pub(super) fn war_kind_of(&self, entity: Entity) -> Option<bool> {
+        let fight = self.war_fight()?;
+        self.side_in(fight, entity)?;
+        Some(self.wars.war(fight.war.war)?.is_invasion())
+    }
+
     /// The roster side of `entity`'s player in the war of `fight` (for a fight taken out of
     /// the instance, as [`SimWorld::with_turrets`] does).
     pub(super) fn side_in(&self, fight: &WarFight, entity: Entity) -> Option<u8> {

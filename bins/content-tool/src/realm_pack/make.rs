@@ -68,6 +68,10 @@ pub fn parse_pack_table(table: &str, text: &str) -> Result<(), PackError> {
         "ftue-entities" => loaded(table, FtueEntities::parse(text)),
         "breach-tiers" => loaded(table, BreachTiers::parse(text)),
         "player-sequences" => loaded(table, PlayerSequences::parse(text)),
+        "fragment-states" => loaded(
+            table,
+            nw_content::fragment_states::FragmentStates::parse(text),
+        ),
         "town-props" | "encounter-roots" | "encounter-objects" => {
             loaded(table, TownProps::parse(text))
         }
@@ -251,10 +255,7 @@ pub(crate) mod tests {
                 json!({"level": "ftue_v2", "entities": [], "asset_entities": [], "mobs": []}),
             ),
             ("breach-tiers", json!([])),
-            (
-                "player-sequences",
-                json!({"stances": [], "follow_ups": [], "abilities": [], "reactions": []}),
-            ),
+            ("player-sequences", json!({"stances": [], "follow_ups": []})),
             (
                 "town-props",
                 json!({"props": [{"asset": ASSET, "members": [owner_member_hex(owned_state())]}]}),
@@ -281,6 +282,7 @@ pub(crate) mod tests {
             ),
             ("outpost-structures", json!({"kinds": [], "maps": []})),
             ("town-stations", json!({"slots": [], "slices": []})),
+            ("fragment-states", json!({"fragments": []})),
         ]
     }
 

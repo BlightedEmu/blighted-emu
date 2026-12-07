@@ -85,7 +85,7 @@ use nw_world::slice_data::spawned_gde_id;
 use nw_world::water::WaterMap;
 
 use crate::distribution::{
-    DISTRIBUTION_FILE, DistributionError, parse_distribution, region_origin,
+    DISTRIBUTION_FILE, DistributionError, parse_distribution, region_cell, region_origin,
 };
 use crate::slice_meta::{SliceMeta, SliceMetaError, SliceVariant, parse_slice_meta};
 
@@ -464,6 +464,8 @@ struct SolidEntity {
     source: Option<ShapeSource>,
     /// Its entity id, which a variation binding names.
     entity: Option<u64>,
+    /// Its entity's name ([`SolidOrigin::entity`]).
+    name: Arc<str>,
     /// The gatherable state it stands in: its group ([`HEALTHY_GROUP`], [`DEPLETED_GROUP`]);
     /// `None` for every state.
     state: Option<SliceState>,
@@ -473,6 +475,10 @@ struct SolidEntity {
     solid_for: SolidFor,
     /// The navigation mark it carries.
     mark: Option<NavMarkKind>,
+    /// [`SolidOrigin::filter`].
+    filter: Arc<str>,
+    /// [`SolidOrigin::nav_obstacle`].
+    nav_obstacle: Option<NavObstacleOrigin>,
 }
 
 /// What one slice holds that the collision needs.
@@ -959,14 +965,22 @@ fn slice_solids(root: &Element, names: &Names, filters: &SolidFilters) -> SliceS
             None
         };
         let moving = is_bound(entity, &parents, &bound);
-        let solid = |source, solid_for, mark| SolidEntity {
+        let nav_obstacle = entity.nav_mark.as_ref().map(|mark| NavObstacleOrigin {
+            source: mark.source,
+            area: mark.area,
+            registered: mark.registered,
+        });
+        let solid = |source, solid_for, mark, filter: &str| SolidEntity {
             place,
             source,
             entity: entity.id,
+            name: Arc::from(entity.name.as_str()),
             state,
             moving,
             solid_for,
             mark,
+            filter: Arc::from(filter),
+            nav_obstacle,
         };
         if entity.inactive {
             if entity.body.is_some() || entity.engine.has_collider() {
@@ -989,6 +1003,7 @@ fn slice_solids(root: &Element, names: &Names, filters: &SolidFilters) -> SliceS
                             Some(own),
                             SolidFor::default(),
                             Some(NavMarkKind::NoFloorVolume),
+                            "",
                         )),
                         None => solids.unread_marks += 1,
                     }
@@ -1011,6 +1026,7 @@ fn slice_solids(root: &Element, names: &Names, filters: &SolidFilters) -> SliceS
                                 entity.mesh.map(ShapeSource::Mesh),
                                 solid_for,
                                 None,
+                                filter,
                             ));
                         }
                         if entity.engine.primitive_collider {
@@ -1019,6 +1035,7 @@ fn slice_solids(root: &Element, names: &Names, filters: &SolidFilters) -> SliceS
                                     Some(ShapeSource::Engine(shape.clone())),
                                     solid_for,
                                     None,
+                                    filter,
                                 )),
                                 None => solids.unread += 1,
                             }
@@ -1048,7 +1065,9 @@ fn slice_solids(root: &Element, names: &Names, filters: &SolidFilters) -> SliceS
         } else {
             entity.mesh.map(ShapeSource::Mesh)
         };
-        solids.bodies.push(solid(source, solid_for, top_mark));
+        solids
+            .bodies
+            .push(solid(source, solid_for, top_mark, &body.filter));
     }
     solids
 }
@@ -1587,12 +1606,10 @@ struct Pending {
     /// the level loads ([`BodyEntity`]); `None` for a chunk, a distribution row and a slice
     /// placed later.
     entity: Option<u64>,
-}
-
-/// The slices placed so far and those still to read.
-struct Placements {
-    pending: Vec<Pending>,
-    total: usize,
+    /// How it comes into the level.
+    kind: PlacementKind,
+    /// [`PlacementOrigin::distribution_row`].
+    distribution_row: Option<DistributionRow>,
 }
 
 /// A solid entity placed in the world.
@@ -1610,6 +1627,125 @@ struct PlacedSolid {
     mark: Option<NavMarkKind>,
     /// [`Pending::entity`] of the slice that places it.
     entity: Option<u64>,
+    /// [`SolidOrigin::placement`].
+    placement: u32,
+    /// [`SolidOrigin::entity`].
+    name: Arc<str>,
+    /// [`SolidOrigin::filter`].
+    filter: Arc<str>,
+    /// [`SolidOrigin::nav_obstacle`].
+    nav_obstacle: Option<NavObstacleOrigin>,
+}
+
+/// Where each placed shape of a level as it loads comes from ([`level_collision_with_origins`]).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BodyOrigins {
+    /// Each slice placement, in the order the build reads them.
+    pub placements: Vec<PlacementOrigin>,
+    /// The pak path of each placed slice that the asset catalog names.
+    pub slice_paths: HashMap<AssetKey, String>,
+    /// Where each body of [`LevelCollision::bodies`] comes from, by the same index.
+    pub bodies: Vec<SolidOrigin>,
+    /// Where each body of [`LevelCollision::ai_bodies`] comes from, by the same index.
+    pub ai_bodies: Vec<SolidOrigin>,
+}
+
+/// One slice placement of a collision build.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlacementOrigin {
+    /// The slice.
+    pub slice: AssetKey,
+    /// How it comes into the level.
+    pub kind: PlacementKind,
+    /// The variant it places (a capital's or a distribution row's `variantName`).
+    pub variant: Option<Arc<str>>,
+    /// The GDE id of the level entity it is ([`BodyEntity`]).
+    pub entity: Option<u64>,
+    /// The row of a distribution row placement.
+    pub distribution_row: Option<DistributionRow>,
+}
+
+/// Where a distribution row placement is in the level's distribution files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DistributionRow {
+    /// The cell of its region (`r_+XX_+YY`: XX and YY).
+    pub region: [i16; 2],
+    /// Its index among the rows of the region's file.
+    pub row: u32,
+}
+
+/// How a slice placement comes into a level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlacementKind {
+    /// A capital of the level's regions.
+    Capital,
+    /// A slice of a region's chunk list.
+    Chunk,
+    /// A row of a region's `region.distribution`.
+    Distribution,
+    /// A slice that a spawner of another placement's slice places.
+    Spawned {
+        /// The placement of the spawner's slice, by index into [`BodyOrigins::placements`].
+        by: u32,
+    },
+    /// A piece of a generated level ([`build_slices_collision`]).
+    Generated,
+}
+
+/// Where one placed shape comes from.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SolidOrigin {
+    /// The placement whose slice holds its solid, by index into [`BodyOrigins::placements`].
+    pub placement: u32,
+    /// The name of its solid's entity in that slice; empty for a mesh of the region's slice
+    /// data.
+    pub entity: Arc<str>,
+    /// What gives its shape.
+    pub shape: ShapeOrigin,
+    /// The collision filter of its rigid body or engine collider (`m_strFilter`,
+    /// `CollisionFilter`).
+    pub filter: Arc<str>,
+    /// The navigation obstacle component of its entity, of any source and area.
+    pub nav_obstacle: Option<NavObstacleOrigin>,
+}
+
+/// A navigation obstacle component as read ([`SolidOrigin::nav_obstacle`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NavObstacleOrigin {
+    /// Its `m_meshSource` (`u64::MAX`: the field is missing).
+    pub source: u64,
+    /// Its `m_navArea` (`u64::MAX`: the field is missing).
+    pub area: u64,
+    /// Its `m_registerWithNavMesh` (true when the field is missing).
+    pub registered: bool,
+}
+
+/// What gives the shape of a solid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShapeOrigin {
+    /// Its rigid body's physics asset (`m_rnrAsset`).
+    Rnr,
+    /// The physics asset of its entity's mesh, or of a mesh of the region's slice data.
+    Mesh,
+    /// The physics asset of the mesh that its variant names (`Change Mesh`, `Set Collision
+    /// Asset Override`).
+    VariantMesh,
+    /// Its rigid body's own query shape.
+    Own,
+    /// Its engine primitive collider's shape.
+    Engine,
+}
+
+impl ShapeOrigin {
+    const fn of(source: &ShapeSource) -> Self {
+        match source {
+            ShapeSource::Rnr(_) => Self::Rnr,
+            ShapeSource::Mesh(_) => Self::Mesh,
+            ShapeSource::MeshPath(_) => Self::VariantMesh,
+            ShapeSource::Own(..) => Self::Own,
+            ShapeSource::Engine(_) => Self::Engine,
+        }
+    }
 }
 
 /// The GDE id of slice `slice` that a spawner places at `place` (world from the slice's space)
@@ -1633,6 +1769,33 @@ pub fn build_level_collision(
     level: &str,
     layout: &ContentLayout,
 ) -> Result<CollisionReport, CollisionError> {
+    let (collision, _, report) = level_collision(index, level, layout)?;
+    save_collision(&collision, layout, report)
+}
+
+/// The collision of `level` as [`build_level_collision`] builds it, without writing it, and
+/// where each of its bodies comes from (for a census of the bodies).
+///
+/// # Errors
+///
+/// Returns [`CollisionError`] when a needed file is missing or cannot be read.
+pub fn level_collision_with_origins(
+    index: &PakIndex,
+    level: &str,
+    layout: &ContentLayout,
+) -> Result<(LevelCollision, BodyOrigins), CollisionError> {
+    let (collision, origins, _) = level_collision(index, level, layout)?;
+    Ok((collision, origins))
+}
+
+/// The collision of `level`'s capitals, chunks and distribution rows and of the slices they
+/// spawn, where each of its bodies comes from, and the report of the build without the file
+/// ([`save_collision`] completes it).
+fn level_collision(
+    index: &PakIndex,
+    level: &str,
+    layout: &ContentLayout,
+) -> Result<(LevelCollision, BodyOrigins, CollisionReport), CollisionError> {
     let catalog = index.read(ASSET_CATALOG_ENTRY)?;
     let mut placements = level_placements(index, level)?;
     let mut report = CollisionReport {
@@ -1640,10 +1803,10 @@ pub fn build_level_collision(
         ..CollisionReport::default()
     };
     let rows = distribution_placements(index, level, &catalog, layout, &mut report)?;
-    placements.total += rows.len();
-    placements.pending.extend(rows);
-    let collision = collide(index, &catalog, level, placements, Vec::new(), &mut report)?;
-    save_collision(&collision, layout, report)
+    placements.extend(rows);
+    let (collision, origins) =
+        collide(index, &catalog, level, placements, Vec::new(), &mut report)?;
+    Ok((collision, origins, report))
 }
 
 /// Builds, writes and reloads the collision file of `level` whose solids are those of the
@@ -1673,18 +1836,16 @@ pub fn build_slices_collision(
             variant: None,
             meta: None,
             entity: None,
+            kind: PlacementKind::Generated,
+            distribution_row: None,
         })
         .collect();
-    let placements = Placements {
-        total: pending.len(),
-        pending,
-    };
     let origins = slices.iter().map(|slice| (*slice, [0.0; AXES])).collect();
     let mut report = CollisionReport {
         level: level.to_owned(),
         ..CollisionReport::default()
     };
-    let collision = collide(index, &catalog, level, placements, origins, &mut report)?;
+    let (collision, _) = collide(index, &catalog, level, pending, origins, &mut report)?;
     save_collision(&collision, layout, report)
 }
 
@@ -1824,7 +1985,6 @@ pub fn level_quest_volumes(index: &PakIndex, level: &str) -> Result<LevelVolumes
     let catalog = index.read(ASSET_CATALOG_ENTRY)?;
     let names = Names::new();
     let mut pending: Vec<(AssetKey, Affine, usize)> = level_placements(index, level)?
-        .pending
         .into_iter()
         .map(|placed| (placed.slice, placed.place, 0))
         .collect();
@@ -1865,17 +2025,17 @@ pub fn level_quest_volumes(index: &PakIndex, level: &str) -> Result<LevelVolumes
     Ok(found)
 }
 
-/// The solids of `placements` and of the slices they spawn, with the deferred slices
+/// The solids of the placements `to_read` and of the slices they spawn, with the deferred slices
 /// `deferred_slices` that some of them belong to (more are added for the slices spawners place
-/// later).
+/// later), and where each body of the level as it loads comes from.
 fn collide(
     index: &PakIndex,
     catalog: &[u8],
     level: &str,
-    mut placements: Placements,
+    mut to_read: Vec<Pending>,
     mut deferred_slices: Vec<(AssetKey, [f32; AXES])>,
     report: &mut CollisionReport,
-) -> Result<LevelCollision, CollisionError> {
+) -> Result<(LevelCollision, BodyOrigins), CollisionError> {
     let names = Names::new();
     let filters_root = stream_of(
         COLLISION_FILTERS_ENTRY,
@@ -1888,15 +2048,25 @@ fn collide(
     let variation_tables = variation_tables(index)?;
     let mut solids_by_slice: HashMap<AssetKey, SliceSolids> = HashMap::new();
     let mut placed_solids: Vec<PlacedSolid> = Vec::new();
-    while !placements.pending.is_empty() {
+    let mut placement_origins: Vec<PlacementOrigin> = Vec::new();
+    let no_entity: Arc<str> = Arc::from("");
+    while !to_read.is_empty() {
         read_new_slices(
             index,
             catalog,
-            placements.pending.iter().map(|pending| pending.slice),
+            to_read.iter().map(|pending| pending.slice),
             &mut solids_by_slice,
             |root| slice_solids(root, &names, &filters),
         )?;
-        for pending in std::mem::take(&mut placements.pending) {
+        for pending in std::mem::take(&mut to_read) {
+            let placement = small_index(placement_origins.len());
+            placement_origins.push(PlacementOrigin {
+                slice: pending.slice,
+                kind: pending.kind,
+                variant: pending.variant.clone(),
+                entity: pending.entity,
+                distribution_row: pending.distribution_row,
+            });
             let solids = &solids_by_slice[&pending.slice];
             report.unread_entities += solids.unread;
             report.inactive_entities += solids.inactive;
@@ -1928,11 +2098,7 @@ fn collide(
                             None | Some(ShapeSource::Mesh(_) | ShapeSource::MeshPath(_))
                         )
                 };
-                let blocks = solids
-                    .bodies
-                    .iter()
-                    .find(mesh_slot)
-                    .map(|body| body.solid_for);
+                let slot = solids.bodies.iter().find(mesh_slot);
                 for body in solids
                     .bodies
                     .iter()
@@ -1948,10 +2114,14 @@ fn collide(
                             solid_for: body.solid_for,
                             mark: body.mark,
                             entity: pending.entity,
+                            placement,
+                            name: Arc::clone(&body.name),
+                            filter: Arc::clone(&body.filter),
+                            nav_obstacle: body.nav_obstacle,
                         });
                     }
                 }
-                if let Some(solid_for) = blocks.filter(|_| meta.has_collision) {
+                if let Some(slot) = slot.filter(|_| meta.has_collision) {
                     for mesh in &meta.meshes {
                         placed_solids.push(PlacedSolid {
                             place: compose(&pending.place, &mesh.place),
@@ -1959,9 +2129,13 @@ fn collide(
                             deferred: pending.deferred,
                             state: None,
                             moving: false,
-                            solid_for,
+                            solid_for: slot.solid_for,
                             mark: None,
                             entity: pending.entity,
+                            placement,
+                            name: Arc::clone(&no_entity),
+                            filter: Arc::clone(&slot.filter),
+                            nav_obstacle: slot.nav_obstacle,
                         });
                     }
                 }
@@ -1985,6 +2159,10 @@ fn collide(
                         solid_for: body.solid_for,
                         mark: body.mark,
                         entity: pending.entity,
+                        placement,
+                        name: body.name,
+                        filter: body.filter,
+                        nav_obstacle: body.nav_obstacle,
                     }),
                     None => report.shapeless_entities += 1,
                 }
@@ -2006,7 +2184,7 @@ fn collide(
                 let entity = deferred
                     .is_none()
                     .then(|| spawned_entity(&place, &spawn.slice));
-                placements.pending.push(Pending {
+                to_read.push(Pending {
                     slice: spawn.slice,
                     place,
                     depth: pending.depth + 1,
@@ -2014,25 +2192,38 @@ fn collide(
                     variant: None,
                     meta: None,
                     entity,
+                    kind: PlacementKind::Spawned { by: placement },
+                    distribution_row: None,
                 });
             }
         }
-        placements.total += placements.pending.len();
     }
-    report.placements = placements.total;
+    report.placements = placement_origins.len();
     report.slices = solids_by_slice.len();
     report.solid_entities = placed_solids
         .iter()
         .filter(|solid| solid.deferred.is_none() && solid.solid_for.any())
         .count();
-    place_solids(
+    let slices = placement_origins
+        .iter()
+        .map(|origin| origin.slice)
+        .collect();
+    let slice_paths = paths_of(catalog, &slices)?;
+    let (collision, body_origins, ai_body_origins) = place_solids(
         index,
         catalog,
         level,
         &placed_solids,
         &deferred_slices,
         report,
-    )
+    )?;
+    let origins = BodyOrigins {
+        placements: placement_origins,
+        slice_paths,
+        bodies: body_origins,
+        ai_bodies: ai_body_origins,
+    };
+    Ok((collision, origins))
 }
 
 /// Writes `collision` to its level's file, reloads it and completes `report` with what the
@@ -2195,14 +2386,13 @@ pub(crate) fn level_slice_places(
     level: &str,
 ) -> Result<Vec<(AssetKey, Affine)>, CollisionError> {
     Ok(level_placements(index, level)?
-        .pending
         .into_iter()
         .map(|placed| (placed.slice, placed.place))
         .collect())
 }
 
 /// The slice placements of a level: its capitals and its chunks.
-fn level_placements(index: &PakIndex, level: &str) -> Result<Placements, CollisionError> {
+fn level_placements(index: &PakIndex, level: &str) -> Result<Vec<Pending>, CollisionError> {
     let folder = format!("{LEVELS_PREFIX}{level}{PATH_SEPARATOR}{REGIONS_DIR}");
     let files = index.paths(|path| {
         path.starts_with(&folder)
@@ -2243,6 +2433,8 @@ fn level_placements(index: &PakIndex, level: &str) -> Result<Placements, Collisi
                     variant: capital.variant_name.as_deref().map(Arc::from),
                     meta: None,
                     entity: capital_id(&capital.id),
+                    kind: PlacementKind::Capital,
+                    distribution_row: None,
                 });
             }
         }
@@ -2263,13 +2455,12 @@ fn level_placements(index: &PakIndex, level: &str) -> Result<Placements, Collisi
                 variant: None,
                 meta: None,
                 entity: None,
+                kind: PlacementKind::Chunk,
+                distribution_row: None,
             });
         }
     }
-    Ok(Placements {
-        total: pending.len(),
-        pending,
-    })
+    Ok(pending)
 }
 
 /// The placements of the trees and stones of `level`'s regions (their `region.distribution`
@@ -2331,7 +2522,7 @@ fn distribution_placements(
         let Some(region) = region_of(&path) else {
             continue;
         };
-        let Some(origin) = region_origin(&region) else {
+        let (Some(origin), Some(cell)) = (region_origin(&region), region_cell(&region)) else {
             continue;
         };
         let metas: Vec<Option<Arc<SliceMeta>>> = file
@@ -2358,7 +2549,7 @@ fn distribution_placements(
             .map(|variant| (!variant.is_empty()).then(|| Arc::from(variant.as_str())))
             .collect();
         report.distribution_rows += file.rows.len();
-        for row in &file.rows {
+        for (index, row) in file.rows.iter().enumerate() {
             let slice_index = usize::from(row.slice);
             let x = origin[0] + row.at[0];
             let y = origin[1] + row.at[1];
@@ -2378,6 +2569,11 @@ fn distribution_placements(
                 variant: variants[slice_index].clone(),
                 meta: metas[slice_index].clone(),
                 entity: None,
+                kind: PlacementKind::Distribution,
+                distribution_row: Some(DistributionRow {
+                    region: cell,
+                    row: small_index(index),
+                }),
             });
         }
     }
@@ -2402,6 +2598,8 @@ fn slice_key_of(slices: &HashMap<String, AssetKey>, name: &str) -> Option<AssetK
 /// The collision of the placed solids: their physics assets read, flattened and shared; the
 /// solids of each of `deferred` (a slice and its spawner's place) kept apart (those that block
 /// the players); each placed shape kept by the filters it blocks, and the navigation marks.
+/// With it, where each of its bodies and of its mob-only bodies comes from
+/// ([`BodyOrigins::bodies`], [`BodyOrigins::ai_bodies`]).
 fn place_solids(
     index: &PakIndex,
     catalog: &[u8],
@@ -2409,7 +2607,7 @@ fn place_solids(
     placed: &[PlacedSolid],
     deferred: &[(AssetKey, [f32; AXES])],
     report: &mut CollisionReport,
-) -> Result<LevelCollision, CollisionError> {
+) -> Result<(LevelCollision, Vec<SolidOrigin>, Vec<SolidOrigin>), CollisionError> {
     let wanted: HashSet<AssetKey> = placed
         .iter()
         .filter_map(|solid| match &solid.source {
@@ -2484,6 +2682,10 @@ fn place_solids(
             solid_for,
             mark,
             entity,
+            placement,
+            name,
+            filter,
+            nav_obstacle,
         } = solid;
         let mut put = |bodies: &mut dyn Iterator<Item = Body>| match group {
             Some(group) => {
@@ -2494,8 +2696,15 @@ fn place_solids(
                 }
             }
             None => {
+                let origin = SolidOrigin {
+                    placement: *placement,
+                    entity: Arc::clone(name),
+                    shape: ShapeOrigin::of(source),
+                    filter: Arc::clone(filter),
+                    nav_obstacle: *nav_obstacle,
+                };
                 for body in bodies {
-                    sorted.put(body, *solid_for, *mark, *entity);
+                    sorted.put(body, *solid_for, *mark, *entity, &origin);
                 }
             }
         };
@@ -2558,7 +2767,7 @@ fn place_solids(
             depleted: bodies.depleted,
         })
         .collect();
-    Ok(LevelCollision {
+    let collision = LevelCollision {
         level: level.to_owned(),
         geometries,
         bodies: sorted.bodies,
@@ -2568,7 +2777,8 @@ fn place_solids(
         player_only: sorted.player_only,
         nav_marks: sorted.nav_marks,
         entities: sorted.entities,
-    })
+    };
+    Ok((collision, sorted.origins, sorted.ai_origins))
 }
 
 /// The gatherable state a solid of a deferred slice stands in (`Some(None)`: every state): its
@@ -2608,7 +2818,8 @@ impl StateBodies {
     }
 }
 
-/// The placed shapes of the level as it loads, by the filters they block, and the marks.
+/// The placed shapes of the level as it loads, by the filters they block, where each comes
+/// from, and the marks.
 #[derive(Debug, Default)]
 struct SortedBodies {
     bodies: Vec<Body>,
@@ -2616,17 +2827,22 @@ struct SortedBodies {
     player_only: Vec<u32>,
     nav_marks: Vec<NavMark>,
     entities: Vec<BodyEntity>,
+    /// The origin of each of [`Self::bodies`].
+    origins: Vec<SolidOrigin>,
+    /// The origin of each of [`Self::ai_bodies`].
+    ai_origins: Vec<SolidOrigin>,
 }
 
 impl SortedBodies {
-    /// Keeps `body` for the filters `solid_for` blocks, and as a mark of `mark`; a body that
-    /// blocks the players keeps the level entity `entity` that places it.
+    /// Keeps `body` for the filters `solid_for` blocks, with its origin `origin`, and as a mark
+    /// of `mark`; a body that blocks the players keeps the level entity `entity` that places it.
     fn put(
         &mut self,
         body: Body,
         solid_for: SolidFor,
         mark: Option<NavMarkKind>,
         entity: Option<u64>,
+        origin: &SolidOrigin,
     ) {
         if solid_for.player {
             let index = small_index(self.bodies.len());
@@ -2637,8 +2853,10 @@ impl SortedBodies {
                 self.entities.push(BodyEntity { body: index, id });
             }
             self.bodies.push(body);
+            self.origins.push(origin.clone());
         } else if solid_for.ai {
             self.ai_bodies.push(body);
+            self.ai_origins.push(origin.clone());
         }
         if let Some(kind) = mark {
             self.nav_marks.push(NavMark {
@@ -2960,13 +3178,21 @@ mod tests {
         };
         /// The capital id of the start beach watchtower.
         const WATCHTOWER: u64 = 0x8c14_619c_4048_5243;
+        let origin = |placement| SolidOrigin {
+            placement,
+            entity: Arc::from("Collision"),
+            shape: ShapeOrigin::Mesh,
+            filter: Arc::from("Structure"),
+            nav_obstacle: None,
+        };
         let mut sorted = SortedBodies::default();
-        sorted.put(body(0), both, None, None);
+        sorted.put(body(0), both, None, None, &origin(0));
         sorted.put(
             body(1),
             SolidFor { ai: false, ..both },
             None,
             Some(WATCHTOWER),
+            &origin(1),
         );
         sorted.put(
             body(2),
@@ -2976,16 +3202,20 @@ mod tests {
             },
             None,
             Some(WATCHTOWER),
+            &origin(2),
         );
         sorted.put(
             body(3),
             SolidFor::default(),
             Some(NavMarkKind::NoFloorVolume),
             None,
+            &origin(3),
         );
         assert_eq!(sorted.bodies, [body(0), body(1)]);
+        assert_eq!(sorted.origins, [origin(0), origin(1)]);
         assert_eq!(sorted.player_only, [1]);
         assert_eq!(sorted.ai_bodies, [body(2)]);
+        assert_eq!(sorted.ai_origins, [origin(2)]);
         assert_eq!(sorted.nav_marks.len(), 1);
         assert_eq!(sorted.nav_marks[0].geometry, 3);
         assert_eq!(
@@ -3264,18 +3494,18 @@ mod tests {
             &Names::new(),
             &player_filters("Structure"),
         );
-        let read: Vec<(Option<u64>, Option<SliceState>, bool)> = solids
+        let read: Vec<(Option<u64>, &str, Option<SliceState>, bool)> = solids
             .bodies
             .iter()
-            .map(|body| (body.entity, body.state, body.moving))
+            .map(|body| (body.entity, &*body.name, body.state, body.moving))
             .collect();
         assert_eq!(
             read,
             [
-                (Some(3), Some(SliceState::Healthy), false),
-                (Some(4), None, false),
-                (Some(7), None, true),
-                (Some(9), Some(SliceState::Depleted), false),
+                (Some(3), "Blocker", Some(SliceState::Healthy), false),
+                (Some(4), "BridgeCollision", None, false),
+                (Some(7), "Bridge_1_sectionA_mesh", None, true),
+                (Some(9), "Collision", Some(SliceState::Depleted), false),
             ]
         );
     }
@@ -3447,6 +3677,7 @@ mod tests {
             place: IDENTITY_AFFINE,
             source: Some(ShapeSource::Rnr(([1; GUID_LEN], 100))),
             entity: Some(9),
+            name: Arc::from("Collision"),
             state: None,
             moving: false,
             solid_for: SolidFor {
@@ -3454,6 +3685,8 @@ mod tests {
                 ai: true,
             },
             mark: None,
+            filter: Arc::from("Structure"),
+            nav_obstacle: None,
         };
         let flag = |action: &str, column: &str| VariationBinding {
             entity: 9,
@@ -3932,5 +4165,56 @@ mod tests {
         assert_eq!(flatten_shapes(&compound, &IDENTITY_AFFINE, &mut out), 1);
         assert_eq!(out.len(), 1);
         assert_eq!([out[0].0[0][3], out[0].0[2][3]], [4.0, 1.0]);
+    }
+
+    /// The level of the origins test: the tutorial, a small level without distribution rows.
+    #[cfg(feature = "local-data")]
+    const TUTORIAL_LEVEL: &str = "ftue_v2";
+
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn the_tutorial_with_origins_is_its_installed_collision_with_an_origin_per_body() {
+        let index = PakIndex::open(&nw_formats::local_data::game_dir()).expect("paks");
+        let layout = nw_content::layout::repo_layout();
+        let (collision, origins) =
+            level_collision_with_origins(&index, TUTORIAL_LEVEL, &layout).expect("collision");
+        let installed =
+            std::fs::read(layout.level_file(COLLISION, TUTORIAL_LEVEL)).expect("installed file");
+        assert!(
+            collision.to_bytes(layout.client_build()).expect("bytes") == installed,
+            "the bytes of the installed file"
+        );
+        assert_eq!(origins.bodies.len(), collision.bodies.len());
+        assert_eq!(origins.ai_bodies.len(), collision.ai_bodies.len());
+        let spawned_after_their_spawner = (0u32..).zip(&origins.placements).all(
+            |(at, placement)| !matches!(placement.kind, PlacementKind::Spawned { by } if by >= at),
+        );
+        assert!(spawned_after_their_spawner);
+        let slice_of = |origin: &SolidOrigin| {
+            origins
+                .placements
+                .get(origin.placement as usize)
+                .map(|placement| placement.slice)
+        };
+        assert!(
+            origins
+                .bodies
+                .iter()
+                .chain(&origins.ai_bodies)
+                .all(|origin| slice_of(origin)
+                    .is_some_and(|slice| origins.slice_paths.contains_key(&slice))),
+            "each body names a placed slice of the catalog"
+        );
+        let has = |kind: fn(&PlacementKind) -> bool| {
+            origins
+                .placements
+                .iter()
+                .any(|placement| kind(&placement.kind))
+        };
+        assert!(has(|kind| *kind == PlacementKind::Capital), "capitals");
+        assert!(
+            has(|kind| matches!(kind, PlacementKind::Spawned { .. })),
+            "slices that a spawner places"
+        );
     }
 }

@@ -6,8 +6,9 @@
 //! Retail's server runs the client's own character controller, so its own place is where the
 //! client stands. The client corrects its own prediction toward the server's own place when the
 //! two differ by more than its correction threshold, and snaps past the full-correction distance
-//! (`scripts/patch-client.py`: 0.5 m and 2.0 m in the patched client). So the share of compared
-//! places past those distances is how often our server pulls the client: the rubber banding.
+//! (the patched client: [`CorrectionLimits::PATCHED`], 0.5 m and 1.0 m; its whole rule is
+//! [`nw_sim_core::take_over::pull_in`]). So the share of compared places past those distances is
+//! how often our server pulls the patched client.
 //!
 //! Open-loop: a server move of retail (a step of more than [`SERVER_MOVE_M`] between two own
 //! places) puts the body at retail's new place, as the sim does with its own moves.
@@ -20,7 +21,9 @@ use nw_content::creature_animations::CreatureAnimations;
 use nw_content::layout::ContentLayout;
 use nw_content::mob_prefabs::ASSET_ID_LEN;
 use nw_content::player_attacks::{BasicAttack, Stance};
+use nw_content::player_sequences::PlayerSequences;
 use nw_messages::{BodyCodec, ClientInputMsg, InputRecord, RECEIVE_INPUT_FROM_CLIENT_TYPE_INDEX};
+use nw_sim_core::take_over::CorrectionLimits;
 use nw_sim_core::{
     AmongCharacters, CharacterBody, Ground, LevelGround, MountPaces, Position, TrackedBody,
 };
@@ -29,10 +32,6 @@ use nw_world::WorldFile;
 use crate::ai_trace::{MobTrace, MountSample, PlayerSample, trace_ledger};
 use crate::ftue_entities::read_ledger;
 
-/// The client's correction threshold, m (patched client).
-pub const CORRECTION_M: f32 = 0.5;
-/// The client's full-correction distance, m (patched client).
-pub const FULL_CORRECTION_M: f32 = 2.0;
 /// A step of retail's own place longer than this between two states is a server move, m (the
 /// fastest own movement, a mount's sprint, covers well under it in one state).
 pub const SERVER_MOVE_M: f32 = 8.0;
@@ -78,9 +77,10 @@ pub struct ReplaySummary {
     pub horizontal_m: [f32; 3],
     /// Height error (absolute), m: median, 90th and 99th percentile.
     pub height_m: [f32; 3],
-    /// Share of places whose distance (3D) passes [`CORRECTION_M`].
+    /// Share of places whose distance (3D) passes the patched client's correction threshold
+    /// ([`CorrectionLimits::PATCHED`]).
     pub corrected_share: f32,
-    /// Share of places whose distance (3D) passes [`FULL_CORRECTION_M`].
+    /// Share of places whose distance (3D) passes its full-correction distance.
     pub snapped_share: f32,
     /// Share of places whose record's camera gave nothing.
     pub no_camera_share: f32,
@@ -142,13 +142,13 @@ pub struct Riding<'a> {
 pub fn replay(
     records: &[(u64, InputRecord, sim::camera::RecordView)],
     retail: &[PlayerSample],
-    attacks: &[AttackStart],
+    moves: &KeyMoves,
     mobs: &MobBodies,
     riding: Option<Riding<'_>>,
     ground: &(impl Ground + ?Sized),
     sea_level_m: f32,
 ) -> (Vec<Compared>, usize) {
-    let mut next_attack = 0;
+    let mut applied = KeyMovesApplied::default();
     let place = |sample: &PlayerSample| Position {
         x: sample.position[0],
         y: sample.position[1],
@@ -188,13 +188,7 @@ pub fn replay(
             ground,
             characters: &characters,
         };
-        while let Some(attack) = attacks
-            .get(next_attack)
-            .filter(|attack| attack.message_ms < *time_ms)
-        {
-            attack.start_on(&mut body, ground, sea_level_m);
-            next_attack += 1;
-        }
+        moves.apply_before(&mut applied, *time_ms, &mut body, ground, sea_level_m);
         // Retail's places up to this input: a server move puts the body there.
         while next < retail.len() && retail[next].time_ms <= *time_ms {
             let at = place(&retail[next]);
@@ -223,124 +217,6 @@ pub fn replay(
         }
     }
     (compared, server_moves)
-}
-
-/// The share of a correction one own place applies in the client
-/// (`g_localPlayer_RequiredPhysicalCorrectionFraction` 0.5, `scripts/patch-client.py`).
-pub const CORRECTION_SHARE: f32 = 0.5;
-
-/// How far the client lets its own movement differ from the own place before it corrects itself
-/// (`scripts/patch-client.py`, own-movement correction).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ClientCorrection {
-    /// `g_localPlayer_CorrectionThreshold`, m: no correction below it.
-    pub threshold_m: f32,
-    /// `g_localPlayer_ErrorDistanceForFullCorrection`, m: all of the way past it.
-    pub full_m: f32,
-}
-
-/// The patched client until 2026-09-26.
-pub const CORRECTION_UNTIL_2026_09_26: ClientCorrection = ClientCorrection {
-    threshold_m: CORRECTION_M,
-    full_m: FULL_CORRECTION_M,
-};
-
-/// The patched client (`CORRECTION_THRESHOLD_M` and `FULL_CORRECTION_M` of
-/// `scripts/patch-client.py`).
-pub const PATCHED_CORRECTION: ClientCorrection = ClientCorrection {
-    threshold_m: 100_000.0,
-    full_m: 100_000.0,
-};
-
-/// What the client went through in a closed-loop replay.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct LoopSummary {
-    /// Own places the server sent.
-    pub places_sent: usize,
-    /// Places that pulled the client (past the correction threshold).
-    pub pulls: usize,
-    /// Of those, the pulls against the client's own motion: it went backward.
-    pub backward_pulls: usize,
-    /// Places that snapped it (past the full-correction distance).
-    pub snaps: usize,
-}
-
-/// Replays `records` in a closed loop: the server sends its own place in every state (as the sim
-/// does), the client walks retail's own path plus the corrections those places gave it under
-/// `correction` (past the threshold it moves [`CORRECTION_SHARE`] of the way, past the full
-/// distance all of it), its camera moves with it, and the server follows that camera. Each pull
-/// moves the camera the server follows: the loop of live run 21 (2026-09-26), which the open-loop
-/// [`replay`] cannot show.
-pub fn closed_loop(
-    records: &[(u64, InputRecord, sim::camera::RecordView)],
-    retail: &[PlayerSample],
-    ground: &(impl Ground + ?Sized),
-    sea_level_m: f32,
-    correction: ClientCorrection,
-) -> LoopSummary {
-    let place = |sample: &PlayerSample| Position {
-        x: sample.position[0],
-        y: sample.position[1],
-        z: sample.position[2],
-    };
-    let mut summary = LoopSummary::default();
-    let Some(first) = retail.first() else {
-        return summary;
-    };
-    let mut body = TrackedBody::new(place(first));
-    let mut next = 0;
-    let mut last_retail = place(first);
-    // The client's place less retail's: what the corrections moved it by.
-    let mut offset = [0.0_f32; 3];
-    for (time_ms, record, view) in records {
-        let before = last_retail;
-        while next < retail.len() && retail[next].time_ms <= *time_ms {
-            let at = place(&retail[next]);
-            if at.horizontal_distance(last_retail) > SERVER_MOVE_M {
-                // A server move puts the client where the server puts it.
-                body.stand_at(at);
-                offset = [0.0; 3];
-            }
-            last_retail = at;
-            next += 1;
-        }
-        let shifted = sim::camera::RecordView {
-            camera: view.camera.map(|camera| Position {
-                x: camera.x + offset[0],
-                y: camera.y + offset[1],
-                z: camera.z + offset[2],
-            }),
-            ..*view
-        };
-        let Some(input) = sim::camera::track_input(record, shifted) else {
-            continue;
-        };
-        let tracked = body.record(input, ground, sea_level_m);
-        summary.places_sent += 1;
-        let gap = [
-            tracked.position.x - (last_retail.x + offset[0]),
-            tracked.position.y - (last_retail.y + offset[1]),
-            tracked.position.z - (last_retail.z + offset[2]),
-        ];
-        let distance = gap.iter().map(|axis| axis * axis).sum::<f32>().sqrt();
-        let share = if distance > correction.full_m {
-            summary.snaps += 1;
-            1.0
-        } else if distance > correction.threshold_m {
-            summary.pulls += 1;
-            let motion = [last_retail.x - before.x, last_retail.y - before.y];
-            if gap[0] * motion[0] + gap[1] * motion[1] < 0.0 {
-                summary.backward_pulls += 1;
-            }
-            CORRECTION_SHARE
-        } else {
-            continue;
-        };
-        for (axis, step) in offset.iter_mut().zip(gap) {
-            *axis += step * share;
-        }
-    }
-    summary
 }
 
 /// What the client did in a keys-only window ([`key_windows`]).
@@ -412,18 +288,34 @@ pub struct AttackStart {
     pub since_ms: f32,
     /// The attack it plays.
     pub attack: Arc<BasicAttack>,
+    /// The view's yaw in the newest record of its message: the facing its homing looks along.
+    pub facing: Option<f32>,
 }
 
 impl AttackStart {
     /// Its motion moves `body` over `ground` with the sea at `sea_level_m`, as the sim's does
-    /// ([`sim::world::start_attack_motion`]).
-    pub fn start_on(
+    /// ([`sim::world::start_attack_motion`]), toward the target of its homing among the
+    /// characters of `ground` ([`sim::world::homing_body_among`]).
+    pub fn start_on<G: Ground + ?Sized>(
         &self,
         body: &mut TrackedBody,
-        ground: &(impl Ground + ?Sized),
+        ground: &AmongCharacters<'_, G>,
         sea_level_m: f32,
     ) -> Option<Position> {
-        sim::world::start_attack_motion(body, &self.attack, self.since_ms, ground, sea_level_m)
+        let target = sim::world::homing_body_among(
+            &self.attack,
+            body.position(),
+            self.facing,
+            ground.characters,
+        );
+        sim::world::start_attack_motion(
+            body,
+            &self.attack,
+            target,
+            self.since_ms,
+            ground,
+            sea_level_m,
+        )
     }
 }
 
@@ -431,32 +323,108 @@ impl AttackStart {
 /// ([`sim::world::KeyFire`]).
 pub type KeyStance<'a> = (sim::world::KeyFire, Option<&'a Stance>);
 
-/// The attacks that the sim starts for the attack key of `records` at `times`, whose key fires
-/// as `stance_at` says at the time of each message, those whose animation moves the player: as
+/// What the attack key of a player does to its body after each input message, as the sim does
+/// ([`sim::world::SimWorld::attack_input`]): the attacks it starts, then the charge it holds.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct KeyMoves {
+    /// The attacks whose animation moves the player, in message order.
+    pub attacks: Vec<AttackStart>,
+    /// The charges' holds, in message order.
+    pub charges: Vec<ChargeHold>,
+}
+
+/// How far a replay applied a [`KeyMoves`]: the index of its next attack and next charge.
+#[derive(Debug, Clone, Copy, Default)]
+struct KeyMovesApplied {
+    attacks: usize,
+    charges: usize,
+}
+
+impl KeyMoves {
+    /// Where a replay that starts at `from_ms` takes the moves up: at the first of each whose
+    /// message is not before it.
+    fn from(&self, from_ms: u64) -> KeyMovesApplied {
+        KeyMovesApplied {
+            attacks: self
+                .attacks
+                .partition_point(|attack| attack.message_ms < from_ms),
+            charges: self
+                .charges
+                .partition_point(|charge| charge.message_ms < from_ms),
+        }
+    }
+
+    /// Applies to `body` over `ground` with the sea at `sea_level_m` every move past `applied`
+    /// whose message is before `time_ms`, message by message, the attack of a message before its
+    /// charge, as the sim does; gives whether one applied.
+    fn apply_before<G: Ground + ?Sized>(
+        &self,
+        applied: &mut KeyMovesApplied,
+        time_ms: u64,
+        body: &mut TrackedBody,
+        ground: &AmongCharacters<'_, G>,
+        sea_level_m: f32,
+    ) -> bool {
+        let mut moved = false;
+        loop {
+            let attack = self
+                .attacks
+                .get(applied.attacks)
+                .filter(|attack| attack.message_ms < time_ms);
+            let charge = self
+                .charges
+                .get(applied.charges)
+                .filter(|charge| charge.message_ms < time_ms);
+            match (attack, charge) {
+                (Some(attack), charge)
+                    if charge.is_none_or(|charge| attack.message_ms <= charge.message_ms) =>
+                {
+                    attack.start_on(body, ground, sea_level_m);
+                    applied.attacks += 1;
+                }
+                (_, Some(charge)) => {
+                    charge.apply_on(body, ground, sea_level_m);
+                    applied.charges += 1;
+                }
+                (_, None) => return moved,
+            }
+            moved = true;
+        }
+    }
+}
+
+/// The moves of the attack key of `records` at `times`, whose key fires as `stance_at` says at
+/// the time of each message.
+///
+/// The attacks the sim starts, those whose animation moves the player: as
 /// [`sim::world::SimWorld::attack_input`] reads one message, oldest record first, the first attack
 /// of a message continues the combo and starts, the others are too fast; with the right-click
 /// held in its newest record a stance that aims plays its aimed shot; a spread-shot weapon's
-/// swings wait for their hand and start no motion here.
-pub fn attack_starts<'a>(
+/// swings wait for their hand and start no motion here. A charge the client names that
+/// `sequences` answers at once starts its charged attack in the next record
+/// ([`sim::world::names_answered_charge`]).
+///
+/// The charges: one hold for each input message after which the charge's state is new or a
+/// charge plays.
+pub fn key_moves<'a>(
     records: &[(u64, InputRecord, sim::camera::RecordView)],
     times: &[u64],
+    sequences: &PlayerSequences,
     stance_at: impl Fn(u64) -> KeyStance<'a>,
-) -> Vec<AttackStart> {
-    let mut keys = sim::world::AttackKeys::NONE;
-    let mut starts = Vec::new();
-    let mut from = 0;
-    while from < records.len() {
-        let message_ms = records[from].0;
-        let to = from + records[from..].partition_point(|(time_ms, ..)| *time_ms == message_ms);
-        let (fire, stance) = stance_at(message_ms);
-        let mut first = None;
-        for ((_, record, view), &record_ms) in records[from..to].iter().zip(&times[from..to]) {
-            let share = sim::world::record_share(view.frame_s());
-            let attack = keys.read(fire, stance, record, (record_ms, share), first.is_none());
-            first = first.or(attack);
-        }
-        let newest_ms = times[to - 1];
-        let aiming = records[to - 1].1.blocking();
+) -> KeyMoves {
+    let mut moves = KeyMoves::default();
+    let mut last_charge = sim::world::ChargePlay::None;
+    key_messages(records, times, sequences, stance_at, |message| {
+        let KeyMessage {
+            message_ms,
+            newest_ms,
+            first,
+            fire,
+            stance,
+            newest,
+            charge_play,
+        } = message;
+        let aiming = newest.1.blocking();
         let played = first
             .filter(|_| fire == sim::world::KeyFire::Attacks)
             .and_then(|attack| {
@@ -468,21 +436,113 @@ pub fn attack_starts<'a>(
             // An attack starts within seconds of its message.
             #[allow(clippy::cast_precision_loss)]
             let since_ms = newest_ms as f32 - attack.started_ms as f32;
-            starts.push(AttackStart {
+            moves.attacks.push(AttackStart {
                 message_ms,
                 at_ms: attack.started_ms,
                 since_ms,
                 attack: Arc::new(played.clone()),
+                facing: newest.2.view.map(|look| look.yaw),
             });
         }
+        if charge_play != last_charge || matches!(charge_play, sim::world::ChargePlay::Plays(_)) {
+            moves.charges.push(ChargeHold {
+                message_ms,
+                play: charge_play,
+            });
+        }
+        last_charge = charge_play;
+    });
+    moves
+}
+
+/// Whether the charge of a combo step plays after one input message
+/// ([`sim::world::AttackKeys::charge_play`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChargeHold {
+    /// The time of the input message, ms from the first ledger record: the sim holds the body
+    /// once that message's records moved it.
+    pub message_ms: u64,
+    /// What plays after its newest record.
+    pub play: sim::world::ChargePlay,
+}
+
+impl ChargeHold {
+    /// Holds `body` in the charge or lets its keys move it again, as the sim does after the
+    /// message ([`TrackedBody::start_charge`], [`TrackedBody::end_charge`]).
+    pub fn apply_on(
+        &self,
+        body: &mut TrackedBody,
+        ground: &(impl Ground + ?Sized),
+        sea_level_m: f32,
+    ) {
+        match self.play {
+            sim::world::ChargePlay::None => body.end_charge(),
+            sim::world::ChargePlay::Waits => {}
+            sim::world::ChargePlay::Plays(played_ms) => {
+                // A charge of a few seconds.
+                #[allow(clippy::cast_precision_loss)]
+                body.start_charge(played_ms as f32, ground, sea_level_m);
+            }
+        }
+    }
+}
+
+/// One input message as the sim's attack key read it ([`key_messages`]).
+struct KeyMessage<'a, 'r> {
+    message_ms: u64,
+    /// The time of its newest record.
+    newest_ms: u64,
+    /// The first attack its records start.
+    first: Option<sim::world::KeyAttack>,
+    fire: sim::world::KeyFire,
+    stance: Option<&'a Stance>,
+    /// Its newest record.
+    newest: &'r (u64, InputRecord, sim::camera::RecordView),
+    /// Whether a charge plays after its newest record.
+    charge_play: sim::world::ChargePlay,
+}
+
+/// Reads the attack key of `records` at `times` message by message, as
+/// [`sim::world::SimWorld::attack_input`] does, and gives each message to `each`.
+fn key_messages<'a>(
+    records: &[(u64, InputRecord, sim::camera::RecordView)],
+    times: &[u64],
+    sequences: &PlayerSequences,
+    stance_at: impl Fn(u64) -> KeyStance<'a>,
+    mut each: impl FnMut(KeyMessage<'a, '_>),
+) {
+    let mut keys = sim::world::AttackKeys::NONE;
+    let mut from = 0;
+    while from < records.len() {
+        let message_ms = records[from].0;
+        let to = from + records[from..].partition_point(|(time_ms, ..)| *time_ms == message_ms);
+        let (fire, stance) = stance_at(message_ms);
+        let mut first = None;
+        for ((_, record, view), &record_ms) in records[from..to].iter().zip(&times[from..to]) {
+            let share = sim::world::record_share(view.frame_s());
+            if sim::world::names_answered_charge(sequences, record) {
+                keys.name_charge();
+            }
+            let attack = keys.read(fire, stance, record, (record_ms, share), first.is_none());
+            first = first.or(attack);
+        }
+        each(KeyMessage {
+            message_ms,
+            newest_ms: times[to - 1],
+            first,
+            fire,
+            stance,
+            newest: &records[to - 1],
+            charge_play: keys.charge_play(),
+        });
         from = to;
     }
-    starts
 }
 
 /// The mobs of a ledger as bodies on the ground ([`AmongCharacters`]): each one's places until
-/// its death (its first `Death` fragment) or its last state, with its creature's capsule radius;
-/// a mob whose creature has no radius is left out.
+/// its death (its first `Death` fragment) or its last state, with its creature's capsule radius,
+/// or the sim's default capsule for a creature without one
+/// ([`sim::mobs::DEFAULT_MOB_CAPSULE`]), as the sim's own mobs stand.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct MobBodies {
     mobs: Vec<(f32, MobPlaces)>,
@@ -499,9 +559,13 @@ impl MobBodies {
     pub fn of(trace: &[MobTrace], creatures: &CreatureAnimations) -> Self {
         let mobs = trace
             .iter()
-            .filter_map(|mob| {
-                let asset: [u8; ASSET_ID_LEN] = hex::decode(&mob.asset).ok()?.try_into().ok()?;
-                let radius_m = creatures.get(&asset)?.collider_radius_m()?;
+            .map(|mob| {
+                let asset: Option<[u8; ASSET_ID_LEN]> = hex::decode(&mob.asset)
+                    .ok()
+                    .and_then(|asset| asset.try_into().ok());
+                let radius_m = asset
+                    .and_then(|asset| creatures.get(&asset)?.collider_radius_m())
+                    .unwrap_or(sim::mobs::DEFAULT_MOB_CAPSULE.radius_m);
                 let places = mob
                     .samples
                     .iter()
@@ -515,7 +579,7 @@ impl MobBodies {
                     })
                     .filter_map(|sample| sample.position.map(|at| (sample.time_ms, [at[0], at[1]])))
                     .collect();
-                Some((radius_m, places))
+                (radius_m, places)
             })
             .collect();
         Self { mobs }
@@ -545,13 +609,14 @@ impl MobBodies {
 /// The server's character against retail's own controller. Each window starts `window_ms` of
 /// warm-up earlier at retail's own place, so the character is at speed when the window opens;
 /// then the window compares the character's motion with retail's, both by retail's input records
-/// alone (no camera), the attacks of `attacks` moving it by their animations. Retail's server ran
+/// alone (no camera), the key's `moves` moving it (attacks by their animations, charges holding
+/// it). Retail's server ran
 /// the client's own controller, so a controller that is the client's moves as retail's place
 /// did. Windows with a server move are left out.
 pub fn key_windows(
     records: &[(u64, InputRecord, sim::camera::RecordView)],
     retail: &[PlayerSample],
-    attacks: &[AttackStart],
+    moves: &KeyMoves,
     mobs: &MobBodies,
     ground: &(impl Ground + ?Sized),
     sea_level_m: f32,
@@ -593,7 +658,7 @@ pub fn key_windows(
         let mut body = TrackedBody::new(warm_at);
         let mut body_begin = warm_at;
         let (mut keys, mut acted, mut swam) = (false, false, false);
-        let mut next_attack = attacks.partition_point(|attack| attack.message_ms < warm_ms);
+        let mut applied = moves.from(warm_ms);
         for (time_ms, record, view) in records[first..]
             .iter()
             .take_while(|(time_ms, ..)| *time_ms < end_ms)
@@ -608,19 +673,12 @@ pub fn key_windows(
                 characters: &characters,
             };
             let ground = &ground;
-            let mut attacked = false;
-            while let Some(attack) = attacks
-                .get(next_attack)
-                .filter(|attack| attack.message_ms < *time_ms)
-            {
-                attack.start_on(&mut body, ground, sea_level_m);
-                attacked = true;
-                next_attack += 1;
-            }
+            let key_moved =
+                moves.apply_before(&mut applied, *time_ms, &mut body, ground, sea_level_m);
             if *time_ms >= start_ms {
                 let intent = input.character.intent;
                 keys |= intent.forward != 0 || intent.right != 0;
-                acted |= input.action_started || intent.dodge || attacked;
+                acted |= input.action_started || intent.dodge || key_moved;
             } else {
                 body_begin = body.position();
             }
@@ -685,8 +743,8 @@ pub fn summarize(compared: &[Compared], server_moves: usize) -> ReplaySummary {
                 .map(|place| place.height_m().abs())
                 .collect(),
         ),
-        corrected_share: share(CORRECTION_M),
-        snapped_share: share(FULL_CORRECTION_M),
+        corrected_share: share(CorrectionLimits::PATCHED.threshold_m),
+        snapped_share: share(CorrectionLimits::PATCHED.full_m),
         no_camera_share: compared.iter().filter(|place| !place.camera).count() as f32
             / compared.len().max(1) as f32,
     }
@@ -719,12 +777,12 @@ mod tests {
     const MEDIAN: f32 = 0.5;
     const NINETIETH: f32 = 0.9;
 
-    /// One ledger as the replays read it: retail's own places, the input records, the attacks
-    /// the server starts with the tutorial sword, and the mobs' bodies.
+    /// One ledger as the replays read it: retail's own places, the input records, the moves of
+    /// the attack key with the tutorial sword, and the mobs' bodies.
     struct Run {
         retail: Vec<PlayerSample>,
         records: Vec<(u64, InputRecord, sim::camera::RecordView)>,
-        attacks: Vec<AttackStart>,
+        moves: KeyMoves,
         mobs: MobBodies,
     }
 
@@ -740,17 +798,23 @@ mod tests {
         let bytes = read_ledger(&repo().join(ledger)).expect("ledger");
         let trace = trace_ledger(&bytes, &[]);
         let records = input_records(&bytes);
-        let attacks = attack_starts(&records, &record_times(&records), |message_ms| {
-            (
-                sim::world::KeyFire::Attacks,
-                (message_ms < sword_until_ms).then_some(sword),
-            )
-        });
+        let sequences = PlayerSequences::load(&layout).expect("the player sequence table");
+        let moves = key_moves(
+            &records,
+            &record_times(&records),
+            &sequences,
+            |message_ms| {
+                (
+                    sim::world::KeyFire::Attacks,
+                    (message_ms < sword_until_ms).then_some(sword),
+                )
+            },
+        );
         Run {
             mobs: MobBodies::of(&trace.mobs, &creatures),
             retail: trace.player,
             records,
-            attacks,
+            moves,
         }
     }
 
@@ -811,16 +875,24 @@ mod tests {
             let Run {
                 retail,
                 records,
-                attacks,
+                moves,
                 mobs,
             } = run_of(ledger, sword_until_ms);
-            let none = MobBodies::default();
-            let keys_only = key_windows(&records, &retail, &[], &none, &ground, sea, WINDOW_MS);
-            let windows = key_windows(&records, &retail, &attacks, &mobs, &ground, sea, WINDOW_MS);
+            let keys_only = key_windows(
+                &records,
+                &retail,
+                &KeyMoves::default(),
+                &MobBodies::default(),
+                &ground,
+                sea,
+                WINDOW_MS,
+            );
+            let windows = key_windows(&records, &retail, &moves, &mobs, &ground, sea, WINDOW_MS);
             println!(
-                "{ledger}: {} windows, {} attacks",
+                "{ledger}: {} windows, {} attacks, {} charge holds",
                 windows.len(),
-                attacks.len()
+                moves.attacks.len(),
+                moves.charges.len()
             );
             let acting = |set: &[KeyWindow]| {
                 let starts: Vec<u64> = windows
@@ -870,29 +942,6 @@ mod tests {
     }
 
     #[test]
-    fn the_patched_client_is_not_pulled_by_the_own_places_in_a_closed_loop() {
-        let (ground, sea) = level_ground(&repo_layout(), TUTORIAL_LEVEL);
-        for (ledger, _) in LEDGERS {
-            let bytes = read_ledger(&repo().join(ledger)).expect("ledger");
-            let retail = trace_ledger(&bytes, &[]).player;
-            let records = input_records(&bytes);
-            let old = closed_loop(&records, &retail, &ground, sea, CORRECTION_UNTIL_2026_09_26);
-            let now = closed_loop(&records, &retail, &ground, sea, PATCHED_CORRECTION);
-            println!("{ledger}: 0.5 and 2.0 m {old:?}; patched {now:?}");
-            // The check sees the loop: the old values pulled the client, also backward.
-            assert!(
-                old.pulls + old.snaps > 0 && old.backward_pulls > 0,
-                "{old:?}"
-            );
-            assert_eq!(
-                (now.pulls, now.snaps),
-                (0, 0),
-                "{ledger}: the client moved itself and was pulled"
-            );
-        }
-    }
-
-    #[test]
     #[ignore = "needs the local captures, the build 25810808 content and the open world level files"]
     fn the_mounted_own_movement_replays_against_retail() {
         use nw_content::ContentBundle;
@@ -935,7 +984,7 @@ mod tests {
         let (compared, moves) = replay(
             &records,
             &trace.player,
-            &[],
+            &KeyMoves::default(),
             &MobBodies::default(),
             Some(riding),
             &ground,
@@ -981,7 +1030,7 @@ mod tests {
             let (compared, moves) = replay(
                 &records,
                 &retail,
-                &[],
+                &KeyMoves::default(),
                 &MobBodies::default(),
                 None,
                 &ground,

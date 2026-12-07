@@ -29,6 +29,9 @@ pub const CAGE_TASK_SUFFIX: &str = "_CAGE_Task";
 /// `12a_msq_22_destroyshrine`), and the plain `Alert` after a `POI_Waypoint_Loop` task.
 /// Inferred: 2 is the playing state; the other states are Unknown.
 pub const PLAYING_TASK_STATE: f32 = 2.0;
+/// The key of the task a mob plays once at a point of its route (the Patrol sub-tree's
+/// `POI_Waypoint` task): the key the trees test for a mob at its place.
+pub const PLACE_TASK_KEY: &str = "POI_Waypoint_CAGE_Task";
 /// Prefix of a status effect key.
 pub const STATUS_EFFECT_PREFIX: &str = "SE_";
 /// Prefix of a status effect category key.

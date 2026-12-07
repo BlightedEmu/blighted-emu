@@ -38,9 +38,11 @@ use std::collections::VecDeque;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
-use clap::ValueEnum;
+use nw_messages::client_input::{INPUT_FRAME_S, INPUT_RATE_HZ};
+use nw_messages::client_keys::CRAFT_RECORDS;
 use nw_messages::{
-    Bit8, ClientInputMsg, FrameKey, FrameMove, InputPosition, InputRecord, MoveKeys,
+    Bit8, ClientActivity, ClientControls, ClientInputMsg, ClientKey, InputDevice, InputPosition,
+    InputRecord,
 };
 use nw_sim_core::camera_check::ZOOM_BOOMS_M;
 use nw_sim_core::character::{AUTO_STEP_UP_M, PLAYER_RADIUS_M};
@@ -52,15 +54,6 @@ use sim::mob_ai::{PATH_GOAL_SLACK_M, WAYPOINT_REACHED_M, floor_line};
 use sim::mob_path::{PathPlan, PathPool, SearchOptions};
 
 use crate::road_route::road_route;
-
-/// The device whose input a walking bot sends.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum InputDevice {
-    /// The keyboard: the forward key.
-    Keys,
-    /// A game pad: the left stick pushed forward.
-    Pad,
-}
 
 /// The boom of the bot's camera, m: the 4 m zoom length, one of the client's resting booms
 /// ([`ZOOM_BOOMS_M`]).
@@ -74,9 +67,11 @@ pub const ARRIVED_M: f32 = 0.3;
 /// teleport, a refused move), and the bot's body goes there, as the client takes the server's
 /// correction. Above the distance of a few states of latency at the sprint speed.
 pub const SERVER_MOVED_M: f32 = 3.0;
-/// The time of one frame, the client's record rate: 30 records a second (the client's frame
-/// time on the retail captures, 0.033 s in bit 5).
-pub const FRAME: Duration = Duration::from_millis(33);
+/// The time of one frame at the client's record rate ([`INPUT_RATE_HZ`]); each record names
+/// [`INPUT_FRAME_S`] as its frame time, as the client's records do.
+pub const FRAME: Duration = Duration::from_nanos(NANOS_PER_SECOND / INPUT_RATE_HZ as u64);
+/// Nanoseconds in a second.
+const NANOS_PER_SECOND: u64 = 1_000_000_000;
 /// The status of a 3743 that takes the interaction.
 const INTERACTION_TAKEN: u8 = 1;
 /// The counter of the bot's first record.
@@ -108,11 +103,13 @@ const DETOUR_DIRECTIONS: u8 = 16;
 /// The options of the walker's way search: wider bounds than a mob's, as a bot searches once a
 /// stall, not hundreds of times a tick (our engineering limits: run 12, 2026-11-30, a Windsward
 /// trade walk of 91 m between houses, walls and fences, where a mob's 2,000 cells reached no way
-/// out), and a way pulled straight only on its own floors (a player walks the floor a line ends
+/// out; 2026-12-07, the north ledge of the Everfall forge yard, where the only way to the forge
+/// goes 272 m round the yard over a ridge: 60,000 cells found none, 240,000 found it in 1.5 s on
+/// the PC), and a way pulled straight only on its own floors (a player walks the floor a line ends
 /// on).
 const WAY_SEARCH: SearchOptions = SearchOptions {
     radius_m: 160.0,
-    max_expanded: 60_000,
+    max_expanded: 240_000,
     same_floor_pulls: true,
 };
 /// The threads of a walker's way search: one, as it asks one way at a time.
@@ -185,8 +182,11 @@ pub struct Goal {
 /// What one frame does besides its walk.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct FrameActs<'a> {
-    /// The keys it presses, holds or lets go.
-    pub keys: &'a [FrameKey],
+    /// The keys down in it besides its walk: a key down in the frame before too is held, a key
+    /// of the frame before not down in it is let go ([`ClientControls::slots_after`]).
+    pub keys: &'a [ClientKey],
+    /// What the client does besides its keys ([`ClientActivity`]).
+    pub activity: ClientActivity,
     /// The view (yaw, pitch) it looks along while it does not walk; a walk looks ahead.
     pub look: Option<[f32; 2]>,
     /// The interaction it sends (bit 8).
@@ -230,8 +230,10 @@ pub struct RecordWalker {
     counter: u16,
     /// The view's yaw of the last record.
     yaw: f32,
-    /// The last record: the client sends it again after the new one.
+    /// The last record, in full: the client sends it again after the new one.
     last: Option<InputRecord>,
+    /// The controls of the last record: a key's press, hold and release follow from them.
+    last_controls: ClientControls,
     /// The body after each record, in order.
     track: Vec<Position>,
     /// The way around solids to the goal it walks to, from the server's way search.
@@ -267,6 +269,10 @@ pub struct RecordWalker {
     stalls: u32,
     /// The road route of its trip ([`Self::leg`]).
     route: Option<Route>,
+    /// How long a frame waits for the answer of its way or route search: none on a live bot,
+    /// whose frames go on while a search runs; a test's walk waits, so that the walk does not
+    /// hang on the speed of the search threads ([`Self::wait_for_searches`]).
+    search_wait: Duration,
 }
 
 impl RecordWalker {
@@ -278,6 +284,7 @@ impl RecordWalker {
             counter: FIRST_COUNTER,
             yaw: 0.0,
             last: None,
+            last_controls: ClientControls::new(device),
             track: vec![at],
             way: None,
             search: None,
@@ -294,7 +301,14 @@ impl RecordWalker {
             detour: None,
             stalls: 0,
             route: None,
+            search_wait: Duration::ZERO,
         }
+    }
+
+    /// Its frames wait up to `wait` for the answers of its searches.
+    #[cfg(test)]
+    const fn wait_for_searches(&mut self, wait: Duration) {
+        self.search_wait = wait;
     }
 
     /// Where its body is.
@@ -420,6 +434,7 @@ impl RecordWalker {
     /// [`ROUTE_POINT_REACH_M`] is passed.
     fn leg(&mut self, goal: Goal, here: Position, ground: &SharedGround, sea_level_m: f32) -> Goal {
         let stalled = self.still_frames() >= ROUTE_GIVE_UP_FRAMES;
+        let wait = self.search_wait;
         let route = match &mut self.route {
             Some(route) if route.trip == goal.at => route,
             route => route.insert(Route {
@@ -441,14 +456,14 @@ impl RecordWalker {
             }
         }
         if let Some(pending) = &route.pending {
-            match pending.try_recv() {
+            match pending.recv_timeout(wait) {
                 Ok(points) => {
                     route.points = points.unwrap_or_default();
                     route.next = 0;
                     route.pending = None;
                 }
-                Err(mpsc::TryRecvError::Empty) => {}
-                Err(mpsc::TryRecvError::Disconnected) => route.pending = None,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => route.pending = None,
             }
         }
         while route
@@ -649,11 +664,17 @@ impl RecordWalker {
     fn answer(&mut self, here: Position) -> Option<Answer> {
         let search = self.search.as_mut()?;
         let ask = search.waiting?;
-        let answer = search
-            .pool
-            .answers()
-            .into_iter()
-            .find(|answer| answer.id == ask.id);
+        let until = Instant::now() + self.search_wait;
+        let answer = loop {
+            let answer = search
+                .pool
+                .answers_within(until.saturating_duration_since(Instant::now()))
+                .into_iter()
+                .find(|answer| answer.id == ask.id);
+            if answer.is_some() || Instant::now() >= until {
+                break answer;
+            }
+        };
         if answer.is_none() && ask.asked.elapsed() < WAY_SEARCH_WAIT {
             return Some(Answer::Waiting);
         }
@@ -786,22 +807,28 @@ impl RecordWalker {
             }
             (None, None) => {}
         }
-        let moves = match (aim.is_some(), self.device) {
-            (false, _) => FrameMove::Keys(MoveKeys::default()),
-            (true, InputDevice::Keys) => FrameMove::Keys(MoveKeys {
-                forward: true,
-                ..MoveKeys::default()
-            }),
-            (true, InputDevice::Pad) => FrameMove::Stick(STICK_FORWARD),
-        };
-        let view = [self.yaw, pitch];
-        let mut record = InputRecord::frame(self.counter, frame_s, view, camera_at(here)?, moves);
+        let mut controls = ClientControls::new(self.device)
+            .with_keys(acts.keys)
+            .with_activity(acts.activity);
+        match (aim.is_some(), self.device) {
+            (false, _) => {}
+            (true, InputDevice::Keys) => controls.keys.push(ClientKey::Forward),
+            (true, InputDevice::Pad) => controls.stick = Some(STICK_FORWARD),
+        }
         if jump {
-            record = record.with_key(FrameKey::Jump);
+            controls.keys.push(ClientKey::Jump);
         }
-        for key in acts.keys {
-            record = record.with_key(*key);
-        }
+        let view = [self.yaw, pitch];
+        let mut record = InputRecord::frame(
+            self.counter,
+            frame_s,
+            view,
+            camera_at(here)?,
+            &controls,
+            &self.last_controls,
+        );
+        let action_started = controls.presses(ClientKey::Attack, &self.last_controls);
+        self.last_controls = controls;
         // The keys as the server reads them back from the record (the stick in its bytes).
         let keys = record.move_keys();
         let (mut intent, yaw) = Intent::of_keys(keys.forward, keys.back, keys.left, keys.right)
@@ -817,7 +844,7 @@ impl RecordWalker {
                 },
                 view: None,
                 boom_key: false,
-                action_started: acts.keys.contains(&FrameKey::AttackPress),
+                action_started,
             },
             ground,
             sea_level_m,
@@ -829,13 +856,15 @@ impl RecordWalker {
             CameraView::of_body(body, self.yaw, pitch, CAMERA_BOOM_M, self.body.velocity()).camera;
         record.bit_7 = Some(camera_at(camera)?);
         self.counter = self.counter.wrapping_add(1);
-        let records = std::iter::once(record.clone())
-            .chain(self.last.replace(record))
-            .collect();
-        let input = ClientInputMsg {
-            records,
-            ..ClientInputMsg::default()
-        };
+        // The client sends its records back to the newest one the server has answered (the
+        // input history, `nw_messages::client_input`): on a near server the answer of the last
+        // record comes before the next frame (Inferred), so the input holds two records, written
+        // by the client's copy rule.
+        let input = ClientInputMsg::history(
+            std::iter::once(record.clone())
+                .chain(self.last.replace(record))
+                .collect(),
+        );
         Some(match acts.interaction {
             Some(body) => input.interacting(body.clone()),
             None => input,
@@ -1071,11 +1100,18 @@ pub struct Mover {
     goal: Option<Goal>,
     look: Option<[f32; 2]>,
     /// The keys of the next frames, one entry per frame.
-    keys: VecDeque<Vec<FrameKey>>,
+    keys: VecDeque<Vec<ClientKey>>,
     /// The keys every frame holds ([`Self::hold`]).
-    held: Vec<FrameKey>,
+    held: Vec<ClientKey>,
     /// The interaction it sends, until when, and the frames it still sends it in.
     interaction: Option<(Bit8, InteractionEnd, u32)>,
+    /// The frames it sent its interaction in: a gather's later records are
+    /// [`ClientActivity::Gathering`].
+    interaction_sent: u32,
+    /// It holds a crafting station open ([`Self::open_station`]).
+    station_open: bool,
+    /// The frames its craft still runs ([`Self::craft`]).
+    craft_left: u32,
     last_frame: Option<Duration>,
 }
 
@@ -1103,6 +1139,9 @@ impl Mover {
             keys: VecDeque::new(),
             held: Vec::new(),
             interaction: None,
+            interaction_sent: 0,
+            station_open: false,
+            craft_left: 0,
             last_frame: None,
         }
     }
@@ -1186,13 +1225,15 @@ impl Mover {
         self.look = Some(view);
     }
 
-    /// Its next frames press `frames` keys, one entry per frame, after those queued.
-    pub fn press(&mut self, frames: &[&[FrameKey]]) {
+    /// Its next frames hold `frames` keys down, one entry per frame, after those queued: a key
+    /// down in one frame only is pressed in it and let go in the next.
+    pub fn press(&mut self, frames: &[&[ClientKey]]) {
         self.keys.extend(frames.iter().map(|keys| keys.to_vec()));
     }
 
-    /// Every frame from now on holds `keys` (a held block), with the keys pressed for it.
-    pub fn hold(&mut self, keys: &[FrameKey]) {
+    /// Every frame from now on holds `keys` down (a held block), with the keys pressed for it:
+    /// each is pressed in its first frame, held after and let go in the first frame without it.
+    pub fn hold(&mut self, keys: &[ClientKey]) {
         keys.clone_into(&mut self.held);
     }
 
@@ -1208,6 +1249,49 @@ impl Mover {
             InteractionEnd::End => GATHER_FRAMES,
         };
         self.interaction = Some((interaction, end, frames));
+        self.interaction_sent = 0;
+    }
+
+    /// It opened a crafting station: its records are in an interaction
+    /// ([`ClientActivity::Interaction`]) until it closes it ([`Self::close_station`]) or the
+    /// server ends or refuses the interaction, as the client's records of each station use
+    /// (`nw_messages::client_keys::INTERACTION_INPUTS`).
+    pub const fn open_station(&mut self) {
+        self.station_open = true;
+    }
+
+    /// It closed its station: its records are at rest again.
+    pub const fn close_station(&mut self) {
+        self.station_open = false;
+        self.craft_left = 0;
+    }
+
+    /// It ordered a craft at its open station: its next [`CRAFT_RECORDS`] records craft
+    /// ([`ClientActivity::Crafting`]), as the client's records after each craft.
+    pub const fn craft(&mut self) {
+        self.craft_left = CRAFT_RECORDS;
+    }
+
+    /// The activity of its next record, counting the record: a craft's run first, then the
+    /// interaction it sends (a gather's later records gathering), then an open station.
+    fn next_activity(&mut self) -> ClientActivity {
+        if self.craft_left > 0 {
+            self.craft_left -= 1;
+            return ClientActivity::Crafting;
+        }
+        match &self.interaction {
+            Some((_, end, _)) => {
+                let gathering = *end == InteractionEnd::End && self.interaction_sent > 0;
+                self.interaction_sent = self.interaction_sent.saturating_add(1);
+                if gathering {
+                    ClientActivity::Gathering
+                } else {
+                    ClientActivity::Interaction
+                }
+            }
+            None if self.station_open => ClientActivity::Interaction,
+            None => ClientActivity::Idle,
+        }
     }
 
     /// The server sent `answer` about its interaction: an interaction sent until the answer
@@ -1225,6 +1309,13 @@ impl Mover {
         if stops {
             self.interaction = None;
         }
+        let station_ends = match answer {
+            InteractionAnswer::Ended => true,
+            InteractionAnswer::Validated { status, .. } => *status != INTERACTION_TAKEN,
+        };
+        if station_ends {
+            self.close_station();
+        }
     }
 
     /// The frame due at `since`: `None` before its time, before the server placed the body, or
@@ -1236,10 +1327,11 @@ impl Mover {
         {
             return None;
         }
-        let walker = self.walker.as_mut()?;
+        self.walker.as_ref()?;
         self.last_frame = Some(since);
         let mut keys = self.keys.pop_front().unwrap_or_default();
         keys.extend(&self.held);
+        let activity = self.next_activity();
         let interaction = self.interaction.as_ref().map(|(body, _, _)| body.clone());
         if let Some((_, _, left)) = &mut self.interaction {
             *left = left.saturating_sub(1);
@@ -1247,15 +1339,17 @@ impl Mover {
                 self.interaction = None;
             }
         }
+        let walker = self.walker.as_mut()?;
         let acts = FrameActs {
             keys: &keys,
+            activity,
             look: self.look,
             interaction: interaction.as_ref(),
         };
         walker.step(
             self.goal,
             acts,
-            FRAME.as_secs_f32(),
+            INPUT_FRAME_S,
             &self.ground,
             self.sea_level_m,
         )
@@ -1264,13 +1358,15 @@ impl Mover {
 
 #[cfg(test)]
 mod tests {
+    use nw_messages::MoveKeys;
+    use nw_messages::client_keys::GAMEPAD_FLAG_BIT;
     use nw_sim_core::test_support::FlatGround;
 
     use super::*;
 
     const GROUND_M: f32 = 50.0;
     const SEA_M: f32 = 0.0;
-    const FRAME_S: f32 = 0.033;
+    const FRAME_S: f32 = INPUT_FRAME_S;
     /// Frames of a walk: about 3 s.
     const FRAMES: usize = 90;
     const GOAL: [f32; 2] = [100.0, 40.0];
@@ -1320,6 +1416,62 @@ mod tests {
                 };
                 assert!(moves, "{device:?} frame {frame}");
             }
+        }
+    }
+
+    #[test]
+    fn the_bots_input_has_the_layout_of_a_retail_input() {
+        use nw_messages::BodyCodec;
+        use nw_messages::client_input::{MAX_HISTORY_RECORDS, RETAIL_HISTORY_SAMPLE};
+        use nw_messages::test_support::hex_bytes;
+        /// Mask bits 1 and 4 of the retail newest record: fields whose meaning is Unknown, which
+        /// the bot leaves at the cleared 0.
+        const UNKNOWN_FIELDS: u32 = 1 << 1 | 1 << 4;
+        let retail = ClientInputMsg::decode(&hex_bytes(RETAIL_HISTORY_SAMPLE)).expect("retail");
+        for device in [InputDevice::Keys, InputDevice::Pad] {
+            let (_, inputs) = walk(device);
+            let [.., previous, last] = inputs.as_slice() else {
+                panic!("a walk of frames");
+            };
+            let bot = ClientInputMsg::decode(&last.encode().expect("encode")).expect("decode");
+            let (newest, retail_newest) = (&bot.records[0], &retail.records[0]);
+            assert_eq!(
+                newest.mask,
+                retail_newest.mask & !UNKNOWN_FIELDS,
+                "{device:?}"
+            );
+            assert_eq!(
+                newest.bit_5.map(f32::to_bits),
+                retail_newest.bit_5.map(f32::to_bits),
+                "the frame time bits"
+            );
+            assert_eq!(newest.row_14, retail_newest.row_14);
+            let pad = 1 << GAMEPAD_FLAG_BIT;
+            let flags = newest.bit_0.map(|flags| flags & !pad);
+            assert_eq!(flags, retail_newest.bit_0, "{device:?}");
+            let on_pad = newest.bit_0.map(|flags| flags & pad != 0);
+            assert_eq!(on_pad, Some(device == InputDevice::Pad));
+            for input in [&retail, &bot] {
+                let count = input.records.len();
+                assert!(
+                    (2..=MAX_HISTORY_RECORDS).contains(&count),
+                    "{count} records"
+                );
+                for pair in input.records.windows(2) {
+                    let step = pair[0].u16_after_mask.wrapping_sub(pair[1].u16_after_mask);
+                    assert_eq!(step, 1, "newest first, one counter apart");
+                }
+                // An older record leaves out the flags, the frame time and row 14: unchanged.
+                for older in &input.records[1..] {
+                    assert_eq!((older.bit_0, older.bit_5, older.row_14), (None, None, None));
+                }
+            }
+            // The copy rule reads the older record back as the bot's last record in full.
+            let filled = InputRecord {
+                mask: previous.records[0].mask,
+                ..bot.filled_records()[1].clone()
+            };
+            assert_eq!(filled, previous.records[0], "{device:?}");
         }
     }
 
@@ -1470,12 +1622,15 @@ mod tests {
         (input, took)
     }
 
+    /// `frames` frames of `walker` toward `goal` over `ground`, each of which waits for the
+    /// answers of the walker's searches: the walk is the same on a busy machine.
     fn walk_to(
         walker: &mut RecordWalker,
         goal: Position,
         ground: impl Ground + Send + Sync + 'static,
         frames: usize,
     ) -> Vec<ClientInputMsg> {
+        walker.wait_for_searches(WAY_SEARCH_WAIT);
         let ground: SharedGround = Arc::new(ground);
         (0..frames)
             .filter_map(|_| step_to(walker, goal, &ground, SEA_M).0)
@@ -1535,7 +1690,9 @@ mod tests {
     }
 
     /// A goal inside the wall: no way gets there, and the walker is stuck after its frames
-    /// without progress.
+    /// without progress. It walks [`LOST_FRAMES`] after its nearest place: a way search that
+    /// clears the shortest way length starts the way watch again, so [`STUCK_FRAMES`] alone
+    /// does not end every such walk (at 30 records a second it ran 900 frames unstuck).
     #[test]
     fn a_walker_that_gets_no_nearer_is_stuck() {
         let goal = Position {
@@ -1544,8 +1701,36 @@ mod tests {
             z: GROUND_M,
         };
         let mut walker = RecordWalker::new(start(), InputDevice::Keys);
-        walk_to(&mut walker, goal, Walled, 2 * STUCK_FRAMES as usize);
+        walk_to(
+            &mut walker,
+            goal,
+            Walled,
+            (LOST_FRAMES + STUCK_FRAMES) as usize,
+        );
         assert!(walker.stuck(), "{:?}", walker.position());
+    }
+
+    /// A walk whose frames wait for the answers of its searches is the same walk each time.
+    /// Before, a frame waited one frame's time: on a busy machine the stuck walk above ended at a
+    /// different place in each of three runs and was not stuck in one (2026-12-06, 19:47 local).
+    #[test]
+    fn a_walk_that_waits_for_its_answers_is_the_same_each_time() {
+        let goal = Position {
+            x: 100.0,
+            y: 20.0,
+            z: GROUND_M,
+        };
+        let walk = || {
+            let mut walker = RecordWalker::new(start(), InputDevice::Keys);
+            walk_to(
+                &mut walker,
+                goal,
+                Walled,
+                (LOST_FRAMES + STUCK_FRAMES) as usize,
+            );
+            walker.track().to_vec()
+        };
+        assert_eq!(walk(), walk());
     }
 
     /// The wall of [`Walled`] that only the body meets: the floor lines of the way search do not
@@ -1802,13 +1987,13 @@ mod tests {
         );
     }
 
-    /// An attack is its press in one record and its release in the next; a held block is in
-    /// every record.
+    /// An attack down in one frame is its press in that record and its release in the next; a
+    /// held block is in every record.
     #[test]
     fn a_mover_presses_its_keys_one_frame_each_and_holds_a_held_key() {
         let mut mover = mover();
-        mover.press(&[&[FrameKey::AttackPress], &[FrameKey::AttackRelease]]);
-        mover.hold(&[FrameKey::Block]);
+        mover.press(&[&[ClientKey::Attack]]);
+        mover.hold(&[ClientKey::Block]);
         let sent = frames(&mut mover, Duration::ZERO, 3);
         let newest: Vec<&InputRecord> = sent.iter().map(|input| &input.records[0]).collect();
         assert!(newest[0].attack_pressed() && !newest[0].attack_released());
@@ -2048,6 +2233,45 @@ mod tests {
         const FRAMES: usize = 18_000;
         const NEAR_M: f32 = 1.0;
         walk_open_world(&LONG_WALKS, FRAMES, NEAR_M);
+    }
+
+    /// The north ledge of the Everfall forge yard, where the long walk of runs9 to the forge
+    /// stood (2026-12-07): from there the only way to the centre of `ForgeStaff_IGC_Trigger` goes
+    /// some 272 m round the yard over the south-east ridge (z 111 at 9287.5 3875.3), the way the
+    /// retail player of `99a_msq_11_forgestaff` came. The walker's search found no way there and
+    /// it got stuck. With each input device.
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn a_walker_on_the_forge_yard_s_north_ledge_walks_round_to_the_forge() {
+        // 120 s of frames: the way is about 272 m.
+        const FRAMES: usize = 3_600;
+        const NEAR_M: f32 = 1.0;
+        const LEDGE: Position = Position {
+            x: 9243.53,
+            y: 3934.30,
+            z: 105.81,
+        };
+        const FORGE: Position = Position {
+            x: 9269.0,
+            y: 3922.0,
+            z: 105.0,
+        };
+        let (ground, sea_level_m) = open_world();
+        for device in [InputDevice::Keys, InputDevice::Pad] {
+            let mut walker = RecordWalker::new(LEDGE, device);
+            for _ in 0..FRAMES {
+                if walker.position().horizontal_distance(FORGE) <= NEAR_M || walker.stuck() {
+                    break;
+                }
+                step_to(&mut walker, FORGE, &ground, sea_level_m);
+            }
+            let at = walker.position();
+            assert!(
+                at.horizontal_distance(FORGE) <= NEAR_M,
+                "{device:?}: at {at:?}, stuck {}",
+                walker.stuck()
+            );
+        }
     }
 
     /// Retail mode walks of runs 12 and 13 (2026-11-30) to quest trigger volumes on upper floors

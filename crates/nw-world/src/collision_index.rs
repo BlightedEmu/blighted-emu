@@ -194,6 +194,8 @@ struct PlacedBody {
     body: Body,
     bounds: Bounds,
     entity: Option<u64>,
+    /// Its index among the bodies the index was made from ([`CollisionIndex::floor_body_at`]).
+    source: u32,
 }
 
 /// The grid of the bodies' ground-plane bounds.
@@ -365,9 +367,10 @@ impl CollisionIndex {
 
     /// The index of `bodies` (each with its level entity) over `shapes`.
     fn over(shapes: Arc<Shapes>, bodies: impl Iterator<Item = (Body, Option<u64>)>) -> Self {
-        let bodies: Vec<PlacedBody> = bodies
-            .filter(|(body, _)| invert(&body.place).is_some())
-            .filter_map(|(body, entity)| {
+        let bodies: Vec<PlacedBody> = (0u32..)
+            .zip(bodies)
+            .filter(|(_, (body, _))| invert(&body.place).is_some())
+            .filter_map(|(source, (body, entity))| {
                 let bounds = shapes
                     .local_bounds
                     .get(body.geometry as usize)?
@@ -376,6 +379,7 @@ impl CollisionIndex {
                     body,
                     bounds,
                     entity,
+                    source,
                 })
             })
             .collect();
@@ -499,22 +503,24 @@ impl CollisionIndex {
     /// crack between floor pieces (no floor at all right under the feet), the highest floor
     /// [`SEAM_REACH_M`] to a side and at most [`SEAM_DROP_M`] under the feet.
     pub fn floor_at(&self, x: f32, y: f32, z: f32) -> Option<f32> {
-        self.floor_under(x, y, z).or_else(|| {
+        let floor_under = |x, y| self.floor_body_at(x, y, z).map(|(floor, _)| floor);
+        floor_under(x, y).or_else(|| {
             SEAM_STEPS
                 .iter()
-                .filter_map(|(dx, dy)| self.floor_under(x + dx, y + dy, z))
+                .filter_map(|(dx, dy)| floor_under(x + dx, y + dy))
                 .filter(|floor| z - floor <= SEAM_DROP_M)
                 .reduce(f32::max)
         })
     }
 
     /// The floor right under feet at (`x`, `y`, `z`) ([`Self::floor_at`] without the crack
-    /// rule).
-    fn floor_under(&self, x: f32, y: f32, z: f32) -> Option<f32> {
+    /// rule) and the body whose top it is, by its index among the bodies the index was made
+    /// from (the census of the walk map tools names the body under or over a retail mob's feet).
+    pub fn floor_body_at(&self, x: f32, y: f32, z: f32) -> Option<(f32, u32)> {
         let (column, row) = self.grid.cell_of(x, y)?;
         let top = z + FLOOR_SEARCH_ABOVE_M;
         let min_up = MAX_WALKABLE_SLOPE_DEG.to_radians().cos();
-        let mut best: Option<f32> = None;
+        let mut best: Option<(f32, u32)> = None;
         for &index in self.grid.bodies_in(column, row) {
             let placed = &self.bodies[index as usize];
             let bounds = &placed.bounds;
@@ -523,19 +529,19 @@ impl CollisionIndex {
                 || y < bounds.min[1]
                 || y > bounds.max[1]
                 || bounds.min[UP] > top
-                || best.is_some_and(|floor| bounds.max[UP] <= floor)
+                || best.is_some_and(|(floor, _)| bounds.max[UP] <= floor)
             {
                 continue;
             }
             let length = top - bounds.min[UP];
-            let reach = best.map_or(length, |floor| top - floor);
+            let reach = best.map_or(length, |(floor, _)| top - floor);
             let origin = [x, y, top];
             let down = [0.0, 0.0, -1.0];
             let hits =
                 self.hits_in_body(placed, origin, down, reach, Faces::Entering, Some(min_up));
             for (t, normal) in hits {
-                if normal[UP] >= min_up && best.is_none_or(|floor| top - t > floor) {
-                    best = Some(top - t);
+                if normal[UP] >= min_up && best.is_none_or(|(floor, _)| top - t > floor) {
+                    best = Some((top - t, placed.source));
                 }
             }
         }
@@ -1733,6 +1739,39 @@ mod tests {
         assert_eq!(index.body_count(), 2);
         assert_eq!(index.geometry_count(), 1);
         assert!(index.memory_bytes() > 0);
+    }
+
+    #[test]
+    fn the_floor_body_is_named_by_its_index_among_the_bodies_given() {
+        /// A place with no inverse: the index leaves its body out.
+        const FLAT: Affine = [[0.0; 4]; 3];
+        let lower = Body {
+            geometry: 0,
+            place: moved(0.0, 0.0, 86.18),
+        };
+        let upper = Body {
+            geometry: 0,
+            place: moved(0.0, 0.0, 89.38),
+        };
+        let flat = Body {
+            geometry: 0,
+            place: FLAT,
+        };
+        let index = index(vec![deck()], vec![flat, lower, upper]);
+        assert_eq!(index.body_count(), 2, "the flat body is left out");
+        let body_at =
+            |index: &CollisionIndex, z: f32| index.floor_body_at(1.0, 1.0, z).map(|(_, body)| body);
+        assert_eq!(body_at(&index, 86.2), Some(1), "the lower deck");
+        assert_eq!(body_at(&index, 89.4), Some(2), "the upper deck");
+        assert_eq!(
+            index.floor_body_at(1.0, 1.0, 89.4).map(|(floor, _)| floor),
+            index.floor_at(1.0, 1.0, 89.4),
+            "the floor of `floor_at`"
+        );
+        assert_eq!(index.floor_body_at(20.0, 1.0, 89.4), None, "off the decks");
+        let swapped = index.with_bodies(vec![upper, lower]);
+        assert_eq!(body_at(&swapped, 86.2), Some(1), "the lower deck");
+        assert_eq!(body_at(&swapped, 89.4), Some(0), "the upper deck");
     }
 
     #[test]

@@ -2078,14 +2078,14 @@ pub(super) mod tests {
             table: None,
         });
         let mut combat = crate::combat::tests::test_combat();
-        combat.data = std::sync::Arc::new(
+        combat.data = std::sync::Arc::new(crate::combat::test_support::with_runner_tables(
             nw_content::combat::CombatData::build(
                 source,
                 &nw_content::combat::CombatRows::default(),
             )
             .expect("data")
             .with_player_attacks(crate::combat::test_support::test_player_attacks()),
-        );
+        ));
         let mut world = SimWorld::new(
             settings,
             crate::login::WorldIds::random(0).expect("ids"),
@@ -2974,7 +2974,8 @@ pub(super) mod tests {
             tool_required: false,
             by_hand: true,
             game_event: None,
-            animation: None,
+            action: None,
+            fragment: None,
         };
         let node = nw_content::gathering::Gatherable {
             loot_container: false,

@@ -148,7 +148,9 @@ mod tests {
             .base_types
             .push((VALOTH_ID.to_owned(), MobType::PLAIN));
         let mut combat = test_combat();
-        combat.data = Arc::new(CombatData::build(source, &CombatRows::default()).expect("rows"));
+        combat.data = Arc::new(crate::combat::test_support::with_runner_tables(
+            CombatData::build(source, &CombatRows::default()).expect("rows"),
+        ));
         let mut world = world_with_combat(settings(MANY, MAX_PLAYERS), combat);
         world.set_table(&table(&["sim-a"])).expect("table");
         world

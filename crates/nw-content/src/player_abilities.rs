@@ -1,21 +1,20 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The player ability table (`combat/player-abilities.json`, written by `content-tool
-//! player-abilities`, read here): for each ability list of the player grid, the weapon classes it
-//! is on for, every action of the list, the fragments they play, and the cooldown, mana and spell
-//! rows they name (abilities design note, 2026-10-31).
+//! The rows of the player's action lists ([`AbilityList`]: the weapon classes a list is on for,
+//! its actions, the fragments they play, and the cooldown, mana and spell rows they name;
+//! abilities design note, 2026-10-31), which the player grid holds
+//! ([`crate::player_cage::PlayerCage`]), and the player ability table
+//! (`combat/player-abilities.json`, written by `content-tool player-abilities`, read here): the
+//! client's input action names in input-number order.
 //!
-//! An ability is a chain of actions: the one whose activation tests the ability's name
-//! (`IfActiveAbilityMoveName`) starts when its key is pressed, and others follow on what it does
-//! (`IfActionStatus`, `IfFragmentPlaying`, tags, markers, inputs). The server runs them as the
-//! client does, each tick: an action starts while its activation holds and stops when its
-//! deactivation holds ([`nw_formats::mannequin::CageWorld`]).
+//! The player script runner (`nw_sim_core::cage_runner`) is the one interpreter of the lists, as
+//! the client's engine runs them on each input record.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use nw_formats::mannequin::{
-    AbilityUse, CageWorld, CastKind, ChargeTake, Condition, GroupClear, MoveClear, TagActivity,
-    TagGroup,
+    AbilityUse, CageWorld, CastKind, ChargeTake, Condition, FragmentCase, GroupClear, MoveClear,
+    StateActivity, TagActivity, TagGroup,
 };
 use serde::{Deserialize, Serialize};
 
@@ -100,12 +99,12 @@ impl FragmentTransition {
 /// Where a transition clip leads.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TransitionTo {
-    /// Another action starts and the running one stops: `NewAction`, or the action of the list
-    /// that plays the clip's `NewFragment`.
+    /// Another action starts and the running one stops: the clip's `NewAction`.
     Action(String),
-    /// The running action goes on with another fragment: a `NewFragment` that no action of the
-    /// list plays (the life staff's `Ability_Life_Staff_HealingWave` goes on to its
-    /// `Ability_Life_Staff_HealingWave_Aim` after 0.43 s, and to `Magic_LowerWeapon`, whose
+    /// The running action goes on with another fragment: the clip's `NewFragment` without a
+    /// `NewAction`, also one that an action of the list plays (the life staff's
+    /// `Ability_Life_Staff_HealingWave` goes on to its `Ability_Life_Staff_HealingWave_Aim` after
+    /// 0.43 s, and to `Magic_LowerWeapon`, whose
     /// `Magic_AimExit` marker ends the action, when the aim is left).
     Fragment(String),
 }
@@ -134,13 +133,15 @@ pub struct FragmentRow {
     /// starts. 0 when the build found no clip of it, or for an entry without clips (the musket's
     /// `Ability_Musket_LoadChargeShot_UB` for the tags `2H_Ranged+Rifle`).
     pub length_ms: u64,
-    /// Whether an animation layer ends in a looping clip (`flags="Loop"`, no clip after it): the
-    /// fragment never finishes by itself, and plays until its action stops or a transition
-    /// moves it on (Observed: 30 retail fire staff Flame Thrower plays, whose
+    /// Whether its first animation layer ends in a looping clip (`flags="Loop"`, no clip after
+    /// it): the fragment never finishes by itself, and plays until its action stops or a
+    /// transition moves it on (Observed: 30 retail fire staff Flame Thrower plays, whose
     /// `Ability_Fire_Staff_FlameThrower` loops from 0.633 s and whose action stops when it is
     /// done, lasted 1.39 to 3.82 s (p10 to p90) until its exit transition; 19 Ice Gauntlet
     /// Entombed plays 2.2 to 10.5 s, whose `Ability_IceMagic_Entombed_Loop` loops from 0 s;
-    /// ability ends of `abilityends`, all 1,195 retail ledgers of the capture index).
+    /// ability ends of `abilityends`, all 1,195 retail ledgers of the capture index). A loop on a
+    /// later layer only (an additive or hand pose) does not count: retail ends such a row as a
+    /// row with no loop (content-tool `ends_in_loop`).
     #[serde(default)]
     pub loops: bool,
     /// Its markers, by start.
@@ -150,6 +151,41 @@ pub struct FragmentRow {
     pub transitions: Vec<FragmentTransition>,
     /// The hit of its clips (as a basic attack's); `None` for a fragment that holds none.
     pub hit: Option<BasicAttack>,
+    /// Its `CAGE-CastSpell` clips whose spell does not fly (a flying one is its
+    /// [`FragmentRow::hit`]), by start.
+    #[serde(default)]
+    pub casts: Vec<FragmentCast>,
+    /// Its `CAGE-PayManaCost` clips, by start.
+    #[serde(default)]
+    pub mana_pays: Vec<ManaPay>,
+}
+
+/// A `CAGE-CastSpell` clip of a fragment: it casts its spell from the caster when it starts,
+/// while its condition holds. Observed (`player_magicstaff_fire.adb`, build 25810808): the fire
+/// staff's Incinerate casts `Spell_Ability_FireStaff_Incinerate` only by such a clip of
+/// `Ability_Fire_Staff_Incinerate_Loop`; no activity of its action casts a spell.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FragmentCast {
+    /// Its spell.
+    pub spell: SpellRow,
+    /// When it starts, ms after the fragment starts.
+    pub start_ms: u64,
+    /// The clip's named condition, resolved; `None` for none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub condition: Option<Condition>,
+}
+
+/// A `CAGE-PayManaCost` clip of a fragment: the player pays its `CostID`'s mana when it starts.
+/// Observed (`player_magicstaff_fire.adb`, build 25810808): the fire staff's Flame Thrower
+/// fragment pays `FireStaff_FlameThrower` in 49 clips over its 25 s; Burn Out's
+/// `Ability_Fire_Staff_Speed_Loop` pays `FireStaff_Speed_Intro`; the ice gauntlet's Wind Chill
+/// aim pays `IceMagic_WindChill`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ManaPay {
+    /// The mana it costs (`ManaCosts_Player`).
+    pub cost: f32,
+    /// When it starts, ms after the fragment starts.
+    pub start_ms: u64,
 }
 
 impl FragmentRow {
@@ -170,8 +206,16 @@ impl FragmentRow {
     }
 
     /// Whether it is done `since_start_ms` after it started, `exit_offset_ms` before its end
-    /// (`IfFragmentDone`): its animation layers played to their end; a fragment that ends in a
-    /// loop is never done.
+    /// (`IfFragmentDone`): its animation layers played to their end less the offset; a fragment
+    /// that ends in a loop is never done.
+    ///
+    /// Observed (client build 25810808): `IfFragmentDone` (`FUN_142a63d40`) holds when the
+    /// action's fragment plays once (action flag `0x1000`, set at install from its scope) and the
+    /// scope's fragment time is at least its duration less `ExitOffsetSeconds`. The duration is
+    /// the sum of the fragment's normal parts (`FUN_146dc23a0`), with no blend-out term, and
+    /// every CAGE action is built without the automatic blend-out (flag `0x2`,
+    /// `FUN_142a5e5d0`). Retail: a level 0 shake (`unarmed_r0_f`) cleared its slot at its full
+    /// length, 17 records after it started (new character 2026-09-18, 94.211 s).
     pub fn done_at(&self, since_start_ms: u64, exit_offset_ms: u32) -> bool {
         !self.loops && since_start_ms + u64::from(exit_offset_ms) >= self.length_ms
     }
@@ -312,6 +356,14 @@ pub struct ListAction {
     /// The tag groups it clears as it starts or stops (`ClearMannequinTagGroup`).
     #[serde(default)]
     pub group_clears: Vec<GroupClear>,
+    /// The fragments it plays in place of its own (`ChangeActionFragment`): the first case
+    /// whose condition holds as it starts.
+    #[serde(default)]
+    pub fragment_cases: Vec<FragmentCase>,
+    /// Its state activities: weapon tags from a slot, sheathing, input clears and toggles, the
+    /// weapon option in use, status effects.
+    #[serde(default)]
+    pub state_activities: Vec<StateActivity>,
 }
 
 impl ListAction {
@@ -324,14 +376,8 @@ impl ListAction {
     }
 }
 
-/// The item class of a heart rune: the player grid's rune list has no `WeaponRequirements` and
-/// runs while an item of this class is in the heart rune slot (Observed: the rune items
-/// `RuneDetonateT1` ... are of class `HeartGem`, and the rune actions set the weapon option
-/// `heart-gem-slot`).
-pub const HEARTGEM_CLASS: &str = "HeartGem";
-
 /// One ability list of the player grid.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct AbilityList {
     /// The item classes of the weapons it is on for (`WeaponRequirements`, any of them).
     pub weapon_classes: Vec<String>,
@@ -339,9 +385,10 @@ pub struct AbilityList {
     pub actions: Vec<ListAction>,
     /// The fragments its actions play.
     pub fragments: Vec<FragmentRow>,
-    /// The `Cooldowns_Player` times its actions start or test, ms, by ability id.
+    /// The `Cooldowns_Player` times its actions start or test and its fragment entries test, ms,
+    /// by ability id.
     pub cooldowns_ms: BTreeMap<String, u64>,
-    /// The `ManaCosts_Player` costs its actions test, by cost id.
+    /// The `ManaCosts_Player` costs its actions and its fragment entries test, by cost id.
     pub mana_costs: BTreeMap<String, f32>,
     /// The groups of the player's tag definition (`playermaletags.xml`) that hold a tag its
     /// actions set or a group they clear: a tag that goes on takes the place of the other tags
@@ -424,11 +471,9 @@ impl AbilityList {
     }
 }
 
-/// Every ability list of the table.
+/// The player ability table.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PlayerAbilities {
-    /// The lists, in grid order.
-    pub lists: Vec<AbilityList>,
     /// The client's input action names, in input-number order
     /// ([`nw_formats::input_profile`]): the CAGE input names the lists test.
     #[serde(default)]
@@ -473,26 +518,11 @@ impl PlayerAbilities {
             .map(|(_, name)| name.clone())
             .collect()
     }
-
-    /// The lists that a weapon with the item classes `weapon_classes` (any case) turns on, in
-    /// grid order.
-    pub fn lists_for<'a>(&'a self, weapon_classes: &[&str]) -> Vec<&'a AbilityList> {
-        self.lists
-            .iter()
-            .filter(|list| {
-                list.weapon_classes.iter().any(|class| {
-                    weapon_classes
-                        .iter()
-                        .any(|own| own.eq_ignore_ascii_case(class))
-                })
-            })
-            .collect()
-    }
 }
 
 #[cfg(test)]
 mod tests {
-    use nw_formats::mannequin::CageState;
+    use nw_formats::mannequin::{CageState, InputTest};
 
     use super::*;
 
@@ -509,6 +539,8 @@ mod tests {
                 charge_take: None,
                 move_clears: Vec::new(),
                 group_clears: Vec::new(),
+                fragment_cases: Vec::new(),
+                state_activities: Vec::new(),
                 name: "Smite".to_owned(),
                 fragment: "Smite".to_owned(),
                 activation: Some(Condition::True),
@@ -517,7 +549,7 @@ mod tests {
                 ability: None,
                 casts: vec![AbilityCast {
                     condition: Condition::All(vec![
-                        Condition::Input("attack_shoot".to_owned()),
+                        Condition::Input(InputTest::named("attack_shoot")),
                         Condition::Marker(MARKER.to_owned()),
                     ]),
                     kind: CastKind::Raycast,
@@ -552,6 +584,8 @@ mod tests {
                 }],
                 transitions: Vec::new(),
                 hit: None,
+                casts: Vec::new(),
+                mana_pays: Vec::new(),
             }],
             cooldowns_ms: BTreeMap::from([(COOLDOWN.to_owned(), COOLDOWN_MS)]),
             mana_costs: BTreeMap::from([("LifeStaff_Smite".to_owned(), 16.0)]),
@@ -599,6 +633,8 @@ mod tests {
             markers: Vec::new(),
             transitions: Vec::new(),
             hit: None,
+            casts: Vec::new(),
+            mana_pays: Vec::new(),
         };
         let mut list = smite_list();
         list.fragments = vec![entry(&["Bow"], 1), entry(&["Bow", "PenetratingAim"], 2)];
@@ -641,6 +677,8 @@ mod tests {
                 buffer_start_ms: None,
             }],
             hit: None,
+            casts: Vec::new(),
+            mana_pays: Vec::new(),
         };
         assert!(!fragment.done_at(LONG_AFTER_MS, 0), "a loop is never done");
         assert_eq!(fragment.markers_at(LONG_AFTER_MS), [BLOCK_DISABLED]);
@@ -678,19 +716,10 @@ mod tests {
     }
 
     #[test]
-    fn a_weapon_finds_the_lists_of_its_classes() {
+    fn the_inputs_on_are_named_by_their_numbers() {
         let table = PlayerAbilities {
-            lists: vec![smite_list()],
             inputs: vec!["ability1".to_owned(), "attack_shoot".to_owned()],
         };
-        assert_eq!(
-            table.lists_for(&["EquippableTwoHand", "lifestaff"]).len(),
-            1
-        );
-        assert!(
-            table.lists_for(&["Sword"]).is_empty(),
-            "another weapon's list"
-        );
         assert_eq!(table.inputs_on(|number| number == 1), ["attack_shoot"]);
         let text = serde_json::to_string(&table).expect("json");
         assert_eq!(
@@ -712,12 +741,13 @@ mod tests {
         // these fragments' ends apart from the ability's later states).
         const CLAW_SHOT: (&str, u64) = ("Ability_Blunderbuss_ClawShot_Hit_Confirm", 333);
         const SANDWORM: (&str, u64) = ("Ability_Rune_Sandworm_Cast", 1_167);
-        let table = PlayerAbilities::load(&crate::layout::repo_layout()).expect("table");
+        let table = crate::player_cage::PlayerCage::load(&crate::layout::repo_layout())
+            .expect("player grid");
         for (name, length_ms) in [CLAW_SHOT, SANDWORM] {
             let fragment = table
                 .lists
                 .iter()
-                .find_map(|list| list.fragment(name))
+                .find_map(|cage| cage.list.fragment(name))
                 .expect(name);
             assert_eq!(fragment.length_ms, length_ms, "{name}");
             assert!(
@@ -761,12 +791,13 @@ mod tests {
         const FORCE_RELOAD: (&str, u64) = ("ForceReload", 633);
         // The action of the list that plays `Ability_Musket_ShootersStance_Aim`.
         const BACK_TO_AIM: (&str, u64) = ("Musket_ShootersStance_Aim_SubState", 667);
-        let table = PlayerAbilities::load(&crate::layout::repo_layout()).expect("table");
+        let table = crate::player_cage::PlayerCage::load(&crate::layout::repo_layout())
+            .expect("player grid");
         let fragment = |name: &str| {
             table
                 .lists
                 .iter()
-                .find_map(|list| list.fragment(name))
+                .find_map(|cage| cage.list.fragment(name))
                 .unwrap_or_else(|| panic!("{name}"))
         };
         for (name, loop_start_ms) in LOOPS {
@@ -787,6 +818,7 @@ mod tests {
         let musket = table
             .lists
             .iter()
+            .map(|cage| &cage.list)
             .filter(|list| list.weapon_classes.iter().any(|class| class == "Musket"))
             .find_map(|list| {
                 list.fragment_entries(DRY_FIRE)

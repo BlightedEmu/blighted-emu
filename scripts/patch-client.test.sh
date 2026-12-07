@@ -49,6 +49,10 @@ readonly SHADOW_CHECK_OFFSET=$((0x410))
 readonly SHADOW_YES_OFFSET=$((SHADOW_CHECK_OFFSET + 0x1b))
 # AGID console variables: the enable bool is the same creation shape as the chat restriction
 # variable (MOV R8B,1); the two cooldowns share an int32 shape (MOV R8D,imm32).
+# The local-player correction defaults in .text (eight MOV dword ptr [RDI + field], imm32), and
+# the immediate of the first one (the correction threshold, 0.01 m).
+readonly CORRECTION_DEFAULTS_OFFSET=$((0xA40))
+readonly CORRECTION_THRESHOLD_IMM_OFFSET=$((CORRECTION_DEFAULTS_OFFSET + 6))
 readonly AGID_ENABLE_NAME="javelin.enable-agid-account-linking"
 readonly AGID_SECS_NAME="javelin.agid-link-modal-cooldown-secs"
 readonly AGID_BUTTON_NAME="javelin.agid-link-modal-button-cooldown"
@@ -203,6 +207,12 @@ chat_name_va = rdata_va_of(chat_name_offset)
 name_rel = struct.pack("<i", chat_name_va - (va(chat_site) + 7))
 put(chat_site, "488d15" + name_rel.hex() + "488d8dd8950000" "e811111111" "41b001" "488d95d8950000")
 put(int(shadow_check_offset), shadow_check)
+# The local-player correction defaults: the fields and values the game settings constructor writes.
+put(0xA40, "".join("c787" + struct.pack("<I", field).hex() + value.hex() for field, value in (
+    (0x2F0, struct.pack("<f", 0.01)), (0x2F4, struct.pack("<f", 0.5)),
+    (0x2F8, struct.pack("<f", 0.3)), (0x2FC, struct.pack("<f", 0.4)),
+    (0x300, struct.pack("<I", 5)), (0x304, struct.pack("<f", 1.0)),
+    (0x308, struct.pack("<I", 4)), (0x30C, struct.pack("<f", 0.5)))))
 # AGID variable creation sites and names.
 def put_bool_creation(site, name_text, name_offset, default_byte):
     image[name_offset : name_offset + len(name_text) + 1] = name_text.encode() + b"\0"
@@ -335,6 +345,16 @@ if run_patch "$bin64" --verify >/dev/null; then
 else
   pass "--verify fails when the AGID button cooldown is tampered back to 20 seconds"
 fi
+
+# --verify must fail when the correction threshold is tampered back to 0.01 m.
+run_patch "$bin64" >/dev/null
+printf '\x0a\xd7\x23\x3c' | dd of="$bin64/BlightedNewWorld.exe" bs=1 seek="$CORRECTION_THRESHOLD_IMM_OFFSET" count=4 conv=notrunc 2>/dev/null
+if run_patch "$bin64" --verify >/dev/null; then
+  fail "--verify fails when the correction threshold is tampered back to 0.01 m"
+else
+  pass "--verify fails when the correction threshold is tampered back to 0.01 m"
+fi
+run_patch "$bin64" >/dev/null
 
 # A build without any AGID variable creation sites must be refused loudly.
 no_agid="$work_dir/no-agid/Bin64"

@@ -42,6 +42,22 @@ enum Command {
         #[arg(long)]
         only: Option<String>,
     },
+    /// Replays one character's input records of a live play through this build (no database,
+    /// no bus) and compares what the client played with what the live sim and this build sent.
+    LiveReplay {
+        /// The play file (`blighted-emu-tools/slayer-replay/extract.py`).
+        #[arg(long)]
+        play: PathBuf,
+        /// The character folder (`masteries.txt`, `points.txt`, `slots.txt`).
+        #[arg(long)]
+        character: PathBuf,
+        /// The report file (Markdown).
+        #[arg(long)]
+        report: PathBuf,
+        /// The log filter (`sim::world=debug` logs the replayed records and own states).
+        #[arg(long, default_value = sim::live_replay::REPLAY_LOG_FILTER)]
+        log: String,
+    },
 }
 
 fn main() -> ExitCode {
@@ -51,6 +67,12 @@ fn main() -> ExitCode {
         Command::QuestWalk { report, only } => {
             sim::quest_walk::walk(&cli.config, &report, only.as_deref())
         }
+        Command::LiveReplay {
+            play,
+            character,
+            report,
+            log,
+        } => sim::live_replay::replay(&cli.config, &play, &character, (&report, &log)),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

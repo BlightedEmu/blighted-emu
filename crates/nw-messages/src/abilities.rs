@@ -34,6 +34,11 @@ pub const MAX_MAPPED_SLOTS: usize = 3;
 /// The slot key of each mapped slot, which is also the input number of its ability key 1, 2
 /// and 3 (an input record's slot value x 64 + bit; ability-use-wire note: 402, 115 and 139).
 pub const ABILITY_KEYS: [u32; MAX_MAPPED_SLOTS] = [402, 115, 139];
+/// The input number of each ability key's hold (`ability1_hold`, `ability2_hold`,
+/// `ability3_hold` in the client's input actions). Observed in the live replays of 2026-12-04
+/// and 2026-12-06: the record of a press holds only [`ABILITY_KEYS`], each record after it while
+/// the key stays down holds this input, and the record of the let-go holds `abilityN_release`.
+pub const ABILITY_HOLD_KEYS: [u32; MAX_MAPPED_SLOTS] = [39, 332, 207];
 const FIELD: &str = "abilities";
 
 /// One mapped slot of an ability table.
@@ -64,6 +69,17 @@ pub struct PersistentAbilities {
 }
 
 impl PersistentAbilities {
+    /// The abilities mapped to ability key `key` (0, 1 or 2: the slot key [`ABILITY_KEYS`]`[key]`)
+    /// over every table, in table order; empty slots left out.
+    pub fn mapped_to(&self, key: usize) -> impl Iterator<Item = u32> + '_ {
+        let slot_key = ABILITY_KEYS.get(key).copied();
+        self.tables
+            .iter()
+            .flat_map(|table| &table.slots)
+            .filter(move |slot| Some(slot.key) == slot_key && slot.ability != 0)
+            .map(|slot| slot.ability)
+    }
+
     fn read(reader: &mut Reader<'_>) -> Result<Self, MessageError> {
         let mut tables = Vec::new();
         for _ in 0..reader.wide_prefixed()? {
@@ -229,6 +245,26 @@ mod tests {
             }],
             pool_versions: vec![(table, 1)],
         }
+    }
+
+    #[test]
+    fn each_key_gives_the_abilities_mapped_to_it_over_every_table() {
+        let mut mapping = greatsword();
+        let hatchet_combo = lowercase_crc32("Ability_Hatchet_Combo");
+        mapping.tables.push(MappedTable {
+            table: lowercase_crc32("HatchetAbilityTable"),
+            slots: vec![MappedSlot {
+                ability: hatchet_combo,
+                key: RETAIL_KEYS[0],
+            }],
+        });
+        let first: Vec<u32> = mapping.mapped_to(0).collect();
+        assert_eq!(
+            first,
+            [lowercase_crc32("Ability_Greatsword_Combo"), hatchet_combo]
+        );
+        assert_eq!(mapping.mapped_to(1).count(), 0, "empty slots are left out");
+        assert_eq!(mapping.mapped_to(MAX_MAPPED_SLOTS).count(), 0);
     }
 
     #[test]

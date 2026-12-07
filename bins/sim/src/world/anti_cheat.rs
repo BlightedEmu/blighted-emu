@@ -5,10 +5,11 @@
 //!
 //! The score counts the refused actions that an honest client does not make in a row: moves
 //! longer than the distance budget, moves that are not finite numbers, attacks faster than the
-//! weapon allows, GM commands or GM calls without the game master rank, economy calls of a
-//! player frozen for its handoff (a dupe try, [`super::economy`]), respawns at a public point far
-//! from the death place, and storage chests opened far from their settlement; a chest that does
-//! not exist at all flags at once. It does not count
+//! weapon allows, input records whose frame times run ahead of the server's clock (counted, not
+//! refused: [`Suspect::ClockAhead`]), GM commands or GM calls without the game master rank,
+//! economy calls of a player frozen for its handoff (a dupe try, [`super::economy`]), respawns at
+//! a public point far from the death place, and storage chests opened far from their
+//! settlement; a chest that does not exist at all flags at once. It does not count
 //! the refusals that come from the level data or the network: a move off the ground (gaps in the
 //! height data), out of the cell (a handoff edge) or older than the last one (packets that came
 //! in a new order).
@@ -103,6 +104,8 @@ const NO_SUCH_CHEST: &str = "no_such_chest";
 const DURING_HANDOFF: &str = "during_handoff";
 /// The reason of a teleport.
 const TELEPORT: &str = "teleport";
+/// The reason of an input record whose frame time is past the server's time.
+const CLOCK_AHEAD: &str = "clock_ahead";
 /// Milliseconds per second, for the decay.
 const MS_PER_SECOND: f32 = 1_000.0;
 /// The reason of a GM command or GM call without the game master rank.
@@ -130,6 +133,15 @@ pub(super) enum Suspect {
     AttackTooFast,
     /// An attack on a target out of the weapon's reach.
     AttackOutOfReach,
+    /// An input record whose frame time is past the server time that passed
+    /// ([`super::InputTime`]): a client clock that runs ahead of the server's, which gives faster
+    /// shots and animations (the shot gap and the script runner count the client's frame
+    /// times). The record still moves the body. Observed (retail, 150 ledgers, the own input
+    /// records' frame times against the times the client sent them, after the first 30 s of a
+    /// capture): an honest client's clock ran at most 0.91 s ahead of its sends, within the
+    /// server time kept for a player's input; a held burst of records past it is lag and counts
+    /// once a second, as a lag burst of moves.
+    ClockAhead,
     /// A hit above the ceiling of its weapon and gear ([`hit_ceiling`]): clamped to it.
     DamageCeiling,
     /// Damage on one target in one window far above what the weapon and gear can deal
@@ -158,6 +170,7 @@ impl Suspect {
         match self {
             Self::Move(_) | Self::Teleport => "move",
             Self::AttackTooFast | Self::AttackOutOfReach => "attack",
+            Self::ClockAhead => "input",
             Self::DamageCeiling | Self::DamageRate => "damage",
             Self::GoldRate => "wallet",
             Self::HandoffUse => "economy",
@@ -175,6 +188,7 @@ impl Suspect {
             Self::Teleport => TELEPORT,
             Self::AttackTooFast => AttackRefusal::TooFast.reason(),
             Self::AttackOutOfReach => AttackRefusal::OutOfReach.reason(),
+            Self::ClockAhead => CLOCK_AHEAD,
             Self::DamageCeiling => ABOVE_CEILING,
             Self::DamageRate | Self::GoldRate => ABOVE_RATE,
             Self::HandoffUse => DURING_HANDOFF,
@@ -190,6 +204,7 @@ impl Suspect {
             Self::Move(MoveRefusal::TooFast | MoveRefusal::NotFinite)
             | Self::AttackTooFast
             | Self::AttackOutOfReach
+            | Self::ClockAhead
             | Self::FarRespawn
             | Self::FarStorage => REFUSAL_POINTS,
             Self::Move(
@@ -837,7 +852,9 @@ mod tests {
     use nw_sim_core::Position;
 
     use super::*;
-    use crate::world::tests::{NOW, connection, join, world_with_spawns};
+    use nw_messages::{ClientControls, ClientInputMsg, InputDevice, LookDir};
+
+    use crate::world::tests::{NOW, camera_record, connection, join, world_with_spawns};
     use crate::world::{Body, Placement};
 
     const PLAYER: u64 = 7;
@@ -1202,13 +1219,7 @@ mod tests {
             .cloned()
             .expect("flint");
         {
-            use super::super::gear::tests::{BACKSTORY, CHARACTER};
-            let mut gear = Gear::starter(
-                &super::super::gear::tests::kits(),
-                CHARACTER,
-                Some(BACKSTORY),
-            )
-            .expect("gear");
+            let mut gear = super::super::gear::tests::starter_gear().expect("gear");
             assert!(gear.add(&flint, LOOTED, ItemReason::Loot));
             world.world.get_mut::<Player>(entity).expect("player").gear = Some(gear);
         }
@@ -1245,7 +1256,7 @@ mod tests {
     /// reason (and item) once a minute.
     #[test]
     fn the_changes_are_summed_by_reason_and_written_once_a_minute() {
-        use super::super::gear::tests::{BACKSTORY, CHARACTER, FLINT, kits};
+        use super::super::gear::tests::{FLINT, kits, starter_gear};
         const LOOT_COINS: u64 = 300;
         const SPENT: u64 = 100;
         const GATHERED: u32 = 4;
@@ -1253,7 +1264,7 @@ mod tests {
         let character = world.world.get::<Player>(entity).expect("player").character;
         assert!(world.take_economy_changes(NOW).is_empty(), "nothing yet");
         let flint = kits().item(FLINT).cloned().expect("flint");
-        let mut gear = Gear::starter(&kits(), CHARACTER, Some(BACKSTORY)).expect("gear");
+        let mut gear = starter_gear().expect("gear");
         assert!(gear.add(&flint, GATHERED, ItemReason::Gather));
         {
             let mut player = world.world.get_mut::<Player>(entity).expect("player");
@@ -1329,5 +1340,104 @@ mod tests {
                 .is_none(),
             "rate-limited"
         );
+    }
+
+    /// The view of the still clients of the clock tests.
+    const VIEW: LookDir = LookDir {
+        yaw: 0.0,
+        pitch: 0.2,
+    };
+    /// A 30 Hz record's frame time, s.
+    const RECORD_FRAME_S: f32 = 1.0 / 30.0;
+    /// The longest frame the server takes ([`super::super::MAX_INPUT_FRAME_S`]): a client that
+    /// names it in each of its 30 Hz records runs its clock 1.5 times as fast as the server's.
+    const FAST_FRAME_S: f32 = 0.05;
+    /// The history records of a player's first input (retail's first input of a capture held up
+    /// to 1.7 s of them: 52 records).
+    const HISTORY_RECORDS: u16 = 52;
+    /// The longest burst of held records in retail after the first 30 s of a capture, ms (150
+    /// ledgers: 0.91 s).
+    const RETAIL_BURST_MS: u64 = 910;
+    /// How often the honest client of the test holds its records for a burst, ms.
+    const BURST_EVERY_MS: u64 = 30_000;
+    /// The records of the honest client of the test: ten minutes at 30 Hz.
+    const HONEST_RECORDS: u64 = 18_000;
+    /// Milliseconds per second, for the client's 30 Hz records.
+    const SECOND_MS: u64 = 1_000;
+
+    /// A still player's input of the records `first..first + count` (newest first, as the
+    /// client sends them), each of `frame_s`, with the camera at its body.
+    fn still_input(
+        world: &SimWorld,
+        entity: Entity,
+        (first, count): (u16, u16),
+        frame_s: f32,
+    ) -> ClientInputMsg {
+        let controls = ClientControls::new(InputDevice::Keys);
+        let body = place(world, entity);
+        let records = (first..first + count)
+            .rev()
+            .map(|counter| {
+                let mut record = camera_record(counter, body, VIEW, [0.0; 2], &controls, &controls);
+                record.bit_5 = Some(frame_s);
+                record
+            })
+            .collect();
+        ClientInputMsg {
+            records,
+            ..ClientInputMsg::default()
+        }
+    }
+
+    #[test]
+    fn a_client_clock_that_runs_fast_flags_its_player() {
+        let (mut world, entity, character, account) = joined();
+        let mut rows = Vec::new();
+        let times = (NOW..NOW + SUSTAINED_MS).step_by(usize::try_from(MOVE_GAP_MS).expect("gap"));
+        for (counter, now_ms) in (1_u16..).zip(times) {
+            let input = still_input(&world, entity, (counter, 1), FAST_FRAME_S);
+            let _ = world.client_input(&connection(PLAYER), &input, now_ms);
+            rows.extend(world.take_audit_rows(now_ms));
+        }
+        assert_eq!(
+            read(&rows),
+            [(WorldAuditKind::Suspect, "input", "clock_ahead", FLAGGED)],
+            "one flag row"
+        );
+        let row = &rows[0];
+        assert_eq!((row.character, row.account), (character, account));
+        assert!(row.detail["counts"]["input:clock_ahead"].as_u64() > Some(30));
+        assert!(row.detail["seen"]["frame_s"].as_f64().is_some());
+    }
+
+    #[test]
+    fn an_honest_client_with_its_history_and_retail_bursts_counts_nothing() {
+        let (mut world, entity, character, _) = joined();
+        // The first input: the newest record and the history the client made before it came.
+        let first = still_input(&world, entity, (1, HISTORY_RECORDS), RECORD_FRAME_S);
+        let _ = world.client_input(&connection(PLAYER), &first, NOW);
+        // Then a record each 30th of a second of the server's clock; once each half minute the
+        // records of a retail burst come in one input at its end.
+        let mut held: u16 = 0;
+        for record in 1..=HONEST_RECORDS {
+            let client_ms = record * SECOND_MS / MOVES_PER_SECOND;
+            let counter = HISTORY_RECORDS + u16::try_from(record).expect("counter");
+            if client_ms >= BURST_EVERY_MS && client_ms % BURST_EVERY_MS < RETAIL_BURST_MS {
+                held += 1;
+                continue;
+            }
+            let input = still_input(&world, entity, (counter - held, held + 1), RECORD_FRAME_S);
+            let _ = world.client_input(&connection(PLAYER), &input, NOW + client_ms);
+            held = 0;
+        }
+        let counted = world
+            .anti_cheat
+            .scores
+            .get(&character)
+            .map(|score| score.counts.clone())
+            .unwrap_or_default();
+        assert!(counted.is_empty(), "{counted:?}");
+        let end_ms = NOW + HONEST_RECORDS * SECOND_MS / MOVES_PER_SECOND;
+        assert!(world.take_audit_rows(end_ms).is_empty());
     }
 }

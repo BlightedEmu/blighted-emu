@@ -51,7 +51,7 @@ pub fn walk(config_path: &Path, report_path: &Path, only: Option<&str>) -> Resul
         instance_spawns: instance_spawns(&config, &level)?,
         ..level.content.quest_guide.clone()
     };
-    let mut world = walk_world(&config, &level)?;
+    let mut world = offline_world(&config, &level)?;
     let lower_only = only.map(str::to_lowercase);
     let quests: Vec<(String, String)> = level
         .content
@@ -120,8 +120,9 @@ fn instance_spawns(
     Ok(spawns)
 }
 
-/// The walk's world of `level` under `config`: a sim of its own, with no database and no bus.
-fn walk_world(config: &SimConfig, level: &LoadedLevel) -> Result<SimWorld, RunError> {
+/// A world of `level` under `config` that runs offline: a sim of its own, with no database and
+/// no bus (the quest walk's, and `sim live-replay`'s, [`crate::live_replay`]).
+pub(crate) fn offline_world(config: &SimConfig, level: &LoadedLevel) -> Result<SimWorld, RunError> {
     let (settings, combat, spawn_ai) = world_parts(config, level)?;
     let me = SimSlot {
         id: BusId::try_from(WALK_SIM.to_owned()).map_err(RunError::WalkId)?,
@@ -486,7 +487,7 @@ pub(crate) mod tests {
         );
         let level =
             load_level(&config, nw_content::layout::repo_layout().content_dir()).expect("level");
-        let world = walk_world(&config, &level).expect("world");
+        let world = offline_world(&config, &level).expect("world");
         (level, world)
     }
 

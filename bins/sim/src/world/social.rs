@@ -50,8 +50,12 @@ impl SimWorld {
                 tracing::debug!(player = player.number, percent, visible, "cull limit");
             }
             ClientOptionMsg::PhasingAck { sequence, .. } => player.flow.ack_phasing(*sequence),
-            ClientOptionMsg::Settings { .. }
-            | ClientOptionMsg::AutoTraversal { .. }
+            ClientOptionMsg::Settings { bits, .. } => {
+                // The player script runner's `IfPlayerSetting` reads these bits.
+                player.slayer.set_settings(*bits);
+                tracing::debug!(player = player.number, bits, "player settings");
+            }
+            ClientOptionMsg::AutoTraversal { .. }
             | ClientOptionMsg::SpectatePublic { .. }
             | ClientOptionMsg::BandwidthMode { .. }
             | ClientOptionMsg::TelemetryOptions { .. } => {

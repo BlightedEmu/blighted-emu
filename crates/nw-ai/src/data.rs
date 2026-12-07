@@ -226,20 +226,21 @@ pub enum CageCondition {
         /// `Max`, degrees.
         max_deg: i32,
     },
-    /// Any other test, by element name: false for the runtime (it holds no input or ability
-    /// state).
+    /// Any other test, by element name: the mob says whether it holds
+    /// ([`MobCage::holds_test`]; the runtime holds no input or ability state).
     Other(NameId),
 }
 
 impl CageCondition {
-    /// Whether it holds for a mob that has the tags `has_tag` says it has, with no marker and
-    /// no status effect.
+    /// Whether it holds for a mob that has the tags `has_tag` says it has, with no marker, no
+    /// status effect and no other test that holds.
     pub fn holds(&self, has_tag: &impl Fn(NameId) -> bool) -> bool {
         self.holds_with(&MobCage {
             has_tag,
             has_marker: &|_| false,
             has_effect: &|_| false,
             plays_fragment: &|_| false,
+            holds_test: &|_| false,
             hit_angle_deg: None,
         })
     }
@@ -261,7 +262,7 @@ impl CageCondition {
                 let (min, max) = (*min_deg as f32, *max_deg as f32);
                 (min - ANGLE_TOLERANCE_DEG..=max + ANGLE_TOLERANCE_DEG).contains(&angle)
             }),
-            Self::Other(_) => false,
+            Self::Other(test) => (mob.holds_test)(*test),
         }
     }
 }
@@ -277,6 +278,9 @@ pub struct MobCage<'a> {
     pub has_effect: &'a dyn Fn(NameId) -> bool,
     /// Whether it plays the fragment now.
     pub plays_fragment: &'a dyn Fn(NameId) -> bool,
+    /// Whether the test of that element name holds for it (a test with no variant of its own,
+    /// such as `IfHasAttackTarget`); false for a test it does not know.
+    pub holds_test: &'a dyn Fn(NameId) -> bool,
     /// The side the hit that is tested came from, degrees from its facing (-180 to 180, positive
     /// to its right); `None` when no hit is tested.
     pub hit_angle_deg: Option<f32>,
@@ -1080,14 +1084,20 @@ mod tests {
         const DISABLE: NameId = 4;
         const RESET_AI: NameId = 5;
         const STAGGER_FRAGMENT: NameId = 6;
+        const HAS_TARGET_TEST: NameId = 7;
+        const UNKNOWN_TEST: NameId = 8;
         let mob = MobCage {
             has_tag: &|tag| tag == BLOCK_TAG,
             has_marker: &|marker| marker == DISABLE,
             has_effect: &|effect| effect == RESET_AI,
             plays_fragment: &|fragment| fragment == STAGGER_FRAGMENT,
+            holds_test: &|test| test == HAS_TARGET_TEST,
             hit_angle_deg: None,
         };
         assert!(!CageCondition::Not(Box::new(CageCondition::Marker(DISABLE))).holds_with(&mob));
+        // A test by its element name holds when the mob says so (`IfHasAttackTarget`).
+        assert!(CageCondition::Other(HAS_TARGET_TEST).holds_with(&mob));
+        assert!(!CageCondition::Other(UNKNOWN_TEST).holds_with(&mob));
         assert!(CageCondition::FragmentPlaying(STAGGER_FRAGMENT).holds_with(&mob));
         assert!(
             !CageCondition::FragmentPlaying(BLOCK_TAG).holds_with(&mob),
@@ -1162,6 +1172,7 @@ mod tests {
                 has_marker: &|_| false,
                 has_effect: &|_| false,
                 plays_fragment: &|_| false,
+                holds_test: &|_| false,
                 hit_angle_deg: angle,
             });
             let length = CageAction::variant_of(variants, &|_| false).map(|v| v.length.clone());

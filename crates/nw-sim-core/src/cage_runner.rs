@@ -1,0 +1,6010 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! The player script runner: the server runs the game's own action lists of the player grid
+//! (`combat/player-cage.json`) for every animation layer of a player, as the client does, fed
+//! only by the player's input records (design note `2026-12-01-server-led-movement-rules.md`,
+//! sections 19, 35 and 37; engine facts: findings `2026-12-03-cage-engine.md`, sections 1 to 7,
+//! both in the research repository).
+//!
+//! Each input record ([`CageRunner::step`]):
+//! 1. The running actions go on. An action whose own grid cell is not `Never` and whose
+//!    activation holds (or whose wish was kept) is installed again, as its own cell's scope
+//!    behavior says (findings 6.4 and 6.5: the hook with the action as both sides): `Passive`
+//!    leaves it; `Moderate` reinstalls it in place: its fragment plays on and its activities
+//!    marked `ResetWhenReinstalled` start again (Inferred from the data: `Nav` reinstalls each
+//!    record while a move key is held and its looping `Strafe` plays on; its speed tag picks
+//!    `Walk`, `Run` or `Sprint` again only so); `Aggressive` stops it and asks for it again
+//!    through the queue. A true deactivation condition finishes an action; a fragment
+//!    that does not loop finishes at its length (Inferred); a transition clip in its window, with
+//!    its input on and its condition true, switches the fragment (`NewFragment`) or asks for
+//!    another action (`NewAction`) through the same queue (Inferred, findings 7).
+//! 2. The queue: every action of the grid's lists that are on (no weapon requirement, or the held
+//!    weapon's item class), in grid order then file order, that is not running (unless its own
+//!    grid cell lets it start again), not started by the server only, whose input requirements
+//!    held within their back ticks, whose grid cell lets it start from every running action
+//!    (`Never` blocks, `Always` lets, a condition cell lets while its condition or its buffer
+//!    condition holds; an action ignored by the grid skips the test both ways; an action on no
+//!    scope is not installed in the controller and takes no part), and whose activation holds.
+//! 3. The start: the queue by priority (highest first), then queue order; the first takes each
+//!    scope; against a running action on a shared scope the cell's scope behavior decides:
+//!    `Passive` waits; `Moderate` and `Aggressive` take the scopes, and the old action stops on
+//!    all its scopes (`Aggressive` also stops the actions on no scope); a condition cell whose
+//!    condition fails waits (its buffer condition keeps the wish to the next record). The
+//!    entries that did not start try again in a new pass while a pass starts one (at most
+//!    5 passes, Observed: the client's controller update).
+//! 4. The activities of the running actions: a tag activity or a tag group clear is on while
+//!    the conditions of the `IfThenElse` branches it is in hold, from the record they come to
+//!    hold (at once for an action that starts) to the record they stop holding or its action
+//!    ends; it makes its start change as it comes on (after its `DelayTimer`) and its end change
+//!    as it goes off (Observed in the lists: `Nav_Stop`'s "Reset Nav Tags after settling" clears
+//!    the `NavigationType` group once its `PreventNav` and `ResumeNav` markers are over; the
+//!    end change with the start change not made yet is Inferred).
+//! 5. The layers: each running action's fragment plays in its layer and state
+//!    ([`FragmentStates`]); its sequence is the fragment's for the tag state
+//!    ([`PlayerSlayer::sequence_for`]).
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+
+use nw_content::fragment_states::FragmentStates;
+use nw_content::player_abilities::{
+    AbilityList, FragmentRow, FragmentTransition, ListAction, SpellRow, TransitionTo,
+};
+use nw_content::player_attacks::{AttackHit, BasicAttack};
+use nw_content::player_cage::PlayerCage;
+use nw_content::player_slayer::PlayerSlayer;
+use nw_formats::mannequin::{
+    ActionPhase, AnalogTest, CageWorld, CastKind, Condition, CooldownTest, EngineTest, GridRule,
+    InputTest, ManaCompare, MoveClear, ReactionRow, RuleTransition, ScopeBehavior, SlotTest,
+    StateCase, StatusTest, TagCase, TagChange, TagGroup, TimeTest, ValueCompare,
+};
+use nw_formats::objectstream::lowercase_crc32;
+use nw_messages::client_input::GAMEPAD_FLAG_BIT;
+
+use crate::cage_body::{Damage, SpellSpawnState};
+use crate::cage_sources::{
+    ACTIVE_MAIN_HAND, MAIN_HAND_OPTIONS, OFF_HAND, PAPERDOLL_SOURCE, slot_key,
+};
+
+/// The canonical paperdoll slot key for sheathe/active-weapon tracking: resolves
+/// `ACTIVE_MAIN_HAND_WEAPON` through the active weapon option (`SetActiveWeapon`) or the player's
+/// active main-hand slot (`MAIN_HAND_OPTION_1` to `3`), and collapses off-hand aliases to
+/// [`OFF_HAND`] ([`slot_key`]).
+fn resolve_slot<'a>(slot: &'a str, active_slot: u8, weapon_option: Option<&'a str>) -> &'a str {
+    if slot.eq_ignore_ascii_case(ACTIVE_MAIN_HAND) {
+        if let Some(option) = weapon_option {
+            return normalize_option_slot(option);
+        }
+        return MAIN_HAND_SLOTS
+            .get(usize::from(active_slot))
+            .copied()
+            .unwrap_or(MAIN_HAND_SLOTS[0]);
+    }
+    // The main hand options after and before the active one, around the three (Inferred from
+    // their uses: `Weapon_Foley` and the `*_Sheathed` conditions of `playeractions_global` test
+    // the active slot, `NEXT_MAIN_HAND_WEAPON` and `PREV_MAIN_HAND_WEAPON` together, so the two
+    // name the other weapons).
+    let count = MAIN_HAND_SLOTS.len();
+    let active = usize::from(active_slot).min(count - 1);
+    if slot.eq_ignore_ascii_case(NEXT_MAIN_HAND_SLOT) {
+        return MAIN_HAND_SLOTS[(active + 1) % count];
+    }
+    if slot.eq_ignore_ascii_case(PREV_MAIN_HAND_SLOT) {
+        return MAIN_HAND_SLOTS[(active + count - 1) % count];
+    }
+    normalize_option_slot(slot_key(slot))
+}
+
+/// Maps `SetActiveWeapon` hyphenated option names (`main-hand-option-1`..`3`) to their paperdoll
+/// slot aliases (`MAIN_HAND_OPTION_1`..`3`), leaving other slot names unchanged.
+fn normalize_option_slot(slot: &str) -> &str {
+    if slot.eq_ignore_ascii_case("main-hand-option-1")
+        || slot.eq_ignore_ascii_case(MAIN_HAND_SLOTS[0])
+    {
+        MAIN_HAND_SLOTS[0]
+    } else if slot.eq_ignore_ascii_case("main-hand-option-2")
+        || slot.eq_ignore_ascii_case(MAIN_HAND_SLOTS[1])
+    {
+        MAIN_HAND_SLOTS[1]
+    } else if slot.eq_ignore_ascii_case("main-hand-option-3")
+        || slot.eq_ignore_ascii_case(MAIN_HAND_SLOTS[2])
+    {
+        MAIN_HAND_SLOTS[2]
+    } else {
+        slot
+    }
+}
+
+/// The three main-hand weapon option slot aliases in paperdoll order (`0`, `1`, `2`), as
+/// [`MAIN_HAND_OPTIONS`] names them.
+const MAIN_HAND_SLOTS: [&str; 3] = [
+    MAIN_HAND_OPTIONS[0].0,
+    MAIN_HAND_OPTIONS[1].0,
+    MAIN_HAND_OPTIONS[2].0,
+];
+
+/// The grid's alias that names every alias in a rule.
+const ANY_ALIAS: &str = "*";
+/// The upper-body layer and its state with no upper-body action (findings, section 3).
+const UPPER_LAYER: u8 = 1;
+/// The aim look-pose layer (`AimPose`): a 15-way pose blend that stays installed until its
+/// deactivation condition holds, never auto-finishing at `row.length_ms`.
+const AIM_LAYER: u8 = 2;
+/// The upper-body layer's state with no action: it plays no sequence.
+const UPPER_REST_STATE: u8 = 44;
+/// The posture tag of a standing character.
+const STAND_TAG: &str = "Stand";
+/// `IfAliasStatus GridAlias Status ActiveTime ActiveTimeComparisonType`: an action of a grid
+/// alias has a status, for a time.
+const ALIAS_STATUS_TEST: &str = "IfAliasStatus";
+const GRID_ALIAS_ATTRIBUTE: &str = "GridAlias";
+const STATUS_ATTRIBUTE: &str = "Status";
+const ACTIVE_TIME_ATTRIBUTE: &str = "ActiveTime";
+const ACTIVE_TIME_COMPARISON_ATTRIBUTE: &str = "ActiveTimeComparisonType";
+/// The settings mask of a client whose player changed no option (Observed: the most common mask of
+/// message 2515 in 440 retail captures, 35 of 55 players; findings `2026-12-03-player-settings.md`
+/// of the research repository).
+pub const UNCHANGED_CLIENT_SETTINGS: u32 = 0x97c9;
+/// `IfPlayerSetting PlayerSettingName PlayerSettingNameForGamepad`: the bit of the setting; the
+/// game pad name's while the record's game pad flag is on.
+const PLAYER_SETTING_TEST: &str = "IfPlayerSetting";
+const SETTING_NAME_ATTRIBUTE: &str = "PlayerSettingName";
+const GAMEPAD_SETTING_ATTRIBUTE: &str = "PlayerSettingNameForGamepad";
+/// The engine tests of a record flag, and the flag's bit (Observed: the test functions
+/// `FUN_142c304c0`, `FUN_142c46f00`, `FUN_142c30790`, `FUN_142bf58d0`, `FUN_142bf58a0`,
+/// `FUN_142bfc500`, `FUN_142c24850`, `FUN_142c247d0`, `FUN_142c686a0` and `FUN_142c18030` read
+/// bit N of the record's flags word; findings `2026-12-03-player-settings.md`).
+const RECORD_FLAG_TESTS: [(&str, u32); 10] = [
+    ("IfIsGathering", 1),
+    ("IfShouldCraft", 2),
+    ("IfIsRequestingLoreItem", 3),
+    ("IfCameraLockActive", CAMERA_LOCK_FLAG_BIT),
+    ("IfCameraFreeLookActive", 9),
+    ("IfCameraStickyLockActive", 10),
+    ("IfInCutscene", 13),
+    ("IfHomingOverrideTargetSet", 19),
+    ("IsSummoningMount", 21),
+    ("IfGamepad", GAMEPAD_FLAG_BIT),
+];
+/// The record flag of a camera lock (`IfCameraLockActive`, `FUN_142bf58d0`).
+const CAMERA_LOCK_FLAG_BIT: u32 = 8;
+/// The record flags of the compiled target lock test ([`Condition::TargetLock`], Observed: the
+/// character method `FUN_1448969f0`): a camera lock with this flag on ...
+const LOCK_TARGET_FLAG_BIT: u32 = 35;
+/// ... and this one off.
+const LOCK_COMPONENT_FLAG_BIT: u32 = 34;
+/// The record flags the compiled target lock needs on: the camera lock and the lock target flag
+/// (Observed: `FUN_1448969f0` tests `(flags & 0x800000100) == 0x800000100`).
+pub const TARGET_LOCK_FLAGS: u64 = (1 << CAMERA_LOCK_FLAG_BIT) | (1 << LOCK_TARGET_FLAG_BIT);
+/// The record flag the compiled target lock needs off (Observed: `FUN_1448969f0` gives false
+/// while `flags & 0x400000000` is set).
+pub const LOCK_COMPONENT_FLAG: u64 = 1 << LOCK_COMPONENT_FLAG_BIT;
+
+/// The input record flags `record_flags` hold the compiled target lock
+/// ([`Condition::TargetLock`], the character method `FUN_1448969f0`). The runner's tests read it
+/// ([`CageWorld::target_lock`]), and the server's spread shot answer picks its target-lock spread
+/// by it: one rule for both.
+#[must_use]
+pub const fn record_target_lock(record_flags: u64) -> bool {
+    (record_flags & TARGET_LOCK_FLAGS) == TARGET_LOCK_FLAGS
+        && (record_flags & LOCK_COMPONENT_FLAG) == 0
+}
+
+/// `CanInteract` (`FUN_142bdeb00`, Observed): the can-interact flag at `+0xb0` of the
+/// character's interactor component (`InteractorComponent`: its constructor `FUN_14490ceb0` sets
+/// it, its method 0x108 `FUN_144917c90` writes it). Only the `DisableInteractor` and
+/// `DisableInteractions` activities call that method ([`StateCase::Interactor`]); the flag is set
+/// until an activity's `Disable`.
+const CAN_INTERACT_TEST: &str = "CanInteract";
+/// `IfItemSheathed SlotToCheckAlias`: the item in the slot is sheathed.
+const SHEATHED_TEST: &str = "IfItemSheathed";
+const SLOT_ALIAS_ATTRIBUTE: &str = "SlotToCheckAlias";
+/// The main hand options after and before the active one ([`resolve_slot`]).
+const NEXT_MAIN_HAND_SLOT: &str = "NEXT_MAIN_HAND_WEAPON";
+const PREV_MAIN_HAND_SLOT: &str = "PREV_MAIN_HAND_WEAPON";
+/// The input records of input history kept for the input requirements' back ticks.
+const INPUT_HISTORY_RECORDS: usize = 64;
+/// Microseconds in one millisecond.
+const US_PER_MS: u64 = 1_000;
+/// Microseconds in half a millisecond: the runner's whole milliseconds are the nearest ones
+/// ([`clock_ms`]).
+const US_PER_HALF_MS: u64 = US_PER_MS / 2;
+/// Microseconds in one second.
+const US_PER_S: f32 = 1_000_000.0;
+/// Milliseconds in one second.
+const MS_PER_S: f64 = 1_000.0;
+/// The most passes of the queue resolve in one record (Observed: the controller update's loop
+/// around `FUN_146dcff10` stops after 5 passes).
+const RESOLVE_PASSES: usize = 5;
+/// The most walks of the action lists in one record: a walk that started an action is followed
+/// by one more, with the record's inputs and no time ([`CageRunner::step`]). Observed (shared
+/// retail captures, 245 keyboard crouch toggles that got an answer): the state with the posture
+/// transition's sequence is numbered with the toggle record itself 210 times, with the record
+/// after it once. `IdlePoseTransition_StandToCrouch` comes before `ToggleCrouch` in the walk's
+/// vector order (findings, section 6.2 step 3) and starts only on the `Crouch_Desired` that
+/// `ToggleCrouch` sets as it starts, so one walk starts it a record late. Inferred: a second
+/// walk in the record; the client code that walks again is Unknown.
+const RECORD_WALKS: usize = 2;
+
+/// The CAGE inputs of the ability keys' presses, by key (Observed: the client's input actions
+/// 402, 115 and 139, `player-abilities.json` `inputs`).
+const ABILITY_PRESS_INPUTS: [&str; 3] = ["ability1", "ability2", "ability3"];
+/// The CAGE inputs of the ability keys' holds, by key (input actions 39, 332 and 207). Observed
+/// in the live replays of 2026-12-04 and 2026-12-06: the record of a press holds only the press
+/// input, each record after it while the key stays down the hold input, and the let-go record
+/// `abilityN_release`.
+const ABILITY_HOLD_INPUTS: [&str; 3] = ["ability1_hold", "ability2_hold", "ability3_hold"];
+/// The markers whose clips steer a hit's root motion along the camera yaw.
+const STEER_MARKERS: [&str; 3] = [
+    "ApplyCameraRelativeRotation",
+    "ApplyRotation",
+    "ApplyRotationFast",
+];
+
+/// One action of the grid: its list in the cage table (`PlayerCage::lists`) and its place in the
+/// list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ActionRef {
+    /// The list's place in the cage table.
+    pub list: usize,
+    /// The action's place in its list.
+    pub action: usize,
+}
+
+/// The client's active ability move (`IfActiveAbilityMoveName`): the newest press of an ability
+/// key whose slot holds an ability.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ActiveMove {
+    /// The key: 0, 1 or 2.
+    key: usize,
+    /// CRC-32 of the lowercase id of the ability in the key's slot.
+    ability: u32,
+    /// The record of the press ([`RunnerState::records`]).
+    record: u64,
+    /// The records its key was down from the press on, the press's own included; 0 once the key
+    /// was let go.
+    held: u32,
+    /// An action cleared it (`ClearActiveAbilityMoveInput`): it names its ability to no test.
+    cleared: bool,
+}
+
+/// What a running action asks of the player's ability state (cooldowns, mana, heart rune charge,
+/// spells and hits), in record order ([`RunnerState::take_ability_effects`]).
+#[derive(Debug, Clone, PartialEq)]
+pub enum AbilityEffect {
+    /// The action started (installed; a reinstall in place is no start).
+    Started {
+        /// The action.
+        action: ActionRef,
+        /// The ability step whose transition clip in its own list asked for it.
+        from: Option<ActionRef>,
+    },
+    /// The action stopped.
+    Stopped(ActionRef),
+    /// The action went on with another fragment (a transition clip or a reaction).
+    Fragment(ActionRef),
+    /// The action casts `spell` as `kind`: an action cast whose condition came to hold (as an
+    /// activity comes on: Inferred from the activity rule, [`CageRunner`] step 4), or a cast clip
+    /// of its fragment (`from_clip`) whose start passed and whose condition holds.
+    Cast {
+        /// The action.
+        action: ActionRef,
+        /// The spell.
+        spell: Box<SpellRow>,
+        /// How it aims.
+        kind: CastKind,
+        /// A cast clip of the fragment cast it.
+        from_clip: bool,
+    },
+    /// A mana clip of the action's fragment started: its cost is paid.
+    ManaPay {
+        /// The action.
+        action: ActionRef,
+        /// The cost.
+        cost: f32,
+    },
+    /// The action takes `amount` points of the heart rune charge (`ConsumeCharge`).
+    ChargeTake {
+        /// The action.
+        action: ActionRef,
+        /// The points (0 to 100).
+        amount: u32,
+    },
+    /// A fragment of the action started to play that starts the cooldown of `ability` as it
+    /// starts ([`AbilityUse::fragment_cooldowns`]).
+    Cooldown {
+        /// The action.
+        action: ActionRef,
+        /// The ability whose cooldown starts.
+        ability: String,
+    },
+    /// A fragment with a hit started to play in an ability step ([`Running::is_step`]).
+    Strike {
+        /// The action.
+        action: ActionRef,
+        /// The hit, its held parts kept and its case picked in the record it started.
+        hit: Box<BasicAttack>,
+        /// How long (ms since the fragment started) its root motion steers along the camera.
+        steer_until_ms: f32,
+        /// The fragment's own time in the record it started, ms: its record's frame
+        /// ([`RunnerState::record_start_us`]). The hit's windows count from the fragment's start,
+        /// this long before the record's time ([`hit_start_ms`]).
+        fragment_elapsed_ms: u64,
+    },
+    /// A fragment with a shot (a projectile or a hit scan) started to play in an action that is
+    /// no ability step: a basic attack's shot, one per fragment start (a hip fire again is a new
+    /// start of its fragment).
+    Shot {
+        /// The action.
+        action: ActionRef,
+        /// The shot, its held parts kept and its case picked in the record it started.
+        hit: Box<BasicAttack>,
+        /// The fragment's own time in the record it started, ms ([`AbilityEffect::Strike`]).
+        fragment_elapsed_ms: u64,
+    },
+}
+
+/// The time a hit of a fragment counts its windows from: the time of the record its fragment
+/// started in (`record_ms`) less the fragment's own time in that record
+/// (`fragment_elapsed_ms`, [`RunnerState::record_start_us`]). Observed (retail own rifle ledgers,
+/// findings 6.12 of `2026-12-03-cage-engine.md`): the musket's windows pass in the record whose
+/// frame ends their time after the start of the start record's frame. Wind Chill's aim
+/// (`playeractions_ability_icemagic.actionlist`, build 25810808) holds its last damage window
+/// `Atk11` at `[2000, 2000]` ms and moves on to its outro at 2000 ms: a hit clock one frame behind
+/// the fragment's opens `Atk11` after the outro cut it.
+#[must_use]
+pub const fn hit_start_ms(record_ms: u64, fragment_elapsed_ms: u64) -> u64 {
+    record_ms.saturating_sub(fragment_elapsed_ms)
+}
+
+/// The frame's tags ([`CageFrame::tags`]) that the actions' `SetMannequinTagFromSource` unset
+/// while the frame gives the same tags: the tag state leaves them out until an action sets them
+/// again or the frame's tags change (the server's gear moved the hand). Observed in
+/// `playeractions_sheathe.actionlist`: `Sheathe_MainHand_1_UB` unsets the paper doll tags of
+/// `MAIN_HAND_OPTION_1` and sets `Unarmed` as it starts, and puts the weapon away at its
+/// `sheathe_weapon` marker; every other main-hand unset of the player lists comes with a
+/// `SheatheWeapon` of `ACTIVE_MAIN_HAND_WEAPON` as it starts. Retail: 87 of 89 sheathe key
+/// presses with the weapon drawn changed the first slot in the press record (two at rest:
+/// 2026-06-14 00:12:17.510 UTC, record 2756, idle `31/4042` to `31/1081`; 2026-07-08
+/// 17:22:47.530 UTC, record 954, run `26/2035` to `26/3050`).
+#[derive(Debug, Clone, Default, PartialEq)]
+struct FrameTagsOut {
+    /// The frame's tags the taken-out tags are of.
+    of: Vec<String>,
+    /// The tags of `of` the actions took out.
+    tags: Vec<String>,
+}
+
+impl FrameTagsOut {
+    /// Follows the frame's tags `frame`: a change of them brings every tag back.
+    fn follow(&mut self, frame: &[String]) {
+        if self.of != frame {
+            self.of = frame.to_vec();
+            self.tags.clear();
+        }
+    }
+
+    /// An action makes the change `change` of the tag `tag`, with the frame's tags `frame`.
+    fn change(&mut self, frame: &[String], tag: &str, change: TagChange) {
+        self.follow(frame);
+        match change {
+            TagChange::Unset => {
+                if frame.iter().any(|held| held.eq_ignore_ascii_case(tag))
+                    && !self.tags.iter().any(|out| out.eq_ignore_ascii_case(tag))
+                {
+                    self.tags.push(tag.to_owned());
+                }
+            }
+            TagChange::Set => self.tags.retain(|out| !out.eq_ignore_ascii_case(tag)),
+            TagChange::Keep => {}
+        }
+    }
+
+    /// The tag `tag` of the frame's tags `frame` is taken out.
+    fn holds(&self, frame: &[String], tag: &str) -> bool {
+        self.of == frame && self.tags.iter().any(|out| out.eq_ignore_ascii_case(tag))
+    }
+}
+
+/// An activity that is on: the case it took and when its start change is due.
+#[derive(Debug, Clone, PartialEq)]
+struct On<C> {
+    /// The case it took as it came on (`None`: no case, no change).
+    case: Option<C>,
+    /// The runner clock it came on at, microseconds ([`RunnerState::clock_us`]).
+    on_us: u64,
+    /// How long after it came on its start change is due, ms (a tag case's `DelayTimer`).
+    delay_ms: u64,
+    /// Its start change is made.
+    started: bool,
+}
+
+impl<C: Clone> On<C> {
+    /// The activities of one kind of a running action after this record, at runner clock
+    /// `clock_us`: each is on while `holds` says so, with the case `pick` gives as it comes on
+    /// and its start change due `delay_ms` of that case after.
+    fn next<A>(
+        activities: &[A],
+        before: &[Option<Self>],
+        clock_us: u64,
+        holds: impl Fn(&A) -> bool,
+        pick: impl Fn(&A) -> Option<C>,
+        delay_ms: impl Fn(&C) -> u64,
+    ) -> Vec<Option<Self>> {
+        activities
+            .iter()
+            .zip(before)
+            .map(|(activity, on)| match (on, holds(activity)) {
+                (Some(on), true) => Some(on.clone()),
+                (None, true) => {
+                    let case = pick(activity);
+                    Some(Self {
+                        on_us: clock_us,
+                        delay_ms: case.as_ref().map_or(0, &delay_ms),
+                        case,
+                        started: false,
+                    })
+                }
+                (_, false) => None,
+            })
+            .collect()
+    }
+
+    /// The changes from `before` to `now` at runner clock `clock_us`: each case that goes off
+    /// (`false`) and each whose start change comes due (`true`, marked made in `now`).
+    fn changes(before: &[Option<Self>], now: &mut [Option<Self>], clock_us: u64) -> Vec<(C, bool)> {
+        let mut changes = Vec::new();
+        for (was, now) in before.iter().zip(now.iter_mut()) {
+            match (was, now) {
+                (Some(was), None) => changes.extend(was.case.clone().map(|case| (case, false))),
+                (_, Some(now)) if !now.started && span_ms(now.on_us, clock_us) >= now.delay_ms => {
+                    now.started = true;
+                    changes.extend(now.case.clone().map(|case| (case, true)));
+                }
+                _ => {}
+            }
+        }
+        changes
+    }
+}
+
+/// What one activities pass gives a running action's ability parts
+/// ([`CageRunner::ability_clips`]).
+struct Clips {
+    /// Each cast's condition holds now.
+    casts_on: Vec<bool>,
+    /// How far into its fragment the clips ran, ms.
+    clips_ms: u64,
+    /// It took its heart rune charge.
+    charge_taken: bool,
+    /// The cooldowns its fragment started as it started to play
+    /// ([`AbilityUse::cooldowns_of_fragment`]).
+    cooldowns: Vec<String>,
+    /// Its ability effects, in order.
+    effects: Vec<AbilityEffect>,
+}
+
+/// An action that runs.
+#[derive(Debug, Clone, PartialEq)]
+struct Running {
+    /// Its place in [`CageRunner::order`].
+    entry: usize,
+    /// The runner clock it was installed at, microseconds (`IfActionStatus Installed
+    /// ActiveTime`, [`span_ms`]). A reinstall in place keeps it (Inferred: the action stays
+    /// installed).
+    installed_us: u64,
+    /// The fragment it plays now.
+    fragment: String,
+    /// The fragment whose slayer state it plays in: its fragment, or the one a tag source's
+    /// fragment plays in place of ([`CageRunner::start_fragment`],
+    /// [`CageRunner::change_to_fragment_case`]).
+    state_fragment: String,
+    /// The runner clock its fragment started at, microseconds: the start of the frame of the
+    /// record that started it, so the fragment's time counts that record's frame
+    /// ([`RunnerState::record_start_us`], [`Running::fragment_elapsed_ms`]).
+    fragment_us: u64,
+    /// The fragment row it played in the record before, by its place in its list's fragments;
+    /// `None` in the record of its install or of a fragment switch ([`CageRunner::row_index`]).
+    row: Option<usize>,
+    /// The sequence it played in the record before; `None` as for [`Running::row`]
+    /// ([`CageRunner::layers`]).
+    sequence: Option<u32>,
+    /// The scopes it holds.
+    scopes: Vec<String>,
+    /// Each of its tag activities: off, or on.
+    tags_on: Vec<Option<On<TagCase>>>,
+    /// Each of its state activities: off, or on.
+    states_on: Vec<Option<On<StateCase>>>,
+    /// Each of its tag group clears: on.
+    clears_on: Vec<bool>,
+    /// It is a step of an ability: it uses one as it starts ([`AbilityUse::uses_ability`]: a
+    /// move, a mana cost, a cooldown, or a perform of an ability the character holds), or a
+    /// transition clip of an ability step in its own list asked for it. Only a step's fragments
+    /// strike their hits ([`AbilityEffect::Strike`]); the other hits are the basic attacks':
+    /// their shots go out as [`AbilityEffect::Shot`], their melee hits stay with the attack
+    /// schedule.
+    ability_step: bool,
+    /// Its fragment starts a cooldown as it starts to play
+    /// ([`AbilityUse::cooldowns_of_fragment`]): while it plays it is a step of that ability, as
+    /// an [`Running::ability_step`] is for the whole action.
+    fragment_step: bool,
+    /// Each of its casts: its condition held in the activities before (a cast fires as its
+    /// condition comes to hold).
+    casts_on: Vec<bool>,
+    /// How far into its fragment its clips ran, ms; `None` before the first activities of the
+    /// fragment.
+    clips_ms: Option<u64>,
+    /// It took its heart rune charge.
+    charge_taken: bool,
+    /// The transitions of its fragment, by index, whose input and condition held while their
+    /// buffered clip played: each is taken once its instant clip starts.
+    buffered: Vec<usize>,
+}
+
+impl Running {
+    /// It is a step of an ability now: the whole action ([`Running::ability_step`]) or its
+    /// fragment ([`Running::fragment_step`]).
+    const fn is_step(&self) -> bool {
+        self.ability_step || self.fragment_step
+    }
+
+    /// How long its fragment has played at runner clock `clock_us`, ms ([`span_ms`]).
+    const fn fragment_elapsed_ms(&self, clock_us: u64) -> u64 {
+        span_ms(self.fragment_us, clock_us)
+    }
+}
+
+/// `hit` is a shot: a projectile or a hit scan, not a melee hit.
+fn is_shot(hit: &BasicAttack) -> bool {
+    !matches!(hit.hit, AttackHit::Melee { .. })
+}
+
+/// `hit`, of a fragment of `action`, is a shot that the action's spell is: the action casts a
+/// spell (Inferred: the fragment's `CAGE-CastSpell` clip and the action's cast name the same
+/// spell, so the shot is the spell's). Observed (`playeractions_ability_firemagic.actionlist`,
+/// build 25810808): `Fire_Staff_Cast_Primary` shoots `Firestaff_PrimaryAttackC1` and casts
+/// `Elemental_Fire_Projectile` of that row.
+fn shot_is_spell(action: &ListAction, hit: &BasicAttack) -> bool {
+    is_shot(hit) && !action.casts.is_empty()
+}
+
+/// The fragment an action starts with ([`CageRunner::start_fragment`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StartFragment {
+    /// The fragment it plays.
+    played: String,
+    /// The fragment whose slayer state it plays in.
+    state: String,
+}
+
+/// What a running action does when it asks to start again ([`CageRunner::reinstall_of`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reinstall {
+    /// It plays on as it was.
+    Leave,
+    /// It plays on; its activities marked `ResetWhenReinstalled` start again.
+    InPlace,
+    /// It stops and asks to start again through the queue.
+    Restart,
+}
+
+/// What a player's runner holds from record to record.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RunnerState {
+    /// The runner clock, microseconds: the sum of the records' frame times, the one clock of the
+    /// runner. The fractions add up: a client's frame of 33.3 ms read as 33 ms puts a 633 ms
+    /// window one record late after 19 records (Observed, retail own rifle ledgers: the musket's
+    /// windows of 267 ms, 633 ms, 633 ms and 300 ms pass 267, 599, 599 and 267 ms after the
+    /// record that started them). Every time of the lists counts from a point of this clock
+    /// ([`span_ms`]).
+    clock_us: u64,
+    /// The runner clock at the start of this record's frame, microseconds: a fragment that
+    /// starts in the record counts the record's frame, as the sequence time on the wire does
+    /// (`slayer.rs` module text); with it the retail windows above pass in the record they pass
+    /// in on retail.
+    record_start_us: u64,
+    /// The running actions, in start order.
+    running: Vec<Running>,
+    /// The actions whose buffer condition kept their wish to start in the record before
+    /// ([`CageRunner::order`]): they ask to start in this record.
+    kept: Vec<usize>,
+    /// The actions whose buffer condition keeps their wish to start in this record: they ask to
+    /// start in the next.
+    wishes: Vec<usize>,
+    /// The Mannequin tags the actions set.
+    tags: Vec<String>,
+    /// The frame's tags the actions took out ([`FrameTagsOut`]).
+    frame_tags_out: FrameTagsOut,
+    /// The tags of `tags` that the actions set from a main-hand slot of the paper doll
+    /// (`SetMannequinTagFromSource` [`PAPERDOLL_SOURCE`]): the weapon tags of the draws
+    /// ([`CageRunner::drop_earlier_weapon_tags`]).
+    hand_source_tags: Vec<String>,
+    /// The inputs on in the newest records, newest first.
+    history: VecDeque<Vec<String>>,
+    /// The inputs an action cleared in this record (`ClearInput`, `SetToggleInput`): each reads
+    /// off for the rest of the record and leaves the input history; the next record reads it as
+    /// it comes (Observed in the lists: the great axe's press start clears `attack_primary_hold`
+    /// as it starts, and its light transition waits for `attack_primary_hold` to be off; the
+    /// client plays the heavy while the key stays held, so the hold reads on again).
+    cleared: Vec<String>,
+    /// The cooldowns the actions that started in this record started (`SetCooldownTimer`): the
+    /// engine takes them after the record, and the record's later walks read them as running
+    /// (`IfCooldownTimer`), as the client's own timer runs from the activity on
+    /// (`ApplyCooldownIfExitShootersStance` waits for `Musket_ShootersStance_Shoot`, which starts
+    /// the cooldown, and for no running cooldown: it does not start it a second time).
+    cooldowns_started: Vec<String>,
+    /// An action with an ability move (`IfActiveAbilityMoveName`) started in this record: a new
+    /// use of the ability, whose spell no raycast placed yet. The engine takes it after the
+    /// record (the spawn state goes back to `RaycastNone`); the record's later walks read it so
+    /// (`SpellSpawnLocationState`). Observed (live 2026-11-10 and the life staff list): each
+    /// Sacred Ground press plays its aim and casts at its click;
+    /// `Ability_Life_Staff_HealingWave_Loop` starts on `RaycastPassed` while the press's own
+    /// `Ability_Life_Staff_HealingWave` plays, so with the use before's placed spell the
+    /// second walk of the press record started the loop and cast with no aim and no click.
+    new_use: bool,
+    /// The hands/slots whose items are sheathed ([`resolve_slot`]): the frame's drawn state and
+    /// active slot as they change ([`CageFrame::drawn`], [`CageFrame::active_slot`]), and the
+    /// `SheatheWeapon` activities between changes.
+    sheathed: Vec<String>,
+    /// The frame's drawn state the slots took last; `None` before the first record.
+    frame_drawn: Option<bool>,
+    /// The active main-hand weapon slot index (`0` = option 1, `1` = option 2, `2` = option 3).
+    active_slot: u8,
+    /// The frame's active main-hand slot index the slots took last; `None` before the first record.
+    frame_active_slot: Option<u8>,
+    /// The weapon option an action put in use (`SetActiveWeapon`, such as `heart-gem-slot`): the
+    /// slot `ACTIVE_MAIN_HAND_WEAPON` names while it is set.
+    weapon_option: Option<String>,
+    /// An action's activity sheathed or drew a slot or set the active weapon in this record.
+    hand_moved: bool,
+    /// The main hand the actions' activities left, when it is not the one of the frame they
+    /// read: the server's gear takes it ([`RunnerState::take_hand_change`]).
+    hand_change: Option<MainHand>,
+    /// The status effect changes of the actions' `ModifyStatusEffects` activities since the
+    /// last drain, in order: the sim's status effect store takes them after each step.
+    effect_changes: Vec<EffectChange>,
+    /// The actions that wait to start (`IfActionStatus Pending`), each with the runner clock it
+    /// began to wait at, microseconds: the wishes kept from the record before and, in this
+    /// record, each action the queue took that has not started yet.
+    pending: Vec<(usize, u64)>,
+    /// The actions that stopped in this record (`IfActionStatus Exiting`).
+    exiting: Vec<usize>,
+    /// The runner clock each action that ran stopped last at, microseconds (`IfActionStatus
+    /// None ActiveTime`; an action that never ran is in no status since the runner started).
+    ended_us: HashMap<usize, u64>,
+    /// The hit the damage tests read in this record ([`Damage`]): the record's end takes it,
+    /// whether an action read it or not, and `ClearDamaged` takes it at once. Observed (client
+    /// program, findings 6.15): the damage tests need the open window of the
+    /// `ReactionTrackingComponent` (`comp+0xc0 < comp+0xc4`), and the end of each Mannequin
+    /// update (`FUN_144838490`) closes it (the component's consume, slot `+0x118`); no player
+    /// action clears it itself. Retail newchar 94.211 s: one level 0 hit, one shake `3317`. The
+    /// record's two walks are one client update (Inferred, [`RECORD_WALKS`]): both read it.
+    damage: Option<Damage>,
+    /// An activity's `Disable` cleared the interactor's can-interact flag and no `Enable` set it
+    /// again since ([`CAN_INTERACT_TEST`]).
+    interactor_disabled: bool,
+    /// The records read.
+    records: u64,
+    /// The active ability move.
+    active_move: Option<ActiveMove>,
+    /// The ability effects of the actions since the last drain, in order.
+    ability_effects: Vec<AbilityEffect>,
+    /// The entries that a transition clip of an ability step asked for in this record, each with
+    /// the step's entry.
+    handed_on: Vec<(usize, usize)>,
+}
+
+/// A status effect change a running action asks of the character (`ModifyStatusEffects`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EffectChange {
+    /// The effect (`StatusID`) goes on.
+    Apply(String),
+    /// The effect (`StatusID`) comes off.
+    Remove {
+        /// The effect.
+        effect: String,
+        /// `OnlyRemoveOneStack`: one stack comes off.
+        one_stack: bool,
+        /// `OnlyRemoveOwnedStatusEffects`: it comes off only when the character applied it.
+        owned_only: bool,
+    },
+}
+
+/// The main hand of a player: the active main-hand option and whether its weapon is out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MainHand {
+    /// The active main-hand option index (`0` = `MAIN_HAND_OPTION_1`, `1` =
+    /// `MAIN_HAND_OPTION_2`, `2` = `MAIN_HAND_OPTION_3`).
+    pub active_slot: u8,
+    /// The weapon of the active option is out.
+    pub drawn: bool,
+}
+
+impl MainHand {
+    /// The main hand of `frame` ([`CageFrame::active_slot`], [`CageFrame::drawn`]).
+    const fn of(frame: &CageFrame<'_>) -> Self {
+        Self {
+            active_slot: frame.active_slot,
+            drawn: frame.drawn,
+        }
+    }
+}
+
+impl RunnerState {
+    /// The state of a player who stands: the tag state holds `Stand`, the posture group's tag
+    /// that the posture actions set and keep (Inferred: a character comes into the world
+    /// standing; the nav actions test `Stand` for a standing move).
+    ///
+    /// Its hands take the first frame's drawn state ([`CageFrame::drawn`]).
+    #[must_use]
+    pub fn standing() -> Self {
+        Self {
+            tags: vec![STAND_TAG.to_owned()],
+            ..Self::default()
+        }
+    }
+
+    /// The runner time: the frame times of the records read, ms ([`clock_ms`]).
+    #[must_use]
+    pub const fn now_ms(&self) -> u64 {
+        clock_ms(self.clock_us)
+    }
+
+    /// The Mannequin tags the running actions set.
+    #[must_use]
+    pub fn tags(&self) -> &[String] {
+        &self.tags
+    }
+
+    /// The status effect changes of the actions since the last drain, in order.
+    pub fn take_effects(&mut self) -> Vec<EffectChange> {
+        std::mem::take(&mut self.effect_changes)
+    }
+
+    /// The ability effects of the actions since the last drain, in order.
+    pub fn take_ability_effects(&mut self) -> Vec<AbilityEffect> {
+        std::mem::take(&mut self.ability_effects)
+    }
+
+    /// The main hand the actions' `SheatheWeapon` and `SetActiveWeapon` activities left since the
+    /// last drain, when it is not the frame's: the server's gear takes it, and the frames after
+    /// it hold it. The retail server runs the same lists, so one rule holds for every list
+    /// (Observed in `playeractions_sheathe.actionlist`: `Unsheathe_MainHand_<n>_UB` sheathes the
+    /// active option, draws option n and sets it active as it starts, the draw of option 3 at
+    /// its `Unsheathe_Weapon` marker; `Sheathe_MainHand_<n>_UB` sheathes option n at its
+    /// `sheathe_weapon` marker or as it stops; the attack, block and ability actions draw the
+    /// active option as they start; the death, swim, mount, interaction and inventory actions
+    /// sheathe it).
+    pub const fn take_hand_change(&mut self) -> Option<MainHand> {
+        self.hand_change.take()
+    }
+
+    /// The main hand the runner holds: its active option and whether that option is sheathed.
+    fn main_hand(&self) -> MainHand {
+        let active = MAIN_HAND_SLOTS
+            .get(usize::from(self.active_slot))
+            .copied()
+            .unwrap_or(MAIN_HAND_SLOTS[0]);
+        MainHand {
+            active_slot: self.active_slot,
+            drawn: !self.sheathed.iter().any(|slot| slot == active),
+        }
+    }
+
+    /// An ability step runs ([`Running::is_step`]).
+    #[must_use]
+    pub fn runs_ability_step(&self) -> bool {
+        self.running.iter().any(Running::is_step)
+    }
+
+    /// The key (0, 1 or 2) whose press made the active ability move; `None` before a press
+    /// started one.
+    pub fn ability_key(&self) -> Option<usize> {
+        self.active_move.as_ref().map(|active| active.key)
+    }
+
+    /// The character took the hit `damage`: the damage tests read it in the next record only
+    /// ([`RunnerState::damage`]), in place of any hit before it.
+    pub fn hit(&mut self, damage: Damage) {
+        self.damage = Some(damage);
+    }
+
+    /// The hit the damage tests read now.
+    #[must_use]
+    pub const fn damage(&self) -> Option<&Damage> {
+        self.damage.as_ref()
+    }
+}
+
+/// Which side runs a runner: the server, or a client that checks the server's states.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunnerSide {
+    /// The server: it starts the actions marked `ServerStarted` itself when their activation
+    /// holds (`Death`, `Reaction`, `UpperBodyReaction`, ...).
+    Server,
+    /// A client: it never starts an action marked `ServerStarted` from its activation; the
+    /// server's state names it and [`CageRunner::start_server_action`] starts it (Observed in the
+    /// lists: 13 player actions carry `ServerStarted="true"`).
+    Client,
+}
+
+/// The frame time `frame_s` (a record's, seconds) in microseconds ([`CageFrame::frame_us`]).
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "a frame time of a fraction of a second"
+)]
+pub fn frame_us(frame_s: f32) -> u64 {
+    (frame_s.max(0.0) * US_PER_S).round() as u64
+}
+
+/// The runner time of a clock of `clock_us` microseconds, ms: the nearest
+/// ([`RunnerState::now_ms`]).
+#[must_use]
+pub const fn clock_ms(clock_us: u64) -> u64 {
+    (clock_us + US_PER_HALF_MS) / US_PER_MS
+}
+
+/// The time from runner clock `since_us` to runner clock `now_us`, ms: the exact span to the
+/// nearest millisecond, rounded once ([`clock_ms`]). The runner compares every time of the lists
+/// (clip, window and marker starts, `IfFragmentDone`, `ActiveTime`, `DelayTimer`) with such a
+/// span, and the lists' times are the client's seconds to the nearest millisecond
+/// ([`list_ms`]): a time of k/30 s then passes k - 1 records after the start record in 1/30 s
+/// frames, at any phase of the clock (k below 500), as the client counts the fragment's time
+/// (scope `+0xf8`) and each clip's wait (`FUN_146dc0500`) down by the records' frame times
+/// from its start record on. Observed (retail, `combat/player-sequences.json` holds): every
+/// heavy that follows its charge at 0.667 s starts 19 records after the charge's start record
+/// (axe, rapier, sword, great axe, warhammer, fire staff, life staff, ice gauntlet), the
+/// flail's at 0.5 s 14. The difference of two rounded clock times lost up to 1 ms: a 667 ms
+/// transition went on one record late in one clock phase of three.
+const fn span_ms(since_us: u64, now_us: u64) -> u64 {
+    clock_ms(now_us.saturating_sub(since_us))
+}
+
+/// A time of the lists, `seconds`, in whole milliseconds: the nearest. The content builder writes
+/// every list time so, and the runner compares it with a span rounded the same way
+/// ([`span_ms`]).
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "a list time of a few seconds"
+)]
+#[must_use]
+pub fn list_ms(seconds: f64) -> u64 {
+    (seconds * MS_PER_S).round().max(0.0) as u64
+}
+
+/// One input record for the runner.
+pub struct CageFrame<'a> {
+    /// The record's frame time, microseconds ([`frame_us`]).
+    pub frame_us: u64,
+    /// The named inputs on in the record (the input words by the client's input order).
+    pub inputs: Vec<String>,
+    /// The item classes of the weapon in hand (the weapon lists of the grid that are on).
+    pub weapon_classes: Vec<String>,
+    /// The tags the server's state gives the tag state: the drawn weapon's and its shield's.
+    pub tags: Vec<String>,
+    /// The weapon in the hand is out, as the server's gear has it (the hand changes the runner's
+    /// own actions report, [`RunnerState::take_hand_change`], and the server's own rules: a stow
+    /// for gathering, the inventory or prone and its give-back, the attack that shows the weapon
+    /// in the hand, the fishing cast; a character comes into the world with the weapon as it
+    /// left it). The
+    /// runner's sheathed hands take it at the first record and at each change (Observed, live
+    /// try 2026-12-03 16:25 UTC: a character that logged in with its great axe out drew it with
+    /// no action; a runner that started it sheathed played the unarmed stand and started no
+    /// attack in 15,660 records). Between its changes the lists' own `SheatheWeapon` steps hold
+    /// (Observed, `rubber1` try 2026-12-03: an interaction sheathes the hand and sets
+    /// `AutoUnsheathe`; a runner that drew the hand again at the next record never started the
+    /// unsheathe that clears the tag, and the tag ended its block at every record).
+    pub drawn: bool,
+    /// The active main-hand weapon option index (`0` = `MAIN_HAND_OPTION_1`, `1` =
+    /// `MAIN_HAND_OPTION_2`, `2` = `MAIN_HAND_OPTION_3`).
+    pub active_slot: u8,
+    /// The left stick of a game pad in the record: right and forward, each -1 to 1, as the
+    /// camera sees it; `None` at rest (a keyboard's moves are its move inputs).
+    pub stick: Option<[f32; 2]>,
+    /// How far the body faces clockwise of the camera, degrees (the angle of a character
+    /// relative `IfAnalogInput`).
+    pub body_turn_deg: f32,
+    /// The player's settings mask (message 2515; [`UNCHANGED_CLIENT_SETTINGS`] before one comes):
+    /// bit i is the setting `PlayerCage::player_settings[i]`.
+    pub settings: u32,
+    /// The input record's flags (the record's prefix integer; Inferred, findings
+    /// `2026-12-03-player-settings.md`): bit 8 a camera lock, bit 26 a game pad
+    /// ([`GAMEPAD_FLAG_BIT`]). Bit 10 is the bit `IfCameraStickyLockActive` reads (Observed,
+    /// `FUN_142bfc500`), so the runner reads it as the client does; that it means a sticky lock
+    /// is doubtful: 72 % of the retail records set it (findings
+    /// `2026-12-06-input-history-and-answers.md`).
+    pub record_flags: u64,
+    /// The abilities mapped to each ability key over every weapon tree, by key
+    /// ([`ABILITY_PRESS_INPUTS`]), as CRC-32 of their lowercase ids: a press starts the first
+    /// one an action of a list on for `weapon_classes` uses ([`CageRunner::key_ability`]).
+    pub key_abilities: Vec<Vec<u32>>,
+    /// The server's own state for the tests no list holds (status effects, cooldowns, mana,
+    /// slots, engine conditions such as `Exhausted`, `IfCanSprint`, `MoveSpeed`).
+    pub engine: &'a dyn CageWorld,
+}
+
+/// The sequence one layer plays after a record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LayerPlay {
+    /// The Slayer layer (0 to 3).
+    pub layer: u8,
+    /// Its state, counted from 0.
+    pub state: u8,
+    /// Its sequence, counted from 0; `None` for the upper layer at rest.
+    pub sequence: Option<u32>,
+    /// The fragment it plays; empty for the upper layer at rest.
+    pub fragment: String,
+    /// The runner time the fragment started, ms.
+    pub started_ms: u64,
+}
+
+/// The runner over one grid table.
+#[derive(Debug)]
+pub struct CageRunner {
+    cage: Arc<PlayerCage>,
+    slayer: Arc<PlayerSlayer>,
+    states: Arc<FragmentStates>,
+    /// Every action of the grid in grid order, then file order.
+    order: Vec<ActionRef>,
+    /// The alias of each entry of `order` (its place in `cage.aliases`).
+    alias_of: Vec<Option<usize>>,
+    /// The rule of each alias pair (`from * aliases + to`): the last rule of the file that names
+    /// both.
+    cells: Vec<Option<usize>>,
+    /// The side it runs on.
+    side: RunnerSide,
+}
+
+impl CageRunner {
+    /// The runner of `cage` on `side`, numbering sequences with `slayer` and placing fragments
+    /// with `states`.
+    #[must_use]
+    pub fn new(
+        cage: Arc<PlayerCage>,
+        slayer: Arc<PlayerSlayer>,
+        states: Arc<FragmentStates>,
+        side: RunnerSide,
+    ) -> Self {
+        let alias_index: HashMap<String, usize> = cage
+            .aliases
+            .iter()
+            .enumerate()
+            .map(|(index, alias)| (alias.to_ascii_lowercase(), index))
+            .collect();
+        let order: Vec<ActionRef> = cage
+            .lists
+            .iter()
+            .enumerate()
+            .flat_map(|(list, cage_list)| {
+                (0..cage_list.list.actions.len()).map(move |action| ActionRef { list, action })
+            })
+            .collect();
+        let alias_of = order
+            .iter()
+            .map(|entry| {
+                cage.alias_of(
+                    entry.list,
+                    &cage.lists[entry.list].list.actions[entry.action].name,
+                )
+                .and_then(|alias| alias_index.get(&alias.to_ascii_lowercase()).copied())
+            })
+            .collect();
+        let count = cage.aliases.len();
+        let mut cells = vec![None; count * count];
+        let named = |names: &[String]| -> Vec<usize> {
+            if names.iter().any(|name| name == ANY_ALIAS) {
+                return (0..count).collect();
+            }
+            names
+                .iter()
+                .filter_map(|name| alias_index.get(&name.to_ascii_lowercase()).copied())
+                .collect()
+        };
+        for (index, rule) in cage.rules.iter().enumerate() {
+            for from in named(&rule.from) {
+                for to in named(&rule.to) {
+                    cells[from * count + to] = Some(index);
+                }
+            }
+        }
+        Self {
+            cage,
+            slayer,
+            states,
+            order,
+            alias_of,
+            cells,
+            side,
+        }
+    }
+
+    fn action(&self, entry: usize) -> &ListAction {
+        let ActionRef { list, action } = self.order[entry];
+        &self.cage.lists[list].list.actions[action]
+    }
+
+    /// The grid rule from running entry `from` to entry `to`; `None` when an alias is missing.
+    fn cell(&self, from: usize, to: usize) -> Option<&GridRule> {
+        let count = self.cage.aliases.len();
+        let (from, to) = (self.alias_of[from]?, self.alias_of[to]?);
+        self.cells[from * count + to].map(|rule| &self.cage.rules[rule])
+    }
+
+    fn ignored_by_grid(&self, entry: usize) -> bool {
+        let ActionRef { list, action } = self.order[entry];
+        let name = &self.cage.lists[list].list.actions[action].name;
+        self.cage.lists[list]
+            .aliased
+            .iter()
+            .any(|grid| grid.ignored_by_grid && grid.name.eq_ignore_ascii_case(name))
+    }
+
+    /// The entry of the action named `name` in the list of `entry` (any case).
+    /// The entry named `name` (any case) in the same action list as `entry`, or — when the
+    /// transition targets an action in another active list (e.g. `Attack_Start_Charge_Upperbody`
+    /// in `playeractions_attack` transitioning to `Fire_Staff_Cast_Primary` in
+    /// `playeractions_ability_firemagic`) — in any list active for `weapon_classes`.
+    fn transition_target(
+        &self,
+        entry: usize,
+        name: &str,
+        weapon_classes: &[String],
+    ) -> Option<usize> {
+        let list = self.order[entry].list;
+        self.order
+            .iter()
+            .position(|other| {
+                other.list == list
+                    && self.cage.lists[list].list.actions[other.action]
+                        .name
+                        .eq_ignore_ascii_case(name)
+            })
+            .or_else(|| {
+                self.order.iter().position(|other| {
+                    self.list_on(other.list, weapon_classes)
+                        && self.cage.lists[other.list].list.actions[other.action]
+                            .name
+                            .eq_ignore_ascii_case(name)
+                })
+            })
+    }
+
+    /// The fragment row of fragment `fragment` of the list of `entry` for the tag state `tags`
+    /// and the row `kept` a running action played in the record before ([`Self::row_index`]).
+    fn row(
+        &self,
+        entry: usize,
+        fragment: &str,
+        tags: &[&str],
+        kept: Option<usize>,
+    ) -> Option<&FragmentRow> {
+        self.row_index(entry, fragment, tags, kept)
+            .map(|at| &self.cage.lists[self.order[entry].list].list.fragments[at])
+    }
+
+    /// The place in its list's fragments of the fragment row of fragment `fragment` of the list
+    /// of `entry` for the tag state `tags`: of the rows whose tags the state all holds, the one
+    /// with the most tags; else `kept`, the row a running action played in the record before
+    /// ([`Running::row`]); else, for an install or a fragment switch, the first of the name.
+    ///
+    /// Observed in the client's own plays, with no take-over between: the row of a playing
+    /// fragment changes when its tags give another row, as the looping `Idle` and `Strafe` rows
+    /// do on `Aim`, `Blocking` and `HeavyAim` (play 20261204: `Strafe_Bow_Aim` to `Strafe_Bow`
+    /// 7 times, `Strafe_1H_Melee_Axe` to and from `Strafe_1H_Melee_Aim` 10 times,
+    /// `Idle_Bow_Aim` to `Idle_Bow`, `Idle_MagicGauntlet_Ice_Blocking` to
+    /// `Idle_MagicGauntlet_Ice`; play 20261205g: `Idle_MagicStaff_HeavyAim_Fire` to
+    /// `Idle_MagicStaff_Fire`). It does not change when no row holds: no `Nav_Stop` changed its
+    /// row inside one `Nav_Stop` in the plays 20261204, 20261205g and 20261206c, though
+    /// `Nav_Stop` clears its tag group `NavigationType` once its `PreventNav` and `ResumeNav`
+    /// are over (267 ms; the client's `IfThenElse` update `FUN_142b16810` tests its condition in
+    /// each update and changes its branch at most once a tick) and no row of the character
+    /// holds after that (each needs `Walk`, `Run` or `Sprint`, or `Crouch`, `Prone`,
+    /// `Exhausted` or `GenericTagB`). Play 20261206c from record 3340 plays
+    /// `Nav_Stop_MagicGauntlet_Stand_Sprint_VoidGauntlet` for 39 records, where the first row of
+    /// the name (`Crouch`, `Exhausted`) ends `Nav_Stop` on its `NavStop_Exit` at 333 ms.
+    /// Unknown: the client code that changes the row.
+    fn row_index(
+        &self,
+        entry: usize,
+        fragment: &str,
+        tags: &[&str],
+        kept: Option<usize>,
+    ) -> Option<usize> {
+        let rows = &self.cage.lists[self.order[entry].list].list.fragments;
+        let held = |row: &FragmentRow| {
+            row.tags
+                .iter()
+                .all(|tag| tags.iter().any(|own| own.eq_ignore_ascii_case(tag)))
+        };
+        let named = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.name.eq_ignore_ascii_case(fragment));
+        named
+            .clone()
+            .filter(|(_, row)| held(row))
+            .max_by_key(|(_, row)| row.tags.len())
+            .map(|(at, _)| at)
+            .or(kept)
+            .or_else(|| named.clone().next().map(|(at, _)| at))
+    }
+
+    /// Whether the input requirements of `entry` held in the newest records, within their back
+    /// ticks.
+    fn inputs_held(&self, state: &RunnerState, entry: usize) -> bool {
+        let ActionRef { list, action } = self.order[entry];
+        let name = &self.cage.lists[list].list.actions[action].name;
+        let Some(grid) = self.cage.lists[list]
+            .aliased
+            .iter()
+            .find(|grid| grid.name.eq_ignore_ascii_case(name))
+        else {
+            return true;
+        };
+        let records = grid.input_back_ticks.unwrap_or_default() as usize + 1;
+        grid.input_requirements.iter().all(|input| {
+            state
+                .history
+                .iter()
+                .take(records)
+                .any(|on| on.iter().any(|own| own.eq_ignore_ascii_case(input)))
+        })
+    }
+
+    /// The cage table the runner runs.
+    #[must_use]
+    pub fn cage(&self) -> &PlayerCage {
+        &self.cage
+    }
+
+    /// Whether the basic attack `attack` of a stance is a shot that the spell of its action is:
+    /// its action (by its name in any case) casts a spell, so the runner casts the spell
+    /// ([`AbilityEffect::Cast`]) and shoots no shot of the fragment, and the attack key lands
+    /// none of its own. Observed (build 25810808): the fire staff's and the life staff's light
+    /// and charged attacks.
+    #[must_use]
+    pub fn is_spell_shot(&self, attack: &BasicAttack) -> bool {
+        (0..self.order.len())
+            .map(|entry| self.action(entry))
+            .any(|action| {
+                action.name.eq_ignore_ascii_case(&attack.action) && shot_is_spell(action, attack)
+            })
+    }
+
+    /// The list that `action` is in, and the action.
+    #[must_use]
+    pub fn list_action(&self, action: ActionRef) -> (&AbilityList, &ListAction) {
+        let list = &self.cage.lists[action.list].list;
+        (list, &list.actions[action.action])
+    }
+
+    /// Whether a running action's fragment sets marker `marker` after the record `frame` read
+    /// into `state` (the ability aim view, `ForceStrafeNav`, `ForceWalk`, `CanTransition`).
+    #[must_use]
+    pub fn marker(&self, state: &RunnerState, frame: &CageFrame<'_>, marker: &str) -> bool {
+        RunnerWorld::of(self, state, frame).marker(marker)
+    }
+
+    /// The names of the actions that run in `state`, with their fragments, scopes and the
+    /// runner time their fragments started, in start order (for logs and checks).
+    #[must_use]
+    pub fn running(&self, state: &RunnerState) -> Vec<String> {
+        state
+            .running
+            .iter()
+            .map(|running| {
+                format!(
+                    "{}:{}[{}]@{}",
+                    self.action(running.entry).name,
+                    running.fragment,
+                    running.scopes.join(","),
+                    clock_ms(running.fragment_us)
+                )
+            })
+            .collect()
+    }
+
+    /// An action named `action` (any case, in any list) runs in `state`.
+    #[must_use]
+    pub fn runs(&self, state: &RunnerState, action: &str) -> bool {
+        state
+            .running
+            .iter()
+            .any(|running| self.action(running.entry).name.eq_ignore_ascii_case(action))
+    }
+
+    /// The parts of the activation of the action named `action` (any case) that do not hold in
+    /// `state` and `frame`, as text (for logs and checks); `None` when no action has that name.
+    #[must_use]
+    pub fn explain(
+        &self,
+        state: &RunnerState,
+        frame: &CageFrame<'_>,
+        action: &str,
+    ) -> Option<String> {
+        let entry = (0..self.order.len())
+            .find(|entry| self.action(*entry).name.eq_ignore_ascii_case(action))?;
+        let world = RunnerWorld::of(self, state, frame);
+        let mut failing = Vec::new();
+        if let Some(condition) = &self.action(entry).activation {
+            failing_parts(condition, &world, &mut failing);
+        }
+        Some(failing.join("; "))
+    }
+
+    /// The parts of the deactivation of the running action named `action` (any case) that do
+    /// not hold in `state` and `frame`, as text (for logs and checks); `None` when no action of
+    /// that name runs.
+    #[must_use]
+    pub fn explain_end(
+        &self,
+        state: &RunnerState,
+        frame: &CageFrame<'_>,
+        action: &str,
+    ) -> Option<String> {
+        let index = state
+            .running
+            .iter()
+            .position(|running| self.action(running.entry).name.eq_ignore_ascii_case(action))?;
+        let world = RunnerWorld::of(self, state, frame).of_running(index);
+        let mut failing = Vec::new();
+        if let Some(condition) = &self.action(state.running[index].entry).deactivation {
+            failing_parts(condition, &world, &mut failing);
+        }
+        Some(failing.join("; "))
+    }
+
+    /// Installs a server-started action (`Reaction`, `UpperBodyReaction`, `Death`, `DeathsDoor`,
+    /// `DeathsDoorRecover`, `Stun`, etc.) by name into `state`, stopping any running actions that
+    /// share its scopes and running its initial activities. Returns `true` if the action exists
+    /// and was installed.
+    pub fn start_server_action(
+        &self,
+        state: &mut RunnerState,
+        frame: &CageFrame<'_>,
+        name: &str,
+    ) -> bool {
+        let Some(entry) = self.order.iter().position(|other| {
+            self.cage.lists[other.list].list.actions[other.action]
+                .name
+                .eq_ignore_ascii_case(name)
+        }) else {
+            return false;
+        };
+        let tags = self.tag_state(&state.tags, &state.frame_tags_out, frame);
+        let fragment = self.start_fragment(entry, &RunnerWorld::of(self, state, frame));
+        let scopes = self
+            .row(entry, &fragment.played, &tags, None)
+            .map(|row| row.scopes.clone())
+            .unwrap_or_default();
+        let stops: Vec<usize> = state
+            .running
+            .iter()
+            .enumerate()
+            .filter(|(_, running)| {
+                running.entry == entry
+                    || scopes.is_empty()
+                    || running.scopes.iter().any(|scope| scopes.contains(scope))
+            })
+            .map(|(index, _)| index)
+            .collect();
+        for index in stops.into_iter().rev() {
+            self.stop(state, frame, index);
+        }
+        self.install(state, frame, entry, fragment, scopes);
+        self.activities(state, frame);
+        true
+    }
+
+    /// The fragment `entry` starts with in `world`: its own fragment, or the fragment a tag
+    /// source it takes tags from as it starts gives ([`CageWorld::source_fragment`]: a
+    /// gatherable's `GatheringFragment`), in the slayer state of its own. A fragment case plays
+    /// in place of its own once it is installed ([`CageRunner::change_to_fragment_case`]).
+    /// Observed (`combat/fragment-states.json`, the retail starts of each fragment by state):
+    /// `Emote_Pondering` in the gather's state 8 in 31 of 31 starts, `Interact_BlacksmithLoop`
+    /// in 32 of 32, `Emote_Wings` in 95 of 103 (the rest in the emote state 28).
+    fn start_fragment(&self, entry: usize, world: &RunnerWorld<'_>) -> StartFragment {
+        let action = self.action(entry);
+        let own = action.fragment.clone();
+        let from_source = action
+            .state_activities
+            .iter()
+            .filter(|activity| activity.condition.holds_in(world))
+            .filter_map(|activity| activity.case_in(world))
+            .find_map(|case| match case {
+                StateCase::SourceTags {
+                    source,
+                    on_enter: TagChange::Set,
+                    ..
+                } => world.frame.engine.source_fragment(source),
+                _ => None,
+            });
+        StartFragment {
+            played: from_source.unwrap_or_else(|| own.clone()),
+            state: own,
+        }
+    }
+
+    /// Installs `entry` with `fragment` on `scopes` at the runner time: it waits no more, it
+    /// clears the active move it clears as it starts, and it starts
+    /// ([`AbilityEffect::Started`]).
+    fn install(
+        &self,
+        state: &mut RunnerState,
+        frame: &CageFrame<'_>,
+        entry: usize,
+        fragment: StartFragment,
+        scopes: Vec<String>,
+    ) {
+        let action = self.action(entry);
+        let uses_ability = action
+            .ability
+            .as_ref()
+            .is_some_and(|ability| ability.uses_ability(&RunnerWorld::of(self, state, frame)));
+        state.pending.retain(|(own, _)| *own != entry);
+        let from = state
+            .handed_on
+            .iter()
+            .find(|(to, _)| *to == entry)
+            .map(|(_, from)| self.order[*from]);
+        Self::clear_move(state, action, |clear| clear.on_enter);
+        if let Some(ability) = &action.ability {
+            state
+                .cooldowns_started
+                .extend(ability.starts_cooldowns.iter().cloned());
+            state.new_use |= ability.move_name.is_some();
+        }
+        let fragment_step = Self::fragment_cooldowns(action, &fragment.played)
+            .next()
+            .is_some();
+        state.running.push(Running {
+            entry,
+            installed_us: state.clock_us,
+            fragment: fragment.played,
+            state_fragment: fragment.state,
+            fragment_us: state.record_start_us,
+            row: None,
+            sequence: None,
+            scopes,
+            tags_on: vec![None; action.tag_activities.len()],
+            states_on: vec![None; action.state_activities.len()],
+            clears_on: vec![false; action.group_clears.len()],
+            ability_step: uses_ability || from.is_some(),
+            fragment_step,
+            casts_on: vec![false; action.casts.len()],
+            clips_ms: None,
+            charge_taken: false,
+            buffered: Vec::new(),
+        });
+        self.change_to_fragment_case(state, frame, state.running.len() - 1);
+        state.ability_effects.push(AbilityEffect::Started {
+            action: self.order[entry],
+            from,
+        });
+    }
+
+    /// The first fragment case (`ChangeActionFragment`) of the running action at `index` that
+    /// holds plays in place of its own fragment, in that fragment's slayer state; a tag
+    /// source's fragment plays on ([`CageRunner::start_fragment`]). The client tests the cases
+    /// with the action installed at its fragment's time 0, so a case reads the markers of the
+    /// action's own fragment. Observed (client trace, live 2026-12-07): with a light load
+    /// `Dodge` plays `Dodge_Roll_Fast` at once, with no `Dodge_Roll` before it, and its case
+    /// holds only with `ApplyAlignRotation`, a marker of `Dodge_Roll` from 0 to 67 ms; the
+    /// runner that tested the cases before the install played `Dodge_Roll` for every load.
+    fn change_to_fragment_case(
+        &self,
+        state: &mut RunnerState,
+        frame: &CageFrame<'_>,
+        index: usize,
+    ) {
+        let action = self.action(state.running[index].entry);
+        let world = RunnerWorld::of(self, state, frame).of_running(index);
+        let Some(fragment) = action
+            .fragment_cases
+            .iter()
+            .find(|case| case.condition.holds_in(&world))
+            .map(|case| case.fragment.clone())
+        else {
+            return;
+        };
+        let running = &mut state.running[index];
+        if running.fragment == running.state_fragment {
+            running.fragment_step = Self::fragment_cooldowns(action, &fragment).next().is_some();
+            running.fragment.clone_from(&fragment);
+        }
+        running.state_fragment = fragment;
+    }
+
+    /// Stops the running action at `index`: it clears the active move it clears as it stops,
+    /// its activities that are on go off, and it is exiting in this record
+    /// ([`AbilityEffect::Stopped`]).
+    fn stop(&self, state: &mut RunnerState, frame: &CageFrame<'_>, index: usize) {
+        let old = state.running.remove(index);
+        state.exiting.push(old.entry);
+        state.ended_us.insert(old.entry, state.clock_us);
+        Self::clear_move(state, self.action(old.entry), |clear| clear.on_exit);
+        self.end_activities(state, frame, &old);
+        state
+            .ability_effects
+            .push(AbilityEffect::Stopped(self.order[old.entry]));
+    }
+
+    /// The active move names its ability no more when `action` clears that ability's move at the
+    /// step `at` picks (its start or its stop: `ClearActiveAbilityMoveInput`).
+    fn clear_move(state: &mut RunnerState, action: &ListAction, at: impl Fn(&MoveClear) -> bool) {
+        if let Some(active) = state.active_move.as_mut()
+            && action
+                .move_clears
+                .iter()
+                .any(|clear| at(clear) && lowercase_crc32(&clear.ability) == active.ability)
+        {
+            active.cleared = true;
+        }
+    }
+
+    /// The list of `list` is on for a weapon with the item classes `weapon_classes`: it names
+    /// none of them (it runs with any weapon) or one of them (any case).
+    fn list_on(&self, list: usize, weapon_classes: &[String]) -> bool {
+        let classes = &self.cage.lists[list].list.weapon_classes;
+        classes.is_empty()
+            || classes.iter().any(|class| {
+                weapon_classes
+                    .iter()
+                    .any(|own| own.eq_ignore_ascii_case(class))
+            })
+    }
+
+    /// The lists on for a weapon with the item classes `weapon_classes` ([`Self::list_on`]), in
+    /// grid order.
+    pub fn lists_on<'a>(
+        &'a self,
+        weapon_classes: &'a [String],
+    ) -> impl Iterator<Item = &'a AbilityList> + 'a {
+        (0..self.cage.lists.len())
+            .filter(move |list| self.list_on(*list, weapon_classes))
+            .map(|list| &self.cage.lists[list].list)
+    }
+
+    /// The ability a press of a key whose mapped abilities are `mapped` (CRC-32 of lowercase
+    /// ids, over every weapon tree) starts with a weapon of the item classes `weapon_classes`:
+    /// the first that an action of a list on for the weapon uses (`AbilityUse MoveName`).
+    pub fn key_ability(&self, weapon_classes: &[String], mapped: &[u32]) -> Option<u32> {
+        mapped.iter().copied().find(|crc| {
+            self.lists_on(weapon_classes)
+                .flat_map(|list| &list.actions)
+                .filter_map(|action| action.ability.as_ref()?.move_name.as_deref())
+                .any(|name| lowercase_crc32(name) == *crc)
+        })
+    }
+
+    /// The mana of cost `id` (`ManaCosts_Player`, any case): each list holds the rows its
+    /// actions and fragment entries name, from the one table.
+    #[must_use]
+    pub fn mana_cost(&self, id: &str) -> Option<f32> {
+        self.cage
+            .lists
+            .iter()
+            .find_map(|cage| cage.list.mana_cost(id))
+    }
+
+    /// The cooldown time of ability `id` (`Cooldowns_Player`, any case), ms: each list holds the
+    /// rows its actions and fragment entries name, from the one table.
+    #[must_use]
+    pub fn cooldown_ms(&self, id: &str) -> Option<u64> {
+        self.cage
+            .lists
+            .iter()
+            .find_map(|cage| cage.list.cooldown_ms(id))
+    }
+
+    /// The ability keys of the record `frame`: the press of a key that starts an ability
+    /// ([`Self::key_ability`]) makes that ability the active move from this record on; while the
+    /// active move's key stays down its hold counts one record more, and a record without it
+    /// ends the count.
+    fn read_ability_keys(&self, state: &mut RunnerState, frame: &CageFrame<'_>) {
+        let key_on = |names: &[&str]| {
+            names.iter().position(|name| {
+                frame
+                    .inputs
+                    .iter()
+                    .any(|own| own.eq_ignore_ascii_case(name))
+            })
+        };
+        let held = key_on(&ABILITY_HOLD_INPUTS);
+        if let Some(key) = key_on(&ABILITY_PRESS_INPUTS)
+            && let Some(ability) = frame
+                .key_abilities
+                .get(key)
+                .and_then(|mapped| self.key_ability(&frame.weapon_classes, mapped))
+        {
+            state.active_move = Some(ActiveMove {
+                key,
+                ability,
+                record: state.records,
+                held: 1,
+                cleared: false,
+            });
+        } else if let Some(active) = state.active_move.as_mut() {
+            active.held = if held == Some(active.key) {
+                active.held.saturating_add(1)
+            } else {
+                0
+            };
+        }
+    }
+
+    /// The running action at `index` goes on with `fragment` on `scopes` from the runner time:
+    /// its clips and its buffered transitions start again with it ([`AbilityEffect::Fragment`]).
+    fn switch_fragment(
+        &self,
+        state: &mut RunnerState,
+        index: usize,
+        fragment: String,
+        scopes: Vec<String>,
+    ) {
+        let started_us = state.record_start_us;
+        let running = &mut state.running[index];
+        running.state_fragment.clone_from(&fragment);
+        running.fragment_step = Self::fragment_cooldowns(self.action(running.entry), &fragment)
+            .next()
+            .is_some();
+        running.fragment = fragment;
+        running.fragment_us = started_us;
+        running.row = None;
+        running.sequence = None;
+        running.scopes = scopes;
+        running.clips_ms = None;
+        running.buffered.clear();
+        let action = self.order[running.entry];
+        state.ability_effects.push(AbilityEffect::Fragment(action));
+    }
+
+    /// The cooldowns that fragment `fragment` of `action` starts as it starts to play
+    /// ([`AbilityUse::cooldowns_of_fragment`]).
+    fn fragment_cooldowns<'a>(
+        action: &'a ListAction,
+        fragment: &'a str,
+    ) -> impl Iterator<Item = &'a str> {
+        action
+            .ability
+            .iter()
+            .flat_map(move |ability| ability.cooldowns_of_fragment(fragment))
+    }
+
+    /// Entry `entry` waits to start from this record on, unless it waits already.
+    fn wait(state: &mut RunnerState, entry: usize) {
+        if !state.pending.iter().any(|(own, _)| *own == entry) {
+            state.pending.push((entry, state.clock_us));
+        }
+    }
+
+    /// Reads one input record of the player whose runner state is `state`; the layers that play
+    /// after it.
+    pub fn step(&self, state: &mut RunnerState, frame: &CageFrame<'_>) -> Vec<LayerPlay> {
+        state.record_start_us = state.clock_us;
+        state.clock_us = state.clock_us.saturating_add(frame.frame_us);
+        state.history.push_front(frame.inputs.clone());
+        state.history.truncate(INPUT_HISTORY_RECORDS);
+        state.records = state.records.saturating_add(1);
+        state.handed_on.clear();
+        self.read_ability_keys(state, frame);
+        state.kept = std::mem::take(&mut state.wishes);
+        state.exiting.clear();
+        // Only a kept wish waits on from the record before (Inferred: the queue is built again
+        // each record, findings 6.2).
+        let kept = state.kept.clone();
+        state.pending.retain(|(entry, _)| kept.contains(entry));
+        for entry in kept {
+            Self::wait(state, entry);
+        }
+        if state.frame_drawn != Some(frame.drawn)
+            || state.frame_active_slot != Some(frame.active_slot)
+        {
+            state.frame_drawn = Some(frame.drawn);
+            state.frame_active_slot = Some(frame.active_slot);
+            state.active_slot = frame.active_slot;
+            state
+                .sheathed
+                .retain(|slot| !MAIN_HAND_SLOTS.contains(&slot.as_str()) && slot != OFF_HAND);
+            for (idx, &slot_name) in MAIN_HAND_SLOTS.iter().enumerate() {
+                if !frame.drawn || idx != usize::from(frame.active_slot) {
+                    state.sheathed.push(slot_name.to_owned());
+                }
+            }
+            if !frame.drawn {
+                state.sheathed.push(OFF_HAND.to_owned());
+            }
+        }
+        state.cleared.clear();
+        state.cooldowns_started.clear();
+        Self::drop_earlier_weapon_tags(state, frame);
+        state.frame_tags_out.follow(&frame.tags);
+        state.new_use = false;
+        let (mut asked, mut finished) = self.go_on(state, frame);
+        for _ in 0..RECORD_WALKS {
+            let queue = self.queue(state, frame, &asked, &finished);
+            let started = self.start(state, frame, &queue, &asked);
+            self.activities(state, frame);
+            if !started {
+                break;
+            }
+            asked.clear();
+            finished.clone_from(&state.exiting);
+        }
+        state.damage = None;
+        Self::note_hand_change(state, frame);
+        self.layers(state, frame)
+    }
+
+    /// The weapon tags that the draws set for an earlier weapon (`hand_source_tags`) leave the
+    /// actions' tags as the frame's drawn weapon tags change to another weapon's, unless that
+    /// weapon has them too. Observed (live 2026-12-07, player 2945): the server's gear drew the
+    /// musket, the spear and the war hammer with no draw action of the runner, and the fire
+    /// staff's `Fire` stayed in the tag state; `Attack_Start_Charge` holds only with no `Fire`
+    /// (`playeractions_attack.actionlist`), so the spear's key started no attack in 31 presses,
+    /// where the client swung (`Attack_Start_Charge_2H_Melee_Spear`). While no weapon is drawn
+    /// the tags stay, as the client's do (its bag played
+    /// `Inventory_UpperBody_MagicStaff_Fire_Idle` with the musket sheathed in the hand).
+    fn drop_earlier_weapon_tags(state: &mut RunnerState, frame: &CageFrame<'_>) {
+        if frame.tags.is_empty() || state.frame_tags_out.of == frame.tags {
+            return;
+        }
+        let drawn = |tag: &String| frame.tags.iter().any(|own| own.eq_ignore_ascii_case(tag));
+        let earlier: Vec<String> = state
+            .hand_source_tags
+            .iter()
+            .filter(|tag| !drawn(tag))
+            .cloned()
+            .collect();
+        state
+            .tags
+            .retain(|tag| !earlier.iter().any(|old| old.eq_ignore_ascii_case(tag)));
+        state.hand_source_tags.retain(drawn);
+    }
+
+    /// The main-hand paper doll source made the change `change` of `tag`
+    /// ([`RunnerState::hand_source_tags`]).
+    fn note_hand_source_tag(state: &mut RunnerState, tag: &str, change: TagChange) {
+        let held = &mut state.hand_source_tags;
+        match change {
+            TagChange::Set => {
+                if !held.iter().any(|own| own.eq_ignore_ascii_case(tag)) {
+                    held.push(tag.to_owned());
+                }
+            }
+            TagChange::Unset => held.retain(|own| !own.eq_ignore_ascii_case(tag)),
+            TagChange::Keep => {}
+        }
+    }
+
+    /// The main hand the actions' activities moved in this record, when it is not the one of
+    /// `frame`, becomes the hand change ([`RunnerState::take_hand_change`]); the frame's main
+    /// hand that the slots took last is that hand, as the server's gear takes it.
+    fn note_hand_change(state: &mut RunnerState, frame: &CageFrame<'_>) {
+        if !std::mem::take(&mut state.hand_moved) {
+            return;
+        }
+        let hand = state.main_hand();
+        if hand == MainHand::of(frame) {
+            return;
+        }
+        state.frame_drawn = Some(hand.drawn);
+        state.frame_active_slot = Some(hand.active_slot);
+        state.hand_change = Some(hand);
+    }
+
+    /// The tag state over the actions' tags `own`: the frame's that the actions did not take
+    /// out (`out`), and those of `own` that share no tag group with one of them (a group's tags
+    /// share one value of the tag state: the drawn weapon's `2H_Melee` puts out the `Unarmed`
+    /// that the inventory actions set; live try 2026-12-03 16:25 UTC).
+    fn tag_state<'s>(
+        &self,
+        own: &'s [String],
+        out: &FrameTagsOut,
+        frame: &'s CageFrame<'_>,
+    ) -> Vec<&'s str> {
+        let in_frame: Vec<&String> = frame
+            .tags
+            .iter()
+            .filter(|tag| !out.holds(&frame.tags, tag))
+            .collect();
+        let taken: Vec<&TagGroup> = self
+            .cage
+            .tag_groups
+            .iter()
+            .filter(|group| {
+                in_frame
+                    .iter()
+                    .any(|tag| group.tags.iter().any(|own| own.eq_ignore_ascii_case(tag)))
+            })
+            .collect();
+        in_frame
+            .into_iter()
+            .chain(own.iter().filter(|tag| {
+                !taken
+                    .iter()
+                    .any(|group| group.tags.iter().any(|own| own.eq_ignore_ascii_case(tag)))
+            }))
+            .map(String::as_str)
+            .collect()
+    }
+
+    /// Step 1 ([`CageRunner`]): the actions that finish, the fragments that switch; the
+    /// entries the transition clips ask for, and the entries whose deactivation finished them.
+    /// The queue skips a finished entry in the record (Observed, findings 6.2 steps 2 and 3,
+    /// 6.5: the action update `FUN_14484d5f0` sets status 4 `Finished` on the action whose
+    /// deactivation holds, and the walk of all actions that follows in the same queue update
+    /// skips status 4): an action whose deactivation and activation both hold stops and does not
+    /// start again until the record after. A transition clip that is on goes before the
+    /// action's deactivation: the lists put transitions at the very end of their fragments, where
+    /// `IfFragmentDone` holds too (build 25810808: 138 entries; the sword's
+    /// `Attack_Start_Charge`, 0.667 s, goes on to `Attack_Heavy_Charged` at 0.667 s, and its
+    /// action stops on `IfFragmentDone` or `block`: a full charge swings by itself).
+    ///
+    /// A transition to a fragment on none of the action's scopes ends the action, and its
+    /// activation may start it again in the record. Observed: retail raises the block again
+    /// from the record of the press in 41 own presses 1 to 20 records into
+    /// `Block_UpperBody_Lower`, whose transition goes on to `Idle` (`FullBody`) on the press; the
+    /// client does the same (play-20261204 records 4896, 5090, 5148). Inferred: the client
+    /// requeues the action on the new fragment (`FUN_142a68ad0`, controller `Requeue`); how
+    /// that reaches the start fragment is Unknown.
+    fn go_on(&self, state: &mut RunnerState, frame: &CageFrame<'_>) -> (Vec<usize>, Vec<usize>) {
+        let mut asked = Vec::new();
+        let mut ended = Vec::new();
+        let mut finished = Vec::new();
+        for index in 0..state.running.len() {
+            match self.reinstall_of(state, frame, index) {
+                Reinstall::Leave => {}
+                Reinstall::InPlace => self.reset_activities(state, frame, index),
+                Reinstall::Restart => {
+                    asked.push(state.running[index].entry);
+                    finished.push(index);
+                    continue;
+                }
+            }
+            let running = state.running[index].clone();
+            let action = self.action(running.entry);
+            let world = RunnerWorld::of(self, state, frame).of_running(index);
+            let deactivated = action
+                .deactivation
+                .as_ref()
+                .is_some_and(|condition| condition.holds_in(&world));
+            let tags = self.tag_state(&state.tags, &state.frame_tags_out, frame);
+            let elapsed = running.fragment_elapsed_ms(state.clock_us);
+            let Some(row) = self.row(running.entry, &running.fragment, &tags, running.row) else {
+                if deactivated {
+                    finished.push(index);
+                    ended.push(running.entry);
+                }
+                continue;
+            };
+            let holds = |transition: &FragmentTransition| {
+                transition.input.as_ref().is_none_or(|input| {
+                    frame
+                        .inputs
+                        .iter()
+                        .any(|own| own.eq_ignore_ascii_case(input))
+                }) && transition
+                    .condition
+                    .as_ref()
+                    .is_none_or(|condition| condition.holds_in(&world))
+            };
+            // A transition whose input and condition hold while its buffered clip plays is kept
+            // until its instant clip starts (`CAGE-TransitionBuffered`, [`FragmentTransition`]):
+            // the flail's abilities chain from presses in the buffer window of the one before.
+            let newly_buffered: Vec<usize> =
+                row.transitions
+                    .iter()
+                    .enumerate()
+                    .filter(|(at, transition)| {
+                        transition.buffer_start_ms.is_some_and(|start_ms| {
+                            (start_ms..transition.start_ms).contains(&elapsed)
+                        }) && !running.buffered.contains(at)
+                            && holds(transition)
+                    })
+                    .map(|(at, _)| at)
+                    .collect();
+            let switch = row
+                .transitions
+                .iter()
+                .enumerate()
+                .find(|(at, transition)| {
+                    transition.on_at(elapsed)
+                        && (running.buffered.contains(at)
+                            || newly_buffered.contains(at)
+                            || holds(transition))
+                })
+                .map(|(_, transition)| &transition.to);
+            let next_fragment = match switch {
+                Some(TransitionTo::Fragment(fragment)) => Some((
+                    fragment.clone(),
+                    self.row(running.entry, fragment, &tags, None)
+                        .map_or_else(|| running.scopes.clone(), |row| row.scopes.clone()),
+                )),
+                _ => None,
+            };
+            let next_action = match switch {
+                Some(TransitionTo::Action(name)) => {
+                    Some(self.transition_target(running.entry, name, &frame.weapon_classes))
+                }
+                _ => None,
+            };
+            let done = switch.is_none()
+                && row.length_ms > 0
+                && row.done_at(elapsed, 0)
+                && self
+                    .states
+                    .of(&running.state_fragment)
+                    .is_none_or(|(layer, _)| layer != AIM_LAYER);
+            state.running[index].buffered.extend(newly_buffered);
+            if let Some((fragment, scopes)) = next_fragment {
+                let leaves_its_scopes = !running.scopes.is_empty()
+                    && !scopes.is_empty()
+                    && !scopes.iter().any(|scope| running.scopes.contains(scope));
+                if leaves_its_scopes {
+                    finished.push(index);
+                } else {
+                    self.switch_fragment(state, index, fragment, scopes);
+                }
+            } else if let Some(next) = next_action {
+                if let Some(next) = next {
+                    asked.push(next);
+                    finished.push(index);
+                    // A step of an ability hands the ability on to the action its transition clip
+                    // asks for in its own list (the great axe's `GreatAxe_Engage` to its swings);
+                    // an action of another list is no step of it (`Musket_PowderBurn` to the
+                    // firearms list's `Firearm_ReadyWeapon`).
+                    if running.is_step() && self.order[next].list == self.order[running.entry].list
+                    {
+                        state.handed_on.push((next, running.entry));
+                    }
+                }
+            } else if deactivated || done {
+                finished.push(index);
+                if deactivated {
+                    ended.push(running.entry);
+                }
+            }
+        }
+        for index in finished.into_iter().rev() {
+            self.stop(state, frame, index);
+        }
+        (asked, ended)
+    }
+
+    /// What the running action at `index` does when it asks to start again: its own grid cell
+    /// lets it (not `Never`, not ignored by the grid: the action's flag `+0x181`) and its
+    /// activation holds or its wish was kept; then the hook with the action as both sides
+    /// (findings 6.4): a `Passive` cell leaves it, a condition cell whose condition fails
+    /// leaves it (its buffer condition keeps the wish), `Aggressive` restarts it, else it is
+    /// reinstalled in place.
+    fn reinstall_of(
+        &self,
+        state: &mut RunnerState,
+        frame: &CageFrame<'_>,
+        index: usize,
+    ) -> Reinstall {
+        let entry = state.running[index].entry;
+        if state.running[index].scopes.is_empty() {
+            // Only the actions of the controller's scopes are updated so (findings 6.2 step 2).
+            return Reinstall::Leave;
+        }
+        let Some(rule) = self.cell(entry, entry).filter(|rule| {
+            rule.transition != RuleTransition::Never && !self.ignored_by_grid(entry)
+        }) else {
+            return Reinstall::Leave;
+        };
+        let world = RunnerWorld::of(self, state, frame);
+        let asks = state.kept.contains(&entry)
+            || self
+                .action(entry)
+                .activation
+                .as_ref()
+                .is_some_and(|condition| condition.holds_in(&world));
+        if !asks || rule.scope == ScopeBehavior::Passive {
+            return Reinstall::Leave;
+        }
+        if !cell_lets(Some(rule), &world) {
+            if cell_buffers(Some(rule), &world) {
+                state.wishes.push(entry);
+            }
+            return Reinstall::Leave;
+        }
+        if rule.scope == ScopeBehavior::Aggressive {
+            Reinstall::Restart
+        } else {
+            Reinstall::InPlace
+        }
+    }
+
+    /// The activities marked `ResetWhenReinstalled` of the running action at `index` that are
+    /// on go off; [`CageRunner::activities`] starts them again in this record.
+    fn reset_activities(&self, state: &mut RunnerState, frame: &CageFrame<'_>, index: usize) {
+        let action = self.action(state.running[index].entry);
+        for (activity, slot) in action.tag_activities.iter().zip(0..) {
+            if activity.resets
+                && let Some(case) = state.running[index].tags_on[slot]
+                    .take()
+                    .and_then(|on| on.case)
+            {
+                self.change_tag(&mut state.tags, &case.tag, case.on_exit);
+            }
+        }
+        for (activity, slot) in action.state_activities.iter().zip(0..) {
+            if activity.resets
+                && let Some(case) = state.running[index].states_on[slot]
+                    .take()
+                    .and_then(|on| on.case)
+            {
+                self.change_state(state, frame, (&case, Some(index)), false);
+            }
+        }
+        for (clear, slot) in action.group_clears.iter().zip(0..) {
+            if clear.resets
+                && std::mem::take(&mut state.running[index].clears_on[slot])
+                && clear.on_exit
+            {
+                self.clear_group(state, &clear.group);
+            }
+        }
+    }
+
+    /// Whether `entry` may start while every running action runs ([`CageRunner`] step 2); with a
+    /// condition cell, its condition or its buffer condition.
+    fn grid_lets(&self, state: &RunnerState, frame: &CageFrame<'_>, entry: usize) -> bool {
+        if self.ignored_by_grid(entry) {
+            return true;
+        }
+        let world = RunnerWorld::of(self, state, frame);
+        // The installed actions are those of the controller's scopes (findings 6.2 step 1): an
+        // action on no scope does not take part.
+        state
+            .running
+            .iter()
+            .filter(|running| !running.scopes.is_empty() && !self.ignored_by_grid(running.entry))
+            .all(|running| {
+                let rule = self.cell(running.entry, entry);
+                cell_lets(rule, &world) || cell_buffers(rule, &world)
+            })
+    }
+
+    /// Step 2: the entries that ask to start, in queue order; an entry of `finished` asks no more
+    /// in this record (findings, section 6.2 step 3: the walk skips a `Finished` action). In the
+    /// record's first walk those are the actions whose deactivation finished them
+    /// ([`CageRunner::go_on`]); in a later walk, every action that stopped in this record.
+    fn queue(
+        &self,
+        state: &mut RunnerState,
+        frame: &CageFrame<'_>,
+        asked: &[usize],
+        finished: &[usize],
+    ) -> Vec<usize> {
+        let on = |entry: usize| self.list_on(self.order[entry].list, &frame.weapon_classes);
+        let mut queue: Vec<usize> = asked.to_vec();
+        for &entry in asked {
+            Self::wait(state, entry);
+        }
+        for entry in 0..self.order.len() {
+            if queue.contains(&entry) || finished.contains(&entry) || !on(entry) {
+                continue;
+            }
+            let ActionRef { list, action } = self.order[entry];
+            if self.side == RunnerSide::Client
+                && self.cage.lists[list]
+                    .engine
+                    .get(action)
+                    .is_some_and(|engine| engine.server_started)
+            {
+                continue;
+            }
+            // A running action is only updated ([`CageRunner::reinstall_of`]; findings 6.2 step 3).
+            if state.running.iter().any(|running| running.entry == entry)
+                || !self.inputs_held(state, entry)
+            {
+                continue;
+            }
+            // The actions the queue took before this one wait already
+            // (`IfActionStatus Pending`).
+            let world = RunnerWorld::of(self, state, frame);
+            let activates = state.kept.contains(&entry)
+                || self
+                    .action(entry)
+                    .activation
+                    .as_ref()
+                    .is_some_and(|condition| condition.holds_in(&world));
+            if activates && self.grid_lets(state, frame, entry) {
+                queue.push(entry);
+                Self::wait(state, entry);
+            }
+        }
+        let priority = |entry: &usize| {
+            let ActionRef { list, action } = self.order[*entry];
+            self.cage.lists[list]
+                .engine
+                .get(action)
+                .map_or(0, |engine| engine.priority)
+        };
+        queue.sort_by_key(|entry| std::cmp::Reverse(priority(entry)));
+        queue
+    }
+
+    /// Step 3 and 4: starts the queue's entries that win their scopes, in passes as the client's
+    /// controller resolves its queue (Observed: `FUN_146de08a0` and `FUN_146ddeae0` call the
+    /// resolve `FUN_146dcff10` again while a pass installs an action, at most
+    /// [`RESOLVE_PASSES`] times). Each pass walks the entries still waiting with no scope taken
+    /// yet: an entry that lost a scope to an earlier entry of one pass tries again in the next,
+    /// against the actions the earlier passes started (a move key's first record starts `Nav_Start`
+    /// and then `Sprint_Start` over it, as the client plays `Sprint_Start` in that record). The
+    /// activities of the actions a pass started come on before the next pass. Whether an entry
+    /// started.
+    fn start(
+        &self,
+        state: &mut RunnerState,
+        frame: &CageFrame<'_>,
+        queue: &[usize],
+        asked: &[usize],
+    ) -> bool {
+        let mut waiting = queue.to_vec();
+        let mut any_started = false;
+        for pass in 0..RESOLVE_PASSES {
+            let started = self.resolve_pass(state, frame, &mut waiting, asked, pass > 0);
+            if !started {
+                break;
+            }
+            any_started = true;
+            self.activities(state, frame);
+        }
+        any_started
+    }
+
+    /// One pass of [`CageRunner::start`]: starts the entries of `waiting` that win their scopes
+    /// and takes them out of it; whether one started.
+    fn resolve_pass(
+        &self,
+        state: &mut RunnerState,
+        frame: &CageFrame<'_>,
+        waiting: &mut Vec<usize>,
+        asked: &[usize],
+        recheck_activation: bool,
+    ) -> bool {
+        let mut taken: Vec<String> = Vec::new();
+        let mut started = Vec::new();
+        for &entry in waiting.iter() {
+            let action = self.action(entry);
+            if recheck_activation
+                && !asked.contains(&entry)
+                && !state.kept.contains(&entry)
+                && !action.activation.as_ref().is_some_and(|condition| {
+                    condition.holds_in(&RunnerWorld::of(self, state, frame))
+                })
+            {
+                continue;
+            }
+            let tags = self.tag_state(&state.tags, &state.frame_tags_out, frame);
+            let fragment = self.start_fragment(entry, &RunnerWorld::of(self, state, frame));
+            let scopes = self
+                .row(entry, &fragment.played, &tags, None)
+                .map(|row| row.scopes.clone())
+                .unwrap_or_default();
+            let shares = |held: &[String]| held.iter().any(|scope| scopes.contains(scope));
+            if shares(&taken) {
+                continue;
+            }
+            let world = RunnerWorld::of(self, state, frame);
+            let mut stops = Vec::new();
+            let mut blocked = false;
+            let mut aggressive = false;
+            for (index, running) in state.running.iter().enumerate() {
+                let share = running.entry == entry || shares(&running.scopes);
+                // The grid takes no part when either action is ignored by it: the hook answers
+                // "higher" (findings 6.4, `FUN_144848ef0`). Across different scopes the queue's
+                // gate is checked again (for example `Block -> Sprint` asks for
+                // `Input("sprint")`): `queue()` checked before the earlier passes of this tick
+                // installed new actions.
+                if !self.ignored_by_grid(entry)
+                    && !running.scopes.is_empty()
+                    && !self.ignored_by_grid(running.entry)
+                {
+                    let rule = self.cell(running.entry, entry);
+                    if !cell_lets(rule, &world) {
+                        if cell_buffers(rule, &world) && !state.wishes.contains(&entry) {
+                            state.wishes.push(entry);
+                        }
+                        blocked = true;
+                        break;
+                    }
+                    let scope = rule.map(|rule| rule.scope);
+                    if share && scope == Some(ScopeBehavior::Passive) {
+                        blocked = true;
+                        break;
+                    }
+                    aggressive |= share && scope == Some(ScopeBehavior::Aggressive);
+                }
+                if share {
+                    stops.push(index);
+                }
+            }
+            if blocked {
+                continue;
+            }
+            // An action that loses a scope to the new one stops on all its scopes; with an
+            // `Aggressive` cell the actions on no scope stop too (findings, section 6.4: the
+            // install `FUN_146daad40`). `Nav` ends only so: its own deactivation never holds.
+            if aggressive {
+                stops.extend(
+                    state
+                        .running
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, running)| running.scopes.is_empty())
+                        .map(|(index, _)| index),
+                );
+                stops.sort_unstable();
+                stops.dedup();
+            }
+            for index in stops.into_iter().rev() {
+                self.stop(state, frame, index);
+            }
+            taken.extend(scopes.iter().cloned());
+            started.push(entry);
+            self.install(state, frame, entry, fragment, scopes);
+        }
+        waiting.retain(|entry| !started.contains(entry));
+        !started.is_empty()
+    }
+
+    /// Step 4: each activity of each running action comes on as the conditions of its branches
+    /// come to hold, makes its start change when due, and goes off as they stop holding; its
+    /// ability parts read the same state, from the fragment entry of the tags after the pass's
+    /// tag changes ([`CageRunner::ability_clips`]).
+    fn activities(&self, state: &mut RunnerState, frame: &CageFrame<'_>) {
+        for index in 0..state.running.len() {
+            let action = self.action(state.running[index].entry);
+            let (mut tags_now, mut states_now, clears_now) = {
+                let world = RunnerWorld::of(self, state, frame).of_running(index);
+                let running = &state.running[index];
+                (
+                    On::next(
+                        &action.tag_activities,
+                        &running.tags_on,
+                        state.clock_us,
+                        |activity| activity.condition.holds_in(&world),
+                        |activity| activity.case_in(&world).cloned(),
+                        |case| u64::from(case.delay_ms),
+                    ),
+                    On::next(
+                        &action.state_activities,
+                        &running.states_on,
+                        state.clock_us,
+                        |activity| activity.condition.holds_in(&world),
+                        |activity| activity.case_in(&world).cloned(),
+                        |_| 0,
+                    ),
+                    action
+                        .group_clears
+                        .iter()
+                        .map(|clear| clear.condition.holds_in(&world))
+                        .collect::<Vec<bool>>(),
+                )
+            };
+            let tag_changes =
+                On::changes(&state.running[index].tags_on, &mut tags_now, state.clock_us);
+            let mut tags_after = state.tags.clone();
+            for (case, enter) in tag_changes {
+                let change = if enter { case.on_enter } else { case.on_exit };
+                self.change_tag(&mut tags_after, &case.tag, change);
+            }
+            let clips = {
+                let world = RunnerWorld::of(self, state, frame).of_running(index);
+                let running = &state.running[index];
+                let row = self.row(
+                    running.entry,
+                    &running.fragment,
+                    &self.tag_state(&tags_after, &state.frame_tags_out, frame),
+                    running.row,
+                );
+                self.ability_clips(&world, running, row)
+            };
+            let running = &mut state.running[index];
+            running.casts_on = clips.casts_on;
+            running.clips_ms = Some(clips.clips_ms);
+            running.charge_taken = clips.charge_taken;
+            let state_changes = On::changes(&running.states_on, &mut states_now, state.clock_us);
+            let clears_before = std::mem::replace(&mut running.clears_on, clears_now.clone());
+            running.tags_on = tags_now;
+            running.states_on = states_now;
+            state.cooldowns_started.extend(clips.cooldowns);
+            state.ability_effects.extend(clips.effects);
+            state.tags = tags_after;
+            for (case, enter) in state_changes {
+                self.change_state(state, frame, (&case, Some(index)), enter);
+            }
+            for ((clear, was), now) in action
+                .group_clears
+                .iter()
+                .zip(&clears_before)
+                .zip(&clears_now)
+            {
+                match (was, now) {
+                    (false, true) if clear.on_enter => self.clear_group(state, &clear.group),
+                    (true, false) if clear.on_exit => self.clear_group(state, &clear.group),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// The ability parts of `running` in one activities pass, its fragment entry `row`, read in
+    /// `world` before the pass's changes: a cast and the tag that guards it share one condition
+    /// (Observed in the lists: `IceMagic_IceStorm_Cast` casts on `SpellCastIceStorm` and `Not Tag
+    /// Shoot`, and sets `Shoot` on the same marker, so with the tag first the storm never casts).
+    /// The entry is the one of the tags after the pass's tag changes, so a new action plays the
+    /// entry of the tags it sets as it starts (Inferred from the lists: `Bow_Penetrating_Shoot`
+    /// sets `PenetratingAim` as it starts, the ready action unsets it as it stops, and the
+    /// `[Bow, PenetratingAim]` entry of its `Bow_Shoot_UpperBody` hits `Bow_Penetrating_Attack`
+    /// where the `[Bow]` entry hits `BowAttack1`). They are the cooldowns of a fragment that
+    /// started since the pass before ([`AbilityEffect::Cooldown`]), its strike
+    /// ([`AbilityEffect::Strike`]; in no ability step only a shot, [`AbilityEffect::Shot`]),
+    /// the action casts
+    /// whose condition came to hold (a targeting cast is the client's aim view and casts nothing:
+    /// Observed in the table, every targeting cast's spell has another cast in its list), the cast
+    /// and mana clips whose start passed since the pass before, and the heart rune charge once.
+    fn ability_clips(
+        &self,
+        world: &RunnerWorld<'_>,
+        running: &Running,
+        row: Option<&FragmentRow>,
+    ) -> Clips {
+        let action = self.action(running.entry);
+        let at = self.order[running.entry];
+        let elapsed = running.fragment_elapsed_ms(world.state.clock_us);
+        let cooldowns: Vec<String> = if running.clips_ms.is_none() {
+            Self::fragment_cooldowns(action, &running.fragment)
+                .map(str::to_owned)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut effects: Vec<AbilityEffect> = cooldowns
+            .iter()
+            .map(|ability| AbilityEffect::Cooldown {
+                action: at,
+                ability: ability.clone(),
+            })
+            .collect();
+        if running.clips_ms.is_none()
+            && let Some((hit, steer_until_ms)) =
+                row.and_then(|row| Self::strike_of(action, row, world))
+        {
+            if running.is_step() {
+                effects.push(AbilityEffect::Strike {
+                    action: at,
+                    hit: Box::new(hit),
+                    steer_until_ms,
+                    fragment_elapsed_ms: elapsed,
+                });
+            } else if is_shot(&hit) {
+                effects.push(AbilityEffect::Shot {
+                    action: at,
+                    hit: Box::new(hit),
+                    fragment_elapsed_ms: elapsed,
+                });
+            }
+        }
+        let casts_on: Vec<bool> = action
+            .casts
+            .iter()
+            .map(|cast| cast.kind != CastKind::Targeting && cast.condition.holds_in(world))
+            .collect();
+        for ((cast, now), was) in action.casts.iter().zip(&casts_on).zip(&running.casts_on) {
+            if *now && !*was {
+                effects.push(AbilityEffect::Cast {
+                    action: at,
+                    spell: Box::new(cast.spell.clone()),
+                    kind: cast.kind,
+                    from_clip: false,
+                });
+            }
+        }
+        let started = |start_ms: u64| {
+            start_ms <= elapsed && running.clips_ms.is_none_or(|done| start_ms > done)
+        };
+        if let Some(row) = row {
+            for clip in row.casts.iter().filter(|clip| {
+                started(clip.start_ms)
+                    && clip
+                        .condition
+                        .as_ref()
+                        .is_none_or(|condition| condition.holds_in(world))
+            }) {
+                effects.push(AbilityEffect::Cast {
+                    action: at,
+                    spell: Box::new(clip.spell.clone()),
+                    kind: CastKind::Plain,
+                    from_clip: true,
+                });
+            }
+            effects.extend(
+                row.mana_pays
+                    .iter()
+                    .filter(|pay| started(pay.start_ms))
+                    .map(|pay| AbilityEffect::ManaPay {
+                        action: at,
+                        cost: pay.cost,
+                    }),
+            );
+        }
+        let charge = action
+            .charge_take
+            .as_ref()
+            .filter(|take| !running.charge_taken && take.condition.holds_in(world));
+        if let Some(take) = charge {
+            effects.push(AbilityEffect::ChargeTake {
+                action: at,
+                amount: take.amount,
+            });
+        }
+        Clips {
+            casts_on,
+            clips_ms: elapsed,
+            charge_taken: running.charge_taken || charge.is_some(),
+            cooldowns,
+            effects,
+        }
+    }
+
+    /// The strike of fragment row `row` as `action` starts to play it, in `world`: its hit with
+    /// its held parts kept ([`BasicAttack::keep_held`]) and its case picked
+    /// ([`BasicAttack::pick_case`]), and how long its root motion steers along the camera (the
+    /// end of its [`STEER_MARKERS`] clips). None for a row with no hit, a hit whose case holds
+    /// for no state (the flail slam's spheres need its upgrade or the kite shield), or a shot
+    /// that the action's spell is ([`shot_is_spell`]).
+    fn strike_of(
+        action: &ListAction,
+        row: &FragmentRow,
+        world: &RunnerWorld<'_>,
+    ) -> Option<(BasicAttack, f32)> {
+        let hit = row.hit.as_ref()?;
+        if shot_is_spell(action, hit) {
+            return None;
+        }
+        let mut hit = hit.clone();
+        hit.keep_held(|condition| condition.holds_in(world));
+        if !hit.pick_case(|condition| condition.holds_in(world)) {
+            return None;
+        }
+        // Marker ends of a few seconds at most.
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "marker times are under a few seconds"
+        )]
+        let steer_until_ms = row
+            .markers
+            .iter()
+            .filter(|marker| {
+                STEER_MARKERS
+                    .iter()
+                    .any(|name| marker.name.eq_ignore_ascii_case(name))
+            })
+            .filter_map(|marker| marker.end_ms)
+            .max()
+            .unwrap_or(0) as f32;
+        Some((hit, steer_until_ms))
+    }
+
+    /// The activities of `running`, which ends, that are on go off.
+    fn end_activities(&self, state: &mut RunnerState, frame: &CageFrame<'_>, running: &Running) {
+        for case in running
+            .tags_on
+            .iter()
+            .flatten()
+            .filter_map(|on| on.case.as_ref())
+        {
+            self.change_tag(&mut state.tags, &case.tag, case.on_exit);
+        }
+        for case in running
+            .states_on
+            .iter()
+            .flatten()
+            .filter_map(|on| on.case.as_ref())
+        {
+            self.change_state(state, frame, (case, None), false);
+        }
+        let action = self.action(running.entry);
+        for (clear, on) in action.group_clears.iter().zip(&running.clears_on) {
+            if *on && clear.on_exit {
+                self.clear_group(state, &clear.group);
+            }
+        }
+    }
+
+    /// The change of the state case `case` of the running action at `own` (`None`: an action
+    /// that ended) as its activity comes on (`enter`) or goes off.
+    fn change_state(
+        &self,
+        state: &mut RunnerState,
+        frame: &CageFrame<'_>,
+        (case, own): (&StateCase, Option<usize>),
+        enter: bool,
+    ) {
+        match case {
+            StateCase::SourceTags {
+                source,
+                slot,
+                on_enter,
+                on_exit,
+            } => {
+                let slot = resolve_slot(slot, state.active_slot, state.weapon_option.as_deref())
+                    .to_owned();
+                let change = if enter { *on_enter } else { *on_exit };
+                let main_hand = source.eq_ignore_ascii_case(PAPERDOLL_SOURCE)
+                    && MAIN_HAND_SLOTS.contains(&slot.as_str());
+                for tag in frame.engine.source_tags(source, &slot) {
+                    self.change_tag(&mut state.tags, &tag, change);
+                    state.frame_tags_out.change(&frame.tags, &tag, change);
+                    if main_hand {
+                        Self::note_hand_source_tag(state, &tag, change);
+                    }
+                }
+            }
+            StateCase::Sheathe {
+                slot,
+                sheathe,
+                on_enter,
+                on_exit,
+            } => {
+                let sheathed = match if enter { on_enter } else { on_exit } {
+                    TagChange::Set => *sheathe,
+                    TagChange::Unset => !*sheathe,
+                    TagChange::Keep => return,
+                };
+                let target = resolve_slot(slot, state.active_slot, state.weapon_option.as_deref())
+                    .to_owned();
+                state.sheathed.retain(|own| own != &target);
+                if sheathed {
+                    state.sheathed.push(target);
+                }
+                state.hand_moved = true;
+            }
+            StateCase::ClearInput {
+                input,
+                on_enter,
+                on_exit,
+            } => {
+                if if enter { *on_enter } else { *on_exit } {
+                    Self::clear_input(state, input);
+                }
+            }
+            // Inferred: a toggled input that goes off reads off as a cleared one does.
+            StateCase::ToggleOff { input } => {
+                if enter {
+                    Self::clear_input(state, input);
+                }
+            }
+            StateCase::ActiveWeapon {
+                option,
+                unset_on_exit,
+            } => {
+                if enter {
+                    if let Some(idx) = MAIN_HAND_SLOTS
+                        .iter()
+                        .position(|slot| normalize_option_slot(option) == *slot)
+                    {
+                        state.active_slot = idx as u8;
+                    }
+                    state.weapon_option = Some(option.clone());
+                } else if *unset_on_exit {
+                    state.weapon_option = None;
+                }
+                state.hand_moved = true;
+            }
+            // No entry of the player lists of build 25810808 applies and removes one effect in
+            // one step, so the order of the two kinds within a step is not seen.
+            StateCase::StatusEffects(change) => {
+                let (removes, applies) = if enter {
+                    (&change.remove_on_enter, &change.apply_on_enter)
+                } else {
+                    (&change.remove_on_exit, &change.apply_on_exit)
+                };
+                state
+                    .effect_changes
+                    .extend(removes.iter().map(|effect| EffectChange::Remove {
+                        effect: effect.clone(),
+                        one_stack: change.one_stack,
+                        owned_only: change.owned_only,
+                    }));
+                state
+                    .effect_changes
+                    .extend(applies.iter().cloned().map(EffectChange::Apply));
+            }
+            StateCase::ReactionFragment { table } => {
+                if let (true, Some(index)) = (enter, own) {
+                    self.play_reaction(state, frame, index, table);
+                }
+            }
+            StateCase::ClearDamaged => {
+                if enter {
+                    state.damage = None;
+                }
+            }
+            StateCase::Interactor { on_enter, on_exit } => {
+                if let Some(can_interact) = if enter { on_enter } else { on_exit } {
+                    state.interactor_disabled = !can_interact;
+                }
+            }
+        }
+    }
+
+    /// The rows of the reaction table at pak path `table`: the cage's own table when its file
+    /// name is the one `table` names (`PlayerReactionTableHarness.sbs` for
+    /// `playerreactiontableharness.actionlist`), else none.
+    fn reaction_rows(&self, table: &str) -> &[ReactionRow] {
+        let stem = |path: &str| {
+            let name = path.rsplit('/').next().unwrap_or(path);
+            name.split('.').next().unwrap_or(name).to_ascii_lowercase()
+        };
+        if stem(table) == stem(&self.cage.reaction_table) {
+            &self.cage.reactions
+        } else {
+            &[]
+        }
+    }
+
+    /// `SetReactionFragment`: the running action at `index` plays the fragment of the first row
+    /// of `table` whose power level is the hit's (or every level) and whose tests hold for it; it
+    /// plays on with its own when no row holds.
+    fn play_reaction(
+        &self,
+        state: &mut RunnerState,
+        frame: &CageFrame<'_>,
+        index: usize,
+        table: &str,
+    ) {
+        let power_level = state.damage.as_ref().map(|damage| damage.power_level);
+        let fragment = {
+            let world = RunnerWorld::of(self, state, frame).of_running(index);
+            self.reaction_rows(table)
+                .iter()
+                .find(|row| {
+                    row.power_level
+                        .is_none_or(|level| Some(level) == power_level)
+                        && row.condition.holds_in(&world)
+                })
+                .map(|row| row.fragment.clone())
+        };
+        let Some(fragment) = fragment else {
+            return;
+        };
+        let tags = self.tag_state(&state.tags, &state.frame_tags_out, frame);
+        let entry = state.running[index].entry;
+        let scopes = self.row(entry, &fragment, &tags, None).map_or_else(
+            || state.running[index].scopes.clone(),
+            |row| row.scopes.clone(),
+        );
+        self.switch_fragment(state, index, fragment, scopes);
+    }
+
+    /// Sets or unsets tag `tag` in the actions' tags `own` as `change` says: a tag set puts out
+    /// the other tags of its group (a group's tags share one value of the tag state).
+    fn change_tag(&self, own: &mut Vec<String>, tag: &str, change: TagChange) {
+        match change {
+            TagChange::Set => {
+                if let Some(group) = self
+                    .cage
+                    .tag_groups
+                    .iter()
+                    .find(|group| group.tags.iter().any(|own| own.eq_ignore_ascii_case(tag)))
+                {
+                    own.retain(|held| {
+                        held.eq_ignore_ascii_case(tag)
+                            || !group
+                                .tags
+                                .iter()
+                                .any(|mate| mate.eq_ignore_ascii_case(held))
+                    });
+                }
+                if !own.iter().any(|held| held.eq_ignore_ascii_case(tag)) {
+                    own.push(tag.to_owned());
+                }
+            }
+            TagChange::Unset => own.retain(|held| !held.eq_ignore_ascii_case(tag)),
+            TagChange::Keep => {}
+        }
+    }
+
+    /// Input `input` reads off for the rest of the record and leaves the input history
+    /// ([`RunnerState::cleared`]).
+    fn clear_input(state: &mut RunnerState, input: &str) {
+        state.cleared.push(input.to_owned());
+        for record in &mut state.history {
+            record.retain(|own| !own.eq_ignore_ascii_case(input));
+        }
+    }
+
+    /// Every tag of the tag group named `group` (any case) goes off.
+    fn clear_group(&self, state: &mut RunnerState, group: &str) {
+        if let Some(group) = self
+            .cage
+            .tag_groups
+            .iter()
+            .find(|own| own.name.eq_ignore_ascii_case(group))
+        {
+            state
+                .tags
+                .retain(|own| !group.tags.iter().any(|tag| tag.eq_ignore_ascii_case(own)));
+        }
+    }
+
+    /// Step 5: the layers that play. Each running action plays the row and the sequence of the
+    /// tag state, or the ones it played in the record before while none holds
+    /// ([`Self::row_index`]), and keeps them for the record after ([`Running::row`],
+    /// [`Running::sequence`]).
+    fn layers(&self, state: &mut RunnerState, frame: &CageFrame<'_>) -> Vec<LayerPlay> {
+        let tags = self.tag_state(&state.tags, &state.frame_tags_out, frame);
+        let mut plays: Vec<LayerPlay> = Vec::new();
+        for running in &mut state.running {
+            running.row = self.row_index(running.entry, &running.fragment, &tags, running.row);
+            running.sequence = self
+                .slayer
+                .sequence_for(&running.fragment, &tags)
+                .or(running.sequence);
+            let Some((layer, slayer_state)) = self.states.of(&running.state_fragment) else {
+                continue;
+            };
+            let play = LayerPlay {
+                layer,
+                state: slayer_state,
+                sequence: running.sequence,
+                fragment: running.fragment.clone(),
+                started_ms: clock_ms(running.fragment_us),
+            };
+            match plays.iter_mut().find(|own| own.layer == layer) {
+                Some(own) => *own = play,
+                None => plays.push(play),
+            }
+        }
+        if !plays.iter().any(|play| play.layer == UPPER_LAYER) {
+            plays.push(LayerPlay {
+                layer: UPPER_LAYER,
+                state: UPPER_REST_STATE,
+                sequence: None,
+                fragment: String::new(),
+                started_ms: state.now_ms(),
+            });
+        }
+        plays.sort_by_key(|play| play.layer);
+        plays
+    }
+}
+
+/// The smallest parts of `condition` that do not hold in `world`, into `failing`.
+fn failing_parts(condition: &Condition, world: &dyn CageWorld, failing: &mut Vec<String>) {
+    if condition.holds_in(world) {
+        return;
+    }
+    match condition {
+        Condition::All(parts) => {
+            for part in parts {
+                failing_parts(part, world, failing);
+            }
+        }
+        other => failing.push(format!("{other:?}")),
+    }
+}
+
+/// Whether the grid cell `rule` lets a new action start over a running one (findings 6.2 step 4
+/// and 6.4, the hook `FUN_144848ef0`): no cell (`Invalid`) and `Never` do not, `Always` does,
+/// a condition cell does when its `Condition` holds.
+fn cell_lets(rule: Option<&GridRule>, world: &dyn CageWorld) -> bool {
+    rule.is_some_and(|rule| match rule.transition {
+        RuleTransition::Never => false,
+        RuleTransition::Always => true,
+        RuleTransition::OnCondition => rule
+            .condition
+            .as_ref()
+            .is_some_and(|condition| condition.holds_in(world)),
+    })
+}
+
+/// Whether the condition cell `rule` keeps the new action's wish while its `Condition` fails:
+/// its `BufferCondition` holds (findings 6.4). A `Never` cell keeps none.
+fn cell_buffers(rule: Option<&GridRule>, world: &dyn CageWorld) -> bool {
+    rule.is_some_and(|rule| {
+        rule.transition == RuleTransition::OnCondition
+            && rule
+                .buffer
+                .as_ref()
+                .is_some_and(|buffer| buffer.holds_in(world))
+    })
+}
+
+/// The world the conditions of a runner read: the runner's own state (tags, inputs, markers,
+/// running actions and fragments) and, for every other test, the server's.
+struct RunnerWorld<'r> {
+    runner: &'r CageRunner,
+    state: &'r RunnerState,
+    frame: &'r CageFrame<'r>,
+    /// The running action whose condition is tested (its place in the running list): a test
+    /// with `UseHostActionFragment` reads its fragment.
+    own: Option<usize>,
+}
+
+impl<'r> RunnerWorld<'r> {
+    fn of(runner: &'r CageRunner, state: &'r RunnerState, frame: &'r CageFrame<'r>) -> Self {
+        Self {
+            runner,
+            state,
+            frame,
+            own: None,
+        }
+    }
+
+    /// The world of the running action at `index` of the running list.
+    const fn of_running(self, index: usize) -> Self {
+        Self {
+            own: Some(index),
+            ..self
+        }
+    }
+
+    /// Bit `bit` of the input record's flags is on.
+    const fn record_flag(&self, bit: u32) -> bool {
+        self.frame.record_flags >> bit & 1 == 1
+    }
+
+    /// `IfPlayerSetting`: the setting's bit of the settings mask, the game pad name's while the
+    /// record's game pad flag is on and the test names one; false for a name the list does not
+    /// hold (Observed, findings `2026-12-03-player-settings.md`: `FUN_142c46d70`).
+    fn player_setting(&self, test: &EngineTest) -> bool {
+        let gamepad = self.record_flag(GAMEPAD_FLAG_BIT);
+        let name = test
+            .attribute(GAMEPAD_SETTING_ATTRIBUTE)
+            .filter(|name| gamepad && !name.is_empty())
+            .or_else(|| test.attribute(SETTING_NAME_ATTRIBUTE))
+            .unwrap_or_default();
+        self.runner
+            .cage
+            .player_settings
+            .iter()
+            .position(|own| own.eq_ignore_ascii_case(name))
+            .is_some_and(|bit| self.frame.settings >> bit & 1 == 1)
+    }
+
+    /// `IfAliasStatus`: an action of that grid alias is in the status, for the time
+    /// ([`Self::status_of`]).
+    fn alias_status(&self, test: &EngineTest) -> bool {
+        let Some(alias) = test.attribute(GRID_ALIAS_ATTRIBUTE) else {
+            return false;
+        };
+        self.status_of(
+            |entry| {
+                self.runner.alias_of[entry]
+                    .is_some_and(|own| self.runner.cage.aliases[own].eq_ignore_ascii_case(alias))
+            },
+            ActionPhase::of(test.attribute(STATUS_ATTRIBUTE)),
+            TimeTest::parse(
+                test.attribute(ACTIVE_TIME_ATTRIBUTE),
+                test.attribute(ACTIVE_TIME_COMPARISON_ATTRIBUTE),
+            ),
+        )
+    }
+
+    /// An action that `matches` takes is in `status`, for a time `time` passes: since it was
+    /// installed, since it began to wait, since it stopped (in no status: since one last
+    /// stopped, or since the runner started); an action that stopped in this record is exiting.
+    /// The runner keeps no finished action: an action that stops is exiting in its record and in
+    /// no status after (Inferred from `playeractions_mount`: `MountIdle` and `MountFidgets` read
+    /// `None` once they stopped), so `Finished` never holds (no player list tests it).
+    fn status_of(
+        &self,
+        matches: impl Fn(usize) -> bool,
+        status: ActionPhase,
+        time: Option<TimeTest>,
+    ) -> bool {
+        let now = self.state.clock_us;
+        let installed = self
+            .state
+            .running
+            .iter()
+            .filter(|running| matches(running.entry))
+            .map(|running| running.installed_us)
+            .min();
+        let pending = self
+            .state
+            .pending
+            .iter()
+            .filter(|(entry, _)| matches(*entry))
+            .map(|(_, since)| *since)
+            .min();
+        let exiting = self.state.exiting.iter().any(|entry| matches(*entry));
+        let since = match status {
+            ActionPhase::Installed => installed,
+            ActionPhase::Pending => pending,
+            ActionPhase::Exiting => exiting.then_some(now),
+            ActionPhase::Finished => None,
+            ActionPhase::None => {
+                (installed.is_none() && pending.is_none() && !exiting).then(|| {
+                    self.state
+                        .ended_us
+                        .iter()
+                        .filter(|(entry, _)| matches(**entry))
+                        .map(|(_, ended)| *ended)
+                        .max()
+                        .unwrap_or_default()
+                })
+            }
+        };
+        since.is_some_and(|since| time.is_none_or(|time| time.holds(span_ms(since, now))))
+    }
+
+    fn rows(&self) -> impl Iterator<Item = (&'r Running, Option<&'r FragmentRow>)> + '_ {
+        let tags = self
+            .runner
+            .tag_state(&self.state.tags, &self.state.frame_tags_out, self.frame);
+        self.state.running.iter().map(move |running| {
+            (
+                running,
+                self.runner
+                    .row(running.entry, &running.fragment, &tags, running.row),
+            )
+        })
+    }
+}
+
+impl CageWorld for RunnerWorld<'_> {
+    fn tag(&self, tag: &str) -> bool {
+        self.runner
+            .tag_state(&self.state.tags, &self.state.frame_tags_out, self.frame)
+            .iter()
+            .any(|own| own.eq_ignore_ascii_case(tag))
+            || self.frame.engine.tag(tag)
+    }
+
+    fn marker(&self, marker: &str) -> bool {
+        self.rows().any(|(running, row)| {
+            let elapsed = running.fragment_elapsed_ms(self.state.clock_us);
+            row.is_some_and(|row| {
+                row.markers.iter().any(|own| {
+                    own.name.eq_ignore_ascii_case(marker)
+                        && own.start_ms <= elapsed
+                        && own.end_ms.is_none_or(|end_ms| elapsed < end_ms)
+                })
+            })
+        })
+    }
+
+    fn input(&self, input: &str) -> bool {
+        self.frame
+            .inputs
+            .iter()
+            .any(|own| own.eq_ignore_ascii_case(input))
+            && !self
+                .state
+                .cleared
+                .iter()
+                .any(|own| own.eq_ignore_ascii_case(input))
+    }
+
+    /// The input is on in this record or in one of the `BackTicks` records before it (the input
+    /// history; a cleared input left it), and its cancel input is on in no newer record (Inferred
+    /// from the 8 uses of `BackTickCancelInput`: the newer of two weapon slot keys wins).
+    fn input_test(&self, test: &InputTest) -> bool {
+        let on = |record: &Vec<String>, input: &str| {
+            record.iter().any(|own| own.eq_ignore_ascii_case(input))
+        };
+        let records = usize::try_from(test.back_ticks)
+            .unwrap_or(usize::MAX)
+            .saturating_add(1);
+        let Some(found) = self
+            .state
+            .history
+            .iter()
+            .take(records)
+            .position(|record| on(record, &test.name))
+        else {
+            return false;
+        };
+        test.cancel.as_ref().is_none_or(|cancel| {
+            !self
+                .state
+                .history
+                .iter()
+                .take(found)
+                .any(|record| on(record, cancel))
+        })
+    }
+
+    /// An action of that name (in any list) is in `status`, for the time ([`Self::status_of`]).
+    fn action_status(&self, action: &str, status: ActionPhase, time: Option<TimeTest>) -> bool {
+        self.status_of(
+            |entry| self.runner.action(entry).name.eq_ignore_ascii_case(action),
+            status,
+            time,
+        )
+    }
+
+    /// A running action plays the fragment (`None`: the testing action's own), for a time `time`
+    /// passes since the fragment started.
+    fn fragment_playing(&self, fragment: Option<&str>, time: Option<TimeTest>) -> bool {
+        let own = self.own.and_then(|index| self.state.running.get(index));
+        fragment
+            .or(own.map(|running| running.fragment.as_str()))
+            .is_some_and(|fragment| {
+                self.state.running.iter().any(|running| {
+                    running.fragment.eq_ignore_ascii_case(fragment)
+                        && time.is_none_or(|time| {
+                            time.holds(running.fragment_elapsed_ms(self.state.clock_us))
+                        })
+                })
+            })
+    }
+
+    fn fragment_done(&self, fragment: Option<&str>, exit_offset_ms: u32) -> bool {
+        let own = self.own.and_then(|index| self.state.running.get(index));
+        let fragment = fragment.or(own.map(|running| running.fragment.as_str()));
+        self.rows().any(|(running, row)| {
+            fragment.is_some_and(|fragment| running.fragment.eq_ignore_ascii_case(fragment))
+                && row.is_some_and(|row| {
+                    row.done_at(
+                        running.fragment_elapsed_ms(self.state.clock_us),
+                        exit_offset_ms,
+                    )
+                })
+        })
+    }
+
+    fn damaged_by_angle(&self, min_deg: i32, max_deg: i32, tolerance_centi_deg: i32) -> bool {
+        self.state
+            .damage
+            .as_ref()
+            .is_some_and(|damage| damage.from_side(min_deg, max_deg, tolerance_centi_deg))
+    }
+
+    /// `IfActiveAbilityMoveName`: with hold ticks, the active move's key was down in that many
+    /// records or more from its press, whatever ability it names (Observed: the client's test
+    /// `FUN_142becd50` reads the hold count of the current move slot and not the name when the
+    /// hold ticks are 1 or more); else the active move names the ability and was pressed in this
+    /// record or in one of the `BackTicks` records before it. A cleared move names nothing.
+    fn ability_move(&self, ability: &str, back_ticks: u32, hold_ticks: u32) -> bool {
+        self.state.active_move.is_some_and(|active| {
+            !active.cleared
+                && if hold_ticks > 0 {
+                    active.held >= hold_ticks
+                } else {
+                    active.ability == lowercase_crc32(ability)
+                        && self.state.records.saturating_sub(active.record) <= u64::from(back_ticks)
+                }
+        })
+    }
+
+    /// The engine's cooldowns, and (when the test takes any cooldown, not only an endless one)
+    /// those the actions started in this record ([`RunnerState::cooldowns_started`]).
+    fn cooldown(&self, test: &CooldownTest) -> bool {
+        self.frame.engine.cooldown(test)
+            || (!test.infinite
+                && self
+                    .state
+                    .cooldowns_started
+                    .iter()
+                    .any(|ability| ability.eq_ignore_ascii_case(&test.ability)))
+    }
+
+    fn mana_cost(&self, cost: &str, compare: ManaCompare) -> bool {
+        self.frame.engine.mana_cost(cost, compare)
+    }
+
+    fn charge_amount(&self, compare: ManaCompare, value: u32) -> bool {
+        self.frame.engine.charge_amount(compare, value)
+    }
+
+    fn status_effect(&self, test: &StatusTest) -> bool {
+        self.frame.engine.status_effect(test)
+    }
+
+    fn ability_active(&self, ability: &str) -> bool {
+        self.frame.engine.ability_active(ability)
+    }
+
+    /// The slot (resolved: [`resolve_slot`]) passes the test ([`SlotTest::holds`]): a main hand
+    /// option is active while it is the runner's active slot (Inferred from the uses:
+    /// `Not IfItemInSlot MAIN_HAND_OPTION_2 RequireSlotActive` next to the slot's key asks for a
+    /// switch to it).
+    fn item_in_slot(&self, test: &SlotTest) -> bool {
+        let resolved = resolve_slot(
+            &test.slot,
+            self.state.active_slot,
+            self.state.weapon_option.as_deref(),
+        );
+        test.holds(
+            || self.frame.engine.slot_holds_item(resolved),
+            || {
+                MAIN_HAND_SLOTS
+                    .get(usize::from(self.state.active_slot))
+                    .is_some_and(|slot| slot.eq_ignore_ascii_case(resolved))
+            },
+        )
+    }
+
+    fn tag_in_slot(&self, tag: &str, slot: &str) -> bool {
+        let resolved = resolve_slot(
+            slot,
+            self.state.active_slot,
+            self.state.weapon_option.as_deref(),
+        );
+        self.frame.engine.tag_in_slot(tag, resolved)
+    }
+
+    fn config_var(&self, variable: &str) -> bool {
+        self.frame.engine.config_var(variable)
+    }
+
+    fn required_equipment(&self, classes: &[String]) -> bool {
+        self.frame.engine.required_equipment(classes)
+    }
+
+    /// The record's flags hold the compiled target lock ([`record_target_lock`]).
+    fn target_lock(&self) -> bool {
+        record_target_lock(self.frame.record_flags)
+    }
+
+    fn other(&self, test: &EngineTest) -> bool {
+        if test.name == ALIAS_STATUS_TEST {
+            return self.alias_status(test);
+        }
+        if test.name == PLAYER_SETTING_TEST {
+            return self.player_setting(test);
+        }
+        if let Some((_, bit)) = RECORD_FLAG_TESTS
+            .iter()
+            .find(|(name, _)| test.name == *name)
+        {
+            return self.record_flag(*bit);
+        }
+        if test.name == SHEATHED_TEST {
+            let slot = resolve_slot(
+                test.attribute(SLOT_ALIAS_ATTRIBUTE).unwrap_or_default(),
+                self.state.active_slot,
+                self.state.weapon_option.as_deref(),
+            );
+            return self.state.sheathed.iter().any(|own| own == slot);
+        }
+        if test.name == CAN_INTERACT_TEST {
+            return !self.state.interactor_disabled;
+        }
+        if let Some(answer) = Damage::answer_of(self.state.damage.as_ref(), test) {
+            return answer;
+        }
+        if self.state.new_use
+            && let Some(answer) = SpellSpawnState::None.answer(test)
+        {
+            return answer;
+        }
+        self.frame.engine.other(test)
+    }
+
+    fn external(&self, name: &str) -> bool {
+        self.frame.engine.external(name)
+    }
+
+    fn move_speed(&self, centi_mps: i32, compare: ValueCompare, output: bool) -> bool {
+        self.frame.engine.move_speed(centi_mps, compare, output)
+    }
+
+    fn source_tags(&self, source: &str, slot: &str) -> Vec<String> {
+        self.frame.engine.source_tags(source, slot)
+    }
+
+    fn analog_input(&self, test: &AnalogTest) -> bool {
+        test.holds(
+            &|input| self.input(input),
+            self.frame.stick,
+            self.frame.body_turn_deg,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use nw_content::fragment_states::FragmentState;
+    use nw_content::player_abilities::{
+        AbilityCast, AbilityList, FragmentMarker, FragmentTransition,
+    };
+    use nw_content::player_cage::{CageAction, CageList};
+    use nw_content::player_slayer::{SlayerFragment, SlayerRecipe, SlayerTable};
+    use nw_formats::mannequin::{
+        AbilityUse, FragmentCase, FragmentCooldown, GridAction, GroupClear, StateActivity,
+        StatusEffectChange, TagActivity, TagCase, TagGroup,
+    };
+
+    use super::*;
+
+    const IDLE: &str = "Idle";
+    const STRAFE: &str = "Strafe";
+    const ATTACK: &str = "Attack_Primary";
+    const FORWARD: &str = "ForwardNav";
+    const ATTACK_KEY: &str = "attack_primary";
+    const FLAIL: &str = "Flail";
+    const FULL_BODY: &str = "FullBody";
+    const ATTACK_MS: u64 = 500;
+    const FRAME_MS: u64 = 33;
+    const IDLE_STATE: u8 = 30;
+    const MOVE_STATE: u8 = 26;
+    const ATTACK_STATE: u8 = 9;
+    const CROUCH: &str = "Crouch";
+    const CROUCH_KEY: &str = "crouch";
+
+    struct NoEngine;
+
+    impl CageWorld for NoEngine {
+        fn tag(&self, _tag: &str) -> bool {
+            false
+        }
+        fn marker(&self, _marker: &str) -> bool {
+            false
+        }
+        fn input(&self, _input: &str) -> bool {
+            false
+        }
+    }
+
+    fn action(name: &str, fragment: &str, activation: Condition) -> ListAction {
+        ListAction {
+            name: name.to_owned(),
+            fragment: fragment.to_owned(),
+            activation: Some(activation),
+            deactivation: None,
+            tag_activities: Vec::new(),
+            ability: None,
+            casts: Vec::new(),
+            charge_take: None,
+            move_clears: Vec::new(),
+            group_clears: Vec::new(),
+            fragment_cases: Vec::new(),
+            state_activities: Vec::new(),
+        }
+    }
+
+    fn row(name: &str, length_ms: u64, loops: bool) -> FragmentRow {
+        FragmentRow {
+            name: name.to_owned(),
+            tags: Vec::new(),
+            scopes: vec![FULL_BODY.to_owned()],
+            length_ms,
+            loops,
+            markers: Vec::new(),
+            transitions: Vec::new(),
+            hit: None,
+            casts: Vec::new(),
+            mana_pays: Vec::new(),
+        }
+    }
+
+    fn aliased(name: &str, alias: &str) -> GridAction {
+        GridAction {
+            name: name.to_owned(),
+            alias: Some(alias.to_owned()),
+            ..GridAction::default()
+        }
+    }
+
+    fn rule(from: &str, to: &str, transition: RuleTransition) -> GridRule {
+        GridRule {
+            from: vec![from.to_owned()],
+            to: vec![to.to_owned()],
+            transition,
+            ..GridRule::default()
+        }
+    }
+
+    /// A grid of a stand and a move with no weapon and a flail's attack: the stand and the move
+    /// let anything start but themselves again; the attack lets nothing start.
+    fn cage() -> PlayerCage {
+        let names = |list: &[&str]| list.iter().map(|name| (*name).to_owned()).collect();
+        PlayerCage {
+            aliases: names(&["Idle", "Nav", "Attack", "Posture"]),
+            rules: vec![
+                rule(ANY_ALIAS, ANY_ALIAS, RuleTransition::Never),
+                rule("Idle", ANY_ALIAS, RuleTransition::Always),
+                rule("Nav", ANY_ALIAS, RuleTransition::Always),
+                rule("Idle", "Idle", RuleTransition::Never),
+                rule("Nav", "Nav", RuleTransition::Never),
+            ],
+            lists: vec![
+                CageList {
+                    path: "playeractions_nav.actionlist".to_owned(),
+                    aliased: vec![
+                        aliased("Idle", "Idle"),
+                        aliased("Nav", "Nav"),
+                        GridAction {
+                            ignored_by_grid: true,
+                            ..aliased("Crouch", "Posture")
+                        },
+                    ],
+                    list: AbilityList {
+                        actions: vec![
+                            action("Idle", IDLE, Condition::True),
+                            action("Nav", STRAFE, Condition::Input(InputTest::named(FORWARD))),
+                            ListAction {
+                                tag_activities: vec![TagActivity {
+                                    condition: Condition::True,
+                                    resets: false,
+                                    cases: Vec::new(),
+                                    default: Some(TagCase {
+                                        tag: CROUCH.to_owned(),
+                                        on_enter: TagChange::Set,
+                                        on_exit: TagChange::Keep,
+                                        delay_ms: 0,
+                                    }),
+                                }],
+                                ..action(
+                                    "Crouch",
+                                    "",
+                                    Condition::Input(InputTest::named(CROUCH_KEY)),
+                                )
+                            },
+                        ],
+                        fragments: vec![row(IDLE, 0, true), row(STRAFE, 0, true)],
+                        ..AbilityList::default()
+                    },
+                    engine: vec![CageAction::default(); 3],
+                },
+                CageList {
+                    path: "playeractions_attack.actionlist".to_owned(),
+                    aliased: vec![aliased("Attack", "Attack")],
+                    list: AbilityList {
+                        weapon_classes: vec![FLAIL.to_owned()],
+                        actions: vec![action(
+                            "Attack",
+                            ATTACK,
+                            Condition::Input(InputTest::named(ATTACK_KEY)),
+                        )],
+                        fragments: vec![row(ATTACK, ATTACK_MS, false)],
+                        ..AbilityList::default()
+                    },
+                    engine: vec![CageAction::default()],
+                },
+            ],
+            tag_groups: vec![TagGroup {
+                name: "Posture".to_owned(),
+                tags: names(&[STAND_TAG, CROUCH, "Prone"]),
+            }],
+            player_settings: Vec::new(),
+            reactions: Vec::new(),
+            reaction_table: String::new(),
+            ..PlayerCage::default()
+        }
+    }
+
+    fn slayer() -> PlayerSlayer {
+        let fragment = |name: &str| SlayerFragment {
+            name: name.to_owned(),
+            entries: vec![Vec::new()],
+        };
+        let recipe = |name: &str| SlayerRecipe {
+            name: Some(name.to_owned()),
+            ..SlayerRecipe::default()
+        };
+        PlayerSlayer::new(SlayerTable {
+            fragments: vec![fragment(IDLE), fragment(STRAFE), fragment(ATTACK)],
+            sequences: vec![recipe(IDLE), recipe(STRAFE), recipe(ATTACK)],
+            ..SlayerTable::default()
+        })
+    }
+
+    /// The separator of a sequence's fragment and tags in its name (`Idle_Aim`).
+    const SEQUENCE_NAME_SEPARATOR: &str = "_";
+
+    /// A slayer of fragment `fragment` alone whose sequence `number` is for the tags
+    /// `rows[number]`.
+    fn tagged_slayer(fragment: &str, rows: &[&[&str]]) -> PlayerSlayer {
+        let owned =
+            |tags: &[&str]| -> Vec<String> { tags.iter().map(|tag| (*tag).to_owned()).collect() };
+        PlayerSlayer::new(SlayerTable {
+            fragments: vec![SlayerFragment {
+                name: fragment.to_owned(),
+                entries: rows.iter().map(|tags| owned(tags)).collect(),
+            }],
+            sequences: rows
+                .iter()
+                .map(|tags| SlayerRecipe {
+                    name: Some(
+                        [&[fragment][..], *tags]
+                            .concat()
+                            .join(SEQUENCE_NAME_SEPARATOR),
+                    ),
+                    tags: owned(tags),
+                    ..SlayerRecipe::default()
+                })
+                .collect(),
+            ..SlayerTable::default()
+        })
+    }
+
+    /// Fragment `fragment` plays in state `state` of the body layer.
+    fn body_state(fragment: &str, state: u8) -> FragmentState {
+        FragmentState {
+            fragment: fragment.to_owned(),
+            layer: 0,
+            state,
+            starts: 1,
+            share: 1.0,
+        }
+    }
+
+    fn states() -> FragmentStates {
+        FragmentStates {
+            fragments: vec![
+                body_state(IDLE, IDLE_STATE),
+                body_state(STRAFE, MOVE_STATE),
+                body_state(ATTACK, ATTACK_STATE),
+            ],
+        }
+    }
+
+    fn frame<'a>(inputs: &[&str], weapon: &[&str], engine: &'a NoEngine) -> CageFrame<'a> {
+        let owned = |list: &[&str]| list.iter().map(|name| (*name).to_owned()).collect();
+        CageFrame {
+            frame_us: FRAME_MS * US_PER_MS,
+            inputs: owned(inputs),
+            weapon_classes: owned(weapon),
+            tags: Vec::new(),
+            drawn: true,
+            active_slot: 0,
+            stick: None,
+            body_turn_deg: 0.0,
+            settings: UNCHANGED_CLIENT_SETTINGS,
+            record_flags: 0,
+            key_abilities: Vec::new(),
+            engine,
+        }
+    }
+
+    /// An engine whose weapon in every main hand slot has the tags `tags`.
+    struct SlotEngine {
+        tags: Vec<String>,
+    }
+
+    impl CageWorld for SlotEngine {
+        fn tag(&self, _tag: &str) -> bool {
+            false
+        }
+        fn marker(&self, _marker: &str) -> bool {
+            false
+        }
+        fn input(&self, _input: &str) -> bool {
+            false
+        }
+        fn source_tags(&self, _source: &str, slot: &str) -> Vec<String> {
+            if slot.contains("MAIN_HAND") {
+                self.tags.clone()
+            } else {
+                Vec::new()
+            }
+        }
+    }
+
+    const NAV_GROUP: &str = "NavigationType";
+    const WALK: &str = "Walk";
+    const RUN: &str = "Run";
+    const RUN_KEY: &str = "run";
+    const STOP: &str = "Nav_Stop";
+    const STOP_KEY: &str = "stop";
+    const EXIT_MARKER: &str = "NavStop_Exit";
+    const SETTLE_MARKER: &str = "ResumeNav";
+    const EXIT_MS: u64 = 100;
+    const SETTLE_MS: u64 = 50;
+    const SHEATHE_KEY: &str = "sheathe";
+    const WEAPON_TAG: &str = "Flail";
+    const SLOT: &str = "MAIN_HAND_OPTION_1";
+    const UPGRADE_KEY: &str = "upgraded";
+    const UPGRADE: &str = "Ability_Upgrade";
+    const SETTING: &str = "LockedStrafeMovement";
+    const GAMEPAD_SETTING: &str = "LockedStrafeMovement_Alternate";
+    const DELAY_MS: u32 = 100;
+    const HELPER: &str = "Helper";
+    const GO_KEY: &str = "go";
+
+    fn set(tag: &str) -> TagCase {
+        TagCase {
+            tag: tag.to_owned(),
+            on_enter: TagChange::Set,
+            on_exit: TagChange::Unset,
+            delay_ms: 0,
+        }
+    }
+
+    fn engine_test(name: &str, attributes: &[(&str, &str)]) -> Condition {
+        Condition::Other(EngineTest {
+            name: name.to_owned(),
+            attributes: attributes
+                .iter()
+                .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+                .collect(),
+        })
+    }
+
+    /// A grid of one list with no weapon: `actions` with their aliases (`aliases`), their
+    /// fragment rows `fragments` and the rules `rules` after a first `* -> *` `Always` rule.
+    fn one_list(
+        actions: Vec<ListAction>,
+        aliases: &[&str],
+        fragments: Vec<FragmentRow>,
+        rules: Vec<GridRule>,
+    ) -> PlayerCage {
+        let mut names: Vec<String> = aliases.iter().map(|alias| (*alias).to_owned()).collect();
+        names.dedup();
+        PlayerCage {
+            aliases: names,
+            rules: [rule(ANY_ALIAS, ANY_ALIAS, RuleTransition::Always)]
+                .into_iter()
+                .chain(rules)
+                .collect(),
+            lists: vec![CageList {
+                path: "playeractions_test.actionlist".to_owned(),
+                aliased: actions
+                    .iter()
+                    .zip(aliases)
+                    .map(|(action, alias)| aliased(&action.name, alias))
+                    .collect(),
+                engine: vec![CageAction::default(); actions.len()],
+                list: AbilityList {
+                    actions,
+                    fragments,
+                    ..AbilityList::default()
+                },
+            }],
+            tag_groups: vec![TagGroup {
+                name: NAV_GROUP.to_owned(),
+                tags: vec![WALK.to_owned(), RUN.to_owned()],
+            }],
+            player_settings: vec![
+                "Combat_WIP".to_owned(),
+                SETTING.to_owned(),
+                GAMEPAD_SETTING.to_owned(),
+            ],
+            reactions: Vec::new(),
+            reaction_table: String::new(),
+            ..PlayerCage::default()
+        }
+    }
+
+    /// A basic attack of `fragment` whose hit is `hit`.
+    fn attack_of(fragment: &str, hit: AttackHit) -> BasicAttack {
+        BasicAttack {
+            action: fragment.to_owned(),
+            fragment: fragment.to_owned(),
+            damage_row: fragment.to_owned(),
+            hit,
+            length_ms: ATTACK_MS,
+            links: Vec::new(),
+            can_transition_ms: None,
+            dodge_cancel_ms: None,
+            block_disabled_ms: Vec::new(),
+            force_walk_ms: Vec::new(),
+            motion: None,
+            grit: Vec::new(),
+            hit_cases: Vec::new(),
+            ranged_attack: None,
+        }
+    }
+
+    /// A runner of one attack action on the attack key whose fragment hits with `hit`, and its
+    /// state after the first record with the key down.
+    fn attack_started(hit: AttackHit) -> (CageRunner, RunnerState) {
+        let attack = action(
+            ATTACK,
+            ATTACK,
+            Condition::Input(InputTest::named(ATTACK_KEY)),
+        );
+        let fragment = FragmentRow {
+            hit: Some(attack_of(ATTACK, hit)),
+            ..row(ATTACK, ATTACK_MS, false)
+        };
+        let runner = runner_of(
+            one_list(vec![attack], &[ATTACK], vec![fragment], Vec::new()),
+            RunnerSide::Server,
+        );
+        let mut state = RunnerState::default();
+        let engine = NoEngine;
+        runner.step(&mut state, &frame(&[ATTACK_KEY], &[], &engine));
+        (runner, state)
+    }
+
+    #[test]
+    fn a_new_action_shoots_the_entry_of_the_tags_it_sets_as_it_starts() {
+        // `Bow_Penetrating_Shoot` (`playeractions_archery`, build 25810808): it sets
+        // `PenetratingAim` as it starts; its `Bow_Shoot_UpperBody` entry `[Bow, PenetratingAim]`
+        // hits `Bow_Penetrating_Attack`, the `[Bow]` entry `BowAttack1`.
+        const SHOOT: &str = "Bow_Penetrating_Shoot";
+        const SHOOT_FRAGMENT: &str = "Bow_Shoot_UpperBody";
+        const SHOOT_KEY: &str = "attack_primary";
+        const BOW: &str = "Bow";
+        const PENETRATING_AIM: &str = "PenetratingAim";
+        const PLAIN_SHOT: &str = "BowAttack1";
+        const PENETRATING_SHOT: &str = "Bow_Penetrating_Attack";
+        const FIRE_MS: u64 = 100;
+        const RANGE_M: f32 = 50.0;
+        let shoot = ListAction {
+            tag_activities: vec![TagActivity {
+                condition: Condition::True,
+                resets: false,
+                cases: Vec::new(),
+                default: Some(set(PENETRATING_AIM)),
+            }],
+            ..action(
+                SHOOT,
+                SHOOT_FRAGMENT,
+                Condition::Input(InputTest::named(SHOOT_KEY)),
+            )
+        };
+        let entry = |tags: &[&str], damage_row: &str| FragmentRow {
+            tags: tags.iter().map(|tag| (*tag).to_owned()).collect(),
+            hit: Some(BasicAttack {
+                damage_row: damage_row.to_owned(),
+                ..attack_of(
+                    SHOOT_FRAGMENT,
+                    AttackHit::HitScan {
+                        fire_ms: FIRE_MS,
+                        range_m: RANGE_M,
+                    },
+                )
+            }),
+            ..row(SHOOT_FRAGMENT, ATTACK_MS, false)
+        };
+        let runner = runner_of(
+            one_list(
+                vec![shoot],
+                &[SHOOT],
+                vec![
+                    entry(&[BOW], PLAIN_SHOT),
+                    entry(&[BOW, PENETRATING_AIM], PENETRATING_SHOT),
+                ],
+                Vec::new(),
+            ),
+            RunnerSide::Server,
+        );
+        let mut state = RunnerState::default();
+        let engine = NoEngine;
+        let with_bow = CageFrame {
+            tags: vec![BOW.to_owned()],
+            ..frame(&[SHOOT_KEY], &[], &engine)
+        };
+        runner.step(&mut state, &with_bow);
+        let shot: Vec<String> = state
+            .take_ability_effects()
+            .into_iter()
+            .filter_map(|effect| match effect {
+                AbilityEffect::Shot { hit, .. } => Some(hit.damage_row),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(shot, [PENETRATING_SHOT]);
+    }
+
+    fn shots(effects: &[AbilityEffect]) -> usize {
+        effects
+            .iter()
+            .filter(|effect| matches!(effect, AbilityEffect::Shot { .. }))
+            .count()
+    }
+
+    fn strikes(effects: &[AbilityEffect]) -> usize {
+        effects
+            .iter()
+            .filter(|effect| matches!(effect, AbilityEffect::Strike { .. }))
+            .count()
+    }
+
+    #[test]
+    fn a_basic_attack_shoots_once_per_fragment_start_and_an_ability_step_strikes() {
+        const FIRE_MS: u64 = 100;
+        const RANGE_M: f32 = 50.0;
+        let (runner, mut state) = attack_started(AttackHit::HitScan {
+            fire_ms: FIRE_MS,
+            range_m: RANGE_M,
+        });
+        let engine = NoEngine;
+        let effects = state.take_ability_effects();
+        assert_eq!(shots(&effects), 1, "the start shoots");
+        assert_eq!(strikes(&effects), 0, "no ability step");
+        assert!(!state.runs_ability_step());
+        runner.step(&mut state, &frame(&[ATTACK_KEY], &[], &engine));
+        assert_eq!(
+            shots(&state.take_ability_effects()),
+            0,
+            "the fragment plays on"
+        );
+        runner.switch_fragment(&mut state, 0, ATTACK.to_owned(), vec![FULL_BODY.to_owned()]);
+        runner.step(&mut state, &frame(&[ATTACK_KEY], &[], &engine));
+        assert_eq!(
+            shots(&state.take_ability_effects()),
+            1,
+            "a fire again is a new start"
+        );
+        state.running[0].ability_step = true;
+        assert!(state.runs_ability_step());
+        runner.switch_fragment(&mut state, 0, ATTACK.to_owned(), vec![FULL_BODY.to_owned()]);
+        runner.step(&mut state, &frame(&[ATTACK_KEY], &[], &engine));
+        let effects = state.take_ability_effects();
+        assert_eq!(
+            (shots(&effects), strikes(&effects)),
+            (0, 1),
+            "an ability step strikes its hit"
+        );
+    }
+
+    /// A cooldown of a fragment ([`AbilityUse::fragment_cooldowns`]) starts as that fragment
+    /// starts, and that fragment alone is an ability step: the action's other fragments shoot as
+    /// a basic attack's (`Firearm_AimShoot_SubState`, `playeractions_firearms.actionlist`, build
+    /// 25810808: its aim's shot is the musket's aimed shot, and only its
+    /// `Firearm_Shoot_Primary_Upperbody_StoppingPower` starts Stopping Power's cooldown).
+    #[test]
+    fn a_fragment_s_cooldown_starts_with_it_and_makes_only_it_an_ability_step() {
+        const STOPPING_POWER: &str = "Firearm_Shoot_Primary_Upperbody_StoppingPower";
+        const COOLDOWN: &str = "Ability_Musket_StoppingPower";
+        const FIRE_MS: u64 = 100;
+        const RANGE_M: f32 = 50.0;
+        let shoot = ListAction {
+            ability: Some(AbilityUse {
+                fragment_cooldowns: vec![FragmentCooldown {
+                    fragment: STOPPING_POWER.to_owned(),
+                    ability: COOLDOWN.to_owned(),
+                }],
+                ..AbilityUse::default()
+            }),
+            ..action(
+                ATTACK,
+                ATTACK,
+                Condition::Input(InputTest::named(ATTACK_KEY)),
+            )
+        };
+        let fragment = |name: &str| FragmentRow {
+            hit: Some(attack_of(
+                name,
+                AttackHit::HitScan {
+                    fire_ms: FIRE_MS,
+                    range_m: RANGE_M,
+                },
+            )),
+            ..row(name, ATTACK_MS, false)
+        };
+        let runner = runner_of(
+            one_list(
+                vec![shoot],
+                &[ATTACK],
+                vec![fragment(ATTACK), fragment(STOPPING_POWER)],
+                Vec::new(),
+            ),
+            RunnerSide::Server,
+        );
+        let cooldowns = |effects: &[AbilityEffect]| -> Vec<String> {
+            effects
+                .iter()
+                .filter_map(|effect| match effect {
+                    AbilityEffect::Cooldown { ability, .. } => Some(ability.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let mut state = RunnerState::default();
+        let engine = NoEngine;
+        runner.step(&mut state, &frame(&[ATTACK_KEY], &[], &engine));
+        let effects = state.take_ability_effects();
+        assert_eq!(
+            (shots(&effects), strikes(&effects)),
+            (1, 0),
+            "the action's own fragment shoots"
+        );
+        assert!(
+            cooldowns(&effects).is_empty(),
+            "the action starts no cooldown"
+        );
+        assert!(!state.runs_ability_step());
+        runner.switch_fragment(
+            &mut state,
+            0,
+            STOPPING_POWER.to_owned(),
+            vec![FULL_BODY.to_owned()],
+        );
+        runner.step(&mut state, &frame(&[ATTACK_KEY], &[], &engine));
+        let effects = state.take_ability_effects();
+        assert_eq!(
+            cooldowns(&effects),
+            [COOLDOWN],
+            "its fragment starts the cooldown"
+        );
+        assert_eq!(
+            (shots(&effects), strikes(&effects)),
+            (0, 1),
+            "and strikes as an ability step"
+        );
+        assert!(state.runs_ability_step());
+        runner.switch_fragment(&mut state, 0, ATTACK.to_owned(), vec![FULL_BODY.to_owned()]);
+        runner.step(&mut state, &frame(&[ATTACK_KEY], &[], &engine));
+        let effects = state.take_ability_effects();
+        assert_eq!(
+            (shots(&effects), strikes(&effects)),
+            (1, 0),
+            "the own fragment shoots again"
+        );
+        assert!(cooldowns(&effects).is_empty());
+        assert!(!state.runs_ability_step());
+    }
+
+    /// A walk that started an action is followed by one more in the record ([`RECORD_WALKS`]):
+    /// `IdlePoseTransition_StandToCrouch` comes before `ToggleCrouch` in the walk and starts on
+    /// the `Crouch_Desired` that `ToggleCrouch` sets as it starts, and retail plays the
+    /// transition in the toggle record. The second walk starts no running action again: the
+    /// toggle starts once.
+    #[test]
+    fn an_action_that_starts_on_a_tag_set_in_its_record_starts_in_that_record() {
+        const TRANSITION: &str = "IdlePoseTransition_StandToCrouch";
+        const TOGGLE: &str = "ToggleCrouch";
+        const DESIRED: &str = "Crouch_Desired";
+        let transition = action(TRANSITION, TRANSITION, Condition::Tag(DESIRED.to_owned()));
+        let toggle = ListAction {
+            tag_activities: vec![TagActivity {
+                condition: Condition::True,
+                resets: true,
+                cases: Vec::new(),
+                default: Some(TagCase {
+                    on_exit: TagChange::Keep,
+                    ..set(DESIRED)
+                }),
+            }],
+            ..action(
+                TOGGLE,
+                TOGGLE,
+                Condition::Input(InputTest::named(CROUCH_KEY)),
+            )
+        };
+        let runner = runner_of(
+            one_list(
+                vec![transition, toggle],
+                &[TRANSITION, TOGGLE],
+                vec![row(TRANSITION, ATTACK_MS, false)],
+                Vec::new(),
+            ),
+            RunnerSide::Server,
+        );
+        let mut state = RunnerState::default();
+        let engine = NoEngine;
+        runner.step(&mut state, &frame(&[CROUCH_KEY], &[], &engine));
+        assert_eq!(running_names(&runner, &state), [TOGGLE, TRANSITION]);
+        let started = state
+            .take_ability_effects()
+            .into_iter()
+            .filter(|effect| matches!(effect, AbilityEffect::Started { .. }))
+            .count();
+        assert_eq!(started, 2, "each action starts once");
+    }
+
+    /// An action that a record's first walk starts starts its cooldown; the second walk reads it
+    /// running and starts no action that waits for no cooldown
+    /// (`ApplyCooldownIfExitShootersStance` after `Musket_ShootersStance_Shoot`,
+    /// `playeractions_ability_musket.actionlist`, build 25810808).
+    #[test]
+    fn a_cooldown_started_in_a_record_runs_for_the_record_s_second_walk() {
+        const SHOOT: &str = "Musket_ShootersStance_Shoot";
+        const APPLY: &str = "ApplyCooldownIfExitShootersStance";
+        const STANCE: &str = "Ability_Musket_ShootersStance";
+        let shoot = ListAction {
+            ability: Some(AbilityUse {
+                starts_cooldowns: vec![STANCE.to_owned()],
+                ..AbilityUse::default()
+            }),
+            ..action(SHOOT, SHOOT, Condition::Input(InputTest::named(ATTACK_KEY)))
+        };
+        let apply = action(
+            APPLY,
+            APPLY,
+            Condition::All(vec![
+                Condition::ActionStatus {
+                    action: SHOOT.to_owned(),
+                    status: ActionPhase::Installed,
+                    time: None,
+                },
+                Condition::Not(Box::new(Condition::Cooldown(CooldownTest {
+                    ability: STANCE.to_owned(),
+                    infinite: false,
+                }))),
+            ]),
+        );
+        let runner = runner_of(
+            one_list(
+                vec![apply, shoot],
+                &[APPLY, SHOOT],
+                vec![row(SHOOT, ATTACK_MS, false)],
+                Vec::new(),
+            ),
+            RunnerSide::Server,
+        );
+        let mut state = RunnerState::default();
+        let engine = NoEngine;
+        runner.step(&mut state, &frame(&[ATTACK_KEY], &[], &engine));
+        assert_eq!(running_names(&runner, &state), [SHOOT]);
+    }
+
+    /// An engine that holds the passive abilities `held`.
+    struct HoldingEngine {
+        held: &'static [&'static str],
+    }
+
+    impl CageWorld for HoldingEngine {
+        fn tag(&self, _tag: &str) -> bool {
+            false
+        }
+        fn marker(&self, _marker: &str) -> bool {
+            false
+        }
+        fn input(&self, _input: &str) -> bool {
+            false
+        }
+        fn ability_active(&self, ability: &str) -> bool {
+            self.held
+                .iter()
+                .any(|own| own.eq_ignore_ascii_case(ability))
+        }
+    }
+
+    /// An action that only performs an ability is a step of it only for a character who holds
+    /// that ability ([`AbilityUse::uses_ability`]): the attacks of `playeractions_attack` (build
+    /// 25810808) perform `MarauderPass5`, which no table has, and stay basic attacks (their melee
+    /// hits stay with the attack keys); a heart rune's action performs the rune's ability, which
+    /// the worn rune grants.
+    #[test]
+    fn a_perform_makes_an_ability_step_only_of_an_ability_the_character_holds() {
+        const PERFORMED: &str = "Ability_Rune_FireStorm";
+        let performing = ListAction {
+            ability: Some(AbilityUse {
+                performs: vec![PERFORMED.to_owned()],
+                ..AbilityUse::default()
+            }),
+            ..action(
+                ATTACK,
+                ATTACK,
+                Condition::Input(InputTest::named(ATTACK_KEY)),
+            )
+        };
+        let runner = runner_of(
+            one_list(
+                vec![performing],
+                &[ATTACK],
+                vec![row(ATTACK, ATTACK_MS, false)],
+                Vec::new(),
+            ),
+            RunnerSide::Server,
+        );
+        let step_of = |held: &'static [&'static str]| {
+            let engine = HoldingEngine { held };
+            let mut state = RunnerState::default();
+            runner.step(
+                &mut state,
+                &CageFrame {
+                    engine: &engine,
+                    ..frame(&[ATTACK_KEY], &[], &NoEngine)
+                },
+            );
+            assert_eq!(state.running.len(), 1, "the action starts");
+            state.runs_ability_step()
+        };
+        assert!(
+            !step_of(&[]),
+            "a perform of an ability not held is a basic attack"
+        );
+        assert!(
+            step_of(&[PERFORMED]),
+            "a perform of a held ability is its step"
+        );
+    }
+
+    /// A fishing-like action disables the interactor as it starts and enables it as it ends
+    /// (`DisableInteractor` `OnEnter="Disable" OnExit="Enable"`).
+    #[test]
+    fn can_interact_is_off_while_a_disabling_action_runs() {
+        let disabling = ListAction {
+            state_activities: vec![StateActivity {
+                condition: Condition::True,
+                resets: false,
+                cases: Vec::new(),
+                default: Some(StateCase::Interactor {
+                    on_enter: Some(false),
+                    on_exit: Some(true),
+                }),
+            }],
+            ..action(
+                ATTACK,
+                ATTACK,
+                Condition::Input(InputTest::named(ATTACK_KEY)),
+            )
+        };
+        let runner = runner_of(
+            one_list(
+                vec![disabling],
+                &[ATTACK],
+                vec![row(ATTACK, ATTACK_MS, false)],
+                Vec::new(),
+            ),
+            RunnerSide::Server,
+        );
+        let engine = NoEngine;
+        let can_interact = EngineTest::named(CAN_INTERACT_TEST);
+        let mut state = RunnerState::default();
+        let idle = frame(&[], &[], &engine);
+        assert!(RunnerWorld::of(&runner, &state, &idle).other(&can_interact));
+        let pressed = frame(&[ATTACK_KEY], &[], &engine);
+        runner.step(&mut state, &pressed);
+        assert_eq!(state.running.len(), 1);
+        assert!(
+            !RunnerWorld::of(&runner, &state, &pressed).other(&can_interact),
+            "the action disabled it"
+        );
+        while !state.running.is_empty() {
+            runner.step(&mut state, &idle);
+        }
+        assert!(
+            RunnerWorld::of(&runner, &state, &idle).other(&can_interact),
+            "its end enabled it"
+        );
+    }
+
+    /// An action runs from the record that starts it to the one that ends it, by its name in
+    /// any case.
+    #[test]
+    fn an_action_runs_by_its_name_while_it_plays() {
+        let runner = runner_of(
+            one_list(
+                vec![action(
+                    ATTACK,
+                    ATTACK,
+                    Condition::Input(InputTest::named(ATTACK_KEY)),
+                )],
+                &[ATTACK],
+                vec![row(ATTACK, ATTACK_MS, false)],
+                Vec::new(),
+            ),
+            RunnerSide::Server,
+        );
+        let engine = NoEngine;
+        let mut state = RunnerState::default();
+        assert!(!runner.runs(&state, ATTACK));
+        runner.step(&mut state, &frame(&[ATTACK_KEY], &[], &engine));
+        assert!(runner.runs(&state, &ATTACK.to_ascii_uppercase()));
+        let idle = frame(&[], &[], &engine);
+        while !state.running.is_empty() {
+            runner.step(&mut state, &idle);
+        }
+        assert!(!runner.runs(&state, ATTACK), "it ended");
+    }
+
+    /// The shot of an action that casts a spell is the spell's: the runner casts the spell and
+    /// shoots no shot of the fragment, and a stance's attack of that action is a spell shot
+    /// ([`CageRunner::is_spell_shot`], by the action's name in any case). A melee hit of such an
+    /// action, and a shot of an action with no cast, are their own.
+    #[test]
+    fn a_shot_of_an_action_that_casts_a_spell_is_the_spell_s() {
+        const FIRE_MS: u64 = 100;
+        const RANGE_M: f32 = 50.0;
+        const WINDOW_MS: [u64; 2] = [100, 200];
+        const SPELL: &str = "Elemental_Fire_Projectile";
+        const SHOOT: &str = "Bow_Shoot_HipFire";
+        const SHOOT_KEY: &str = "attack_shoot";
+        let shot = AttackHit::HitScan {
+            fire_ms: FIRE_MS,
+            range_m: RANGE_M,
+        };
+        let casting = ListAction {
+            casts: vec![AbilityCast {
+                condition: Condition::True,
+                kind: CastKind::Plain,
+                spell: SpellRow {
+                    id: SPELL.to_owned(),
+                    types: None,
+                    shape: None,
+                    radius_m: None,
+                    cast_distance_m: None,
+                    duration_ms: None,
+                    damage_row: Some(ATTACK.to_owned()),
+                    status_effects: Vec::new(),
+                    target_types: None,
+                    mana_cost: None,
+                    projectile: None,
+                    clear_on_exit: false,
+                    clear_on_end: false,
+                    secondary: None,
+                },
+            }],
+            ..action(
+                ATTACK,
+                ATTACK,
+                Condition::Input(InputTest::named(ATTACK_KEY)),
+            )
+        };
+        let shooting = action(SHOOT, SHOOT, Condition::Input(InputTest::named(SHOOT_KEY)));
+        let fragment = FragmentRow {
+            hit: Some(attack_of(ATTACK, shot.clone())),
+            ..row(ATTACK, ATTACK_MS, false)
+        };
+        let runner = runner_of(
+            one_list(
+                vec![casting, shooting],
+                &[ATTACK, SHOOT],
+                vec![fragment],
+                Vec::new(),
+            ),
+            RunnerSide::Server,
+        );
+        let mut state = RunnerState::default();
+        let engine = NoEngine;
+        runner.step(&mut state, &frame(&[ATTACK_KEY], &[], &engine));
+        let effects = state.take_ability_effects();
+        let casts = effects
+            .iter()
+            .filter(|effect| matches!(effect, AbilityEffect::Cast { .. }))
+            .count();
+        assert_eq!((shots(&effects), casts), (0, 1), "the spell, no shot");
+        assert!(runner.is_spell_shot(&attack_of(ATTACK, shot.clone())));
+        assert!(
+            runner.is_spell_shot(&attack_of(&ATTACK.to_ascii_uppercase(), shot.clone())),
+            "by its name in any case"
+        );
+        let melee = AttackHit::Melee {
+            window_ms: WINDOW_MS,
+            homing: None,
+            shapes: Vec::new(),
+        };
+        assert!(
+            !runner.is_spell_shot(&attack_of(ATTACK, melee)),
+            "its melee hit"
+        );
+        assert!(
+            !runner.is_spell_shot(&attack_of(SHOOT, shot)),
+            "a shot of an action with no cast"
+        );
+    }
+
+    #[test]
+    fn a_basic_melee_attack_sends_no_shot() {
+        const WINDOW_MS: [u64; 2] = [100, 200];
+        let (_, mut state) = attack_started(AttackHit::Melee {
+            window_ms: WINDOW_MS,
+            homing: None,
+            shapes: Vec::new(),
+        });
+        let effects = state.take_ability_effects();
+        assert_eq!((shots(&effects), strikes(&effects)), (0, 0));
+    }
+
+    fn running_names(runner: &CageRunner, state: &RunnerState) -> Vec<String> {
+        runner
+            .running(state)
+            .iter()
+            .map(|text| text.split(':').next().unwrap_or_default().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn a_moderate_own_cell_reinstalls_in_place_and_starts_its_reset_tags_again() {
+        let nav = ListAction {
+            tag_activities: vec![TagActivity {
+                condition: Condition::True,
+                resets: true,
+                cases: vec![(Condition::Input(InputTest::named(RUN_KEY)), set(RUN))],
+                default: Some(set(WALK)),
+            }],
+            ..action("Nav", STRAFE, Condition::Input(InputTest::named(FORWARD)))
+        };
+        let cage = one_list(vec![nav], &["Nav"], vec![row(STRAFE, 0, true)], Vec::new());
+        let (slayer, states) = (slayer(), states());
+        let runner = CageRunner::new(
+            Arc::new(cage),
+            Arc::new(slayer),
+            Arc::new(states),
+            RunnerSide::Server,
+        );
+        let engine = NoEngine;
+        let mut state = RunnerState::default();
+        runner.step(&mut state, &frame(&[FORWARD], &[], &engine));
+        assert_eq!(state.tags(), [WALK]);
+        let started = state.running[0].fragment_us;
+        runner.step(&mut state, &frame(&[FORWARD, RUN_KEY], &[], &engine));
+        assert_eq!(state.tags(), [RUN], "the speed tag picks its case again");
+        assert_eq!(
+            state.running[0].fragment_us, started,
+            "the fragment plays on"
+        );
+    }
+
+    #[test]
+    fn an_action_ends_on_its_exit_marker_and_its_branch_clear_waits_for_the_settle() {
+        let stop = ListAction {
+            deactivation: Some(Condition::Marker(EXIT_MARKER.to_owned())),
+            tag_activities: vec![TagActivity {
+                condition: Condition::True,
+                resets: false,
+                cases: Vec::new(),
+                default: Some(TagCase {
+                    on_exit: TagChange::Keep,
+                    ..set(WALK)
+                }),
+            }],
+            group_clears: vec![GroupClear {
+                condition: Condition::Not(Box::new(Condition::Marker(SETTLE_MARKER.to_owned()))),
+                resets: false,
+                group: NAV_GROUP.to_owned(),
+                on_enter: true,
+                on_exit: false,
+            }],
+            ..action(STOP, STOP, Condition::Input(InputTest::named(STOP_KEY)))
+        };
+        let marker = |name: &str, start_ms, end_ms| FragmentMarker {
+            name: name.to_owned(),
+            start_ms,
+            end_ms,
+        };
+        let fragment = FragmentRow {
+            markers: vec![
+                marker(SETTLE_MARKER, 0, Some(SETTLE_MS)),
+                marker(EXIT_MARKER, EXIT_MS, None),
+            ],
+            ..row(STOP, 4_000, false)
+        };
+        let cage = one_list(vec![stop], &["Nav"], vec![fragment], Vec::new());
+        let (slayer, states) = (slayer(), states());
+        let runner = CageRunner::new(
+            Arc::new(cage),
+            Arc::new(slayer),
+            Arc::new(states),
+            RunnerSide::Server,
+        );
+        let engine = NoEngine;
+        let mut state = RunnerState::default();
+        runner.step(&mut state, &frame(&[STOP_KEY], &[], &engine));
+        assert_eq!(state.tags(), [WALK], "settling: no clear yet");
+        let mut records = 1;
+        while state.tags() == [WALK] {
+            runner.step(&mut state, &frame(&[], &[], &engine));
+            records += 1;
+        }
+        // The fragment's time counts the record that started it
+        // ([`RunnerState::record_start_us`]): the settle is over in the record whose time
+        // reaches its end.
+        assert_eq!(
+            records,
+            usize::try_from(SETTLE_MS.div_ceil(FRAME_MS)).expect("records"),
+            "the clear comes once the settle marker is over"
+        );
+        assert_eq!(running_names(&runner, &state), [STOP]);
+        while !state.running.is_empty() {
+            runner.step(&mut state, &frame(&[], &[], &engine));
+        }
+        // Its time counts its start record ([`RunnerState::record_start_us`]): it ends in the
+        // record whose time reaches the exit marker.
+        assert!(
+            state.now_ms() >= EXIT_MS && state.now_ms() < EXIT_MS + 2 * FRAME_MS,
+            "it ends on its exit marker, long before its 4 s fragment: {}",
+            state.now_ms()
+        );
+    }
+
+    #[test]
+    fn an_action_that_stops_on_its_fragment_done_stops_at_the_end_of_its_clip() {
+        // The run's `Nav_Stop` of build 25810808: 0.733 s of clip (its entry's blend-out of
+        // 0.2 s does not count: [`FragmentRow::done_at`]).
+        const LENGTH_MS: u64 = 733;
+        let stop = ListAction {
+            deactivation: Some(Condition::FragmentDone {
+                fragment: None,
+                exit_offset_ms: 0,
+            }),
+            ..action(STOP, STOP, Condition::Input(InputTest::named(STOP_KEY)))
+        };
+        let fragment = row(STOP, LENGTH_MS, false);
+        let cage = one_list(vec![stop], &["Nav"], vec![fragment], Vec::new());
+        let (slayer, states) = (slayer(), states());
+        let runner = CageRunner::new(
+            Arc::new(cage),
+            Arc::new(slayer),
+            Arc::new(states),
+            RunnerSide::Server,
+        );
+        let engine = NoEngine;
+        let mut state = RunnerState::default();
+        runner.step(&mut state, &frame(&[STOP_KEY], &[], &engine));
+        assert_eq!(running_names(&runner, &state), [STOP]);
+        let started = state.running[0].fragment_us;
+        while !state.running.is_empty() {
+            runner.step(&mut state, &frame(&[], &[], &engine));
+        }
+        let played = span_ms(started, state.clock_us);
+        assert!(
+            (LENGTH_MS..LENGTH_MS + FRAME_MS).contains(&played),
+            "it stops on the first record past 0.733 s: {played}"
+        );
+    }
+
+    #[test]
+    fn a_fragment_whose_tags_lose_every_row_plays_its_row_to_the_end() {
+        // Play 20261206c from record 3340: `Nav_Stop` on its sprint row (1.5 s) clears its
+        // `NavigationType` once its settle is over (267 ms), no row holds after that, and the
+        // client plays the sprint row on; its first row (`Crouch`, `Exhausted`) would end it on
+        // its `NavStop_Exit` at 333 ms.
+        const SPRINT_ROW_MS: u64 = 1_500;
+        const FIRST_ROW_MS: u64 = 30_000;
+        const SETTLE_END_MS: u64 = 267;
+        const FIRST_ROW_EXIT_MS: u64 = 333;
+        const SPRINT_SEQUENCE: u32 = 0;
+        let stop = ListAction {
+            deactivation: Some(Condition::Any(vec![
+                Condition::FragmentDone {
+                    fragment: None,
+                    exit_offset_ms: 0,
+                },
+                Condition::Marker(EXIT_MARKER.to_owned()),
+            ])),
+            tag_activities: vec![TagActivity {
+                condition: Condition::True,
+                resets: false,
+                cases: Vec::new(),
+                default: Some(set(RUN)),
+            }],
+            group_clears: vec![GroupClear {
+                condition: Condition::Not(Box::new(Condition::Marker(SETTLE_MARKER.to_owned()))),
+                resets: false,
+                group: NAV_GROUP.to_owned(),
+                on_enter: true,
+                on_exit: true,
+            }],
+            ..action(STOP, STOP, Condition::Input(InputTest::named(STOP_KEY)))
+        };
+        let marker = |name: &str, start_ms, end_ms| FragmentMarker {
+            name: name.to_owned(),
+            start_ms,
+            end_ms,
+        };
+        let first = FragmentRow {
+            tags: vec![CROUCH.to_owned()],
+            markers: vec![
+                marker(SETTLE_MARKER, 0, Some(SETTLE_END_MS)),
+                marker(EXIT_MARKER, FIRST_ROW_EXIT_MS, None),
+            ],
+            ..row(STOP, FIRST_ROW_MS, false)
+        };
+        let sprint = FragmentRow {
+            tags: vec![RUN.to_owned()],
+            markers: vec![marker(SETTLE_MARKER, 0, Some(SETTLE_END_MS))],
+            ..row(STOP, SPRINT_ROW_MS, false)
+        };
+        let cage = one_list(vec![stop], &["Nav"], vec![first, sprint], Vec::new());
+        let runner = CageRunner::new(
+            Arc::new(cage),
+            Arc::new(tagged_slayer(STOP, &[&[RUN], &[CROUCH]])),
+            Arc::new(FragmentStates {
+                fragments: vec![body_state(STOP, IDLE_STATE)],
+            }),
+            RunnerSide::Server,
+        );
+        let engine = NoEngine;
+        let mut state = RunnerState::default();
+        let first_play = runner.step(&mut state, &frame(&[STOP_KEY], &[], &engine));
+        let played_row = Some((IDLE_STATE, Some(SPRINT_SEQUENCE)));
+        assert_eq!(first_layer(&first_play), played_row);
+        let started = state.running[0].fragment_us;
+        let mut cleared = false;
+        while !state.running.is_empty() {
+            let plays = runner.step(&mut state, &frame(&[], &[], &engine));
+            if !state.running.is_empty() {
+                cleared |= !state.tags().iter().any(|tag| tag == RUN);
+                assert_eq!(first_layer(&plays), played_row, "the sprint row plays on");
+            }
+        }
+        assert!(
+            cleared,
+            "the clear put out the navigation tags while it played"
+        );
+        let played = span_ms(started, state.clock_us);
+        assert!(
+            (SPRINT_ROW_MS..SPRINT_ROW_MS + FRAME_MS).contains(&played),
+            "it ends at the end of its sprint row: {played}"
+        );
+    }
+
+    #[test]
+    fn a_looping_fragment_whose_tags_give_another_row_plays_that_row() {
+        // Play 20261204: `Idle_Bow_Aim` to `Idle_Bow` and `Strafe_Bow_Aim` to `Strafe_Bow`
+        // inside one fragment, with no take-over between.
+        const AIM: &str = "Aim";
+        const AIM_KEY: &str = "aim";
+        const PLAIN_SEQUENCE: u32 = 0;
+        const AIM_SEQUENCE: u32 = 1;
+        let idle = ListAction {
+            tag_activities: vec![TagActivity {
+                condition: Condition::Input(InputTest::named(AIM_KEY)),
+                resets: false,
+                cases: Vec::new(),
+                default: Some(set(AIM)),
+            }],
+            ..action(IDLE, IDLE, Condition::True)
+        };
+        let aimed = FragmentRow {
+            tags: vec![AIM.to_owned()],
+            ..row(IDLE, 0, true)
+        };
+        let cage = one_list(
+            vec![idle],
+            &["Idle"],
+            vec![row(IDLE, 0, true), aimed],
+            vec![rule("Idle", "Idle", RuleTransition::Never)],
+        );
+        let runner = CageRunner::new(
+            Arc::new(cage),
+            Arc::new(tagged_slayer(IDLE, &[&[], &[AIM]])),
+            Arc::new(FragmentStates {
+                fragments: vec![body_state(IDLE, IDLE_STATE)],
+            }),
+            RunnerSide::Server,
+        );
+        let engine = NoEngine;
+        let mut state = RunnerState::default();
+        let still = runner.step(&mut state, &frame(&[], &[], &engine));
+        assert_eq!(
+            first_layer(&still),
+            Some((IDLE_STATE, Some(PLAIN_SEQUENCE)))
+        );
+        let started = state.running[0].fragment_us;
+        let aiming = runner.step(&mut state, &frame(&[AIM_KEY], &[], &engine));
+        assert_eq!(
+            first_layer(&aiming),
+            Some((IDLE_STATE, Some(AIM_SEQUENCE))),
+            "the aim row holds and plays"
+        );
+        let after = runner.step(&mut state, &frame(&[], &[], &engine));
+        assert_eq!(
+            first_layer(&after),
+            Some((IDLE_STATE, Some(PLAIN_SEQUENCE))),
+            "the plain row holds again and plays"
+        );
+        assert_eq!(
+            state.running[0].fragment_us, started,
+            "one fragment plays on"
+        );
+    }
+
+    #[test]
+    fn an_action_changes_the_status_effects_of_its_branches_as_it_starts_and_stops() {
+        // The ranged attack's sprint delay under `Not IsMelee` (`playeractions_attack`, build
+        // 25810808), and an activity of the four row kinds.
+        const SHOOT: &str = "Attack_Shoot";
+        const SHOOT_KEY: &str = "attack_shoot";
+        const MELEE: &str = "Melee";
+        const LENGTH_MS: u64 = 100;
+        let effects = |change: StatusEffectChange| StateActivity {
+            condition: Condition::True,
+            resets: false,
+            cases: Vec::new(),
+            default: Some(StateCase::StatusEffects(change)),
+        };
+        let owned = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect();
+        let shoot = ListAction {
+            deactivation: Some(Condition::FragmentDone {
+                fragment: None,
+                exit_offset_ms: 0,
+            }),
+            state_activities: vec![
+                StateActivity {
+                    condition: Condition::Not(Box::new(Condition::Tag(MELEE.to_owned()))),
+                    ..effects(StatusEffectChange {
+                        apply_on_enter: owned(&["Sprint_Delay_Timer"]),
+                        ..StatusEffectChange::default()
+                    })
+                },
+                effects(StatusEffectChange {
+                    remove_on_enter: owned(&["Old"]),
+                    apply_on_exit: owned(&["After"]),
+                    remove_on_exit: owned(&["During"]),
+                    owned_only: true,
+                    ..StatusEffectChange::default()
+                }),
+            ],
+            ..action(SHOOT, SHOOT, Condition::Input(InputTest::named(SHOOT_KEY)))
+        };
+        let cage = one_list(
+            vec![shoot],
+            &["Attack"],
+            vec![row(SHOOT, LENGTH_MS, false)],
+            Vec::new(),
+        );
+        let (slayer, states) = (slayer(), states());
+        let runner = CageRunner::new(
+            Arc::new(cage),
+            Arc::new(slayer),
+            Arc::new(states),
+            RunnerSide::Server,
+        );
+        let engine = NoEngine;
+        let removed = |effect: &str| EffectChange::Remove {
+            effect: effect.to_owned(),
+            one_stack: false,
+            owned_only: true,
+        };
+        let mut state = RunnerState::default();
+        runner.step(&mut state, &frame(&[SHOOT_KEY], &[], &engine));
+        assert_eq!(
+            state.take_effects(),
+            [
+                EffectChange::Apply("Sprint_Delay_Timer".to_owned()),
+                removed("Old")
+            ]
+        );
+        while !state.running.is_empty() {
+            runner.step(&mut state, &frame(&[], &[], &engine));
+        }
+        assert_eq!(
+            state.take_effects(),
+            [removed("During"), EffectChange::Apply("After".to_owned())],
+            "the delay has no exit row"
+        );
+        let melee = CageFrame {
+            tags: vec![MELEE.to_owned()],
+            ..frame(&[SHOOT_KEY], &[], &engine)
+        };
+        runner.step(&mut state, &melee);
+        assert_eq!(
+            state.take_effects(),
+            [removed("Old")],
+            "a melee attack does not delay the sprint"
+        );
+    }
+
+    #[test]
+    fn a_held_key_that_its_press_start_cleared_reads_held_again_and_gives_the_heavy() {
+        const PRESS: &str = "Attack_Start_Charge";
+        const LIGHT: &str = "Attack_Primary_C1";
+        const HEAVY: &str = "Attack_Heavy";
+        const PRESS_KEY: &str = "attack_primary";
+        const HOLD_KEY: &str = "attack_primary_hold";
+        const RELEASE_KEY: &str = "attack_primary_release";
+        const LIGHT_UNTIL_MS: u64 = 333;
+        const HEAVY_UNTIL_MS: u64 = 667;
+        let cleared = |input: &str| StateActivity {
+            condition: Condition::True,
+            resets: false,
+            cases: Vec::new(),
+            default: Some(StateCase::ClearInput {
+                input: input.to_owned(),
+                on_enter: true,
+                on_exit: false,
+            }),
+        };
+        let press = ListAction {
+            state_activities: vec![cleared(PRESS_KEY), cleared(HOLD_KEY)],
+            ..action(PRESS, PRESS, Condition::Input(InputTest::named(PRESS_KEY)))
+        };
+        let never = || Condition::Not(Box::new(Condition::True));
+        let transition = |to: &str, condition: Condition, start_ms, end_ms| FragmentTransition {
+            to: TransitionTo::Action(to.to_owned()),
+            input: None,
+            condition: Some(condition),
+            start_ms,
+            end_ms: Some(end_ms),
+            buffer_start_ms: None,
+        };
+        // The great axe's press start (`player_greataxe.adb`, build 25810808), trimmed.
+        let press_row = FragmentRow {
+            transitions: vec![
+                transition(
+                    LIGHT,
+                    Condition::All(vec![
+                        Condition::Not(Box::new(Condition::Input(InputTest::named(PRESS_KEY)))),
+                        Condition::Not(Box::new(Condition::Input(InputTest::named(HOLD_KEY)))),
+                    ]),
+                    0,
+                    LIGHT_UNTIL_MS,
+                ),
+                transition(
+                    HEAVY,
+                    Condition::Input(InputTest::named(RELEASE_KEY)),
+                    LIGHT_UNTIL_MS,
+                    HEAVY_UNTIL_MS,
+                ),
+            ],
+            ..row(PRESS, 700, false)
+        };
+        let cage = one_list(
+            vec![
+                press,
+                action(LIGHT, LIGHT, never()),
+                action(HEAVY, HEAVY, never()),
+            ],
+            &["Attack", "Attack", "Attack"],
+            vec![
+                press_row,
+                row(LIGHT, ATTACK_MS, false),
+                row(HEAVY, ATTACK_MS, false),
+            ],
+            Vec::new(),
+        );
+        let (slayer, states) = (slayer(), states());
+        let runner = CageRunner::new(
+            Arc::new(cage),
+            Arc::new(slayer),
+            Arc::new(states),
+            RunnerSide::Server,
+        );
+        let engine = NoEngine;
+        let mut held = RunnerState::default();
+        runner.step(&mut held, &frame(&[PRESS_KEY], &[], &engine));
+        while held.now_ms() < LIGHT_UNTIL_MS + FRAME_MS {
+            runner.step(&mut held, &frame(&[HOLD_KEY], &[], &engine));
+            assert_eq!(running_names(&runner, &held), [PRESS], "held: no light");
+        }
+        runner.step(&mut held, &frame(&[RELEASE_KEY], &[], &engine));
+        runner.step(&mut held, &frame(&[], &[], &engine));
+        assert_eq!(running_names(&runner, &held), [HEAVY]);
+        let mut tapped = RunnerState::default();
+        runner.step(&mut tapped, &frame(&[PRESS_KEY], &[], &engine));
+        runner.step(&mut tapped, &frame(&[], &[], &engine));
+        runner.step(&mut tapped, &frame(&[], &[], &engine));
+        assert_eq!(
+            running_names(&runner, &tapped),
+            [LIGHT],
+            "let go at once: the light"
+        );
+    }
+
+    #[test]
+    fn a_draw_unsheathes_the_hand_and_sets_the_weapon_tags_of_the_slot() {
+        let sheathed = engine_test(SHEATHED_TEST, &[(SLOT_ALIAS_ATTRIBUTE, SLOT)]);
+        let case = |case: StateCase| StateActivity {
+            condition: Condition::True,
+            resets: false,
+            cases: Vec::new(),
+            default: Some(case),
+        };
+        let draw = ListAction {
+            state_activities: vec![
+                case(StateCase::Sheathe {
+                    slot: SLOT.to_owned(),
+                    sheathe: false,
+                    on_enter: TagChange::Set,
+                    on_exit: TagChange::Keep,
+                }),
+                case(StateCase::SourceTags {
+                    source: "PaperdollSlot".to_owned(),
+                    slot: ACTIVE_MAIN_HAND.to_owned(),
+                    on_enter: TagChange::Set,
+                    on_exit: TagChange::Keep,
+                }),
+            ],
+            ..action(
+                "Unsheathe",
+                "",
+                Condition::All(vec![
+                    Condition::Input(InputTest::named(SHEATHE_KEY)),
+                    sheathed,
+                ]),
+            )
+        };
+        let cage = one_list(vec![draw], &["Sheathe"], Vec::new(), Vec::new());
+        let (slayer, states) = (slayer(), states());
+        let runner = CageRunner::new(
+            Arc::new(cage),
+            Arc::new(slayer),
+            Arc::new(states),
+            RunnerSide::Server,
+        );
+        let engine = SlotEngine {
+            tags: vec![WEAPON_TAG.to_owned()],
+        };
+        let mut state = RunnerState::standing();
+        // The key's record: the server's gear still has the weapon away.
+        let key_record = CageFrame {
+            inputs: vec![SHEATHE_KEY.to_owned()],
+            drawn: false,
+            engine: &engine,
+            ..frame(&[], &[], &NoEngine)
+        };
+        runner.step(&mut state, &key_record);
+        assert_eq!(state.tags(), [STAND_TAG, WEAPON_TAG]);
+        assert_eq!(
+            state.sheathed,
+            [MAIN_HAND_SLOTS[1], MAIN_HAND_SLOTS[2], OFF_HAND],
+            "main-hand option 1 is drawn while options 2, 3 and off-hand stay sheathed"
+        );
+        assert_eq!(
+            state.take_hand_change(),
+            Some(MainHand {
+                active_slot: 0,
+                drawn: true
+            }),
+            "the server's gear takes the draw"
+        );
+        let drawn = CageFrame {
+            drawn: true,
+            engine: &engine,
+            ..frame(&[], &[], &NoEngine)
+        };
+        runner.step(&mut state, &drawn);
+        assert_eq!(
+            state.sheathed,
+            [MAIN_HAND_SLOTS[1], MAIN_HAND_SLOTS[2], OFF_HAND],
+            "the gear that took the draw sets no slot again: the off hand is the lists'"
+        );
+        assert_eq!(state.take_hand_change(), None, "taken once");
+    }
+
+    #[test]
+    fn the_weapon_tags_of_a_draw_leave_as_the_gear_draws_another_weapon() {
+        const OTHER_WEAPON_TAG: &str = "Spear";
+        let draw = ListAction {
+            state_activities: vec![StateActivity {
+                condition: Condition::True,
+                resets: false,
+                cases: Vec::new(),
+                default: Some(StateCase::SourceTags {
+                    source: PAPERDOLL_SOURCE.to_owned(),
+                    slot: ACTIVE_MAIN_HAND.to_owned(),
+                    on_enter: TagChange::Set,
+                    on_exit: TagChange::Keep,
+                }),
+            }],
+            ..action(
+                "Unsheathe",
+                "",
+                Condition::Input(InputTest::named(SHEATHE_KEY)),
+            )
+        };
+        let cage = one_list(vec![draw], &["Sheathe"], Vec::new(), Vec::new());
+        let (slayer, states) = (slayer(), states());
+        let runner = CageRunner::new(
+            Arc::new(cage),
+            Arc::new(slayer),
+            Arc::new(states),
+            RunnerSide::Server,
+        );
+        let engine = SlotEngine {
+            tags: vec![WEAPON_TAG.to_owned()],
+        };
+        let holding = |tags: &[&str], inputs: Vec<String>, drawn: bool| CageFrame {
+            inputs,
+            tags: tags.iter().map(|tag| (*tag).to_owned()).collect(),
+            drawn,
+            engine: &engine,
+            ..frame(&[], &[], &NoEngine)
+        };
+        let mut state = RunnerState::standing();
+        runner.step(
+            &mut state,
+            &holding(&[WEAPON_TAG], vec![SHEATHE_KEY.to_owned()], true),
+        );
+        assert_eq!(
+            state.tags(),
+            [STAND_TAG, WEAPON_TAG],
+            "the draw sets the slot's tags"
+        );
+        runner.step(&mut state, &holding(&[], Vec::new(), false));
+        assert_eq!(
+            state.tags(),
+            [STAND_TAG, WEAPON_TAG],
+            "no weapon drawn: the tags stay, as the client's bag shows"
+        );
+        runner.step(&mut state, &holding(&[OTHER_WEAPON_TAG], Vec::new(), true));
+        assert_eq!(
+            state.tags(),
+            [STAND_TAG],
+            "the gear drew another weapon with no draw of the lists: the old weapon's tag leaves"
+        );
+    }
+
+    #[test]
+    fn a_sheathe_step_goes_to_the_gear_and_the_gear_s_own_changes_set_the_slots() {
+        const INTERACT_KEY: &str = "interact";
+        let interact = ListAction {
+            state_activities: vec![StateActivity {
+                condition: Condition::True,
+                resets: false,
+                cases: Vec::new(),
+                default: Some(StateCase::Sheathe {
+                    slot: SLOT.to_owned(),
+                    sheathe: true,
+                    on_enter: TagChange::Set,
+                    on_exit: TagChange::Keep,
+                }),
+            }],
+            ..action(
+                "Interact",
+                "",
+                Condition::Input(InputTest::named(INTERACT_KEY)),
+            )
+        };
+        let cage = one_list(vec![interact], &["Interact"], Vec::new(), Vec::new());
+        let (slayer, states) = (slayer(), states());
+        let runner = CageRunner::new(
+            Arc::new(cage),
+            Arc::new(slayer),
+            Arc::new(states),
+            RunnerSide::Server,
+        );
+        let engine = NoEngine;
+        let record = |inputs: &[&str], drawn: bool| CageFrame {
+            drawn,
+            ..frame(inputs, &[], &engine)
+        };
+        let sheathed_hand = Some(MainHand {
+            active_slot: 0,
+            drawn: false,
+        });
+        let mut refused = RunnerState::standing();
+        runner.step(&mut refused, &record(&[INTERACT_KEY], true));
+        assert_eq!(refused.take_hand_change(), sheathed_hand);
+        runner.step(&mut refused, &record(&[], true));
+        assert_eq!(
+            refused.sheathed,
+            [MAIN_HAND_SLOTS[1], MAIN_HAND_SLOTS[2]],
+            "a gear that kept the weapon drawn gives the slots its hand again"
+        );
+        let mut state = RunnerState::standing();
+        runner.step(&mut state, &record(&[INTERACT_KEY], true));
+        assert_eq!(
+            state.sheathed,
+            [MAIN_HAND_SLOTS[1], MAIN_HAND_SLOTS[2], MAIN_HAND_SLOTS[0]],
+            "the interaction sheathes the active main-hand slot"
+        );
+        assert_eq!(state.take_hand_change(), sheathed_hand);
+        runner.step(&mut state, &record(&[], false));
+        assert_eq!(
+            state.sheathed,
+            [MAIN_HAND_SLOTS[1], MAIN_HAND_SLOTS[2], MAIN_HAND_SLOTS[0]],
+            "the gear that took the sheathe sets no slot again"
+        );
+        runner.step(&mut state, &record(&[], true));
+        assert_eq!(
+            state.sheathed,
+            [MAIN_HAND_SLOTS[1], MAIN_HAND_SLOTS[2]],
+            "a draw of the gear draws the active slot"
+        );
+        runner.step(&mut state, &record(&[], false));
+        assert_eq!(
+            state.sheathed,
+            [
+                MAIN_HAND_SLOTS[0],
+                MAIN_HAND_SLOTS[1],
+                MAIN_HAND_SLOTS[2],
+                OFF_HAND
+            ],
+            "a sheathe of the gear"
+        );
+        runner.step(&mut state, &record(&[], true));
+        assert_eq!(
+            state.sheathed,
+            [MAIN_HAND_SLOTS[1], MAIN_HAND_SLOTS[2]],
+            "a draw of the gear draws the active slot"
+        );
+    }
+
+    #[test]
+    fn a_fragment_case_that_holds_plays_in_place_of_the_own_fragment() {
+        let whirl = ListAction {
+            fragment_cases: vec![FragmentCase {
+                condition: Condition::Input(InputTest::named(UPGRADE_KEY)),
+                fragment: UPGRADE.to_owned(),
+            }],
+            ..action(
+                "Whirl",
+                ATTACK,
+                Condition::Input(InputTest::named(ATTACK_KEY)),
+            )
+        };
+        let cage = one_list(
+            vec![whirl],
+            &["Attack"],
+            vec![
+                row(ATTACK, ATTACK_MS, false),
+                row(UPGRADE, ATTACK_MS, false),
+            ],
+            Vec::new(),
+        );
+        let (slayer, states) = (slayer(), states());
+        let runner = CageRunner::new(
+            Arc::new(cage),
+            Arc::new(slayer),
+            Arc::new(states),
+            RunnerSide::Server,
+        );
+        let engine = NoEngine;
+        let mut plain = RunnerState::default();
+        runner.step(&mut plain, &frame(&[ATTACK_KEY], &[], &engine));
+        assert_eq!(plain.running[0].fragment, ATTACK);
+        let mut upgraded = RunnerState::default();
+        runner.step(
+            &mut upgraded,
+            &frame(&[ATTACK_KEY, UPGRADE_KEY], &[], &engine),
+        );
+        assert_eq!(upgraded.running[0].fragment, UPGRADE);
+    }
+
+    #[test]
+    fn a_fragment_case_reads_the_markers_of_the_own_fragment_as_it_starts() {
+        // `Dodge` of `playeractions_dodge.actionlist`, trimmed: the light load's roll needs
+        // `ApplyAlignRotation`, a marker of the own roll from 0 to 67 ms.
+        const ALIGN: &str = "ApplyAlignRotation";
+        const ALIGN_END_MS: u64 = 67;
+        const LIGHT_ROLL: &str = "Dodge_Roll_Fast";
+        const LIGHT_ROLL_MS: u64 = 967;
+        let dodge = ListAction {
+            fragment_cases: vec![FragmentCase {
+                condition: Condition::Marker(ALIGN.to_owned()),
+                fragment: LIGHT_ROLL.to_owned(),
+            }],
+            ..action(
+                "Dodge",
+                ATTACK,
+                Condition::Input(InputTest::named(ATTACK_KEY)),
+            )
+        };
+        let own = FragmentRow {
+            markers: vec![FragmentMarker {
+                name: ALIGN.to_owned(),
+                start_ms: 0,
+                end_ms: Some(ALIGN_END_MS),
+            }],
+            ..row(ATTACK, ATTACK_MS, false)
+        };
+        let cage = one_list(
+            vec![dodge],
+            &["Dodge"],
+            vec![own, row(LIGHT_ROLL, LIGHT_ROLL_MS, false)],
+            Vec::new(),
+        );
+        let (slayer, states) = (slayer(), states());
+        let runner = CageRunner::new(
+            Arc::new(cage),
+            Arc::new(slayer),
+            Arc::new(states),
+            RunnerSide::Server,
+        );
+        let mut state = RunnerState::default();
+        runner.step(&mut state, &frame(&[ATTACK_KEY], &[], &NoEngine));
+        assert_eq!(state.running[0].fragment, LIGHT_ROLL);
+        assert_eq!(state.running[0].state_fragment, LIGHT_ROLL);
+    }
+
+    #[test]
+    fn a_player_setting_reads_its_bit_and_the_gamepad_name_with_the_gamepad_flag() {
+        let setting = engine_test(
+            PLAYER_SETTING_TEST,
+            &[
+                (SETTING_NAME_ATTRIBUTE, SETTING),
+                (GAMEPAD_SETTING_ATTRIBUTE, GAMEPAD_SETTING),
+            ],
+        );
+        let cage = one_list(
+            vec![action(HELPER, "", setting)],
+            &[HELPER],
+            Vec::new(),
+            Vec::new(),
+        );
+        let (slayer, states) = (slayer(), states());
+        let runner = CageRunner::new(
+            Arc::new(cage),
+            Arc::new(slayer),
+            Arc::new(states),
+            RunnerSide::Server,
+        );
+        let engine = NoEngine;
+        let starts = |settings: u32, record_flags: u64| {
+            let mut state = RunnerState::default();
+            let frame = CageFrame {
+                settings,
+                record_flags,
+                ..frame(&[], &[], &engine)
+            };
+            runner.step(&mut state, &frame);
+            !state.running.is_empty()
+        };
+        let keyboard_bit = 1 << 1;
+        let gamepad_bit = 1 << 2;
+        let gamepad_flag = 1 << GAMEPAD_FLAG_BIT;
+        assert!(starts(keyboard_bit, 0));
+        assert!(!starts(gamepad_bit, 0), "a keyboard reads the main name");
+        assert!(starts(gamepad_bit, gamepad_flag));
+        assert!(
+            !starts(keyboard_bit, gamepad_flag),
+            "a game pad reads its own name"
+        );
+    }
+
+    #[test]
+    fn the_target_lock_needs_the_camera_lock_and_the_target_bit_without_the_component_bit() {
+        let cage = one_list(
+            vec![action(HELPER, "", Condition::TargetLock)],
+            &[HELPER],
+            Vec::new(),
+            Vec::new(),
+        );
+        let (slayer, states) = (slayer(), states());
+        let runner = CageRunner::new(
+            Arc::new(cage),
+            Arc::new(slayer),
+            Arc::new(states),
+            RunnerSide::Server,
+        );
+        let engine = NoEngine;
+        let starts = |record_flags: u64| {
+            let mut state = RunnerState::default();
+            let frame = CageFrame {
+                record_flags,
+                ..frame(&[], &[], &engine)
+            };
+            runner.step(&mut state, &frame);
+            !state.running.is_empty()
+        };
+        let camera = 1 << CAMERA_LOCK_FLAG_BIT;
+        let target = 1 << LOCK_TARGET_FLAG_BIT;
+        let component = 1 << LOCK_COMPONENT_FLAG_BIT;
+        assert!(starts(camera | target));
+        assert!(!starts(0));
+        assert!(!starts(camera), "a camera lock with no target");
+        assert!(!starts(target), "a target bit with no camera lock");
+        assert!(
+            !starts(camera | target | component),
+            "the component bit takes the lock away"
+        );
+    }
+
+    #[test]
+    fn an_action_on_no_scope_takes_no_part_in_the_grid_and_a_tag_waits_its_delay() {
+        let helper = ListAction {
+            tag_activities: vec![TagActivity {
+                condition: Condition::True,
+                resets: false,
+                cases: Vec::new(),
+                default: Some(TagCase {
+                    delay_ms: DELAY_MS,
+                    ..set(WALK)
+                }),
+            }],
+            ..action(HELPER, "", Condition::True)
+        };
+        let idle = action(IDLE, IDLE, Condition::Input(InputTest::named(GO_KEY)));
+        let cage = one_list(
+            vec![helper, idle],
+            &[HELPER, IDLE],
+            vec![row(IDLE, 0, true)],
+            vec![rule(HELPER, IDLE, RuleTransition::Never)],
+        );
+        let (slayer, states) = (slayer(), states());
+        let runner = CageRunner::new(
+            Arc::new(cage),
+            Arc::new(slayer),
+            Arc::new(states),
+            RunnerSide::Server,
+        );
+        let engine = NoEngine;
+        let mut state = RunnerState::default();
+        runner.step(&mut state, &frame(&[], &[], &engine));
+        assert!(state.tags().is_empty(), "the tag waits its delay");
+        runner.step(&mut state, &frame(&[GO_KEY], &[], &engine));
+        assert_eq!(
+            running_names(&runner, &state),
+            [HELPER, IDLE],
+            "the helper holds no scope: its `Never` cell does not block"
+        );
+        while state.tags().is_empty() {
+            runner.step(&mut state, &frame(&[], &[], &engine));
+        }
+        assert!(state.now_ms() >= u64::from(DELAY_MS) + FRAME_MS);
+    }
+
+    #[test]
+    fn an_entry_that_lost_its_scope_starts_in_the_next_pass_over_the_winner() {
+        // A move key's first record: the client plays `Sprint_Start` in that record, over the
+        // `Nav_Start` that took the body first (live try 2026-12-03, record 869).
+        const NAV_START: &str = "Nav_Start";
+        const SPRINT_START: &str = "Sprint_Start";
+        let nav_start = ListAction {
+            tag_activities: vec![TagActivity {
+                condition: Condition::True,
+                resets: false,
+                cases: Vec::new(),
+                default: Some(TagCase {
+                    on_exit: TagChange::Keep,
+                    ..set(WALK)
+                }),
+            }],
+            ..action(
+                NAV_START,
+                STRAFE,
+                Condition::Input(InputTest::named(FORWARD)),
+            )
+        };
+        let sprint_start = action(
+            SPRINT_START,
+            ATTACK,
+            Condition::Input(InputTest::named(FORWARD)),
+        );
+        let cage = one_list(
+            vec![nav_start, sprint_start],
+            &[NAV_START, SPRINT_START],
+            vec![row(STRAFE, 0, true), row(ATTACK, ATTACK_MS, false)],
+            Vec::new(),
+        );
+        let (slayer, states) = (slayer(), states());
+        let runner = CageRunner::new(
+            Arc::new(cage),
+            Arc::new(slayer),
+            Arc::new(states),
+            RunnerSide::Server,
+        );
+        let engine = NoEngine;
+        let mut state = RunnerState::default();
+        runner.step(&mut state, &frame(&[FORWARD], &[], &engine));
+        assert_eq!(
+            running_names(&runner, &state),
+            [SPRINT_START],
+            "the second pass starts the sprint over the move start"
+        );
+        assert_eq!(
+            state.tags(),
+            [WALK],
+            "the move start's tags came on before it lost the body"
+        );
+    }
+
+    fn first_layer(plays: &[LayerPlay]) -> Option<(u8, Option<u32>)> {
+        plays
+            .iter()
+            .find(|play| play.layer == 0)
+            .map(|play| (play.state, play.sequence))
+    }
+
+    #[test]
+    fn a_still_body_stands_and_a_move_key_takes_its_scope() {
+        let (cage, slayer, states) = (cage(), slayer(), states());
+        let runner = CageRunner::new(
+            Arc::new(cage),
+            Arc::new(slayer),
+            Arc::new(states),
+            RunnerSide::Server,
+        );
+        let mut state = RunnerState::default();
+        let engine = NoEngine;
+        let still = runner.step(&mut state, &frame(&[], &[], &engine));
+        assert_eq!(first_layer(&still), Some((IDLE_STATE, Some(0))));
+        assert!(
+            still.contains(&LayerPlay {
+                layer: UPPER_LAYER,
+                state: UPPER_REST_STATE,
+                sequence: None,
+                fragment: String::new(),
+                started_ms: FRAME_MS,
+            }),
+            "the upper layer rests"
+        );
+        let moving = runner.step(&mut state, &frame(&[FORWARD], &[], &engine));
+        assert_eq!(first_layer(&moving), Some((MOVE_STATE, Some(1))));
+        assert_eq!(
+            state.running.len(),
+            1,
+            "the stand gave its only scope away and ended"
+        );
+    }
+
+    #[test]
+    fn a_tag_puts_out_the_other_tags_of_its_group() {
+        let (cage, slayer, states) = (cage(), slayer(), states());
+        let runner = CageRunner::new(
+            Arc::new(cage),
+            Arc::new(slayer),
+            Arc::new(states),
+            RunnerSide::Server,
+        );
+        let engine = NoEngine;
+        let mut state = RunnerState::standing();
+        assert_eq!(state.tags(), [STAND_TAG]);
+        runner.step(&mut state, &frame(&[CROUCH_KEY], &[], &engine));
+        assert_eq!(state.tags(), [CROUCH], "the posture group holds one tag");
+    }
+
+    #[test]
+    fn an_attack_holds_the_body_until_its_fragment_ends_and_only_with_its_weapon() {
+        let (cage, slayer, states) = (cage(), slayer(), states());
+        let runner = CageRunner::new(
+            Arc::new(cage),
+            Arc::new(slayer),
+            Arc::new(states),
+            RunnerSide::Server,
+        );
+        let engine = NoEngine;
+        let mut bare = RunnerState::default();
+        let no_weapon = runner.step(&mut bare, &frame(&[ATTACK_KEY], &[], &engine));
+        assert_eq!(
+            first_layer(&no_weapon),
+            Some((IDLE_STATE, Some(0))),
+            "the list is off"
+        );
+        let mut state = RunnerState::default();
+        runner.step(&mut state, &frame(&[], &[FLAIL], &engine));
+        let attack = runner.step(&mut state, &frame(&[ATTACK_KEY], &[FLAIL], &engine));
+        assert_eq!(first_layer(&attack), Some((ATTACK_STATE, Some(2))));
+        // The fragment's time counts its start record ([`RunnerState::record_start_us`]): it
+        // ends in record `ATTACK_MS.div_ceil(FRAME_MS)`, the start record the first, where its
+        // time reaches its length. The records between the two hold the body.
+        let records = usize::try_from(ATTACK_MS.div_ceil(FRAME_MS) - 2).expect("records");
+        for _ in 0..records {
+            let held = runner.step(&mut state, &frame(&[FORWARD], &[FLAIL], &engine));
+            assert_eq!(
+                first_layer(&held).map(|(state, _)| state),
+                Some(ATTACK_STATE),
+                "the attack's cell lets no move start"
+            );
+        }
+        let after = runner.step(&mut state, &frame(&[], &[FLAIL], &engine));
+        assert_eq!(
+            first_layer(&after),
+            Some((IDLE_STATE, Some(0))),
+            "its fragment ended"
+        );
+    }
+
+    const SLOT_ONE_KEY: &str = "Use_MainHandSlot_1";
+    const SLOT_TWO_KEY: &str = "Use_MainHandSlot_2";
+    const BACK_TICKS: u32 = 2;
+    const NEVER_MARKER: &str = "Never";
+    const REACTION: &str = "Reaction";
+    const REACTION_BASE: &str = "Reaction_Base";
+    const REACTION_BLOCKED: &str = "r_R2_F";
+    const REACTION_ANY: &str = "r_R0";
+    const BLOCKED_POWER_LEVEL: u32 = 2;
+    const OTHER_POWER_LEVEL: u32 = 1;
+    const DAMAGED_TEST: &str = "IfDamaged";
+    const REQUIRE_BLOCKED: &str = "RequireDamageWasBlocked";
+    const TABLE_FILE: &str =
+        "sharedassets/springboardentitites/playerdata/cage/playerreactiontableharness.actionlist";
+    const TABLE_PATH: &str = "Slayer/Player/PlayerReactionTableHarness.sbs";
+
+    fn runner_of(cage: PlayerCage, side: RunnerSide) -> CageRunner {
+        CageRunner::new(Arc::new(cage), Arc::new(slayer()), Arc::new(states()), side)
+    }
+
+    /// Reads the record of `inputs`; whether `test` holds in it.
+    fn input_test_after(
+        runner: &CageRunner,
+        state: &mut RunnerState,
+        inputs: &[&str],
+        test: &InputTest,
+    ) -> bool {
+        let engine = NoEngine;
+        let record = frame(inputs, &[], &engine);
+        runner.step(state, &record);
+        RunnerWorld::of(runner, state, &record).input_test(test)
+    }
+
+    #[test]
+    fn an_input_test_reads_its_back_ticks_and_a_newer_cancel_key_puts_it_out() {
+        let cage = one_list(
+            vec![action(IDLE, IDLE, Condition::True)],
+            &["Idle"],
+            vec![row(IDLE, 0, true)],
+            Vec::new(),
+        );
+        let runner = runner_of(cage, RunnerSide::Server);
+        let test = InputTest {
+            back_ticks: BACK_TICKS,
+            cancel: Some(SLOT_ONE_KEY.to_owned()),
+            ..InputTest::named(SLOT_TWO_KEY)
+        };
+        let mut state = RunnerState::default();
+        let mut reads = |inputs: &[&str]| input_test_after(&runner, &mut state, inputs, &test);
+        assert!(reads(&[SLOT_TWO_KEY]), "the key is on in this record");
+        assert!(reads(&[]), "one record back");
+        assert!(reads(&[]), "two records back");
+        assert!(!reads(&[]), "three records back is past its back ticks");
+        assert!(
+            reads(&[SLOT_ONE_KEY, SLOT_TWO_KEY]),
+            "a cancel key of the same record is no newer"
+        );
+        assert!(!reads(&[SLOT_ONE_KEY]), "a newer cancel key puts it out");
+        assert!(
+            reads(&[SLOT_TWO_KEY]),
+            "the key again is newer than the cancel"
+        );
+    }
+
+    #[test]
+    fn an_action_reads_installed_pending_exiting_and_no_status_each_with_its_time() {
+        let attack = action(
+            ATTACK,
+            ATTACK,
+            Condition::Input(InputTest::named(ATTACK_KEY)),
+        );
+        let wait_rule = GridRule {
+            condition: Some(Condition::Marker(NEVER_MARKER.to_owned())),
+            buffer: Some(Condition::True),
+            ..rule("Attack", "Idle", RuleTransition::OnCondition)
+        };
+        let cage = one_list(
+            vec![action(IDLE, IDLE, Condition::True), attack],
+            &["Idle", "Attack"],
+            vec![row(IDLE, 0, true), row(ATTACK, ATTACK_MS, false)],
+            vec![wait_rule],
+        );
+        let runner = runner_of(cage, RunnerSide::Server);
+        let engine = NoEngine;
+        let mut state = RunnerState::default();
+        let at_least = |ms| {
+            Some(TimeTest {
+                compare: ValueCompare::AtLeast,
+                ms,
+            })
+        };
+        let frame_ms = i32::try_from(FRAME_MS).expect("frame");
+        let status = |state: &RunnerState, inputs: &[&str], name, phase, time| {
+            let record = frame(inputs, &[], &engine);
+            RunnerWorld::of(&runner, state, &record).action_status(name, phase, time)
+        };
+        runner.step(&mut state, &frame(&[], &[], &engine));
+        assert!(status(&state, &[], IDLE, ActionPhase::Installed, None));
+        assert!(
+            status(&state, &[], ATTACK, ActionPhase::None, at_least(frame_ms)),
+            "an action that never ran is in no status since the runner started"
+        );
+        runner.step(&mut state, &frame(&[ATTACK_KEY], &[], &engine));
+        assert!(status(&state, &[], ATTACK, ActionPhase::Installed, None));
+        assert!(
+            status(&state, &[], IDLE, ActionPhase::Exiting, None),
+            "the attack stopped it in this record"
+        );
+        runner.step(&mut state, &frame(&[], &[], &engine));
+        assert!(
+            status(&state, &[], IDLE, ActionPhase::Pending, None),
+            "its grid cell keeps its wish"
+        );
+        assert!(!status(
+            &state,
+            &[],
+            IDLE,
+            ActionPhase::Pending,
+            at_least(frame_ms)
+        ));
+        assert!(!status(&state, &[], IDLE, ActionPhase::None, None));
+        assert!(status(
+            &state,
+            &[],
+            ATTACK,
+            ActionPhase::Installed,
+            at_least(frame_ms)
+        ));
+        assert!(!status(
+            &state,
+            &[],
+            ATTACK,
+            ActionPhase::Installed,
+            at_least(2 * frame_ms)
+        ));
+        runner.step(&mut state, &frame(&[], &[], &engine));
+        assert!(
+            status(&state, &[], IDLE, ActionPhase::Pending, at_least(frame_ms)),
+            "it waits since the record before"
+        );
+        let records = usize::try_from(ATTACK_MS / FRAME_MS + 1).expect("records");
+        let mut ended = false;
+        for _ in 0..records {
+            runner.step(&mut state, &frame(&[], &[], &engine));
+            if status(&state, &[], ATTACK, ActionPhase::Exiting, None) {
+                ended = true;
+                break;
+            }
+        }
+        assert!(ended, "the attack's fragment ended");
+        assert!(
+            status(&state, &[], IDLE, ActionPhase::Installed, None),
+            "its wish starts it"
+        );
+        runner.step(&mut state, &frame(&[], &[], &engine));
+        assert!(status(
+            &state,
+            &[],
+            ATTACK,
+            ActionPhase::None,
+            at_least(frame_ms)
+        ));
+        assert!(!status(
+            &state,
+            &[],
+            ATTACK,
+            ActionPhase::None,
+            at_least(2 * frame_ms)
+        ));
+        assert!(
+            !status(&state, &[], ATTACK, ActionPhase::Finished, None),
+            "the runner keeps no finished action"
+        );
+    }
+
+    #[test]
+    fn a_slot_test_asks_for_the_active_slot_and_for_an_item() {
+        let cage = one_list(
+            vec![action(IDLE, IDLE, Condition::True)],
+            &["Idle"],
+            vec![row(IDLE, 0, true)],
+            Vec::new(),
+        );
+        let runner = runner_of(cage, RunnerSide::Server);
+        let engine = NoEngine;
+        let active = SlotTest {
+            slot: MAIN_HAND_SLOTS[1].to_owned(),
+            valid: false,
+            active: true,
+        };
+        let held = SlotTest {
+            active: false,
+            valid: true,
+            ..active.clone()
+        };
+        let mut state = RunnerState::default();
+        let first = frame(&[], &[], &engine);
+        runner.step(&mut state, &first);
+        assert!(!RunnerWorld::of(&runner, &state, &first).item_in_slot(&active));
+        let second = CageFrame {
+            active_slot: 1,
+            ..frame(&[], &[], &engine)
+        };
+        runner.step(&mut state, &second);
+        assert!(RunnerWorld::of(&runner, &state, &second).item_in_slot(&active));
+        assert!(
+            !RunnerWorld::of(&runner, &state, &second).item_in_slot(&held),
+            "the engine holds no item in it"
+        );
+    }
+
+    #[test]
+    fn a_server_started_action_starts_from_its_activation_only_on_the_server() {
+        let mut cage = one_list(
+            vec![action(REACTION, REACTION_BASE, Condition::True)],
+            &["Reaction"],
+            vec![row(REACTION_BASE, ATTACK_MS, false)],
+            Vec::new(),
+        );
+        cage.lists[0].engine[0].server_started = true;
+        let engine = NoEngine;
+        let record = frame(&[], &[], &engine);
+        let server = runner_of(cage.clone(), RunnerSide::Server);
+        let mut on_server = RunnerState::default();
+        server.step(&mut on_server, &record);
+        assert_eq!(on_server.running.len(), 1, "the server starts it");
+        let client = runner_of(cage, RunnerSide::Client);
+        let mut on_client = RunnerState::default();
+        client.step(&mut on_client, &record);
+        assert!(
+            on_client.running.is_empty(),
+            "a client waits for the server"
+        );
+        assert!(client.start_server_action(&mut on_client, &record, REACTION));
+        assert_eq!(on_client.running.len(), 1, "the server's state starts it");
+    }
+
+    #[test]
+    fn a_hit_picks_its_reaction_row_and_the_action_clears_it() {
+        let damaged = || engine_test(DAMAGED_TEST, &[]);
+        let state_activity = |case| StateActivity {
+            condition: Condition::True,
+            resets: false,
+            cases: Vec::new(),
+            default: Some(case),
+        };
+        let reaction = ListAction {
+            state_activities: vec![
+                state_activity(StateCase::ReactionFragment {
+                    table: TABLE_PATH.to_owned(),
+                }),
+                state_activity(StateCase::ClearDamaged),
+            ],
+            ..action(REACTION, REACTION_BASE, damaged())
+        };
+        let mut cage = one_list(
+            vec![reaction],
+            &["Reaction"],
+            vec![
+                row(REACTION_BASE, ATTACK_MS, false),
+                row(REACTION_BLOCKED, ATTACK_MS, false),
+                row(REACTION_ANY, ATTACK_MS, false),
+            ],
+            Vec::new(),
+        );
+        cage.reaction_table = TABLE_FILE.to_owned();
+        cage.reactions = vec![
+            ReactionRow {
+                power_level: Some(BLOCKED_POWER_LEVEL),
+                fragment: REACTION_BLOCKED.to_owned(),
+                condition: engine_test(DAMAGED_TEST, &[(REQUIRE_BLOCKED, "true")]),
+            },
+            ReactionRow {
+                power_level: None,
+                fragment: REACTION_ANY.to_owned(),
+                condition: Condition::True,
+            },
+        ];
+        let runner = runner_of(cage, RunnerSide::Server);
+        let engine = NoEngine;
+        let record = frame(&[], &[], &engine);
+        let mut state = RunnerState::default();
+        runner.step(&mut state, &record);
+        assert!(state.running.is_empty(), "no hit, no reaction");
+        state.hit(Damage {
+            power_level: BLOCKED_POWER_LEVEL,
+            blocked: true,
+            ..Damage::default()
+        });
+        runner.step(&mut state, &record);
+        assert_eq!(
+            state
+                .running
+                .iter()
+                .map(|running| running.fragment.as_str())
+                .collect::<Vec<_>>(),
+            [REACTION_BLOCKED],
+            "the blocked hit's row"
+        );
+        assert_eq!(state.damage(), None, "the action cleared the hit");
+        let mut other = RunnerState::default();
+        other.hit(Damage {
+            power_level: OTHER_POWER_LEVEL,
+            ..Damage::default()
+        });
+        runner.step(&mut other, &record);
+        assert_eq!(
+            other
+                .running
+                .iter()
+                .map(|running| running.fragment.as_str())
+                .collect::<Vec<_>>(),
+            [REACTION_ANY],
+            "a row of every power level"
+        );
+    }
+
+    /// `Sheathe_MainHand_1_UB` (`playeractions_sheathe.actionlist`) unsets the paper doll tags
+    /// of the drawn weapon while the server's gear still holds it drawn (until the
+    /// `sheathe_weapon` marker): they stay out of the tag state until an action sets them again
+    /// or the frame's tags change ([`FrameTagsOut`]).
+    #[test]
+    fn a_frame_tag_the_lists_unset_stays_out_until_set_again_or_the_frame_changes() {
+        const STANCE: &str = "1H_Melee";
+        const SWORD: &str = "Sword";
+        const OTHER: &str = "Bow";
+        let drawn = vec![STANCE.to_owned(), SWORD.to_owned()];
+        let mut out = FrameTagsOut::default();
+        out.change(&drawn, SWORD, TagChange::Unset);
+        out.change(&drawn, OTHER, TagChange::Unset);
+        assert!(
+            out.holds(&drawn, &SWORD.to_lowercase()),
+            "out while the frame is the same"
+        );
+        assert!(!out.holds(&drawn, STANCE), "only the tag the action unset");
+        assert!(!out.holds(&drawn, OTHER), "only the frame's own tags");
+        out.change(&drawn, SWORD, TagChange::Set);
+        assert!(!out.holds(&drawn, SWORD), "a set brings it back");
+        out.change(&drawn, SWORD, TagChange::Unset);
+        out.follow(&[]);
+        out.follow(&drawn);
+        assert!(
+            !out.holds(&drawn, SWORD),
+            "a change of the frame's tags brings it back"
+        );
+    }
+
+    /// Client program (findings 6.15): the end of each Mannequin update takes the hit, whether
+    /// an action read it or not, and no player action clears it (`ClearDamaged`) itself. So a
+    /// reaction that starts on `IfDamaged` plays once for one hit (retail newchar 94.211 s: one
+    /// level 0 shake `3317`, no second).
+    #[test]
+    fn a_hit_counts_in_its_own_record_only() {
+        let reaction = action(REACTION, REACTION_BASE, engine_test(DAMAGED_TEST, &[]));
+        let cage = one_list(
+            vec![reaction],
+            &["Reaction"],
+            vec![row(REACTION_BASE, ATTACK_MS, false)],
+            Vec::new(),
+        );
+        let runner = runner_of(cage, RunnerSide::Server);
+        let engine = NoEngine;
+        let record = frame(&[], &[], &engine);
+        let mut state = RunnerState::default();
+        state.hit(Damage::default());
+        runner.step(&mut state, &record);
+        assert_eq!(state.running.len(), 1, "the hit starts the reaction");
+        assert_eq!(state.damage(), None, "the record's end took the hit");
+        let _ = state.take_ability_effects();
+        let records = 2 * ATTACK_MS.div_ceil(FRAME_MS);
+        for _ in 0..records {
+            runner.step(&mut state, &record);
+        }
+        let started_again = state
+            .take_ability_effects()
+            .iter()
+            .filter(|effect| matches!(effect, AbilityEffect::Started { .. }))
+            .count();
+        assert_eq!(started_again, 0, "one hit, one reaction");
+        assert!(state.running.is_empty(), "the reaction played to its end");
+    }
+
+    /// A press of the block key while the block lowers (`Block_UpperBody_Lower`, whose transition
+    /// goes on to `Idle` on `FullBody`) raises the block again in the record of the press, as in
+    /// 41 retail presses ([`CageRunner::go_on`]).
+    #[test]
+    fn a_transition_to_a_fragment_on_none_of_its_scopes_ends_the_action_and_it_may_start_again() {
+        const BLOCK: &str = "Block";
+        const RAISE: &str = "Raise";
+        const LOWER: &str = "Lower";
+        const BLOCK_KEY: &str = "block";
+        const UPPER_BODY: &str = "UpperBody";
+        const STAND_ALIAS: &str = "Idle";
+        let held = Condition::Input(InputTest::named(BLOCK_KEY));
+        let upper = |name: &str, to: &str, condition: Condition| FragmentRow {
+            scopes: vec![UPPER_BODY.to_owned()],
+            transitions: vec![FragmentTransition {
+                to: TransitionTo::Fragment(to.to_owned()),
+                input: None,
+                condition: Some(condition),
+                start_ms: 0,
+                end_ms: None,
+                buffer_start_ms: None,
+            }],
+            ..row(name, 0, true)
+        };
+        let cage = one_list(
+            vec![
+                action(IDLE, IDLE, Condition::True),
+                action(BLOCK, RAISE, held.clone()),
+            ],
+            &[STAND_ALIAS, BLOCK],
+            vec![
+                row(IDLE, 0, true),
+                upper(RAISE, LOWER, Condition::Not(Box::new(held.clone()))),
+                upper(LOWER, IDLE, held),
+            ],
+            vec![
+                rule(STAND_ALIAS, STAND_ALIAS, RuleTransition::Never),
+                GridRule {
+                    scope: ScopeBehavior::Passive,
+                    ..rule(BLOCK, BLOCK, RuleTransition::Always)
+                },
+            ],
+        );
+        let runner = runner_of(cage, RunnerSide::Server);
+        let engine = NoEngine;
+        let mut state = RunnerState::default();
+        let block_fragment = |state: &RunnerState| {
+            state
+                .running
+                .iter()
+                .find(|running| runner.action(running.entry).name == BLOCK)
+                .map(|running| running.fragment.clone())
+        };
+        runner.step(&mut state, &frame(&[BLOCK_KEY], &[], &engine));
+        runner.step(&mut state, &frame(&[], &[], &engine));
+        assert_eq!(block_fragment(&state).as_deref(), Some(LOWER));
+        runner.step(&mut state, &frame(&[BLOCK_KEY], &[], &engine));
+        assert_eq!(
+            block_fragment(&state).as_deref(),
+            Some(RAISE),
+            "the press raises the block again"
+        );
+    }
+
+    /// An action whose deactivation holds stops, and the walk of the same record does not start
+    /// it again though its activation holds ([`CageRunner::go_on`]; findings 6.2 steps 2 and 3:
+    /// the action update sets status 4 `Finished`, the walk that follows skips it). `Exhausted`
+    /// (global list) stops on full stamina while the `ExhaustedState` that its start applied is
+    /// still on in that record: without this rule it starts again on that status effect and
+    /// never ends. Inferred: it may start again from the record after.
+    #[test]
+    fn an_action_its_deactivation_finished_does_not_start_again_in_that_record() {
+        const SPENT: &str = "Spent";
+        const SPENT_KEY: &str = "spent";
+        const FULL_KEY: &str = "full";
+        let spent = ListAction {
+            deactivation: Some(Condition::Input(InputTest::named(FULL_KEY))),
+            ..action(SPENT, "", Condition::Input(InputTest::named(SPENT_KEY)))
+        };
+        let runner = runner_of(
+            one_list(vec![spent], &[SPENT], Vec::new(), Vec::new()),
+            RunnerSide::Server,
+        );
+        let engine = NoEngine;
+        let mut state = RunnerState::default();
+        runner.step(&mut state, &frame(&[SPENT_KEY], &[], &engine));
+        assert_eq!(running_names(&runner, &state), [SPENT]);
+        runner.step(&mut state, &frame(&[SPENT_KEY, FULL_KEY], &[], &engine));
+        assert!(
+            running_names(&runner, &state).is_empty(),
+            "its deactivation finished it: no start in the same record"
+        );
+        runner.step(&mut state, &frame(&[SPENT_KEY], &[], &engine));
+        assert_eq!(
+            running_names(&runner, &state),
+            [SPENT],
+            "it starts again in the record after"
+        );
+    }
+
+    /// `playermaletags.xml` (build 25810808): the tags of the `Aiming` group share one value of
+    /// the tag state, so a tag of it that goes on takes the other's place, and a tag of no group
+    /// stays; the bow's aims clear the group as they stop (`ClearMannequinTagGroup Aiming
+    /// OnExit="Clear"`, `playeractions_ability_bow.actionlist`), not as they start.
+    #[test]
+    fn an_aiming_tag_takes_its_mates_place_and_the_aim_clears_the_group_as_it_stops() {
+        const AIMING: &str = "Aiming";
+        const AIM: &str = "Aim";
+        const PENETRATING_AIM: &str = "PenetratingAim";
+        const DOWN_SIGHTS: &str = "AimDownSights";
+        const READY: &str = "Ready";
+        const READY_KEY: &str = "ready";
+        const AIM_KEY: &str = "aim";
+        let kept = |tag: &str| TagActivity {
+            condition: Condition::True,
+            resets: false,
+            cases: Vec::new(),
+            default: Some(TagCase {
+                on_exit: TagChange::Keep,
+                ..set(tag)
+            }),
+        };
+        let ready = ListAction {
+            tag_activities: vec![kept(PENETRATING_AIM), kept(DOWN_SIGHTS)],
+            ..action(READY, "", Condition::Input(InputTest::named(READY_KEY)))
+        };
+        let aim = ListAction {
+            deactivation: Some(Condition::Not(Box::new(Condition::Input(
+                InputTest::named(AIM_KEY),
+            )))),
+            tag_activities: vec![kept(AIM)],
+            group_clears: vec![GroupClear {
+                condition: Condition::True,
+                resets: false,
+                group: AIMING.to_owned(),
+                on_enter: false,
+                on_exit: true,
+            }],
+            ..action(AIM, "", Condition::Input(InputTest::named(AIM_KEY)))
+        };
+        let cage = PlayerCage {
+            tag_groups: vec![TagGroup {
+                name: AIMING.to_owned(),
+                tags: vec![AIM.to_owned(), PENETRATING_AIM.to_owned()],
+            }],
+            ..one_list(vec![ready, aim], &[READY, AIM], Vec::new(), Vec::new())
+        };
+        let runner = runner_of(cage, RunnerSide::Server);
+        let engine = NoEngine;
+        let mut state = RunnerState::default();
+        runner.step(&mut state, &frame(&[READY_KEY], &[], &engine));
+        assert_eq!(state.tags(), [PENETRATING_AIM, DOWN_SIGHTS]);
+        runner.step(&mut state, &frame(&[AIM_KEY], &[], &engine));
+        assert_eq!(
+            state.tags(),
+            [DOWN_SIGHTS, AIM],
+            "the aim takes the place of its group mate; no clear as it starts"
+        );
+        runner.step(&mut state, &frame(&[], &[], &engine));
+        assert_eq!(running_names(&runner, &state), [READY], "the aim stopped");
+        assert_eq!(
+            state.tags(),
+            [DOWN_SIGHTS],
+            "its stop clears the group only"
+        );
+    }
+
+    /// The ability of [`keyed_runner`], and the back ticks of the move tests below.
+    const KEYED: &str = "Ability_Life_Staff_Smite";
+    const KEYED_BACK_TICKS: u32 = 2;
+
+    /// A grid of one action that uses [`KEYED`] on a press of its key.
+    fn keyed_runner() -> CageRunner {
+        let keyed = ListAction {
+            ability: Some(AbilityUse {
+                move_name: Some(KEYED.to_owned()),
+                ..AbilityUse::default()
+            }),
+            ..action(
+                KEYED,
+                "",
+                Condition::AbilityMove {
+                    ability: KEYED.to_owned(),
+                    back_ticks: 0,
+                    hold_ticks: 0,
+                },
+            )
+        };
+        runner_of(
+            one_list(vec![keyed], &[KEYED], Vec::new(), Vec::new()),
+            RunnerSide::Server,
+        )
+    }
+
+    /// Reads the record of `inputs` with `mapped` on the first ability key; whether the test
+    /// `IfActiveAbilityMoveName` of `ability` with `back_ticks` and `hold_ticks` holds in it.
+    fn move_after(
+        (runner, state): (&CageRunner, &mut RunnerState),
+        (inputs, mapped): (&[&str], &[u32]),
+        (ability, back_ticks, hold_ticks): (&str, u32, u32),
+    ) -> bool {
+        let engine = NoEngine;
+        let record = CageFrame {
+            key_abilities: vec![mapped.to_vec()],
+            ..frame(inputs, &[], &engine)
+        };
+        runner.step(state, &record);
+        RunnerWorld::of(runner, state, &record).ability_move(ability, back_ticks, hold_ticks)
+    }
+
+    /// The press of a key holds `ability1` only; each record after it while the key stays down
+    /// `ability1_hold`, and the let-go record neither (Observed in the live replays of 2026-12-04
+    /// and 2026-12-06). A hold test (`IfActiveAbilityMoveName HoldTicks`) counts the press record
+    /// and each hold record up to the let-go; a hold is no new press, and a new press counts from
+    /// one again.
+    #[test]
+    fn a_hold_counts_the_press_and_the_hold_records_up_to_the_let_go() {
+        let runner = keyed_runner();
+        let mapped = [lowercase_crc32(KEYED)];
+        let mut state = RunnerState::default();
+        let mut held_after = |inputs: &[&str], hold_ticks: u32| {
+            move_after(
+                (&runner, &mut state),
+                (inputs, &mapped),
+                (KEYED, 0, hold_ticks),
+            )
+        };
+        let [press, hold] = [ABILITY_PRESS_INPUTS[0], ABILITY_HOLD_INPUTS[0]];
+        assert!(held_after(&[press], 1), "the press record counts once");
+        assert!(!held_after(&[hold], 3), "two records so far");
+        assert!(held_after(&[hold], 3), "each hold record counts");
+        assert!(!held_after(&[hold], 5), "four records so far");
+        assert!(!held_after(&[], 1), "the let-go ends the hold");
+        assert!(!held_after(&[press], 2), "a new press counts from one");
+        assert!(held_after(&[hold], 2));
+        assert!(
+            !move_after((&runner, &mut state), (&[hold], &mapped), (KEYED, 0, 0)),
+            "a hold is no new press: the press is two records back"
+        );
+    }
+
+    /// `IfActiveAbilityMoveName BackTicks`: each test names the newest press of its ability for
+    /// its own back ticks, in records; a test of another ability never. The old ability run kept
+    /// a press for the longest `BackTicks` of all tests of its ability, in client frames of 34 ms.
+    #[test]
+    fn an_ability_move_test_names_the_press_for_its_own_back_ticks() {
+        const OTHER: &str = "Ability_Life_Staff_Other";
+        let runner = keyed_runner();
+        let mapped = [lowercase_crc32(KEYED)];
+        let mut state = RunnerState::default();
+        let mut names = Vec::new();
+        for record in 0..=KEYED_BACK_TICKS + 1 {
+            let inputs: &[&str] = if record == 0 {
+                &[ABILITY_PRESS_INPUTS[0]]
+            } else {
+                &[]
+            };
+            let engine = NoEngine;
+            let read = CageFrame {
+                key_abilities: vec![mapped.to_vec()],
+                ..frame(inputs, &[], &engine)
+            };
+            runner.step(&mut state, &read);
+            let world = RunnerWorld::of(&runner, &state, &read);
+            names.push([
+                world.ability_move(KEYED, 0, 0),
+                world.ability_move(KEYED, KEYED_BACK_TICKS, 0),
+                world.ability_move(OTHER, KEYED_BACK_TICKS, 0),
+            ]);
+        }
+        assert_eq!(
+            names,
+            [
+                [true, true, false],
+                [false, true, false],
+                [false, true, false],
+                [false, false, false],
+            ]
+        );
+    }
+
+    /// A press of an ability key whose slot names no ability (the masteries leave empty slots
+    /// out: [`CageFrame::key_abilities`]) makes no active move; a press of a mapped key does.
+    #[test]
+    fn a_press_of_an_empty_key_makes_no_move() {
+        let runner = keyed_runner();
+        let mut state = RunnerState::default();
+        let press = [ABILITY_PRESS_INPUTS[0]];
+        assert!(!move_after(
+            (&runner, &mut state),
+            (&press, &[]),
+            (KEYED, 0, 0)
+        ));
+        assert_eq!(state.ability_key(), None);
+        assert!(move_after(
+            (&runner, &mut state),
+            (&press, &[lowercase_crc32(KEYED)]),
+            (KEYED, 0, 0)
+        ));
+        assert_eq!(state.ability_key(), Some(0));
+    }
+
+    /// The fire staff's `Ability_Fire_Staff_Incinerate_Intro` (alias `Attack`, `FullBody`) goes
+    /// on to its `_Loop` (alias `Attack`) by its transition clip at 0.667 s, and `Idle` (alias
+    /// `Idle`, an activation that always holds) asks to start in that record, as the intro
+    /// stopped. The grid's `Attack -> Idle` cell is `Never` (`player.grid`,
+    /// `playeractions_ability_firemagic.actionlist`, build 25810808): the loop takes the body in
+    /// the first pass, and the stand may not take it from the loop in the next pass.
+    #[test]
+    fn a_stand_asked_in_a_transition_record_leaves_the_action_the_transition_started() {
+        const STAND: &str = "Stand";
+        const INTRO: &str = "Intro";
+        const LOOP: &str = "Loop";
+        const STAND_ALIAS: &str = "Idle";
+        const ATTACK_ALIAS: &str = "Attack";
+        const INTRO_MS: u64 = 300;
+        const LOOP_AFTER_MS: u64 = 200;
+        const LOOP_MS: u64 = 1_000;
+        let intro = FragmentRow {
+            transitions: vec![FragmentTransition {
+                to: TransitionTo::Action(LOOP.to_owned()),
+                input: None,
+                condition: None,
+                start_ms: LOOP_AFTER_MS,
+                end_ms: None,
+                buffer_start_ms: None,
+            }],
+            ..row(INTRO, INTRO_MS, false)
+        };
+        let cage = one_list(
+            vec![
+                action(STAND, IDLE, Condition::True),
+                action(INTRO, INTRO, Condition::Input(InputTest::named(GO_KEY))),
+                action(LOOP, LOOP, Condition::Not(Box::new(Condition::True))),
+            ],
+            &[STAND_ALIAS, ATTACK_ALIAS, ATTACK_ALIAS],
+            vec![row(IDLE, 0, true), intro, row(LOOP, LOOP_MS, false)],
+            vec![
+                rule(STAND_ALIAS, STAND_ALIAS, RuleTransition::Never),
+                rule(ATTACK_ALIAS, STAND_ALIAS, RuleTransition::Never),
+            ],
+        );
+        let runner = runner_of(cage, RunnerSide::Server);
+        let engine = NoEngine;
+        let mut state = RunnerState::default();
+        runner.step(&mut state, &frame(&[GO_KEY], &[], &engine));
+        assert_eq!(running_names(&runner, &state), [INTRO]);
+        while running_names(&runner, &state) == [INTRO] {
+            runner.step(&mut state, &frame(&[], &[], &engine));
+        }
+        assert_eq!(
+            running_names(&runner, &state),
+            [LOOP],
+            "after the intro, at {} ms",
+            state.now_ms()
+        );
+    }
+
+    /// The musket's reload goes on to its ready by a transition clip at 633 ms, and the ready to
+    /// its shot by one from 300 ms; retail moves on 18 and 8 records after the record that
+    /// started each (Observed, retail own rifle ledgers: 599 ms and 267 ms at 30 records a
+    /// second): a fragment's time counts the record that started it, and the client's 33.3 ms
+    /// frames add up ([`RunnerState::record_start_us`], [`RunnerState::clock_us`]).
+    #[test]
+    fn a_window_passes_in_the_record_its_retail_time_passes_in() {
+        const RELOAD: &str = "Reload";
+        const READY: &str = "Ready";
+        const SHOOT: &str = "Shoot";
+        const RELOAD_WINDOW_MS: u64 = 633;
+        const READY_WINDOW_MS: u64 = 300;
+        const RELOAD_RECORDS: u32 = 18;
+        const READY_RECORDS: u32 = 8;
+        const LONG_MS: u64 = 2_000;
+        const CLIENT_FRAME_S: f32 = 1.0 / 30.0;
+        let window = |to: &str, start_ms: u64, name: &str| FragmentRow {
+            transitions: vec![FragmentTransition {
+                to: TransitionTo::Action(to.to_owned()),
+                input: None,
+                condition: None,
+                start_ms,
+                end_ms: None,
+                buffer_start_ms: None,
+            }],
+            ..row(name, LONG_MS, false)
+        };
+        let asked_only = Condition::Not(Box::new(Condition::True));
+        let cage = one_list(
+            vec![
+                action(RELOAD, RELOAD, Condition::Input(InputTest::named(GO_KEY))),
+                action(READY, READY, asked_only.clone()),
+                action(SHOOT, SHOOT, asked_only),
+            ],
+            &[RELOAD, READY, SHOOT],
+            vec![
+                window(READY, RELOAD_WINDOW_MS, RELOAD),
+                window(SHOOT, READY_WINDOW_MS, READY),
+                row(SHOOT, LONG_MS, false),
+            ],
+            Vec::new(),
+        );
+        let runner = runner_of(cage, RunnerSide::Server);
+        let engine = NoEngine;
+        let client_frame = |inputs: &[&str]| CageFrame {
+            frame_us: frame_us(CLIENT_FRAME_S),
+            ..frame(inputs, &[], &engine)
+        };
+        let mut state = RunnerState::default();
+        runner.step(&mut state, &client_frame(&[GO_KEY]));
+        let mut records_to = |from: &str| {
+            let mut records = 0;
+            while running_names(&runner, &state) == [from] {
+                runner.step(&mut state, &client_frame(&[]));
+                records += 1;
+            }
+            records
+        };
+        assert_eq!(records_to(RELOAD), RELOAD_RECORDS, "the reload's window");
+        assert_eq!(records_to(READY), READY_RECORDS, "the ready's window");
+        assert_eq!(running_names(&runner, &state), [SHOOT]);
+    }
+
+    /// A clip at k/30 s passes k - 1 records after the record that started its fragment at each
+    /// phase of the clock ([`span_ms`]): the heavy of a 0.667 s charge starts 19 records after
+    /// the charge's start record (Observed, retail `combat/player-sequences.json` holds), also
+    /// when one or two records moved the clock 33.3 or 66.7 ms on before the charge.
+    #[test]
+    fn a_clip_of_whole_client_frames_passes_in_its_record_at_each_clock_phase() {
+        const CHARGE: &str = "Charge";
+        const HEAVY: &str = "Heavy";
+        const HEAVY_START_MS: u64 = 667;
+        const CHARGE_RECORDS: u32 = 19;
+        const CLOCK_PHASES: u32 = 3;
+        const LONG_MS: u64 = 2_000;
+        const CLIENT_FRAME_S: f32 = 1.0 / 30.0;
+        let charge = FragmentRow {
+            transitions: vec![FragmentTransition {
+                to: TransitionTo::Action(HEAVY.to_owned()),
+                input: None,
+                condition: None,
+                start_ms: HEAVY_START_MS,
+                end_ms: None,
+                buffer_start_ms: None,
+            }],
+            ..row(CHARGE, LONG_MS, false)
+        };
+        let cage = one_list(
+            vec![
+                action(CHARGE, CHARGE, Condition::Input(InputTest::named(GO_KEY))),
+                action(HEAVY, HEAVY, Condition::Not(Box::new(Condition::True))),
+            ],
+            &[CHARGE, HEAVY],
+            vec![charge, row(HEAVY, LONG_MS, false)],
+            Vec::new(),
+        );
+        let runner = runner_of(cage, RunnerSide::Server);
+        let engine = NoEngine;
+        let client_frame = |inputs: &[&str]| CageFrame {
+            frame_us: frame_us(CLIENT_FRAME_S),
+            ..frame(inputs, &[], &engine)
+        };
+        for lead in 0..CLOCK_PHASES {
+            let mut state = RunnerState::default();
+            for _ in 0..lead {
+                runner.step(&mut state, &client_frame(&[]));
+            }
+            runner.step(&mut state, &client_frame(&[GO_KEY]));
+            let mut records = 0;
+            while running_names(&runner, &state) == [CHARGE] {
+                runner.step(&mut state, &client_frame(&[]));
+                records += 1;
+            }
+            assert_eq!(
+                records, CHARGE_RECORDS,
+                "the heavy after {lead} records before the charge"
+            );
+            assert_eq!(running_names(&runner, &state), [HEAVY]);
+        }
+    }
+}

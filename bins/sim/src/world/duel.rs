@@ -43,6 +43,9 @@ use super::game_mode_entity::{
 };
 use super::{Body, Player, SimWorld};
 
+/// The game mode name of a duel (`IfInGameMode GameModeName="Duel"` of the action lists).
+pub(super) const DUEL_GAME_MODE: &str = "Duel";
+
 /// The `GameModeId` of a duel, and the activity of its invite.
 pub(super) const DUEL_MODE: &str = "Duel";
 /// The slice asset of the duel's game mode entity (Observed: the card of both retail duels).

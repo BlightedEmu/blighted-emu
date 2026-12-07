@@ -1073,7 +1073,10 @@ impl Gear {
             return Err(ItemRefusal::Full);
         }
         let taken = take_out(slots, instance, quantity.max(1))?;
-        let taken = self.own_instance(taken);
+        let mut taken = self.own_instance(taken);
+        if taken.bind_on_equip {
+            taken.item.bound = true;
+        }
         let item_id = taken.item_id.clone();
         if let Some(off) = self.take_off(slot_id) {
             put_in(self.open_slots()?, off);

@@ -41,7 +41,8 @@ use nw_formats::datasheet::Datasheet;
 use nw_formats::mannequin::{
     ActionList, AnimDatabase, BlockActivity as NwBlockActivity, BlockChange, CageGrid, Condition,
     EntityTrigger as NwEntityTrigger, Fragment, FragmentCase as NwFragmentCase, GridList,
-    MannequinError, Node as XmlNode, StaminaActivities, TagCase, TagChange, parse_tree,
+    MannequinError, Node as XmlNode, StaminaActivities, StatusTest, TagCase, TagChange, parse_tree,
+    same_condition_name,
 };
 use nw_formats::objectstream::{Element, lowercase_crc32, parse_object_stream};
 use nw_formats::pak::{PakArchive, PakError, find_paks};
@@ -1288,16 +1289,27 @@ fn cage_condition(decoder: &mut TreeDecoder, condition: &Condition) -> CageCondi
         Condition::True => CageCondition::True,
         Condition::Tag(tag) => CageCondition::Tag(decoder.intern(tag)),
         Condition::Marker(marker) => CageCondition::Marker(decoder.intern(marker)),
-        Condition::StatusEffect(effect) => CageCondition::StatusEffect(decoder.intern(effect)),
-        Condition::FragmentPlaying(Some(fragment)) => {
-            CageCondition::FragmentPlaying(decoder.intern(fragment))
-        }
-        Condition::DamagedByAngle { min_deg, max_deg } => CageCondition::DamagedByAngle {
+        // A named effect with no category, stack, owner or prediction setting.
+        Condition::StatusEffect(StatusTest {
+            effect: Some(effect),
+            category: None,
+            stack: None,
+            owned_only: false,
+            predicted: false,
+        }) => CageCondition::StatusEffect(decoder.intern(effect)),
+        Condition::FragmentPlaying {
+            fragment: Some(fragment),
+            time: None,
+        } => CageCondition::FragmentPlaying(decoder.intern(fragment)),
+        Condition::DamagedByAngle {
+            min_deg, max_deg, ..
+        } => CageCondition::DamagedByAngle {
             min_deg: *min_deg,
             max_deg: *max_deg,
         },
-        // A mob's tree reads tags, markers, status effects and named playing fragments only:
-        // every other test stays a test by its element name, as before the parser knew them.
+        // A mob's tree reads tags, markers, named status effects and named playing fragments
+        // with no time only: every other test stays a test by its element name, as before the
+        // parser knew them.
         other => CageCondition::Other(decoder.intern(other.test_element().unwrap_or_default())),
     }
 }
@@ -1447,11 +1459,13 @@ pub fn build_ai_data(
                 })?;
         }
     }
-    let slice_paths: HashSet<String> = creatures
+    // In path order: reading a slice names its strings in the tree decoder, and the file must
+    // come out the same on each build (a hash set's order differs from run to run).
+    let slice_paths: BTreeSet<String> = creatures
         .iter()
         .map(|row| row.slice.to_lowercase())
         .collect();
-    let slice_bytes = read_entries(source, &slice_paths)?;
+    let slice_bytes = read_entries(source, &slice_paths.iter().cloned().collect())?;
     let mut slices: BTreeMap<String, SliceAi> = BTreeMap::new();
     for path in &slice_paths {
         let Some(bytes) = slice_bytes.get(path) else {
@@ -1854,15 +1868,13 @@ fn database_attacks(
     attacks.sort_by(|left, right| left.0.cmp(&right.0));
     let ranged = attacks
         .into_iter()
-        .map(
-            |((profile, attack), (range_m, radius_m, hit_scan))| RangedAttack {
-                profile: decoder.intern(&profile),
-                attack: decoder.intern(&attack),
-                range_m,
-                radius_m,
-                hit_scan,
-            },
-        )
+        .map(|((profile, attack), shot)| RangedAttack {
+            profile: decoder.intern(&profile),
+            attack: decoder.intern(&attack),
+            range_m: shot.range_m,
+            radius_m: shot.radius_m,
+            hit_scan: shot.hit_scan,
+        })
         .collect();
     let streams = ranged_attack_entries(root)
         .into_iter()
@@ -1947,12 +1959,26 @@ fn impact_hit(root: &Element) -> Option<(String, String, f32)> {
     None
 }
 
-/// The impact of the impact slice `root` of asset `asset`; `None` when it hurts no one.
-fn projectile_impact(
-    decoder: &mut TreeDecoder,
-    root: &Element,
-    asset: [u8; 16],
-) -> Option<ProjectileImpact> {
+/// What an impact slice holds: the row of its area hit, the radius of the hit's shape and the
+/// components of its replicated states.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ImpactParts {
+    /// `m_damageDataTable`.
+    pub table: String,
+    /// `m_damageDataEntry`.
+    pub row: String,
+    /// The `m_radius` of its damage shape, m.
+    pub radius_m: f32,
+    /// The component of its ownership state, when it has one.
+    pub ownership_component: Option<u64>,
+    /// The component of its position state, when it has one.
+    pub position_component: Option<u64>,
+    /// Its delayed events, in component order.
+    pub delayed_events: Vec<DelayedEvent>,
+}
+
+/// The parts of the impact slice `root`; `None` when it hurts no one.
+pub(crate) fn impact_parts(root: &Element) -> Option<ImpactParts> {
     let (table, row, radius_m) = impact_hit(root)?;
     let mut delayed_events: Vec<DelayedEvent> = components_of(root, &DELAYED_EVENT_TYPE)
         .into_iter()
@@ -1964,14 +1990,31 @@ fn projectile_impact(
         })
         .collect();
     delayed_events.sort_by_key(|event| event.component);
-    Some(ProjectileImpact {
-        asset,
-        table: decoder.intern(&table),
-        row: decoder.intern(&row),
+    Some(ImpactParts {
+        table,
+        row,
         radius_m,
         ownership_component: replicated(root, &OWNERSHIP),
         position_component: replicated(root, &NETWORK_POSITION_TYPE),
         delayed_events,
+    })
+}
+
+/// The impact of the impact slice `root` of asset `asset`; `None` when it hurts no one.
+fn projectile_impact(
+    decoder: &mut TreeDecoder,
+    root: &Element,
+    asset: [u8; 16],
+) -> Option<ProjectileImpact> {
+    let parts = impact_parts(root)?;
+    Some(ProjectileImpact {
+        asset,
+        table: decoder.intern(&parts.table),
+        row: decoder.intern(&parts.row),
+        radius_m: parts.radius_m,
+        ownership_component: parts.ownership_component,
+        position_component: parts.position_component,
+        delayed_events: parts.delayed_events,
     })
 }
 
@@ -2278,7 +2321,10 @@ impl CageBuilder<'_> {
                 conditional: conditional
                     .iter()
                     .map(|(name, offset)| {
-                        let condition = match conditions.iter().find(|(known, _)| known == name) {
+                        let condition = match conditions
+                            .iter()
+                            .find(|(known, _)| same_condition_name(known, name))
+                        {
                             Some((_, condition)) => cage_condition(decoder, condition),
                             None => CageCondition::Other(decoder.intern(name)),
                         };
@@ -2771,6 +2817,7 @@ mod tests {
                 has_marker: &|_| false,
                 has_effect: &|_| false,
                 plays_fragment: &|fragment| playing && fragment == stagger,
+                holds_test: &|_| false,
                 hit_angle_deg: None,
             })
         };
@@ -2816,6 +2863,7 @@ mod tests {
                 has_marker: &|_| false,
                 has_effect: &|_| false,
                 plays_fragment: &|_| false,
+                holds_test: &|_| false,
                 hit_angle_deg: Some(angle),
             })
         };

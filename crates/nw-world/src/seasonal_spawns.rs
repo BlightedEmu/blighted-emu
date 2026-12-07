@@ -12,6 +12,19 @@
 //! (`winterconv_activity_lostpresent_standard_00.dynamicslice`), over 100 to 199 location
 //! entities (2035 in all). The capital at 9238, 3169, 73 has a location at 137.34, -568.66, 6.63 in its frame:
 //! a retail present stood at 9375.34, 2600.34.
+//!
+//! The file also holds the gimmick spawn groups ([`GimmickSpawnGroup`]): the area spawners that
+//! keep vitals objects standing all year (explosive barrels).
+//!
+//! Observed (build 25810808): 5 capitals place a `gimmick_spawngroup_pirate_explosive_barrel_*`
+//! or `gimmick_vault_spawngroup_explosive_barrel_*` slice. Each holds one area spawner of the
+//! slice `gimmick_static_pirate_explosive_barrel_10_12mb06.dynamicslice` itself (no alias), with
+//! spawn on enable and maintain population; the one of the pirate shore camp of Monarch's Bluffs
+//! (capital at 6855, 2286) has 21 locations, `m_liveCount` 18 and a respawn range of 8 to 10 s.
+//! Its location at -2.22, 28.38 is where a retail barrel stood (6852.78, 2314.38, own capture of
+//! 2026-11-30, 3648112.30 s). The barrel slice has a spawner `Explosion` of
+//! `gimmick_static_pirate_explosive_barrel_explosion.dynamicslice`, whose damage component names
+//! the row `Gimmick_Explosive_Barrel` of `DamageTable_Structures`.
 
 use std::path::{Path, PathBuf};
 
@@ -44,11 +57,59 @@ pub struct SeasonalSpawnGroup {
     pub locations: Vec<SpawnLocation>,
 }
 
+/// A delayed event of an explosion slice.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct ExplosionEvent {
+    /// Its component number (`m_replicationIndex`).
+    pub component: u64,
+    /// `m_timeDelaySeconds`.
+    pub delay_s: f32,
+}
+
+/// The slice a gimmick object spawns when it breaks, and the area hit it lands there.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct GimmickExplosion {
+    /// The pak path of the explosion slice.
+    pub slice: String,
+    /// Its asset GUID (sub id 2, its dynamic slice).
+    pub asset: [u8; 16],
+    /// `m_damageDataTable`: the unique id of the damage table of its hit.
+    pub table: String,
+    /// `m_damageDataEntry`: the row of its hit.
+    pub row: String,
+    /// The `m_radius` of its damage shape, metres.
+    pub radius_m: f32,
+    /// The component of its ownership state, when it has one.
+    pub ownership_component: Option<u64>,
+    /// The component of its position state, when it has one.
+    pub position_component: Option<u64>,
+    /// Its delayed events, in component order.
+    pub delayed_events: Vec<ExplosionEvent>,
+}
+
+/// One gimmick area spawner of the open world: it keeps its live count of a vitals object
+/// standing at its locations all year.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct GimmickSpawnGroup {
+    /// The world place of its capital: the level file lists the group's vitals spawns there.
+    pub capital: [f32; 3],
+    /// The asset GUID of the slice it spawns (sub id 2).
+    pub asset: [u8; 16],
+    /// Its spawner: the slice, live count, respawn range and locations. It has no schedule.
+    pub spawns: SeasonalSpawnGroup,
+    /// What its object spawns when it breaks, when its slice has a spawner of a slice that
+    /// hurts.
+    pub explosion: Option<GimmickExplosion>,
+}
+
 /// The seasonal spawn groups of the open world.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SeasonalSpawns {
     /// The groups, in capital order.
     pub groups: Vec<SeasonalSpawnGroup>,
+    /// The gimmick spawn groups, in capital order.
+    #[serde(default)]
+    pub gimmicks: Vec<GimmickSpawnGroup>,
 }
 
 /// Why the file cannot be read or written.
@@ -77,6 +138,7 @@ impl SeasonalSpawns {
     pub fn of(groups: impl IntoIterator<Item = SeasonalSpawnGroup>) -> Self {
         Self {
             groups: groups.into_iter().collect(),
+            gimmicks: Vec::new(),
         }
     }
 
@@ -136,7 +198,27 @@ mod tests {
 
     #[test]
     fn the_file_round_trips_and_a_missing_file_is_an_error() {
-        let table = SeasonalSpawns::of([lost_presents()]);
+        let mut table = SeasonalSpawns::of([lost_presents()]);
+        table.gimmicks.push(GimmickSpawnGroup {
+            capital: [6855.0, 2286.0, 44.0],
+            asset: [15; 16],
+            spawns: SeasonalSpawnGroup {
+                schedule: String::new(),
+                live_count: 18,
+                respawn_s: [8.0, 10.0],
+                ..lost_presents()
+            },
+            explosion: Some(GimmickExplosion {
+                row: "Gimmick_Explosive_Barrel".to_owned(),
+                radius_m: 4.0,
+                position_component: Some(1),
+                delayed_events: vec![ExplosionEvent {
+                    component: 2,
+                    delay_s: 0.1,
+                }],
+                ..GimmickExplosion::default()
+            }),
+        });
         let dir = tempfile::tempdir().expect("dir");
         let layout = ContentLayout::new(dir.path(), "1");
         table.write(&layout.file(SEASONAL_SPAWNS)).expect("write");

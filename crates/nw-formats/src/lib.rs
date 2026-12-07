@@ -6,6 +6,7 @@
 
 pub mod asset_catalog;
 pub mod azcs;
+pub mod blend_space;
 pub mod caf;
 pub mod cgf;
 pub mod character;
@@ -18,6 +19,7 @@ pub mod loc;
 #[cfg(feature = "local-data")]
 pub mod local_data;
 pub mod mannequin;
+pub mod mannequin_motion;
 pub mod objectstream;
 pub mod pak;
 pub mod png_image;

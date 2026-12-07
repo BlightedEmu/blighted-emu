@@ -133,6 +133,9 @@ pub const QTE_COMPLETED_TYPE_INDEX: u64 = 6638;
 pub const TRIGGER_AREA_PASSTHROUGH_TYPE_INDEX: u64 = 560;
 /// Type index of `ObjectivesComponentServerFacet_NotifyOpenUiScreen`.
 pub const UI_SCREEN_OPENED_TYPE_INDEX: u64 = 2617;
+/// Type index of `PlayerComponentServerFacet_RequestUnlockMilestoneModal`
+/// (`47CF6970-735C-412B-8132-FAF7BEBE3C9C`).
+pub const REQUEST_UNLOCK_MILESTONE_MODAL_TYPE_INDEX: u64 = 5929;
 /// Type index of `GlobalStorageComponentServerFacet_SetReplicateStorage` (packet catalog 387).
 pub const SET_REPLICATE_STORAGE_TYPE_INDEX: u64 = 387;
 /// Type index of `PlayerTradeComponentServerFacet_TakeAllItems`.
@@ -392,6 +395,15 @@ pub enum ClientFacetMsg {
         header: FacetHeader,
         /// The screen.
         screen: u32,
+    },
+    /// 5929: the client asks to unlock a milestone modal (`PlayerMilestoneModalStaticData`);
+    /// `modal_id` is the CRC-32 of the lowercase `PlayerMilestoneModalId` (live 2026-12-04,
+    /// `CutlassKeysRetraction` = `0x8d922292`; client `FUN_14696a640`, server `FUN_146915860`).
+    RequestUnlockMilestoneModal {
+        /// The header: the player's `PlayerComponent`.
+        header: FacetHeader,
+        /// The CRC-32 of the lowercase `PlayerMilestoneModalId`.
+        modal_id: u32,
     },
     /// 2939: the Take All button of a loot window: the client asks for every item of the
     /// container (live-tutorial note, section 5.2).
@@ -666,6 +678,12 @@ impl ClientFacetMsg {
                     screen: reader.u32()?,
                 })
             }),
+            REQUEST_UNLOCK_MILESTONE_MODAL_TYPE_INDEX => read(|header, reader| {
+                Ok(Self::RequestUnlockMilestoneModal {
+                    header,
+                    modal_id: reader.u32()?,
+                })
+            }),
             TAKE_ALL_ITEMS_TYPE_INDEX => read(|header, reader| {
                 Ok(Self::TakeAllItems {
                     header,
@@ -916,6 +934,7 @@ impl ClientFacetMsg {
             Self::QteCompleted { .. } => QTE_COMPLETED_TYPE_INDEX,
             Self::TriggerAreaPassthrough { .. } => TRIGGER_AREA_PASSTHROUGH_TYPE_INDEX,
             Self::UiScreenOpened { .. } => UI_SCREEN_OPENED_TYPE_INDEX,
+            Self::RequestUnlockMilestoneModal { .. } => REQUEST_UNLOCK_MILESTONE_MODAL_TYPE_INDEX,
             Self::TakeAllItems { .. } => TAKE_ALL_ITEMS_TYPE_INDEX,
             Self::EquipItem { .. } => EQUIP_ITEM_TYPE_INDEX,
             Self::SwapItems { .. } => SWAP_ITEMS_TYPE_INDEX,
@@ -1002,6 +1021,10 @@ impl ClientFacetMsg {
                 sequence: id,
             }
             | Self::UiScreenOpened { header, screen: id }
+            | Self::RequestUnlockMilestoneModal {
+                header,
+                modal_id: id,
+            }
             | Self::AcceptObjective {
                 header,
                 objective: id,
@@ -2826,6 +2849,10 @@ mod tests {
                 header,
                 screen: 0x9999_aaaa,
             },
+            ClientFacetMsg::RequestUnlockMilestoneModal {
+                header,
+                modal_id: 0x8d92_2292,
+            },
             ClientFacetMsg::TakeAllItems {
                 header,
                 container: id,
@@ -2994,5 +3021,26 @@ mod tests {
             AfkWarningMsg::cleared(7).encode().expect("encode")[16..],
             [0; 5]
         );
+    }
+
+    #[test]
+    fn a_milestone_modal_unlock_request_round_trips_the_client_bytes() {
+        // Live build 25810808 client bytes for FileSlot(5929): CutlassKeysRetraction (0x8d922292).
+        const BODY: &str = "5abc550bf007627b7baf6c4262e000de8d922292";
+        let bytes = hex(BODY);
+        let decoded = ClientFacetMsg::decode(REQUEST_UNLOCK_MILESTONE_MODAL_TYPE_INDEX, &bytes)
+            .expect("known")
+            .expect("decode");
+        assert_eq!(
+            decoded,
+            ClientFacetMsg::RequestUnlockMilestoneModal {
+                header: FacetHeader {
+                    target: 0x5abc_550b_f007_627b,
+                    entity: 0x7baf_6c42_62e0_00de,
+                },
+                modal_id: 0x8d92_2292,
+            }
+        );
+        assert_eq!(decoded.encode().expect("encode"), bytes);
     }
 }

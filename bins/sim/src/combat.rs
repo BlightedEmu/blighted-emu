@@ -178,11 +178,19 @@ pub struct CombatSettings {
 /// Hand-made combat rows for tests (feature `test-util`).
 #[cfg(any(test, feature = "test-util"))]
 pub mod test_support {
+    use std::sync::{Arc, OnceLock};
+
     use nw_content::combat::{
         AttackRow, CombatData, CombatRows, CombatSource, DamageCategory, LevelRow, MobType,
         WeaponRow,
     };
+    use nw_content::fragment_states::FragmentStates;
+    use nw_content::player_abilities::PlayerAbilities;
     use nw_content::player_attacks::{AttackKind, PlayerAttacks, stance_key};
+    use nw_content::player_cage::PlayerCage;
+    use nw_content::player_slayer::PlayerSlayer;
+
+    use crate::player_content::TUTORIAL_SWORD;
 
     /// The vitals id of the test mob type.
     pub const TEST_MOB: &str = "Test_Boar";
@@ -221,16 +229,57 @@ pub mod test_support {
             .expect("player sequence table")
     }
 
-    /// Rows with the default config ids: one plain mob type, one level, the sword, the player,
-    /// and a row of coefficient 1 in the player's table for every basic attack of the retail
-    /// stances ([`test_player_attacks`]).
-    pub fn test_data() -> CombatData {
-        CombatData::build(test_source(), &CombatRows::default())
-            .expect("test combat data")
-            .with_player_attacks(test_player_attacks())
+    /// The installed tables of the player script runner, read once for all tests.
+    struct RunnerTables {
+        cage: Arc<PlayerCage>,
+        states: Arc<FragmentStates>,
+        abilities: PlayerAbilities,
+        slayer: Arc<PlayerSlayer>,
     }
 
-    /// The source of [`test_data`], for tests that add rows.
+    /// The runner tables of the repo layout (`player-cage`, `fragment-states`,
+    /// `player-abilities`, `player-slayer`), as the sim reads them at its start.
+    fn runner_tables() -> &'static RunnerTables {
+        static TABLES: OnceLock<RunnerTables> = OnceLock::new();
+        TABLES.get_or_init(|| {
+            let layout = nw_content::layout::repo_layout();
+            RunnerTables {
+                cage: Arc::new(PlayerCage::load(&layout).expect("player grid")),
+                states: Arc::new(FragmentStates::load(&layout).expect("fragment states")),
+                abilities: PlayerAbilities::load(&layout).expect("player abilities"),
+                slayer: Arc::new(PlayerSlayer::load(&layout).expect("player slayer")),
+            }
+        })
+    }
+
+    /// `data` with the installed runner tables ([`runner_tables`]): its players play the game's
+    /// action lists, as in the sim. Its sequence table keeps its rows.
+    pub fn with_runner_tables(data: CombatData) -> CombatData {
+        let tables = runner_tables();
+        let sequences = data
+            .player_sequences()
+            .clone()
+            .with_slayer(Arc::clone(&tables.slayer));
+        data.with_player_abilities(tables.abilities.clone())
+            .with_player_cage(Arc::clone(&tables.cage), Arc::clone(&tables.states))
+            .with_player_sequences(sequences)
+    }
+
+    /// Rows with the default config ids: one plain mob type, one level, the sword, the player,
+    /// and a row of coefficient 1 in the player's table for every basic attack of the retail
+    /// stances ([`test_player_attacks`]); its players run through the installed script runner
+    /// tables, as in the sim ([`with_runner_tables`]).
+    pub fn test_data() -> CombatData {
+        with_runner_tables(
+            CombatData::build(test_source(), &CombatRows::default())
+                .expect("test combat data")
+                .with_player_attacks(test_player_attacks()),
+        )
+    }
+
+    /// The source of [`test_data`], for tests that add rows. The starter sword that every test
+    /// player wears ([`TUTORIAL_SWORD`]) is a [`SWORD`] of the test sword's row: its item class
+    /// puts the sword's action lists on.
     pub fn test_source() -> CombatSource {
         let rows = CombatRows::default();
         CombatSource {
@@ -268,7 +317,11 @@ pub mod test_support {
                 .collect(),
 
             player_health: vec![(rows.player_vitals_id.clone(), TEST_PLAYER_HEALTH)],
-            item_stats: vec![(TEST_RANGED_ITEM.to_owned(), TEST_RANGED_WEAPON.to_owned())],
+            item_stats: vec![
+                (TEST_RANGED_ITEM.to_owned(), TEST_RANGED_WEAPON.to_owned()),
+                (TUTORIAL_SWORD.to_owned(), rows.weapon_id.clone()),
+            ],
+            item_classes: vec![(TUTORIAL_SWORD.to_owned(), SWORD.item_class.to_owned())],
             ranged_profiles: vec![(
                 TEST_RANGED_WEAPON.to_owned(),
                 crate::mob_ai::test_support::TEST_RANGED_PROFILE.to_owned(),
@@ -298,6 +351,7 @@ pub mod test_support {
             creature_hit_stun: 0,
             stagger_mod: 0.0,
             stun_breakout: 0.0,
+            pull: nw_content::combat::PullRow::default(),
         }
     }
 
@@ -337,9 +391,181 @@ pub mod test_support {
                 creature_hit_stun: 0,
                 stagger_mod: 0.0,
                 stun_breakout: 0.0,
+                pull: nw_content::combat::PullRow::default(),
             })
             .collect()
     }
+
+    /// A player weapon of the tests: the `ItemClass` cell of its items (`MasterItemDefinitions`:
+    /// its action lists are on for its classes), the `MannequinTag` of its stance, the shots it
+    /// holds loaded with their reload time (none for a weapon without ammo), and whether it fires
+    /// spread shots.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct Weapon {
+        /// The `ItemClass` cell (`Weapon+EquippableMainHand+Sword+Melee`).
+        pub item_class: &'static str,
+        /// The stance tags (`MannequinTag`: `1H_Melee`, `Sword`).
+        pub tags: &'static [&'static str],
+        /// The shots it holds loaded (`MaxLoadedAmmo`).
+        pub shots: u8,
+        /// When it is loaded again after its last shot, ms (`AutoReloadAmmoSeconds`).
+        pub reload_ms: u64,
+        /// It fires spread shots by their own request, not by its attack key
+        /// (`RangedAttackProfile` `Blunderbuss`: [`nw_content::combat::WeaponRow::spread_shot`]).
+        pub spread_shot: bool,
+    }
+
+    impl Weapon {
+        /// A weapon of `item_class` and stance `tags`, with no ammo and no spread shots.
+        pub const fn new(item_class: &'static str, tags: &'static [&'static str]) -> Self {
+            Self {
+                item_class,
+                tags,
+                shots: 0,
+                reload_ms: 0,
+                spread_shot: false,
+            }
+        }
+
+        /// This weapon with `shots` loaded, loaded again `reload_ms` after the last shot.
+        pub const fn loaded(self, shots: u8, reload_ms: u64) -> Self {
+            Self {
+                shots,
+                reload_ms,
+                ..self
+            }
+        }
+
+        /// This weapon firing spread shots ([`Weapon::spread_shot`]).
+        pub const fn with_spread_shots(self) -> Self {
+            Self {
+                spread_shot: true,
+                ..self
+            }
+        }
+
+        /// Its weapon tree: the weapon kind of its item class cell (`LifeStaff`).
+        pub fn tree(&self) -> &'static str {
+            self.item_class.split('+').nth(2).unwrap_or_default()
+        }
+
+        /// Its item classes, as the lists name them.
+        pub fn classes(&self) -> Vec<String> {
+            self.item_class.split('+').map(str::to_owned).collect()
+        }
+
+        /// Its stance's key in the player attack table ([`stance_key`]).
+        pub fn stance(&self) -> u32 {
+            stance_key(&self.tags.join(","))
+        }
+
+        /// The player weapon of the stance `tags` (a `MannequinTag` cell, any case and order).
+        pub fn of_stance(tags: &str) -> Option<Self> {
+            let wanted = stance_key(tags);
+            WEAPONS.into_iter().find(|weapon| weapon.stance() == wanted)
+        }
+    }
+
+    /// The player weapons: the `ItemClass` cell of their items and the `MannequinTag` of their
+    /// stances. Observed (content bundle 25810808, `MasterItemDefinitions` and
+    /// `WeaponItemDefinitions`; the bows `BowT1` to `BowT5`: `Bow,LongBow`).
+    pub const SWORD: Weapon = Weapon::new(
+        "Weapon+EquippableMainHand+Sword+Melee",
+        &["1H_Melee", "Sword"],
+    );
+    /// The rapier.
+    pub const RAPIER: Weapon = Weapon::new(
+        "Weapon+EquippableMainHand+Rapier+Melee",
+        &["1H_Melee", "Rapier"],
+    );
+    /// The hatchet: one load and no reload time (retail hatchets: `MaxLoadedAmmo` 1, no
+    /// `AutoReloadAmmoSeconds`).
+    pub const HATCHET: Weapon = Weapon::new(
+        "Weapon+EquippableMainHand+Hatchet+Melee",
+        &["1H_Melee", "Axe", "Throwable"],
+    )
+    .loaded(1, 0);
+    /// The flail.
+    pub const FLAIL: Weapon = Weapon::new(
+        "Weapon+EquippableMainHand+Flail+Melee",
+        &["1H_Melee", "Flail"],
+    );
+    /// The spear.
+    pub const SPEAR: Weapon = Weapon::new(
+        "Weapon+EquippableTwoHand+Spear+Melee",
+        &["2H_Melee", "Spear", "Throwable"],
+    );
+    /// The great axe.
+    pub const GREAT_AXE: Weapon = Weapon::new(
+        "Weapon+EquippableTwoHand+2HAxe+Melee",
+        &["2H_Melee", "GreatAxe"],
+    );
+    /// The war hammer.
+    pub const WAR_HAMMER: Weapon = Weapon::new(
+        "Weapon+EquippableTwoHand+2HHammer+Melee",
+        &["2H_Melee", "Warhammer"],
+    );
+    /// The great sword.
+    pub const GREAT_SWORD: Weapon = Weapon::new(
+        "Weapon+EquippableTwoHand+GreatSword+Melee",
+        &["2H_Melee", "GreatSword"],
+    );
+    /// The bow.
+    pub const BOW: Weapon = Weapon::new("Weapon+EquippableTwoHand+Bow+Ranged", &["Bow", "LongBow"]);
+    /// The musket: one load and no reload time (retail `MusketT2` to `MusketT5`:
+    /// `MaxLoadedAmmo` 1, no `AutoReloadAmmoSeconds`); its action list's reload holds its next
+    /// shot (`ReloadRequired`, `playeractions_firearms.actionlist`).
+    pub const MUSKET: Weapon = Weapon::new(
+        "Weapon+EquippableTwoHand+Musket+Ranged",
+        &["2H_Ranged", "Rifle"],
+    )
+    .loaded(1, 0);
+    /// The blunderbuss: two loads, loaded again 1.46 s after the second shot, and spread shots
+    /// (retail `BlunderbussT2`: `RangedAttackProfile` `Blunderbuss`).
+    pub const BLUNDERBUSS: Weapon = Weapon::new(
+        "Weapon+EquippableTwoHand+Blunderbuss+Ranged",
+        &["2H_Ranged", "Blunderbuss"],
+    )
+    .loaded(2, 1_460)
+    .with_spread_shots();
+    /// The fire staff.
+    pub const FIRE_STAFF: Weapon = Weapon::new(
+        "Weapon+EquippableMainHand+FireStaff+Magic",
+        &["MagicStaff", "Fire"],
+    );
+    /// The life staff.
+    pub const LIFE_STAFF: Weapon = Weapon::new(
+        "Weapon+EquippableMainHand+LifeStaff+Magic",
+        &["MagicStaff", "Heal"],
+    );
+    /// The ice gauntlet.
+    pub const ICE_GAUNTLET: Weapon = Weapon::new(
+        "Weapon+EquippableMainHand+IceMagic+Magic",
+        &["MagicGauntlet", "Ice"],
+    );
+    /// The void gauntlet.
+    pub const VOID_GAUNTLET: Weapon = Weapon::new(
+        "Weapon+EquippableMainHand+VoidGauntlet+Magic",
+        &["MagicGauntlet", "VoidGauntlet"],
+    );
+    /// Every player weapon.
+    pub const WEAPONS: [Weapon; 15] = [
+        SWORD,
+        RAPIER,
+        HATCHET,
+        FLAIL,
+        SPEAR,
+        GREAT_AXE,
+        WAR_HAMMER,
+        GREAT_SWORD,
+        BOW,
+        MUSKET,
+        BLUNDERBUSS,
+        FIRE_STAFF,
+        LIFE_STAFF,
+        ICE_GAUNTLET,
+        VOID_GAUNTLET,
+    ];
 }
 
 #[cfg(test)]

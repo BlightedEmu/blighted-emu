@@ -2646,13 +2646,17 @@ mod tests {
     /// client failed about one second later, twice).
     #[test]
     fn a_mob_that_plays_its_place_task_wakes_with_the_alert_of_the_place() {
-        const PLACE_TASK: &str = "POI_Waypoint_CAGE_Task";
         const RESTING_MS: u64 = 1_000;
         const WAKING_MS: u64 = 500;
         let woken_from = |resting: &str| {
             let mut build = Build::default();
             let own = build.gore("Alert_Sleep");
-            let playing = build.gate(PLACE_TASK, CompareOp::Equal, PLAYING_TASK_STATE, own);
+            let playing = build.gate(
+                crate::keys::PLACE_TASK_KEY,
+                CompareOp::Equal,
+                PLAYING_TASK_STATE,
+                own,
+            );
             let plain = build.gore("Alert");
             // The game's alert leaves cannot be interrupted (`Stand_Up`, `Alerted`).
             for leaf in [own, plain] {
@@ -2671,7 +2675,10 @@ mod tests {
             tasks.extend(run(&data, &mut mob, &mut world, RESTING_MS + WAKING_MS));
             tasks
         };
-        assert_eq!(woken_from(PLACE_TASK), [PLACE_TASK, "Alert_Sleep"]);
+        assert_eq!(
+            woken_from(crate::keys::PLACE_TASK_KEY),
+            [crate::keys::PLACE_TASK_KEY, "Alert_Sleep"]
+        );
         assert_eq!(woken_from("Idle"), ["Idle", "Alert"]);
     }
 

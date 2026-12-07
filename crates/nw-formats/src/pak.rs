@@ -19,6 +19,12 @@ pub const MAX_ENTRY_SIZE: u64 = 1 << 30;
 pub const ASSETS_DIR: &str = "assets";
 /// File extension of pak archives.
 pub const PAK_EXTENSION: &str = "pak";
+/// The file name end of our own patched copy of an official pak: `scripts/patch-client-lua.py`
+/// writes `DataStrm-part3.blighted.pak` next to `DataStrm-part3.pak` (`docs/client-patch.md`).
+/// It holds the official pak's entries again, one of them changed by us, so it is not retail
+/// data: [`find_paks`] leaves it out (with it, every datasheet, map tile and action list of the
+/// official pak was read twice).
+pub const PATCHED_PAK_SUFFIX: &str = ".blighted.pak";
 
 /// Decodes Oodle entry data. Implemented outside this crate (see `nw-oodle`).
 pub trait Decompressor {
@@ -300,7 +306,8 @@ impl<R: Read + Seek> PakArchive<R> {
     }
 }
 
-/// Lists every `.pak` file under `<game_dir>/assets`, sorted by path.
+/// Lists every official `.pak` file under `<game_dir>/assets`, sorted by path: our patched copies
+/// ([`PATCHED_PAK_SUFFIX`]) are left out.
 pub fn find_paks(game_dir: &Path) -> Result<Vec<PathBuf>, PakError> {
     let mut paks = Vec::new();
     collect_paks(&game_dir.join(ASSETS_DIR), &mut paks)?;
@@ -320,6 +327,10 @@ fn collect_paks(dir: &Path, paks: &mut Vec<PathBuf>) -> Result<(), PakError> {
         } else if path
             .extension()
             .is_some_and(|extension| extension == PAK_EXTENSION)
+            && !path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.ends_with(PATCHED_PAK_SUFFIX))
         {
             paks.push(path);
         }
@@ -594,11 +605,12 @@ mod tests {
     }
 
     #[test]
-    fn find_paks_lists_pak_files_recursively_sorted() {
+    fn find_paks_lists_official_pak_files_recursively_sorted() {
         let root = tempfile::tempdir().unwrap();
         let assets = root.path().join(ASSETS_DIR);
         std::fs::create_dir_all(assets.join("levels/x")).unwrap();
         std::fs::write(assets.join("b.pak"), b"").unwrap();
+        std::fs::write(assets.join(format!("b{PATCHED_PAK_SUFFIX}")), b"").unwrap();
         std::fs::write(assets.join("levels/x/a.pak"), b"").unwrap();
         std::fs::write(assets.join("notes.txt"), b"").unwrap();
         let paks = find_paks(root.path()).unwrap();

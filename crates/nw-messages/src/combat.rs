@@ -263,6 +263,30 @@ impl DamageDealtMsg {
     /// retail newchar 2026-09-18, the 8 hits of 4 nodules: 51 bytes, `u32_d` 0, a small shake
     /// and flags `0x28` from a melee swing; no shake and flags `0x29` from a spread shot).
     pub fn on_level_object(attacker: u64, gde_ref: [u8; 16], id: u64, shot: bool) -> Self {
+        Self::on_object(attacker, (gde_ref, id), shot, true)
+    }
+
+    /// A hit of `item` by player `attacker` on the spawned object of `GdeRef` `gde_ref` and
+    /// facet entity `id` (an explosive barrel), `killed` when it broke it: the hit on a level
+    /// object ([`Self::on_level_object`]) with its damage item (Observed: own retail capture of
+    /// 2026-11-30, the 16 hits that broke 10 barrels: no hit volume, one item, flags `0x28`
+    /// with item type 6 and `0x29` with item type 14, `0x68` and `0x69` on a crit; 3648140.07 s
+    /// to 3648515.80 s).
+    pub fn on_spawned_object(
+        attacker: u64,
+        (gde_ref, id): ([u8; 16], u64),
+        item: DamageItem,
+        killed: bool,
+    ) -> Self {
+        Self {
+            items: vec![item],
+            ..Self::on_object(attacker, (gde_ref, id), false, killed)
+        }
+    }
+
+    /// A hit by player `attacker` on the object of `GdeRef` `gde_ref` and id `id`, with no hit
+    /// volume and no damage item: a `shot` or a swing, `killed` when it broke the object.
+    fn on_object(attacker: u64, (gde_ref, id): ([u8; 16], u64), shot: bool, killed: bool) -> Self {
         let header = FacetHeader::of(component::DAMAGE_RECEIVER, attacker);
         let base = if shot {
             HIT_FLAG_CAN_CRIT | HIT_FLAG_PELLET
@@ -280,7 +304,7 @@ impl DamageDealtMsg {
             } else {
                 CAMERA_SHAKE_SMALL
             },
-            raw_2: hit_flags(base, false, true).to_le_bytes(),
+            raw_2: hit_flags(base, false, killed).to_le_bytes(),
             items: Vec::new(),
         }
     }

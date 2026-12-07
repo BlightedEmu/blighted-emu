@@ -719,6 +719,7 @@ mod tests {
             gear_score,
             durability,
             bound: true,
+            bind_on_equip: false,
             max_stack: Some(1),
             perk_ids: Vec::new(),
             perks: [0; nw_messages::items::PERK_SLOTS],

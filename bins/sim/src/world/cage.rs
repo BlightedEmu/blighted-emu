@@ -1,0 +1,495 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! The player script runner in the sim ([`nw_sim_core::cage_runner`]): each input record of a
+//! player goes through the game's own action lists, with the server's state of the player for the
+//! tests the lists do not hold (its gear, cooldowns, mana, heart rune charge, status effects, body
+//! speed, mount, swim, settings), and the layers the runner plays become the player's slayer state
+//! ([`super::slayer::SlayerTrack::cage_step`]). What its running actions ask of the player's
+//! abilities (cooldowns, mana, heart rune charge, casts, strikes, shots) goes to its ability
+//! ledger ([`AbilityRun::apply`]), the move markers of its fragments to the body
+//! ([`MoveMarkers`]), and the main hand its actions draw, swap or sheathe to the player's gear
+//! ([`Gear::take_hands`]).
+
+use nw_content::combat::CombatData;
+use nw_formats::mannequin::{
+    CageWorld, CooldownTest, EngineTest, ManaCompare, StatusTest, ValueCompare,
+};
+use nw_formats::objectstream::lowercase_crc32;
+use nw_messages::paperdoll::slot;
+use nw_messages::{InputRecord, MAX_MAPPED_SLOTS};
+use nw_sim_core::EquipLoad;
+use nw_sim_core::cage_body::{
+    Belonging, BodyFacts, ControllerFits, GritLevel, MountFacts, SpellSpawnState,
+};
+use nw_sim_core::cage_runner::{CageFrame, CageRunner, EffectChange, LayerPlay, frame_us};
+use nw_sim_core::cage_sources::{Interacting, source_tags, weapon_tags};
+use nw_sim_core::movement::Ground;
+
+use super::Player;
+use super::abilities::{
+    AbilityRecord, AbilityRun, CLIENT_SETTINGS_ON, HolderWorld, MoveMarkers, OWN_EFFECT_POTENCY,
+    PlayerHolder,
+};
+use super::gathering::CageGather;
+use super::gear::{Gear, HandMove, unix_ns};
+use super::hit_reaction::GRIT_MAX;
+use crate::player_content::PlayerContent;
+
+/// Hundredths of a metre in one metre (`MoveSpeed` compares hundredths of a metre a second).
+const CENTI_PER_UNIT: f32 = 100.0;
+/// The client setting that lets a weapon shoot with no ammo ([`CLIENT_SETTINGS_ON`]).
+const AMMOLESS_SETTING: &str = "javelin.enable-ammoless-weapons";
+/// The item tests of a slot, and the attribute that names the slot: `IfHasWeaponPrerequisites
+/// WeaponSlot` (`FUN_142c1e080`: a byte of the item in the slot) and `IfItemInSlotEquippable
+/// SlotToCheckAlias` (`FUN_142c35dd0`: the item in the slot and `FUN_145c68500`); both false
+/// with no item. Inferred: the server equips only an item that the player meets the
+/// prerequisites of and may equip, so an item in the slot passes both.
+const SLOT_ITEM_TESTS: [(&str, &str); 2] = [
+    ("IfHasWeaponPrerequisites", "WeaponSlot"),
+    ("IfItemInSlotEquippable", "SlotToCheckAlias"),
+];
+/// The facts of a player for its runner's tests that the world holds (its vitals, its mount,
+/// what it belongs to, its place), read before the player itself ([`step`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(super) struct CageHealth<'a> {
+    /// The health as a share of its max (0 to 1).
+    pub(super) share: f64,
+    /// Dead.
+    pub(super) dead: bool,
+    /// On death's door.
+    pub(super) deaths_door: bool,
+    /// Whole consecutive hit reactions since the last dodge (`IfCanBreakReaction`).
+    pub(super) reaction_count: u8,
+    /// The grit value ([`super::hit_reaction::Grit`], `IfGritValue`).
+    pub(super) grit: f32,
+    /// Its mount ([`super::mount::PlayerMount::cage_facts`]).
+    pub(super) mount: MountFacts,
+    /// Its group, war, arena and game mode.
+    pub(super) belong: Belonging,
+    /// It trades with another player.
+    pub(super) trading: bool,
+    /// The road share at its place (`IfOnRoad`).
+    pub(super) road_share: f64,
+    /// Its open gather ([`super::gathering::cage_gather`]).
+    pub(super) gather: Option<CageGather<'a>>,
+}
+
+/// The server's answers to the tests the player's action lists do not hold for themselves: the
+/// player's own facts ([`HolderWorld`]), its ability ledger (cooldowns, mana, heart rune
+/// charge) and its body ([`BodyFacts`]).
+pub(super) struct CageEngine<'a> {
+    world: HolderWorld<'a>,
+    run: &'a AbilityRun,
+    runner: &'a CageRunner,
+    body: BodyFacts,
+    now_ms: u64,
+    /// What the gatherable and the crafting station the player uses give
+    /// ([`nw_content::player_cage::GATHERABLE_SOURCE`],
+    /// [`nw_content::player_cage::STATION_SOURCE`]).
+    interacting: Interacting<'a>,
+}
+
+impl CageWorld for CageEngine<'_> {
+    fn tag(&self, _tag: &str) -> bool {
+        false
+    }
+
+    fn marker(&self, _marker: &str) -> bool {
+        false
+    }
+
+    fn input(&self, _input: &str) -> bool {
+        false
+    }
+
+    fn cooldown(&self, test: &CooldownTest) -> bool {
+        self.run.cooldown_test(test, self.now_ms)
+    }
+
+    fn move_speed(&self, centi_mps: i32, compare: ValueCompare, _output: bool) -> bool {
+        self.body.moves(centi_mps, compare)
+    }
+
+    /// The mana of the cost row (`ManaCosts_Player`) compares with the player's mana; a cost
+    /// row no list names holds for none.
+    fn mana_cost(&self, cost: &str, compare: ManaCompare) -> bool {
+        self.runner
+            .mana_cost(cost)
+            .is_some_and(|cost| self.run.mana_holds(cost, compare))
+    }
+
+    fn charge_amount(&self, compare: ManaCompare, value: u32) -> bool {
+        self.run.charge_holds(compare, value)
+    }
+
+    fn status_effect(&self, test: &StatusTest) -> bool {
+        self.world.status_effect(test)
+    }
+
+    fn ability_active(&self, ability: &str) -> bool {
+        self.world.ability_active(ability)
+    }
+
+    fn slot_holds_item(&self, slot: &str) -> bool {
+        self.world.slot_holds_item(slot)
+    }
+
+    fn tag_in_slot(&self, tag: &str, slot: &str) -> bool {
+        self.world.tag_in_slot(tag, slot)
+    }
+
+    fn config_var(&self, variable: &str) -> bool {
+        self.world.config_var(variable)
+    }
+
+    fn required_equipment(&self, classes: &[String]) -> bool {
+        self.world.required_equipment(classes)
+    }
+
+    fn source_tags(&self, source: &str, slot: &str) -> Vec<String> {
+        source_tags(
+            (source, slot),
+            |slot| self.world.holder().tags_in_slot(slot),
+            &self.interacting,
+        )
+    }
+
+    fn source_fragment(&self, source: &str) -> Option<String> {
+        self.interacting.fragment_of(source).map(str::to_owned)
+    }
+
+    fn other(&self, test: &EngineTest) -> bool {
+        if let Some((_, key)) = SLOT_ITEM_TESTS.iter().find(|(name, _)| test.name == *name) {
+            return test
+                .attribute(key)
+                .is_some_and(|slot| self.world.slot_holds_item(slot));
+        }
+        self.body.answer(test).unwrap_or_default()
+    }
+}
+
+/// The stance tags of the tool the gather hand holds ([`Gear::hold_tool`]: the hands show
+/// [`slot::GATHERABLE_HAND`] drawn), the worn item of `tool_slot`; `None` while the hand holds
+/// no tool. Inferred: the client's paper doll gives the tag state the tags of the item in the
+/// gather hand as it gives those of a drawn weapon (retail's mining sequence `2161` is the
+/// `Gather` entry `2H_Melee,Pick,Mining`; `Pick` is no tag of the gathering action).
+fn gather_hand_tags(
+    data: &CombatData,
+    gear: Option<&Gear>,
+    tool_slot: Option<u32>,
+) -> Option<Vec<String>> {
+    let gear = gear.filter(|gear| gear.hands().drawn == Some(slot::GATHERABLE_HAND))?;
+    weapon_tags(data, gear.worn_item(tool_slot?)?)
+}
+
+/// The item classes of the weapon in the hand of `gear` (`item`) and of its off-hand item: the
+/// lists that name one of them are on ([`CageRunner::lists_on`]).
+fn weapon_classes(data: &CombatData, gear: Option<&Gear>, item: Option<&str>) -> Vec<String> {
+    item.into_iter()
+        .chain(gear.and_then(Gear::off_hand_weapon))
+        .flat_map(|item| data.weapon_item_classes(item))
+        .cloned()
+        .collect()
+}
+
+/// Reads input `record` (frame time `frame_s`, counter `counter`) of `player` into its script
+/// runner `runner` at `now_ms` (`server_ms` on the server clock, which the status effect store
+/// keeps), with the body turned `body_turn_deg` clockwise of the camera, the weapon in the hand
+/// out (`drawn`) as the server has it in this record, its `health`, and the level `ground` its
+/// body stands on (with the solids shown to it: the capsule sizes that fit there). The runner's
+/// ability effects go to the player's ability ledger and its move markers to the ledger's
+/// [`MoveMarkers`]; the status effects its actions apply or take off change the player's. The
+/// main hand its actions leave goes to the player's gear ([`Gear::take_hands`]): the layers it
+/// plays and what that did to the gear.
+pub(super) fn step(
+    runner: &CageRunner,
+    (data, content): (&CombatData, &PlayerContent),
+    player: &mut Player,
+    (record, counter, frame_s): (&InputRecord, u16, f32),
+    (body_turn_deg, drawn, health): (f32, bool, CageHealth<'_>),
+    ground: &dyn Ground,
+    (now_ms, server_ms): (u64, u64),
+) -> (Vec<LayerPlay>, HandMove) {
+    let item = player
+        .gear
+        .as_ref()
+        .and_then(Gear::main_weapon)
+        .map(|(item, _)| item.to_owned());
+    let holder = PlayerHolder::of(
+        (data, content),
+        (
+            &player.masteries,
+            player.gear.as_ref(),
+            &player.attributes,
+            &player.status_effects,
+            player.number,
+        ),
+        item.as_deref().unwrap_or_default(),
+    );
+    let [right, forward] = player.tracked.velocity();
+    let equip_load = player.tracked.equip_load();
+    let mana = f64::from(player.abilities.mana.current);
+    let mana_max = f64::from(player.abilities.mana.max);
+    let mana_share = if mana_max > 0.0 {
+        (mana / mana_max).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let body = BodyFacts {
+        // A speed of a few metres a second.
+        centi_mps: (right.hypot(forward) * CENTI_PER_UNIT).round() as i32,
+        control: player.status_effects.control(&content.status_effects),
+        mounted: player.tracked.is_mounted(),
+        overburdened: equip_load == EquipLoad::Overburdened,
+        airborne: !player.tracked.is_grounded() && !player.tracked.is_swimming(),
+        swimming: player.tracked.is_swimming(),
+        health_share: health.share,
+        dead: health.dead,
+        deaths_door: health.deaths_door,
+        stamina: f64::from(player.stamina.current()),
+        stamina_share: player.stamina.share(),
+        in_combat: player.combat.in_combat(),
+        ammoless: CLIENT_SETTINGS_ON.contains(&AMMOLESS_SETTING),
+        equip_load,
+        body_turn_deg,
+        reaction_count: health.reaction_count,
+        ammo_loaded: player
+            .gear
+            .as_ref()
+            .and_then(Gear::held_loaded)
+            .map(i32::from),
+        mana,
+        mana_share,
+        road_share: health.road_share,
+        loadout_open: player.looking_through_loadout,
+        grit: GritLevel {
+            active: player
+                .attack_playing
+                .as_ref()
+                .is_some_and(|playing| playing.grit_on(now_ms)),
+            value: f64::from(health.grit),
+            max: f64::from(GRIT_MAX),
+        },
+        velocity: [f64::from(right), f64::from(forward), 0.0],
+        mount: health.mount,
+        belong: health.belong,
+        trading: health.trading,
+        in_house: player.travel.inside().is_some(),
+        fast_travel: player.travel.fast_travel_channels(),
+        unstuck: player.travel.unstuck_due(),
+        spell_spawn: if player.abilities.spell_placed() {
+            SpellSpawnState::Passed
+        } else {
+            SpellSpawnState::None
+        },
+        controller_fits: ControllerFits::at(ground, player.tracked.position()),
+        interaction_request: player.interaction,
+    };
+    let gather = health.gather.unwrap_or_default();
+    let tags: Vec<String> = gather_hand_tags(data, player.gear.as_ref(), gather.tool_slot)
+        .unwrap_or_else(|| {
+            if drawn {
+                holder.tags().into_iter().map(str::to_owned).collect()
+            } else {
+                Vec::new()
+            }
+        });
+    let interacting = Interacting::of(
+        runner.cage(),
+        (gather.action, gather.fragment),
+        player.station.as_deref(),
+    );
+    let active_slot = player.gear.as_ref().map_or(0, |gear| {
+        let slot_id = gear.drawn().unwrap_or_else(|| gear.active());
+        slot_id.saturating_sub(slot::MAIN_HAND_OPTION_1).min(2) as u8
+    });
+    let stats = holder.stats();
+    let (plays, markers) = {
+        let engine = CageEngine {
+            world: HolderWorld::of(&holder),
+            run: &player.abilities,
+            runner,
+            body,
+            now_ms,
+            interacting,
+        };
+        let frame = CageFrame {
+            frame_us: frame_us(frame_s),
+            inputs: data.ability_inputs_on(|number| record.input_on(number)),
+            weapon_classes: weapon_classes(data, player.gear.as_ref(), item.as_deref()),
+            tags,
+            drawn,
+            active_slot,
+            stick: record.left_stick(),
+            body_turn_deg,
+            settings: player.slayer.settings(),
+            record_flags: record.bit_0.unwrap_or_default(),
+            key_abilities: (0..MAX_MAPPED_SLOTS)
+                .map(|key| player.masteries.mapped_to(key).collect())
+                .collect(),
+            engine: &engine,
+        };
+        let plays = player.slayer.cage_step(runner, &frame, (counter, frame_s));
+        let markers =
+            MoveMarkers::read(|marker| runner.marker(player.slayer.cage_state(), &frame, marker));
+        (plays, markers)
+    };
+    let hand_move = player
+        .slayer
+        .take_cage_hand_change()
+        .zip(player.gear.as_mut())
+        .map_or(HandMove::Kept, |(hand, gear)| {
+            gear.take_hands(
+                (u32::from(hand.active_slot), hand.drawn),
+                now_ms,
+                unix_ns(server_ms),
+            )
+        });
+    let effects = player.slayer.take_cage_ability_effects();
+    let ability_record = AbilityRecord {
+        stats,
+        key: player.slayer.cage_state().ability_key().unwrap_or_default(),
+        counter,
+        now_ms,
+        server_ms,
+    };
+    player.abilities.apply(effects, runner, &ability_record);
+    player.abilities.set_markers(markers);
+    let number = player.number;
+    let rules = &content.status_effects;
+    for change in player.slayer.take_cage_effects() {
+        match change {
+            EffectChange::Apply(effect) => {
+                player.status_effects.add_by_id(
+                    rules,
+                    &effect,
+                    OWN_EFFECT_POTENCY,
+                    number,
+                    server_ms,
+                );
+            }
+            EffectChange::Remove {
+                effect,
+                one_stack,
+                owned_only,
+            } => player.status_effects.take_off(
+                rules,
+                lowercase_crc32(&effect),
+                number,
+                (one_stack, owned_only),
+                server_ms,
+            ),
+        }
+    }
+    (plays, hand_move)
+}
+
+#[cfg(test)]
+mod tests {
+    use nw_messages::alc::LookDir;
+    use nw_messages::client_keys::{ClientControls, ClientKey, InputDevice};
+
+    use super::super::attack::INPUT_RECORD_MS;
+    use super::super::members::own_state_counter;
+    use super::super::tests::{NOW, camera_record, connection, join, runner_world, tick};
+    use super::super::{Body, gear};
+    use super::*;
+
+    /// The sheathe key at rest takes the sword's tags out of the tag state in its own record
+    /// (`Sheathe_MainHand_1_UB` unsets the paper doll tags of `MAIN_HAND_OPTION_1` and sets
+    /// `Unarmed` as it starts): the first slot plays the idle with the weapon away there, as the
+    /// second slot starts the sheathe, long before the weapon leaves the hand at the
+    /// `sheathe_weapon` marker. Retail, the two key presses at rest with the weapon drawn: the
+    /// first slot went from `31/4042` to `31/1081` and the second slot started state 44 in the
+    /// press record (2026-06-13 20:12:17.510 local [2026-06-14 00:12:17.510 UTC], record 2756),
+    /// and from `26/2035` to `26/3050` with state 44 in the press record (2026-07-08
+    /// 13:22:47.530 local [17:22:47.530 UTC], record 954); with the dodge held too, 87 of 89
+    /// presses with the weapon drawn changed the first slot in the press record.
+    #[test]
+    fn the_sheathe_key_plays_the_idle_with_the_weapon_away_in_its_own_record() {
+        /// The wire state of `Sheathe_UpperBody` (fragment state 43).
+        const SHEATHE_STATE: u64 = 44;
+        /// The retail sequence of `Idle` with the weapon away (record 2756 above).
+        const AWAY_IDLE_SEQUENCE: u64 = 1081;
+        /// The record of the key press.
+        const PRESS: u16 = 2;
+        /// Records past the sword's `sheathe_weapon` marker (400 ms).
+        const RECORDS: u16 = 20;
+        const VIEW: LookDir = LookDir {
+            yaw: 0.0,
+            pitch: 0.0,
+        };
+        let mut world = runner_world();
+        join(&mut world, 1, 0.0);
+        let entity = world.by_connection[&connection(1)];
+        {
+            let mut player = world.world.get_mut::<Player>(entity).expect("player");
+            player.gear = gear::tests::starter_gear();
+            assert!(player.gear.as_mut().expect("gear").draw_to_attack(1));
+        }
+        tick(&mut world, NOW);
+        let body = world
+            .world
+            .get::<Body>(entity)
+            .expect("body")
+            .motion
+            .position();
+        let up = ClientControls::new(InputDevice::Keys);
+        let mut before = up.clone();
+        let mut first_slot = Vec::new();
+        for counter in 1..=RECORDS {
+            let controls = if counter == PRESS {
+                up.clone().with_keys(&[ClientKey::Sheathe])
+            } else {
+                up.clone()
+            };
+            let record = camera_record(counter, body, VIEW, [0.0; 2], &controls, &before);
+            before = controls;
+            let at = NOW + u64::from(counter) * u64::from(INPUT_RECORD_MS);
+            let _ = world.move_from_input(&connection(1), &[record], at);
+            let mut player = world.world.get_mut::<Player>(entity).expect("player");
+            let number = own_state_counter(counter);
+            player.slayer.advance(number, at);
+            let due = player.slayer.take_due();
+            if counter == PRESS {
+                let second = due.slots.map(|slots| slots.second);
+                assert_eq!(
+                    second.map(|second| (second.state, second.started)),
+                    Some((Some(SHEATHE_STATE), Some(number))),
+                    "the sheathe starts in the press record"
+                );
+            }
+            first_slot.push((counter, due.state.map(|state| state.sequence)));
+        }
+        let player = world.world.get::<Player>(entity).expect("player");
+        assert_eq!(
+            player.gear.as_ref().and_then(Gear::drawn),
+            None,
+            "the weapon left the hand at its marker"
+        );
+        let changes: Vec<(u16, u64)> = first_slot
+            .into_iter()
+            .filter_map(|(counter, sequence)| sequence.map(|sequence| (counter, sequence)))
+            .collect();
+        assert!(
+            changes
+                .iter()
+                .any(|&(counter, sequence)| counter < PRESS && sequence != AWAY_IDLE_SEQUENCE),
+            "the drawn idle before the key: {changes:?}"
+        );
+        let from_press: Vec<&(u16, u64)> = changes
+            .iter()
+            .filter(|(counter, _)| *counter >= PRESS)
+            .collect();
+        assert_eq!(
+            from_press.first(),
+            Some(&&(PRESS, AWAY_IDLE_SEQUENCE)),
+            "the idle with the weapon away in the press record: {changes:?}"
+        );
+        assert!(
+            from_press
+                .iter()
+                .all(|(_, sequence)| *sequence == AWAY_IDLE_SEQUENCE),
+            "no drawn idle again: {changes:?}"
+        );
+    }
+}

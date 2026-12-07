@@ -8,7 +8,31 @@
 //! set them keeps the previous record's values. Most rows are gated by a mask bit at a moving
 //! cursor. Parts whose meaning is Unknown are kept as raw bytes, so a body encodes back to the
 //! same bytes; `encode` refuses a record whose fixed fields do not match its mask.
+//!
+//! The input history (Observed, five shared retail captures, 366,519 inputs: a long playthrough,
+//! an expedition, a 3v3 match, an open world zone and a capture app recording): the records come
+//! newest first, their counters fall by one, and no counter comes twice in one input. An input
+//! holds 1 to 5 records: the newest and the older ones back to the newest record the server has
+//! answered (the newest record's counter minus the newest own state number the client had
+//! received was the record count minus 1 in most inputs; 2 or 3 records at a normal latency, 4
+//! or 5 in the 3v3 match, never more than 5).
+//!
+//! The copy rule ([`ClientInputMsg::filled_records`], [`ClientInputMsg::history`]): a record
+//! leaves out a field with its own mask bit (bits 0 to 8 and the rows with a cursor bit) when the
+//! field equals that of the record written before it, the newer one; the first record leaves
+//! out a field that equals the cleared record's (zero or `false`; bit 8 Unknown). Observed on the
+//! same captures: of 4,251,293 left-out fields of older records whose value another input of
+//! the same counter held, 4,249,965 equalled the newer record's; of the other 1,328, 1,303 were
+//! row 16 and 18 row 5 (rows the newer record's prefix or gate left out of its own layout:
+//! Inferred, the client copies the whole record before it, rows outside its layout too). A
+//! present field of bits 0 to 3, 5 and 8 never equalled the newer record's, of bit 6 in 18 of
+//! 637,994. Bits 4 and 7 are sometimes written again with an equal wire value (Inferred: the
+//! client compares the unquantized value). Rows 1, 12 and 13 have no mask bit: they are written
+//! in every record whose prefix holds them. The slots and the tag after the position are
+//! written in every record.
 
+pub use crate::client_keys::GAMEPAD_FLAG_BIT;
+use crate::client_keys::{ClientControls, ClientKey};
 use crate::position::{height_from_raw, height_to_raw};
 use crate::wire::{BodyCodec, MessageError, RAW_ID_LEN, Reader, Writer, entity_of_raw_id};
 
@@ -68,6 +92,21 @@ const BIT_5: u32 = 5;
 const BIT_6: u32 = 6;
 const BIT_7: u32 = 7;
 const BIT_8: u32 = 8;
+/// The client's input rate, records a second. Observed: the local step `FUN_14486d870` sets the
+/// rate `0x1e` (30), or `0x14` (20) while the server throttles the input
+/// (`ActionListComponentServerFacet_SetInputsThrottled`), and adds 1 to the record counter
+/// (`+0x1622`) once a step.
+pub const INPUT_RATE_HZ: u32 = 30;
+/// The frame time of one record at [`INPUT_RATE_HZ`], s. Observed: bit 5 of the newest record
+/// was `0x3d088889` (1/30 as `f32`) in 315,182 of the 366,519 inputs of the five retail captures
+/// (module text), `0x3d4ccccd` (0.05 s, the throttled rate) in 49,244, absent in 2,093.
+pub const INPUT_FRAME_S: f32 = 1.0 / INPUT_RATE_HZ as f32;
+/// Most records in one input. Observed: no retail input of the five captures held more.
+pub const MAX_HISTORY_RECORDS: usize = 5;
+/// Row 14 (a `u8`, meaning Unknown) of the newest retail record. Observed: 1 in all 364,426
+/// newest records of the five retail captures that held row 14; 2,093 held no row 14 (as many
+/// as held no frame time).
+pub const ROW_14_VALUE: u8 = 1;
 
 /// A position in an input record: big-endian `f32` world x and y, and a `u16` height from
 /// [`INPUT_Z_MIN`] to [`INPUT_Z_MAX`].
@@ -168,6 +207,34 @@ impl Default for InputSlots {
             count: 0,
             values: Vec::new(),
             bytes: NEUTRAL_SLOT_BYTES,
+        }
+    }
+}
+
+impl InputSlots {
+    /// The action slots of a client record with no input on and both sticks at rest.
+    pub(crate) fn no_action() -> Self {
+        Self {
+            count: ACTION_SLOTS,
+            values: vec![0; usize::from(ACTION_SLOTS).div_ceil(2)],
+            bytes: NEUTRAL_SLOT_BYTES,
+        }
+    }
+
+    /// Turns on input number `number` ([`InputRecord::input_on`]); a number past the slots stays
+    /// off.
+    pub(crate) fn set_input(&mut self, number: u32) {
+        let value = (number / INPUT_BITS_PER_VALUE) as usize;
+        if let Some(slot) = self.values.get_mut(value) {
+            *slot |= 1 << (number % INPUT_BITS_PER_VALUE);
+        }
+    }
+
+    /// Puts the left stick at `axes` (right, forward; -1 to 1) in the scaled bytes, by the
+    /// client's own scaling ([`STICK_SCALE`]); the cast saturates at 0 and 255.
+    pub(crate) fn set_left_stick(&mut self, axes: [f32; 2]) {
+        for (index, axis) in LEFT_STICK_BYTES.into_iter().zip(axes) {
+            self.bytes[index] = ((axis + 1.0) * STICK_SCALE) as u8;
         }
     }
 }
@@ -641,7 +708,6 @@ struct Carried {
 
 impl Carried {
     fn prefix_bit(self, bit: u32) -> bool {
-        // The reader tests the low 32 bits.
         (self.prefix >> bit) & 1 == 1
     }
 }
@@ -675,45 +741,107 @@ impl RowLayout {
     /// The rows of a record with `mask`, the prefix integer `prefix` and the gate byte `gate`
     /// that row 5 sees. Rows 1 to 4 do not depend on `gate`.
     fn new(mask: u32, prefix: u64, gate: u8) -> Self {
-        let bit = |n: u32| mask_bit(mask, n);
         let carried = Carried { prefix, gate };
-        let mut layout = Self {
+        let bits = RowBits::new(carried);
+        let on = |bit: Option<u32>| bit.is_some_and(|bit| mask_bit(mask, bit));
+        Self {
             row_1: carried.prefix_bit(PREFIX_ROW_1),
-            ..Self::default()
-        };
+            row_2: on(bits.row_2),
+            row_3_position: on(bits.row_3_position),
+            row_3_id: on(bits.row_3_id),
+            row_4: on(Some(bits.row_4)),
+            row_5_position: on(bits.row_5_position),
+            row_5_block: on(bits.row_5_block),
+            row_6: on(bits.row_6),
+            row_10: on(bits.row_10),
+            row_11: on(Some(bits.row_11)),
+            row_12: carried.prefix_bit(PREFIX_ROW_12),
+            row_13: carried.prefix_bit(PREFIX_ROW_13),
+            row_14: on(Some(bits.row_14)),
+            row_15: on(Some(bits.row_15)),
+            row_16: on(bits.row_16),
+        }
+    }
+}
+
+/// The mask bit of each row after bit 8 that has one (`FUN_142a25d90`, the bit cursor), for a
+/// record that sees the prefix integer and the gate byte `carried`; `None` for a row that the
+/// prefix or the gate leaves out of the record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct RowBits {
+    row_2: Option<u32>,
+    row_3_position: Option<u32>,
+    row_3_id: Option<u32>,
+    row_4: u32,
+    row_5_position: Option<u32>,
+    row_5_block: Option<u32>,
+    row_6: Option<u32>,
+    row_10: Option<u32>,
+    row_11: u32,
+    row_14: u32,
+    row_15: u32,
+    row_16: Option<u32>,
+}
+
+impl RowBits {
+    fn new(carried: Carried) -> Self {
+        let mut bits = Self::default();
         let mut cursor = FIRST_CURSOR;
         if carried.prefix_bit(PREFIX_ROW_2) {
+            bits.row_2 = Some(FIRST_CURSOR);
             cursor = ROW_2_CURSOR;
-            layout.row_2 = bit(FIRST_CURSOR);
         }
         if carried.prefix_bit(PREFIX_ROW_3) {
-            layout.row_3_position = bit(cursor);
-            layout.row_3_id = bit(cursor + 1);
+            bits.row_3_position = Some(cursor);
+            bits.row_3_id = Some(cursor + 1);
             cursor += 2;
         }
-        layout.row_4 = bit(cursor);
-        let mut next = cursor + 1;
-        if gate != 0 {
-            layout.row_5_position = bit(cursor + 1);
-            layout.row_5_block = bit(cursor + 2);
-            next = cursor + 3;
+        bits.row_4 = cursor;
+        cursor += 1;
+        if carried.gate != 0 {
+            bits.row_5_position = Some(cursor);
+            bits.row_5_block = Some(cursor + 1);
+            cursor += 2;
         }
-        let mut cursor = next;
         if carried.prefix_bit(PREFIX_ROW_6) {
-            layout.row_6 = bit(cursor);
+            bits.row_6 = Some(cursor);
             cursor += 1;
         }
         if carried.prefix_bit(PREFIX_ROW_10) {
-            layout.row_10 = bit(cursor);
+            bits.row_10 = Some(cursor);
             cursor += 1;
         }
-        layout.row_11 = bit(cursor);
-        layout.row_12 = carried.prefix_bit(PREFIX_ROW_12);
-        layout.row_13 = carried.prefix_bit(PREFIX_ROW_13);
-        layout.row_14 = bit(cursor + 1);
-        layout.row_15 = bit(cursor + 2);
-        layout.row_16 = carried.prefix_bit(PREFIX_ROW_16) && bit(cursor + 3);
-        layout
+        bits.row_11 = cursor;
+        bits.row_14 = cursor + 1;
+        bits.row_15 = cursor + 2;
+        bits.row_16 = carried.prefix_bit(PREFIX_ROW_16).then_some(cursor + 3);
+        bits
+    }
+}
+
+/// Which way the copy rule (module text) goes between a record and the record written before it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CopyRule {
+    /// A field the record leaves out takes the value of the record before: the reader's side.
+    Fill,
+    /// A field equal to that of the record before is left out: the writer's side.
+    LeaveOut,
+}
+
+impl CopyRule {
+    fn apply<T: PartialEq + Clone>(self, own: &mut Option<T>, before: &Option<T>) {
+        match self {
+            Self::Fill => {
+                if own.is_none() {
+                    own.clone_from(before);
+                }
+            }
+            Self::LeaveOut => {
+                if own.is_some() && own == before {
+                    *own = None;
+                }
+            }
+        }
     }
 }
 
@@ -734,11 +862,6 @@ const DODGE_SLOT_BIT: u32 = 3;
 /// `9401_tutorialfood-Hungry-as-a-horse` (67.12 s) set `Use_Quickslot_3` and the server used the
 /// food of quick slot 3 690 ms later.
 pub const QUICK_SLOT_KEYS: [u32; 4] = [404, 117, 140, 513];
-/// The slot value and bit of an attack key press: set in one record only (input note: the
-/// client's action set, 317 retail presses; the mask bits 9, 10, 13 and 15 that we read before are
-/// field presence bits in 873 to 1042 of about 1200 records).
-const ATTACK_PRESS_VALUE: usize = 2;
-const ATTACK_PRESS_BIT: u32 = 40;
 /// The slot value and bit of the attack key's release: set in one record only.
 const ATTACK_RELEASE_VALUE: usize = 2;
 const ATTACK_RELEASE_BIT: u32 = 31;
@@ -783,20 +906,26 @@ const SHEATHE_KEY: (usize, u32) = (6, 44);
 /// Retail, 20 mount ledgers: each press got its 5747, 5937 or 5752 within 40 ms (Mount-quest
 /// capture: 13 summons, 13 dismounts, 1 refusal); one record per press.
 const SUMMON_MOUNT_KEY: (usize, u32) = (0, 26);
-/// The slot values and bits of the movement keys, set while the key is held (movement study
-/// 2026-09-20: in 15,000 retail records of the newchar and clean movement captures, the own
-/// player's next place moved from the last one at a median angle to the camera yaw of 0.1° with
-/// forward alone (10,799 records), 180° with back (1,532), 87° with right (249), -87° with left
-/// (163), 44° with forward and right (1,364), -44° with forward and left (759), 136° with back
-/// and right (363) and -135° with back and left (270)).
+/// The slot values and bits of the movement keys (`playeractions_nav.actionlist` /
+/// `playeractions_sprint.actionlist`: `ForwardNav`, `moveback`, `moveleft`, `moveright`;
+/// `player-abilities.json` inputs 416 `moveforward`, 327 `moveback`, 288 `moveleft`, 540
+/// `moveright`), set while the key is held. Earlier `(6, 5)` (`move_backward`) and `(4, 1)`
+/// (`move_right`) stayed set for one extra tick after release (live 2026-12-04 `live-20261204g`
+/// records 6423, 6581, 7848, 7942, 8766, 8858, 8875, 8957, 9141, 9270, 9350, 9409: every `D` and
+/// `S` release lagged by one tick, and a same-tick `D -> A` reversal at record 9350 read
+/// `right=0` and sent `Nav_Stop` while the client entered `Sprint_RightToLeft_180_Bow`).
 const FORWARD_KEY: (usize, u32) = (6, 32);
-const BACK_KEY: (usize, u32) = (6, 5);
+const BACK_KEY: (usize, u32) = (5, 7);
 const LEFT_KEY: (usize, u32) = (4, 32);
-const RIGHT_KEY: (usize, u32) = (4, 1);
-/// The slot value and bit of the jump key, set while it is held (movement study: 10 of its 16
-/// presses in the newchar capture lifted the own player 0.6 m or more within six states; the
-/// others were on stairs and slopes).
-const JUMP_KEY: (usize, u32) = (1, 9);
+const RIGHT_KEY: (usize, u32) = (8, 28);
+/// The slot values and bits of the jump key: input 391 (`jump`, set on the press record) and
+/// input 411 (`jump_hold`, set on each held record that follows). Earlier `(1, 9)` (`sprint_hold`,
+/// input 73) was only set from the second record on (live 2026-12-05 `live-20261205e`, 31 of 31
+/// jump presses: `jump` (6, 7) fired on tick `T` when the client played `JumpV2_ForwardNav`, while
+/// `sprint_hold` (1, 9) and `jump_hold` (6, 27) lagged by one tick to `T + 1`, causing a `Sprint`
+/// `REPL` mid-wind-up that dropped jump air speed from `5.50` to `3.70 m/s`).
+const JUMP_KEY: (usize, u32) = (6, 7);
+const JUMP_HOLD_KEY: (usize, u32) = (6, 27);
 /// The slot value and bit of a press of the walk toggle (movement study: set in one record per
 /// press with value 4 bit 3; in the clean toggle captures each of the 20 presses while running
 /// switched the speed between 5.5 and 3.25 m/s forward, 4.0 and 3.25 m/s back).
@@ -882,16 +1011,27 @@ impl InputRecord {
         )
     }
 
-    /// The ability key (0, 1 or 2) whose input this record holds ([`crate::ABILITY_KEYS`]).
+    /// The ability key (0, 1 or 2) pressed in this record ([`crate::ABILITY_KEYS`]).
     pub fn ability_key(&self) -> Option<usize> {
         crate::ABILITY_KEYS
             .iter()
             .position(|number| self.input_on(*number))
     }
 
-    /// Whether the player pressed the attack key in this record.
+    /// The ability key (0, 1 or 2) down in this record: pressed in it, or held from a press
+    /// before it ([`crate::ABILITY_HOLD_KEYS`]).
+    pub fn ability_key_down(&self) -> Option<usize> {
+        self.ability_key().or_else(|| {
+            crate::ABILITY_HOLD_KEYS
+                .iter()
+                .position(|number| self.input_on(*number))
+        })
+    }
+
+    /// Whether the player pressed the attack key in this record: its `attack_primary`, which
+    /// the press of each device sets in one record ([`crate::client_keys::ATTACK_PRESS_INPUT`]).
     pub fn attack_pressed(&self) -> bool {
-        self.slot_bit(ATTACK_PRESS_VALUE, ATTACK_PRESS_BIT)
+        self.input_on(crate::client_keys::ATTACK_PRESS_INPUT)
     }
 
     /// Whether the player let go of the attack key in this record.
@@ -911,13 +1051,6 @@ impl InputRecord {
             held: self.attack_held(),
             released: self.attack_released(),
         }
-    }
-
-    /// The attack key's bits in this record after a record that held block (`was_blocking`) or
-    /// not ([`AttackKeyBits::at_block_start`]).
-    pub fn attack_key_after(&self, was_blocking: bool) -> AttackKeyBits {
-        self.attack_key()
-            .at_block_start(self.blocking() && !was_blocking)
     }
 
     /// Whether the player pressed the fishing key in this record.
@@ -978,7 +1111,7 @@ impl InputRecord {
             back: held(BACK_KEY),
             left: held(LEFT_KEY),
             right: held(RIGHT_KEY),
-            jump: held(JUMP_KEY),
+            jump: held(JUMP_KEY) || held(JUMP_HOLD_KEY),
         }
     }
 
@@ -1042,11 +1175,11 @@ pub struct AttackKeyBits {
 
 impl AttackKeyBits {
     /// Whether the key goes down in this record, `down` before it: its press, or the first
-    /// record that holds it since its last release. A controller's right trigger shows no press
-    /// (live 2026-11-17: 94 releases and 5 presses of one controller player, no attack started;
-    /// the mouse of the same laptop hit), and the profile binds that trigger (`az_triggerr_btn`)
-    /// to `attack_primary_hold` as to the press and the release (`defaultprofile.xml`); the held
-    /// record (packet catalog input 191) is the press then, one record late (Inferred).
+    /// record that holds it since its last release (a press record the server did not read).
+    /// Live 2026-11-17: the press reader then read `musicnote_chord_1` (168), which a
+    /// controller's trigger press does not set (94 releases and 5 presses of one controller
+    /// player, no attack started); this hold rule read such a press one record late. The press
+    /// reader now reads the input both devices set ([`InputRecord::attack_pressed`]).
     pub const fn goes_down(self, down: bool) -> bool {
         self.pressed || (self.held && !down)
     }
@@ -1057,16 +1190,14 @@ impl AttackKeyBits {
         !self.released && (self.pressed || self.held || down)
     }
 
-    /// The bits of a record that starts the block (`starts`) or not: a press there is no attack
-    /// press (live 2026-11-17: a controller player's block button set the press bit in each of
-    /// its 6 block starts and in no other record, and none of its 248 held attack records; in 250
-    /// retail ledgers 113 of 103,876 presses fell in a block start, 31,011 in a held block).
-    pub const fn at_block_start(self, starts: bool) -> Self {
-        Self {
-            pressed: self.pressed && !starts,
-            held: self.held,
-            released: self.released,
-        }
+    /// Whether this record holds the key as the client's action lists test it: its
+    /// `attack_primary` (the press) or its `attack_primary_hold` input is on
+    /// (`Attack_Heavy_NotHeld` and `CanAttack_Light_LifeStaff` are both off). The hold input
+    /// can go off while the button stays down (Observed, live 2026-12-03 00:23:47 UTC, a life
+    /// staff: `fishing_primary_hold` was on in every record of a 39-record hold,
+    /// `attack_primary_hold` in one of them).
+    pub const fn held_now(self) -> bool {
+        self.pressed || self.held
     }
 }
 
@@ -1102,105 +1233,154 @@ pub struct SlayerInput {
     pub second_sequence: u64,
 }
 
-/// A key of the action slots that a frame record presses, holds or lets go besides its
-/// movement ([`InputRecord::with_key`]): the keys the input helpers of one record set.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FrameKey {
-    /// The attack key goes down in this record.
-    AttackPress,
-    /// The attack key is held in this record.
-    AttackHeld,
-    /// The attack key comes up in this record.
-    AttackRelease,
-    /// The block key is held.
-    Block,
-    /// The summon mount key is pressed.
-    SummonMount,
-    /// The fishing key is pressed.
-    FishingToggle,
-    /// The jump key is held (with the keyboard's or the pad's walk).
-    Jump,
-}
-
-impl FrameKey {
-    /// The slot value and bit of the key.
-    const fn slot(self) -> (usize, u32) {
-        match self {
-            Self::AttackPress => (ATTACK_PRESS_VALUE, ATTACK_PRESS_BIT),
-            Self::AttackHeld => ATTACK_HELD_KEY,
-            Self::AttackRelease => (ATTACK_RELEASE_VALUE, ATTACK_RELEASE_BIT),
-            Self::Block => (BLOCK_SLOT_VALUE, BLOCK_SLOT_BIT),
-            Self::SummonMount => SUMMON_MOUNT_KEY,
-            Self::FishingToggle => FISHING_TOGGLE_KEY,
-            Self::Jump => JUMP_KEY,
-        }
-    }
-}
-
-/// How one frame record of a walking client moves the player ([`InputRecord::frame`]).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum FrameMove {
-    /// The movement keys it holds.
-    Keys(MoveKeys),
-    /// The game pad's left stick: its right and its forward axis, each from -1 to 1.
-    Stick([f32; 2]),
-}
-
 impl InputRecord {
-    /// One frame of a client that walks, as the game client sends it: the counter `counter`
-    /// (one per frame), the frame time `frame_s` (bit 5), the view's yaw and pitch `view` (bit 6),
-    /// the camera point `camera` (bit 7) and the movement `moves` in its action slots.
+    /// One frame record of a client, as the game client sends its newest record: the counter
+    /// `counter` (one per frame), the frame time `frame_s` (bit 5), the view's yaw and pitch
+    /// `view` (bit 6), the camera point `camera` (bit 7), the action slots of `controls` after
+    /// the record `before` ([`ClientControls::slots_after`]), the record flags of its device
+    /// (bit 0, the prefix integer: Observed in all 366,519 newest records of the five retail
+    /// captures) and row 14 ([`ROW_14_VALUE`]). The mask names them.
     pub fn frame(
         counter: u16,
         frame_s: f32,
         view: [f32; 2],
         camera: InputPosition,
-        moves: FrameMove,
+        controls: &ClientControls,
+        before: &ClientControls,
     ) -> Self {
-        let mut slots = no_action();
-        match moves {
-            FrameMove::Keys(keys) => {
-                // The forward key holds the forward navigation input with it in every retail
-                // record ([`FORWARD_NAV_KEY`]).
-                let held = [
-                    (keys.forward, FORWARD_KEY),
-                    (keys.forward, FORWARD_NAV_KEY),
-                    (keys.back, BACK_KEY),
-                    (keys.left, LEFT_KEY),
-                    (keys.right, RIGHT_KEY),
-                    (keys.jump, JUMP_KEY),
-                ];
-                for (_, (value, bit)) in held.into_iter().filter(|(on, _)| *on) {
-                    slots.values[value] |= 1 << bit;
-                }
-            }
-            FrameMove::Stick(axes) => {
-                for (index, axis) in LEFT_STICK_BYTES.into_iter().zip(axes) {
-                    // The client's own scaling ([`STICK_SCALE`]); the cast saturates at 0 and 255.
-                    slots.bytes[index] = ((axis + 1.0) * STICK_SCALE) as u8;
-                }
-            }
-        }
-        Self {
-            mask: 1 << BIT_5 | 1 << BIT_6 | 1 << BIT_7,
-            u16_after_mask: counter,
+        let mut record = Self {
             bit_5: Some(frame_s),
             bit_6: Some(view),
             bit_7: Some(camera),
-            slots,
+            row_14: Some(ROW_14_VALUE),
+            ..Self::of_controls(counter, controls, before)
+        };
+        record.mask = record.mask_of_fields(Carried::default());
+        record
+    }
+
+    /// Record `counter` of a client whose controls are `controls` after its record `before`,
+    /// with no frame time, view or camera and no mask: the record flags of its device (bit 0,
+    /// [`crate::InputDevice::record_flags`]) and its action slots
+    /// ([`ClientControls::slots_after`]). [`Self::frame`] adds the rest of a newest record.
+    pub fn of_controls(counter: u16, controls: &ClientControls, before: &ClientControls) -> Self {
+        Self {
+            u16_after_mask: counter,
+            bit_0: Some(controls.device.record_flags()),
+            slots: controls.slots_after(before),
             ..Self::default()
         }
     }
 
-    /// This frame record with `key` set in its action slots as well.
-    #[must_use]
-    pub fn with_key(mut self, key: FrameKey) -> Self {
-        let (value, bit) = key.slot();
-        if let Some(slot) = self.slots.values.get_mut(value) {
-            *slot |= 1 << bit;
+    /// The cleared record the client compares its first record with (module text): every field
+    /// with a mask bit at zero or `false`. Observed: the left-out fields of first records held
+    /// these values in later inputs of the same counter (bits 1 to 7, rows 4, 11, 14 and 15),
+    /// and no first record of the five retail captures held a zero view; the other rows are
+    /// Inferred alike. Bit 8 has none: 20,532 first records held it empty, and 118 that left it
+    /// out held it empty in a later input (Unknown), so a first record keeps its bit 8.
+    fn cleared() -> Self {
+        let origin = InputPosition::from_metres(0.0, 0.0, 0.0);
+        Self {
+            bit_0: Some(0),
+            bit_1: Some(0),
+            bit_2: Some(false),
+            bit_3: Some(0),
+            bit_4: Some(0),
+            bit_5: Some(0.0),
+            bit_6: Some([0.0; 2]),
+            bit_7: origin,
+            row_2: origin,
+            row_3_position: origin,
+            row_3_id: Some(([0; ROW_3_RAW_LEN], 0)),
+            row_4: Some(0),
+            row_5_position: origin,
+            row_5_block: Some([0; ROW_5_BLOCK_LEN]),
+            row_6: Some([0; ROW_6_LEN]),
+            row_10: origin,
+            row_11: Some([0; ROW_11_VALUES]),
+            row_14: Some(0),
+            row_15: Some(0),
+            row_16: Some(0),
+            ..Self::default()
         }
-        self
     }
+
+    /// Applies the copy rule `rule` (module text) between this record and `before`, the record
+    /// written before it: to every field with a mask bit of its own.
+    fn copy_fields(&mut self, before: &Self, rule: CopyRule) {
+        rule.apply(&mut self.bit_0, &before.bit_0);
+        rule.apply(&mut self.bit_1, &before.bit_1);
+        rule.apply(&mut self.bit_2, &before.bit_2);
+        rule.apply(&mut self.bit_3, &before.bit_3);
+        rule.apply(&mut self.bit_4, &before.bit_4);
+        rule.apply(&mut self.bit_5, &before.bit_5);
+        rule.apply(&mut self.bit_6, &before.bit_6);
+        rule.apply(&mut self.bit_7, &before.bit_7);
+        rule.apply(&mut self.bit_8, &before.bit_8);
+        rule.apply(&mut self.row_2, &before.row_2);
+        rule.apply(&mut self.row_3_position, &before.row_3_position);
+        rule.apply(&mut self.row_3_id, &before.row_3_id);
+        rule.apply(&mut self.row_4, &before.row_4);
+        rule.apply(&mut self.row_5_position, &before.row_5_position);
+        rule.apply(&mut self.row_5_block, &before.row_5_block);
+        rule.apply(&mut self.row_6, &before.row_6);
+        rule.apply(&mut self.row_10, &before.row_10);
+        rule.apply(&mut self.row_11, &before.row_11);
+        rule.apply(&mut self.row_14, &before.row_14);
+        rule.apply(&mut self.row_15, &before.row_15);
+        rule.apply(&mut self.row_16, &before.row_16);
+    }
+
+    /// Which fixed fields (mask bits 0 to 8) the record holds.
+    fn fixed_present(&self) -> [bool; FIXED_BITS as usize] {
+        [
+            self.bit_0.is_some(),
+            self.bit_1.is_some(),
+            self.bit_2.is_some(),
+            self.bit_3.is_some(),
+            self.bit_4.is_some(),
+            self.bit_5.is_some(),
+            self.bit_6.is_some(),
+            self.bit_7.is_some(),
+            self.bit_8.is_some(),
+        ]
+    }
+
+    /// The mask of the fields this record holds after the records that left `carried`: the bit
+    /// of each fixed field and the cursor bit of each row ([`RowBits`]). Its own prefix integer
+    /// and gate byte replace the carried ones, as the reader takes them.
+    fn mask_of_fields(&self, carried: Carried) -> u32 {
+        let carried = Carried {
+            prefix: self.bit_0.map_or(carried.prefix, low_prefix),
+            gate: self.row_4.unwrap_or(carried.gate),
+        };
+        let bits = RowBits::new(carried);
+        let fixed = (0..FIXED_BITS)
+            .zip(self.fixed_present())
+            .filter_map(|(bit, present)| present.then_some(bit));
+        let rows = [
+            (self.row_2.is_some(), bits.row_2),
+            (self.row_3_position.is_some(), bits.row_3_position),
+            (self.row_3_id.is_some(), bits.row_3_id),
+            (self.row_4.is_some(), Some(bits.row_4)),
+            (self.row_5_position.is_some(), bits.row_5_position),
+            (self.row_5_block.is_some(), bits.row_5_block),
+            (self.row_6.is_some(), bits.row_6),
+            (self.row_10.is_some(), bits.row_10),
+            (self.row_11.is_some(), Some(bits.row_11)),
+            (self.row_14.is_some(), Some(bits.row_14)),
+            (self.row_15.is_some(), Some(bits.row_15)),
+            (self.row_16.is_some(), bits.row_16),
+        ]
+        .into_iter()
+        .filter_map(|(present, bit)| bit.filter(|_| present));
+        fixed.chain(rows).fold(0, |mask, bit| mask | 1 << bit)
+    }
+}
+
+/// The part of a prefix integer the reader keeps: it tests the low 32 bits.
+const fn low_prefix(prefix: u64) -> u64 {
+    prefix & u32::MAX as u64
 }
 
 /// The low 16 bits of row 1 value 1: one slot's state.
@@ -1208,58 +1388,26 @@ const STATE_MASK: u64 = 0xffff;
 /// Where the second slot's state starts in row 1 value 1.
 const SECOND_STATE_SHIFT: u32 = 16;
 
-/// The slots of a record with only `bit` of value `value` set.
-fn one_action(value: usize, bit: u32) -> InputSlots {
-    let mut slots = no_action();
-    slots.values[value] = 1 << bit;
-    slots
-}
-
-/// The action slots of a record that holds each key of `keys` (slot value, bit).
-fn actions(keys: &[(usize, u32)]) -> InputSlots {
-    let mut slots = no_action();
-    for &(value, bit) in keys {
-        slots.values[value] |= 1 << bit;
-    }
-    slots
-}
-
-/// The action slots of a record with no key held.
-fn no_action() -> InputSlots {
-    InputSlots {
-        count: ACTION_SLOTS,
-        values: vec![0; usize::from(ACTION_SLOTS).div_ceil(2)],
-        bytes: NEUTRAL_SLOT_BYTES,
-    }
-}
-
 impl ClientInputMsg {
     /// An input with an empty head and one record that holds only `position`, as the test client
     /// sends it.
     pub fn position(position: InputPosition) -> Self {
-        Self::position_with_block(position, false)
-    }
-
-    /// As [`Self::position`], with the block key held when `blocking`.
-    pub fn position_with_block(position: InputPosition, blocking: bool) -> Self {
         Self {
             records: vec![InputRecord {
                 mask: 1 << BIT_7,
                 bit_7: Some(position),
-                slots: if blocking {
-                    one_action(BLOCK_SLOT_VALUE, BLOCK_SLOT_BIT)
-                } else {
-                    InputSlots::default()
-                },
                 ..InputRecord::default()
             }],
             ..Self::default()
         }
     }
 
-    /// A light attack at `position`: the press in the record of counter `counter`, the release
-    /// in the next, newest first, as the client sends them.
+    /// A light attack of a keyboard player at `position`: the attack key's press in the record
+    /// of counter `counter`, its release in the next, newest first, as the client sends them
+    /// ([`ClientControls::slots_after`]).
     pub fn attack(position: InputPosition, counter: u16) -> Self {
+        let rest = ClientControls::default();
+        let attacking = rest.clone().with_keys(&[ClientKey::Attack]);
         let record = |counter, slots| InputRecord {
             mask: 1 << BIT_7,
             u16_after_mask: counter,
@@ -1269,79 +1417,8 @@ impl ClientInputMsg {
         };
         Self {
             records: vec![
-                record(
-                    counter.wrapping_add(1),
-                    one_action(ATTACK_RELEASE_VALUE, ATTACK_RELEASE_BIT),
-                ),
-                record(counter, one_action(ATTACK_PRESS_VALUE, ATTACK_PRESS_BIT)),
-            ],
-            ..Self::default()
-        }
-    }
-
-    /// A press of the summon mount key at `position`: the press in the record of counter
-    /// `counter`, a record with no key in the next, newest first (the sim summons, or dismounts
-    /// a rider, on a record that holds the key).
-    pub fn summon_mount(position: InputPosition, counter: u16) -> Self {
-        Self::press_then_rest(position, counter, SUMMON_MOUNT_KEY)
-    }
-
-    /// A press of the fishing key at `position` (the pole comes out or goes away): the press in
-    /// the record of counter `counter`, a record with no key in the next, newest first.
-    pub fn fishing_key(position: InputPosition, counter: u16) -> Self {
-        Self::press_then_rest(position, counter, FISHING_TOGGLE_KEY)
-    }
-
-    /// The attack key held at `position` in one record of counter `counter`, pressed in it when
-    /// `pressed` (the first record of a hold: a cast's charge, a hook, a reel). Fishing study, run
-    /// 15: the held bit was set from the record of each press until the release.
-    pub fn attack_holding(position: InputPosition, counter: u16, pressed: bool) -> Self {
-        let keys: &[(usize, u32)] = if pressed {
-            &[(ATTACK_PRESS_VALUE, ATTACK_PRESS_BIT), ATTACK_HELD_KEY]
-        } else {
-            &[ATTACK_HELD_KEY]
-        };
-        Self::one_record(position, counter, actions(keys))
-    }
-
-    /// The attack key let go at `position` in one record of counter `counter` (a cast flies, a
-    /// reel rests).
-    pub fn attack_letting_go(position: InputPosition, counter: u16) -> Self {
-        Self::one_record(
-            position,
-            counter,
-            one_action(ATTACK_RELEASE_VALUE, ATTACK_RELEASE_BIT),
-        )
-    }
-
-    /// An input of one record of counter `counter` at `position` with the action slots `slots`.
-    fn one_record(position: InputPosition, counter: u16, slots: InputSlots) -> Self {
-        Self {
-            records: vec![InputRecord {
-                mask: 1 << BIT_7,
-                u16_after_mask: counter,
-                bit_7: Some(position),
-                slots,
-                ..InputRecord::default()
-            }],
-            ..Self::default()
-        }
-    }
-
-    /// A press of `key` (slot value, bit) at `position` in the record of counter `counter`, a
-    /// record with no key in the next, newest first.
-    fn press_then_rest(position: InputPosition, counter: u16, key: (usize, u32)) -> Self {
-        let record = |counter, slots| InputRecord {
-            mask: 1 << BIT_7,
-            u16_after_mask: counter,
-            bit_7: Some(position),
-            slots,
-            ..InputRecord::default()
-        };
-        Self {
-            records: vec![
-                record(counter.wrapping_add(1), no_action()),
-                record(counter, one_action(key.0, key.1)),
+                record(counter.wrapping_add(1), rest.slots_after(&attacking)),
+                record(counter, attacking.slots_after(&rest)),
             ],
             ..Self::default()
         }
@@ -1367,6 +1444,51 @@ impl ClientInputMsg {
             record.bit_6 = Some(view);
         }
         self
+    }
+
+    /// An input of the full records `records` (newest first, the counters falling by one), as
+    /// the client writes it (the copy rule, module text): each record leaves out the fields
+    /// equal to those of the record before it, the first record those equal to the cleared
+    /// record's, and each mask names the fields left in. It holds at most
+    /// [`MAX_HISTORY_RECORDS`] records: older ones are not sent.
+    pub fn history(records: Vec<InputRecord>) -> Self {
+        let mut written = Vec::with_capacity(records.len().min(MAX_HISTORY_RECORDS));
+        let mut carried = Carried::default();
+        let mut before = InputRecord::cleared();
+        for full in records.into_iter().take(MAX_HISTORY_RECORDS) {
+            let mut record = full.clone();
+            record.copy_fields(&before, CopyRule::LeaveOut);
+            record.mask = record.mask_of_fields(carried);
+            if let Some(prefix) = record.bit_0 {
+                carried.prefix = low_prefix(prefix);
+            }
+            if let Some(gate) = record.row_4 {
+                carried.gate = gate;
+            }
+            written.push(record);
+            before = full;
+        }
+        Self {
+            records: written,
+            ..Self::default()
+        }
+    }
+
+    /// The records, newest first, each with the fields it leaves out taken from the record
+    /// before it (the copy rule, module text): the values the client's own records held. The
+    /// first record's left-out fields stay `None`; they hold the cleared record's values (zero
+    /// or `false`). The masks stay those of the wire, so the records are for
+    /// reading, not for [`BodyCodec::encode`].
+    pub fn filled_records(&self) -> Vec<InputRecord> {
+        let mut filled: Vec<InputRecord> = Vec::with_capacity(self.records.len());
+        for record in &self.records {
+            let mut record = record.clone();
+            if let Some(newer) = filled.last() {
+                record.copy_fields(newer, CopyRule::Fill);
+            }
+            filled.push(record);
+        }
+        filled
     }
 
     /// The newest position: that of the first record that has one. The client sends the newest
@@ -1596,7 +1718,7 @@ impl InputRecord {
         if bit(BIT_0) {
             let prefix = reader.wide_prefixed()?;
             record.bit_0 = Some(prefix);
-            carried.prefix = prefix & u64::from(u32::MAX);
+            carried.prefix = low_prefix(prefix);
         }
         record.bit_1 = bit(BIT_1).then(|| reader.u8()).transpose()?;
         record.bit_2 = bit(BIT_2).then(|| reader.boolean()).transpose()?;
@@ -1691,7 +1813,7 @@ impl InputRecord {
     fn write(&self, writer: &mut Writer, carried: &mut Carried) -> Result<(), MessageError> {
         self.check_mask()?;
         if let Some(prefix) = self.bit_0 {
-            carried.prefix = prefix & u64::from(u32::MAX);
+            carried.prefix = low_prefix(prefix);
         }
         if let Some(gate) = self.row_4 {
             carried.gate = gate;
@@ -1812,17 +1934,7 @@ impl InputRecord {
 
     /// Each fixed field is present exactly when its mask bit is set.
     fn check_mask(&self) -> Result<(), MessageError> {
-        let present = [
-            self.bit_0.is_some(),
-            self.bit_1.is_some(),
-            self.bit_2.is_some(),
-            self.bit_3.is_some(),
-            self.bit_4.is_some(),
-            self.bit_5.is_some(),
-            self.bit_6.is_some(),
-            self.bit_7.is_some(),
-            self.bit_8.is_some(),
-        ];
+        let present = self.fixed_present();
         match (0..FIXED_BITS).find(|&bit| mask_bit(self.mask, bit) != present[bit as usize]) {
             Some(bit) => Err(MessageError::MaskMismatch {
                 // `bit` is below 9.
@@ -1928,33 +2040,45 @@ fn read_long_body<'a>(reader: &mut Reader<'a>) -> Result<&'a [u8], MessageError>
     Ok(&start[..used])
 }
 
+/// A retail input of three records, for tests: one input of a shared retail capture of an
+/// expedition, with its component, its second integer, its head and its places changed to plain
+/// values. The newest record holds the record flags `0x20004f0`, bits 1 and 4 to 7 and row 14
+/// (mask `0x8f3`); the next one bits 4, 6 and 7 (`0xd0`); the oldest bit 7 (`0x80`).
+#[cfg(any(test, feature = "test-util"))]
+pub const RETAIL_HISTORY_SAMPLE: &str = concat!(
+    "0000000000000001000000000000000200000000000000000000000000000000000000000000000000000003",
+    "f308005008e04f00200f007e13fc402000000004fc000000000004fc000000000004000000fe000000000100",
+    "80ff0000000800000204ff00000040000000028008808080803d088889bfe6d6783eda8722447a000044fa00",
+    "00e8ab0300000001d000005007007613fc402000000004fc00000000000400000000fe00000000010080ff00",
+    "00000800000204ff00000040000000020080808080bfe7e9d83eda87224479f4ad44fa0248e8ab0300000080",
+    "0000500613fc0020000000040000000000f000000020ff0000000800000204ff000000400000000200808080",
+    "804479e93f44fa03b0e8ab03000000",
+);
+
 #[cfg(test)]
 mod tests {
     use proptest::prelude::*;
 
     use super::*;
+    use crate::client_keys::{ClientKey, InputDevice, KEYBOARD_FLAGS};
 
-    /// A frame record with a key keeps its movement and reads the key back as the server reads
-    /// it, after an encode and a decode.
+    /// A frame record with a key pressed while the forward key stays down keeps its walk and
+    /// reads the key back as the server reads it, after an encode and a decode.
     #[test]
     fn a_frame_record_with_a_key_reads_back_its_key_and_its_walk() {
         let camera = InputPosition::from_metres(100.0, 200.0, 50.0).expect("camera");
-        let walk = FrameMove::Keys(MoveKeys {
-            forward: true,
-            ..MoveKeys::default()
-        });
+        let walking = ClientControls::default().with_keys(&[ClientKey::Forward]);
         type ReadsKey = fn(&InputRecord) -> bool;
-        let checks: [(FrameKey, ReadsKey); 7] = [
-            (FrameKey::Jump, |record| record.move_keys().jump),
-            (FrameKey::AttackPress, InputRecord::attack_pressed),
-            (FrameKey::AttackHeld, InputRecord::attack_held),
-            (FrameKey::AttackRelease, InputRecord::attack_released),
-            (FrameKey::Block, InputRecord::blocking),
-            (FrameKey::SummonMount, InputRecord::summon_mount_pressed),
-            (FrameKey::FishingToggle, InputRecord::fishing_toggle_pressed),
+        let checks: [(ClientKey, ReadsKey); 5] = [
+            (ClientKey::Jump, |record| record.move_keys().jump),
+            (ClientKey::Attack, InputRecord::attack_pressed),
+            (ClientKey::Block, InputRecord::blocking),
+            (ClientKey::SummonMount, InputRecord::summon_mount_pressed),
+            (ClientKey::Fishing, InputRecord::fishing_toggle_pressed),
         ];
         for (key, read) in checks {
-            let record = InputRecord::frame(7, 0.033, [0.5, 0.1], camera, walk).with_key(key);
+            let pressing = walking.clone().with_keys(&[ClientKey::Forward, key]);
+            let record = InputRecord::frame(7, 0.033, [0.5, 0.1], camera, &pressing, &walking);
             let input = ClientInputMsg {
                 records: vec![record],
                 ..ClientInputMsg::default()
@@ -1972,12 +2096,13 @@ mod tests {
     #[test]
     fn a_weapon_key_is_its_main_hand_slot_input() {
         const DIALOGUE_OPTION_2: u32 = 205;
-        let record = |number: u32| InputRecord {
-            slots: one_action(
-                (number / INPUT_BITS_PER_VALUE) as usize,
-                number % INPUT_BITS_PER_VALUE,
-            ),
-            ..InputRecord::default()
+        let record = |number: u32| {
+            let mut slots = InputSlots::no_action();
+            slots.set_input(number);
+            InputRecord {
+                slots,
+                ..InputRecord::default()
+            }
         };
         let [first, second] = WEAPON_KEYS
             .map(|(value, bit)| u32::try_from(value).expect("value") * INPUT_BITS_PER_VALUE + bit);
@@ -2056,19 +2181,33 @@ mod tests {
         }
     }
 
-    /// A record with the retail slot values `values`.
     #[test]
     fn an_ability_key_is_its_input_number() {
         // Input 402 (key 1) is value 6 bit 18; 139 (key 3) is value 2 bit 11.
         let mut values = [0_u64; 10];
         values[6] = 1 << 18;
         assert_eq!(with_slots(values).ability_key(), Some(0));
+        assert_eq!(with_slots(values).ability_key_down(), Some(0));
         let mut values = [0_u64; 10];
         values[2] = 1 << 11;
         assert_eq!(with_slots(values).ability_key(), Some(2));
         assert_eq!(with_slots([0; 10]).ability_key(), None);
+        assert_eq!(with_slots([0; 10]).ability_key_down(), None);
     }
 
+    #[test]
+    fn a_held_ability_key_is_down_and_not_pressed() {
+        // Input 332 (key 2 held) is value 5 bit 12; 39 (key 1 held) is value 0 bit 39.
+        let mut values = [0_u64; 10];
+        values[5] = 1 << 12;
+        assert_eq!(with_slots(values).ability_key(), None);
+        assert_eq!(with_slots(values).ability_key_down(), Some(1));
+        let mut values = [0_u64; 10];
+        values[0] = 1 << 39;
+        assert_eq!(with_slots(values).ability_key_down(), Some(0));
+    }
+
+    /// A record with the retail slot values `values`.
     fn with_slots(values: [u64; 10]) -> InputRecord {
         InputRecord {
             slots: InputSlots {
@@ -2167,6 +2306,40 @@ mod tests {
             assert_eq!(standing_with(extra).move_keys(), expected, "{extra:x?}");
         }
         assert_eq!(InputRecord::default().move_keys(), MoveKeys::default());
+    }
+
+    #[test]
+    fn move_keys_uses_clean_held_bits_without_one_tick_release_lag() {
+        // Live 2026-12-04 (`live-20261204g` record 9350): releasing D and pressing A on the same
+        // tick leaves `move_right` (4, 1) set for one extra tick while `moveright` (8, 28) is
+        // already cleared and `moveleft` (4, 32) is set. Likewise `move_backward` (6, 5) lags one
+        // tick behind `moveback` (5, 7) (record 9274).
+        const D_TO_A_REVERSAL: [u64; 10] = [0, 0, 0, 0, (1 << 32) | (1 << 1), 0, 0, 0, 0, 0];
+        assert_eq!(
+            standing_with(D_TO_A_REVERSAL).move_keys(),
+            MoveKeys {
+                left: true,
+                right: false,
+                ..MoveKeys::default()
+            }
+        );
+        const S_RELEASE_LAG: [u64; 10] = [0, 0, 0, 0, 0, 0, 1 << 5, 0, 0, 0];
+        assert_eq!(
+            standing_with(S_RELEASE_LAG).move_keys(),
+            MoveKeys::default()
+        );
+    }
+
+    #[test]
+    fn jump_reads_press_bit_on_first_tick_and_hold_bit_while_held() {
+        // Live 2026-12-05 (`live-20261205e`, 31 of 31 jumps, e.g. c=713 -> 714): `jump` (6, 7) is
+        // set on the press tick while `jump_hold` (6, 27) and `sprint_hold` (1, 9) lag to tick +1.
+        const JUMP_PRESS: [u64; 10] = [0, 0, 0, 0, 0, 0, 1 << 7, 0, 0, 0];
+        const JUMP_HOLD: [u64; 10] = [0, 0, 0, 0, 0, 0, 1 << 27, 0, 0, 0];
+        const SPRINT_HOLD_ONLY: [u64; 10] = [0, 1 << 9, 0, 0, 0, 0, 0, 0, 0, 0];
+        assert!(standing_with(JUMP_PRESS).move_keys().jump);
+        assert!(standing_with(JUMP_HOLD).move_keys().jump);
+        assert!(!standing_with(SPRINT_HOLD_ONLY).move_keys().jump);
     }
 
     #[test]
@@ -2431,7 +2604,10 @@ mod tests {
         assert_eq!(food.quick_slot_key(), Some(2));
         let at = InputPosition::from_metres(1.0, 2.0, 3.0).expect("finite");
         for blocking in [true, false] {
-            let input = ClientInputMsg::position_with_block(at, blocking);
+            let keys: &[ClientKey] = if blocking { &[ClientKey::Block] } else { &[] };
+            let controls = ClientControls::default().with_keys(keys);
+            let record = InputRecord::frame(1, INPUT_FRAME_S, [0.0; 2], at, &controls, &controls);
+            let input = ClientInputMsg::history(vec![record]);
             let read = ClientInputMsg::decode(&input.encode().expect("encode")).expect("decode");
             assert_eq!(read.blocking(), Some(blocking));
             assert_eq!(read.newest_position(), Some(at));
@@ -2590,45 +2766,6 @@ mod tests {
     }
 
     #[test]
-    fn a_summon_input_holds_the_key_in_its_older_record_only() {
-        const COUNTER: u16 = 7;
-        let input = ClientInputMsg::summon_mount(position(), COUNTER);
-        let decoded = ClientInputMsg::decode(&input.encode().expect("encode")).expect("decode");
-        assert_eq!(decoded, input);
-        let [later, press] = decoded.records.as_slice() else {
-            panic!("two records");
-        };
-        assert!(press.summon_mount_pressed() && press.u16_after_mask == COUNTER);
-        assert!(!later.summon_mount_pressed() && later.u16_after_mask == COUNTER + 1);
-        assert!(!press.attack_pressed(), "no other key");
-    }
-
-    #[test]
-    fn fishing_inputs_press_the_fishing_key_then_hold_and_let_go_of_the_attack_key() {
-        const COUNTER: u16 = 9;
-        let read = |input: ClientInputMsg| {
-            let decoded = ClientInputMsg::decode(&input.encode().expect("encode")).expect("decode");
-            assert_eq!(decoded, input);
-            decoded
-        };
-        let toggle = read(ClientInputMsg::fishing_key(position(), COUNTER));
-        let [later, press] = toggle.records.as_slice() else {
-            panic!("two records");
-        };
-        assert!(press.fishing_toggle_pressed() && press.u16_after_mask == COUNTER);
-        assert!(!later.fishing_toggle_pressed() && later.u16_after_mask == COUNTER + 1);
-        let first = read(ClientInputMsg::attack_holding(position(), COUNTER, true));
-        let [first] = first.records.as_slice() else {
-            panic!("one record");
-        };
-        assert!(first.attack_pressed() && first.attack_held() && !first.attack_released());
-        let held = read(ClientInputMsg::attack_holding(position(), COUNTER, false));
-        assert!(held.records[0].attack_held() && !held.records[0].attack_pressed());
-        let gone = read(ClientInputMsg::attack_letting_go(position(), COUNTER));
-        assert!(gone.records[0].attack_released() && !gone.records[0].attack_held());
-    }
-
-    #[test]
     fn a_frame_record_carries_its_counter_frame_view_camera_and_moves() {
         const COUNTER: u16 = 41;
         const FRAME_S: f32 = 0.033;
@@ -2641,15 +2778,11 @@ mod tests {
             right: true,
             ..MoveKeys::default()
         };
+        let keyboard = ClientControls::default().with_keys(&[ClientKey::Forward, ClientKey::Right]);
+        let stick = ClientControls::new(InputDevice::Pad).with_stick(STICK);
         let records = vec![
-            InputRecord::frame(
-                COUNTER + 1,
-                FRAME_S,
-                VIEW,
-                position(),
-                FrameMove::Stick(STICK),
-            ),
-            InputRecord::frame(COUNTER, FRAME_S, VIEW, position(), FrameMove::Keys(keys)),
+            InputRecord::frame(COUNTER + 1, FRAME_S, VIEW, position(), &stick, &stick),
+            InputRecord::frame(COUNTER, FRAME_S, VIEW, position(), &keyboard, &keyboard),
         ];
         let input = ClientInputMsg {
             records,
@@ -2675,6 +2808,30 @@ mod tests {
                 .all(|(read, sent)| (read - sent).abs() <= STICK_STEP),
             "{stick:?}"
         );
+    }
+
+    /// A record of controls carries its counter, its device's flags and the slots of its keys
+    /// after the record before (a press, then a hold), and no frame time, view or camera.
+    #[test]
+    fn a_record_of_controls_carries_its_device_flags_and_its_key_phase() {
+        const COUNTER: u16 = 12;
+        for device in [InputDevice::Keys, InputDevice::Pad] {
+            let at_rest = ClientControls::new(device);
+            let attacking = at_rest.clone().with_keys(&[ClientKey::Attack]);
+            let press = InputRecord::of_controls(COUNTER, &attacking, &at_rest);
+            let hold = InputRecord::of_controls(COUNTER + 1, &attacking, &attacking);
+            assert_eq!(press.u16_after_mask, COUNTER);
+            assert_eq!(press.bit_0, Some(device.record_flags()), "{device:?}");
+            assert_eq!(press.slots, attacking.slots_after(&at_rest), "{device:?}");
+            assert_eq!(hold.slots, attacking.slots_after(&attacking), "{device:?}");
+            assert_ne!(press.slots, hold.slots, "{device:?}: a press is not a hold");
+            assert!(hold.attack_held(), "{device:?}");
+            assert_eq!(
+                (press.bit_5, press.bit_6, press.bit_7),
+                (None, None, None),
+                "{device:?}"
+            );
+        }
     }
 
     #[test]
@@ -3189,6 +3346,12 @@ mod tests {
         assert!(!RELEASE.down_after(true));
         assert!(AttackKeyBits::default().down_after(true));
         assert!(!AttackKeyBits::default().down_after(false));
+        assert!(PRESS.held_now() && HOLD.held_now());
+        assert!(
+            !AttackKeyBits::default().held_now(),
+            "a record of a held key without its hold input"
+        );
+        assert!(!RELEASE.held_now());
     }
 
     #[test]
@@ -3217,6 +3380,169 @@ mod tests {
             ClientInputMsg::position(position()).records[0].left_stick(),
             None,
             "the test client's keys leave the sticks at rest"
+        );
+    }
+
+    /// `record` with the mask `mask`: the fields of a filled record set beside a full one.
+    fn with_mask(record: &InputRecord, mask: u32) -> InputRecord {
+        InputRecord {
+            mask,
+            ..record.clone()
+        }
+    }
+
+    #[test]
+    fn the_retail_history_reads_back_full_and_is_written_again_to_the_same_bytes() {
+        let body = crate::test_support::hex_bytes(RETAIL_HISTORY_SAMPLE);
+        let retail = ClientInputMsg::decode(&body).expect("retail");
+        let masks: Vec<u32> = retail.records.iter().map(|record| record.mask).collect();
+        assert_eq!(masks, [0x08f3, 0x00d0, 0x0080]);
+        let filled = retail.filled_records();
+        // The older records take the flags, bit 1, the frame time and row 14 from the newest.
+        for older in &filled[1..] {
+            assert_eq!(older.bit_0, retail.records[0].bit_0);
+            assert_eq!(older.bit_1, retail.records[0].bit_1);
+            assert_eq!(older.bit_5, retail.records[0].bit_5);
+            assert_eq!(older.row_14, Some(ROW_14_VALUE));
+        }
+        // The oldest takes bits 4 and 6 from the middle record, not from the newest.
+        assert_eq!(filled[2].bit_4, retail.records[1].bit_4);
+        assert_eq!(filled[2].bit_6, retail.records[1].bit_6);
+        assert_ne!(filled[2].bit_4, retail.records[0].bit_4);
+        let written = ClientInputMsg {
+            component: retail.component,
+            u64_at_8: retail.u64_at_8,
+            head: retail.head.clone(),
+            ..ClientInputMsg::history(filled)
+        };
+        assert_eq!(written.encode().expect("encode"), body);
+    }
+
+    #[test]
+    fn the_history_leaves_out_what_the_record_before_holds_and_reads_back_full() {
+        let newest = full_record();
+        let middle = InputRecord {
+            u16_after_mask: newest.u16_after_mask - 1,
+            bit_4: Some(40),
+            bit_6: Some([0.5, 0.25]),
+            ..newest.clone()
+        };
+        let oldest = InputRecord {
+            u16_after_mask: newest.u16_after_mask - 2,
+            bit_7: InputPosition::from_metres(X + 1.0, Y, Z),
+            ..middle.clone()
+        };
+        let full = vec![newest, middle, oldest];
+        let input = ClientInputMsg::history(full.clone());
+        assert_eq!(input.records[1].mask, 1 << BIT_4 | 1 << BIT_6);
+        assert_eq!(input.records[2].mask, 1 << BIT_7);
+        let read = ClientInputMsg::decode(&input.encode().expect("encode")).expect("decode");
+        for (filled, full) in read.filled_records().iter().zip(&full) {
+            assert_eq!(&with_mask(filled, full.mask), full);
+        }
+    }
+
+    #[test]
+    fn the_first_record_leaves_out_what_equals_the_cleared_record() {
+        let record = InputRecord {
+            bit_1: Some(0),
+            bit_2: Some(false),
+            bit_4: Some(4),
+            ..InputRecord::frame(
+                1,
+                INPUT_FRAME_S,
+                [0.0, 0.0],
+                position(),
+                &ClientControls::default(),
+                &ClientControls::default(),
+            )
+        };
+        let written = &ClientInputMsg::history(vec![record]).records[0];
+        assert_eq!(
+            (written.bit_1, written.bit_2, written.bit_6),
+            (None, None, None)
+        );
+        assert_eq!(written.bit_4, Some(4));
+        let row_14 = RowBits::new(Carried {
+            prefix: KEYBOARD_FLAGS,
+            gate: 0,
+        })
+        .row_14;
+        assert_eq!(
+            written.mask,
+            1 << BIT_0 | 1 << BIT_4 | 1 << BIT_5 | 1 << BIT_7 | 1 << row_14
+        );
+    }
+
+    #[test]
+    fn a_keyboard_frame_record_has_the_fields_of_a_retail_newest_record() {
+        let retail = ClientInputMsg::decode(&crate::test_support::hex_bytes(RETAIL_HISTORY_SAMPLE))
+            .expect("retail");
+        let record = InputRecord::frame(
+            1,
+            INPUT_FRAME_S,
+            [0.5, 0.25],
+            position(),
+            &ClientControls::default(),
+            &ClientControls::default(),
+        );
+        // The retail newest record also holds bits 1 and 4, whose meaning is Unknown.
+        let unknown = 1 << BIT_1 | 1 << BIT_4;
+        assert_eq!(record.mask, retail.records[0].mask & !unknown);
+        assert_eq!(record.bit_0, retail.records[0].bit_0);
+        assert_eq!(
+            record.bit_5.map(f32::to_bits),
+            retail.records[0].bit_5.map(f32::to_bits)
+        );
+        let read = ClientInputMsg::decode(&message(vec![record.clone()]).encode().expect("encode"))
+            .expect("decode");
+        assert_eq!(read.records, [record]);
+    }
+
+    #[test]
+    fn the_history_sends_at_most_its_longest_list() {
+        let records = (0..=MAX_HISTORY_RECORDS)
+            .map(|older| {
+                let counter = u16::try_from(MAX_HISTORY_RECORDS - older).expect("small");
+                InputRecord {
+                    u16_after_mask: counter,
+                    ..full_record()
+                }
+            })
+            .collect();
+        assert_eq!(
+            ClientInputMsg::history(records).records.len(),
+            MAX_HISTORY_RECORDS
+        );
+    }
+
+    #[test]
+    fn an_older_record_takes_a_gated_row_it_leaves_out_from_the_record_before() {
+        // The newer record sets the gate and its row 5 block; the older one, with the gate
+        // carried, leaves both out and holds them as the newer one's.
+        let newer = InputRecord {
+            row_4: Some(GATE),
+            row_5_block: Some([9; ROW_5_BLOCK_LEN]),
+            ..InputRecord::frame(
+                2,
+                INPUT_FRAME_S,
+                [0.5, 0.25],
+                position(),
+                &ClientControls::default(),
+                &ClientControls::default(),
+            )
+        };
+        let older = InputRecord {
+            u16_after_mask: 1,
+            ..newer.clone()
+        };
+        let input = ClientInputMsg::history(vec![newer.clone(), older]);
+        let read = ClientInputMsg::decode(&input.encode().expect("encode")).expect("decode");
+        assert_eq!(read.records[1].mask, 0);
+        let filled = &read.filled_records()[1];
+        assert_eq!(
+            (filled.row_4, filled.row_5_block),
+            (newer.row_4, newer.row_5_block)
         );
     }
 

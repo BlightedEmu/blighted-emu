@@ -67,12 +67,15 @@ impl SpreadshotRequestMsg {
     /// The target of each pellet that hit, in pellet order: a pellet hits when its hit index
     /// names a listed target and its distance byte is below 0xfe (182 of 196 retail shots).
     pub fn pellet_targets(&self) -> Vec<u64> {
+        self.pellet_hits().filter_map(SpreadHit::target).collect()
+    }
+
+    /// The listed target of each pellet that hit, in pellet order ([`Self::pellet_targets`]).
+    pub fn pellet_hits(&self) -> impl Iterator<Item = &SpreadHit> {
         self.pellets
             .iter()
             .filter(|[index_byte, distance]| *distance < NO_HIT_DISTANCE && *index_byte != u8::MAX)
             .filter_map(|[index_byte, _]| self.hits.get(usize::from(index_byte & HIT_INDEX_MASK)))
-            .filter_map(SpreadHit::target)
-            .collect()
     }
 
     /// Writes the part the answer echoes: the aim to the end of the hits.

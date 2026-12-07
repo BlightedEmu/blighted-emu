@@ -1841,8 +1841,9 @@ mod tests {
             .push((LIANG_VITALS.to_owned(), MobType::PLAIN));
         source.levels.push((LIANG_LEVEL, level));
         let mut combat = crate::combat::tests::test_combat();
-        combat.data =
-            std::sync::Arc::new(CombatData::build(source, &CombatRows::default()).expect("rows"));
+        combat.data = std::sync::Arc::new(crate::combat::test_support::with_runner_tables(
+            CombatData::build(source, &CombatRows::default()).expect("rows"),
+        ));
         let mut world = world_with_combat(settings(MANY, MAX_PLAYERS), combat);
         world.set_table(&table(&["sim-a"])).expect("table");
         world.instance_sim = true;
@@ -1897,7 +1898,8 @@ mod tests {
                     tool_required: false,
                     by_hand: true,
                     game_event: Some(SOUL_EVENT.to_owned()),
-                    animation: None,
+                    action: None,
+                    fragment: None,
                 },
             ]),
             gather_points: PlacedPoints::of([(lowercase_crc32(SOUL), Position { x, y, z })]),

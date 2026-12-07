@@ -458,12 +458,22 @@ pub struct Control {
     pub no_sprint: bool,
     /// `NoHealthRegen`: no health regen (`IceMagic_Entombed`).
     pub no_health_regen: bool,
+    /// `NoNav`: no walk.
+    pub no_nav: bool,
+    /// `NoRun`: no run.
+    pub no_run: bool,
 }
 
 impl Control {
     /// Whether it keeps its holder from anything.
     pub const fn any(self) -> bool {
-        self.no_dodge || self.stunned || self.silenced || self.no_sprint || self.no_health_regen
+        self.no_dodge
+            || self.stunned
+            || self.silenced
+            || self.no_sprint
+            || self.no_health_regen
+            || self.no_nav
+            || self.no_run
     }
 
     /// What `self` and `other` keep the holder from together.
@@ -475,6 +485,8 @@ impl Control {
             silenced: self.silenced || other.silenced,
             no_sprint: self.no_sprint || other.no_sprint,
             no_health_regen: self.no_health_regen || other.no_health_regen,
+            no_nav: self.no_nav || other.no_nav,
+            no_run: self.no_run || other.no_run,
         }
     }
 
@@ -786,6 +798,8 @@ impl EffectSourceRow {
                 silenced: set(row.silenced),
                 no_sprint: set(row.no_sprint),
                 no_health_regen: set(row.no_health_regen),
+                no_nav: set(row.no_nav),
+                no_run: set(row.no_run),
             },
             remove_on_deaths_door: set(row.remove_on_deaths_door),
             on_death: row.on_death_status_effect.clone(),

@@ -374,6 +374,33 @@ impl OpenGather {
     }
 }
 
+/// What the player script runner reads of a player's open gather ([`super::cage::step`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct CageGather<'a> {
+    /// The gatherable's gathering action ([`Gatherable::action`]): its Mannequin tag is the one
+    /// the source `InteractingGatherable` gives the tag state
+    /// ([`nw_content::player_cage::PlayerCage::gather_tag`]).
+    pub(super) action: Option<&'a str>,
+    /// The gatherable's fragment ([`Gatherable::fragment`]): the gather plays it in place of its
+    /// own.
+    pub(super) fragment: Option<&'a str>,
+    /// The paperdoll slot of its tool ([`tool_slot`]): the tool the gather hand holds
+    /// ([`super::gear::Gear::hold_tool`]).
+    pub(super) tool_slot: Option<u32>,
+}
+
+/// The open gather of player `number` among `open` ([`SimWorld::open_gathers`]), as the player
+/// script runner reads it; `None` when the player gathers nothing.
+pub(super) fn cage_gather(open: &[OpenGather], number: u64) -> Option<CageGather<'_>> {
+    open.iter()
+        .find(|gather| gather.number == number)
+        .map(|gather| CageGather {
+            action: gather.gatherable.action.as_deref(),
+            fragment: gather.gatherable.fragment.as_deref(),
+            tool_slot: tool_slot(&gather.gatherable),
+        })
+}
+
 /// The lock an instanced object's gather leaves for its gatherer ([`SimWorld::lock_of`],
 /// [`SimWorld::instanced_lock`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -696,22 +723,6 @@ impl SimWorld {
             && let Some(gear) = player.gear.as_mut()
         {
             gear.hold_tool(tool_slot(&gatherable));
-        }
-        // The gather plays its animation's sequence for the others
-        // ([`PlayerSequences::gather`]).
-        //
-        // [`PlayerSequences::gather`]: nw_content::player_sequences::PlayerSequences::gather
-        if let Some(play) = self
-            .combat
-            .data
-            .player_sequences()
-            .gather(gatherable.animation.as_deref())
-        {
-            player.slayer.interacted(super::slayer::InteractPlay {
-                state: super::slayer::GATHER_STATE,
-                sequence: play.sequence,
-                crouch: play.crouch,
-            });
         }
         let started = gather_started(request.target_entity, &mut player.gathers, run);
         player.extra_members.extend(started);
@@ -1854,6 +1865,20 @@ impl SimWorld {
         }
     }
 
+    /// Whether a gather of player `entity` for interaction `interaction` runs.
+    pub(super) fn gather_runs(&self, entity: Entity, interaction: u64) -> bool {
+        self.world
+            .get::<Player>(entity)
+            .is_some_and(|player| self.running_gather(player.number, interaction).is_some())
+    }
+
+    /// The place in `open_gathers` of the gather of player `number` for `interaction`.
+    fn running_gather(&self, number: u64, interaction: u64) -> Option<usize> {
+        self.open_gathers
+            .iter()
+            .position(|gather| gather.number == number && gather.request.interaction == interaction)
+    }
+
     /// The client of player `entity` ends interaction `interaction` at `now_ms`: a gather that
     /// still runs stops without a harvest, unless its end time has come (then it ends with its
     /// harvest) (the own gather state done, as retail sends it after a cancel);
@@ -1865,9 +1890,7 @@ impl SimWorld {
         let Some(number) = self.world.get::<Player>(entity).map(|player| player.number) else {
             return;
         };
-        let mut running = self.open_gathers.iter().position(|gather| {
-            gather.number == number && gather.request.interaction == interaction
-        });
+        let mut running = self.running_gather(number, interaction);
         // A cancel at or after the gather's end time comes as the client's own end, before the
         // tick that ends it here: the gather ends, it is not stopped, and the cancel is its
         // acknowledgement (live 2026-10-29: the watchtower crate's 2,541 ms gather got its
@@ -2967,8 +2990,10 @@ pub(crate) mod tests {
     const HIGH_VEIN: &str = "OreVeinOrichalcumSmall";
     const BARREL: &str = "0402_GruelBarrel";
     const KEY: &str = "0402_0401_BileSoakedMeat";
-    const PICK: &str = "2hPickT1";
+    pub(crate) const PICK: &str = "2hPickT1";
     const MINING_EVENT: &str = "Gather_MiningT1";
+    /// The vein's `GatheringAction`.
+    const MINING_ACTION: &str = "Mining";
     /// `Gather_MiningT1`'s Mining experience (build 25810808).
     const MINING_REWARD: f64 = 64.0;
     /// The vein's `BaseGatherTime` and the pick's efficiency.
@@ -2990,7 +3015,8 @@ pub(crate) mod tests {
             tool_required: !by_hand,
             by_hand,
             game_event: (!by_hand).then(|| MINING_EVENT.to_owned()),
-            animation: None,
+            action: (!by_hand).then(|| MINING_ACTION.to_owned()),
+            fragment: None,
         }
     }
 
@@ -3309,6 +3335,31 @@ pub(crate) mod tests {
                 .and_then(|gear| gear.worn_item(MINING_SLOT)),
             Some(PICK)
         );
+    }
+
+    /// The runner reads the open gather of its own player only: the vein's gathering action, no
+    /// fragment of its own, and the Mining tool slot; none once the gather ends.
+    #[test]
+    fn the_runner_reads_the_gathering_action_and_tool_slot_of_the_own_open_gather() {
+        let (mut world, entity) = admitted();
+        assert_eq!(cage_gather(&world.open_gathers, NUMBER), None);
+        world.gather_open_world(entity, NUMBER, request(1, 0x11, VEIN), &[], NOW);
+        assert_eq!(
+            cage_gather(&world.open_gathers, NUMBER),
+            Some(CageGather {
+                action: Some(MINING_ACTION),
+                fragment: None,
+                tool_slot: Some(MINING_SLOT),
+            })
+        );
+        assert_eq!(
+            cage_gather(&world.open_gathers, NUMBER + 1),
+            None,
+            "another player's"
+        );
+        let end_ms = world.open_gathers.first().expect("a gather runs").end_ms;
+        world.gathers_due(end_ms);
+        assert_eq!(cage_gather(&world.open_gathers, NUMBER), None, "ended");
     }
 
     /// A gather with the Strength 300 threshold's single swing chance at certainty ends at the
@@ -4116,6 +4167,42 @@ pub(crate) mod tests {
         );
         world.interact(&who, water, b"", at_ms + REPEAT_MS + PAUSE_MS);
         assert_eq!(world.open_gathers.len(), 1, "after a pause: a new press");
+    }
+
+    #[test]
+    fn a_press_after_the_inputs_stopped_asking_starts_the_gather_again() {
+        /// Observed (live 2026-12-07 18:05:52 UTC, the outpost crate): the client asked in 4
+        /// records 30 ms apart, stopped with no cancel, and pressed the same interaction again
+        /// 0.6 s later.
+        const ASKED_RECORDS: u64 = 4;
+        const RECORD_MS: u64 = 30;
+        const PAUSE_MS: u64 = 600;
+        let (mut world, _) = admitted();
+        let mut content = (*world.content).clone();
+        content.gatherables = Gatherables::build([gatherable(WATER_GATHERABLE, true)]);
+        world.content = Arc::new(content);
+        let water = InteractionRequest {
+            kind: nw_messages::client_input::WATER_GATHER_KIND,
+            gatherable: None,
+            ..request(1, 0x14, WATER_GATHERABLE)
+        };
+        let who = connection(NUMBER);
+        for record in 0..ASKED_RECORDS {
+            world.interact(&who, water, b"", NOW + record * RECORD_MS);
+        }
+        assert_eq!(world.open_gathers.len(), 1, "one press");
+        let stopped_ms = NOW + ASKED_RECORDS * RECORD_MS;
+        world.interaction_over(&who, stopped_ms);
+        assert!(
+            world.open_gathers.is_empty(),
+            "the gather stops with the asking"
+        );
+        world.interact(&who, water, b"", stopped_ms + PAUSE_MS);
+        assert_eq!(
+            world.open_gathers.len(),
+            1,
+            "the next press of the same interaction is answered"
+        );
     }
 
     /// An instanced chest (`master_lootcontainer`) is opened for its opener alone.

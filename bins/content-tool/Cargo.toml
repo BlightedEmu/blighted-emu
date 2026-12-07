@@ -11,6 +11,7 @@ publish.workspace = true
 clap.workspace = true
 crc32fast.workspace = true
 hex.workspace = true
+iced-x86.workspace = true
 nw-ai.workspace = true
 nw-capture.workspace = true
 nw-carrier.workspace = true

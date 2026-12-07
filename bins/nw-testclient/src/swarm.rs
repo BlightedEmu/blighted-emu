@@ -9,8 +9,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use nw_messages::FrameKey;
-use nw_messages::WorldPosition;
+use nw_messages::{ClientKey, InputDevice, WorldPosition};
 use nw_reflect::REGISTRATION_STATUS_AUTHORIZED;
 use nw_sim_core::{Ground, Position};
 use reqwest::Client;
@@ -22,7 +21,7 @@ use crate::fleet::{
 };
 use crate::hunt::send_input;
 use crate::pair::Check;
-use crate::record_walk::{InputDevice, Mover, WalkGround};
+use crate::record_walk::{Mover, WalkGround};
 use crate::rep::{RepClient, RepError};
 use crate::route::{MAX_ROUTE_DURATION, Route, RouteError};
 use crate::sync::{SyncProbe, SyncTrack, quantile};
@@ -480,7 +479,7 @@ impl FleetBot for Bot {
         }
         let blocking = self.block_at(since);
         self.mover
-            .hold(if blocking { &[FrameKey::Block] } else { &[] });
+            .hold(if blocking { &[ClientKey::Block] } else { &[] });
         let Some(walk) = &mut self.walk else {
             return Ok(());
         };

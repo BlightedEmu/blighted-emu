@@ -140,6 +140,15 @@ pub enum QueryFilter {
     Ai,
 }
 
+/// Where a body of [`LevelCollision::bodies_for`] is in its level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BodySource {
+    /// A body of [`LevelCollision::bodies`], by index.
+    Level(u32),
+    /// A body of [`LevelCollision::ai_bodies`], by index.
+    AiOnly(u32),
+}
+
 /// A quest trigger volume (finding "trigger volumes"): an entity with an
 /// `ObjectiveDetectionVolumeComponent` (`m_targetTag`, the `TargetTag` a `TaskTriggerArea` names)
 /// and a `DetectionVolumeComponent` (its query shape, `m_shape`), as the level's quest volume
@@ -438,19 +447,30 @@ impl LevelCollision {
 
     /// The bodies that block `filter` as the level loads.
     pub fn bodies_for(&self, filter: QueryFilter) -> Vec<Body> {
-        match filter {
-            QueryFilter::Player => self.bodies.clone(),
-            QueryFilter::Ai => {
-                let passed: std::collections::HashSet<u32> =
-                    self.player_only.iter().copied().collect();
+        self.body_sources_for(filter)
+            .map(|source| match source {
+                BodySource::Level(index) => self.bodies[index as usize],
+                BodySource::AiOnly(index) => self.ai_bodies[index as usize],
+            })
+            .collect()
+    }
+
+    /// Where each body of [`Self::bodies_for`] is in this level, in the same order.
+    pub fn body_sources_for(&self, filter: QueryFilter) -> impl Iterator<Item = BodySource> + '_ {
+        let (passed, own): (std::collections::HashSet<u32>, &[Body]) = match filter {
+            QueryFilter::Player => (std::collections::HashSet::new(), &[]),
+            QueryFilter::Ai => (self.player_only.iter().copied().collect(), &self.ai_bodies),
+        };
+        (0u32..)
+            .zip(&self.bodies)
+            .map(|(index, _)| index)
+            .filter(move |index| !passed.contains(index))
+            .map(BodySource::Level)
+            .chain(
                 (0u32..)
-                    .zip(&self.bodies)
-                    .filter(|(index, _)| !passed.contains(index))
-                    .map(|(_, body)| *body)
-                    .chain(self.ai_bodies.iter().copied())
-                    .collect()
-            }
-        }
+                    .zip(own)
+                    .map(|(index, _)| BodySource::AiOnly(index)),
+            )
     }
 
     /// Encodes the collision with its header.
@@ -747,6 +767,38 @@ mod tests {
         let level = sample();
         assert_eq!(level.bodies_for(QueryFilter::Player), level.bodies);
         assert_eq!(level.bodies_for(QueryFilter::Ai), level.ai_bodies);
+    }
+
+    #[test]
+    fn each_body_of_a_filter_names_where_it_is_in_the_level() {
+        let mut level = sample();
+        let moved_body = |x: f32| Body {
+            geometry: 1,
+            place: [
+                [1.0, 0.0, 0.0, x],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+            ],
+        };
+        level.bodies.extend([moved_body(20.0), moved_body(30.0)]);
+        let sources = |filter| level.body_sources_for(filter).collect::<Vec<_>>();
+        assert_eq!(
+            sources(QueryFilter::Player),
+            [0, 1, 2].map(BodySource::Level)
+        );
+        assert_eq!(
+            sources(QueryFilter::Ai),
+            [
+                BodySource::Level(1),
+                BodySource::Level(2),
+                BodySource::AiOnly(0)
+            ],
+            "body 0 blocks only the players"
+        );
+        assert_eq!(
+            level.bodies_for(QueryFilter::Ai),
+            [level.bodies[1], level.bodies[2], level.ai_bodies[0]]
+        );
     }
 
     #[test]

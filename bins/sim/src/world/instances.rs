@@ -177,6 +177,12 @@ impl ArenaPlayer {
         self.record.clone()
     }
 
+    /// Its `isInArena` state: from the 946 on, cleared at the 926 before the level change
+    /// ([`Self::state`]).
+    pub(super) const fn in_arena(&self) -> bool {
+        self.record.stay.is_some() && !self.exiting
+    }
+
     /// The state its client should have; `mode` is the game mode of its reservation or stay.
     fn state(&self, mode: Option<&InstanceMode>) -> PlayerArenaState {
         let record = &self.record;
@@ -184,7 +190,7 @@ impl ArenaPlayer {
         let counter = |value: u32| (value != 0).then_some(value);
         let solo = mode.is_some_and(|mode| mode.kind == InstanceKind::SoloTrial);
         // Retail: `isInArena` from the 946 on, cleared at the 926 before the level change.
-        let in_arena = record.stay.is_some() && !self.exiting;
+        let in_arena = self.in_arena();
         let queued = self.reservation.is_some() && record.stay.is_none();
         let trial_time = self
             .reservation

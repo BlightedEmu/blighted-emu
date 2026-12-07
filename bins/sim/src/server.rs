@@ -52,8 +52,8 @@ use nw_messages::facet::TIME_SYNC_REQUEST_TYPE_INDEX;
 use nw_messages::guild_lookup::REQUEST_GET_GUILDS_TYPE_INDEX;
 use nw_messages::social::SocialCall;
 use nw_messages::{
-    BodyCodec, ClientFacetMsg, ClientInputMsg, ConversationClientMsg, GmClientMsg, InputRecord,
-    LookupRequest, MetaAchievementRequest, MountClientMsg, NS_PER_MS, ObjectiveInteractorClientMsg,
+    BodyCodec, ClientFacetMsg, ClientInputMsg, ConversationClientMsg, GmClientMsg, LookupRequest,
+    MetaAchievementRequest, MountClientMsg, NS_PER_MS, ObjectiveInteractorClientMsg,
     PointsClientMsg, RECEIVE_INPUT_FROM_CLIENT_TYPE_INDEX, REQUEST_RESPAWN_TYPE_INDEX,
     RequestRespawnMsg, SPREADSHOT_REQUEST_TYPE_INDEX, SetPronounRequest, SetTitleRequest,
     SpreadshotRequestMsg, TravelClientMsg,
@@ -868,7 +868,8 @@ impl Loop {
         }
     }
 
-    /// Sends the players' states of the half tick ([`SimWorld::states_now`]) with the gateway
+    /// Sends the players' states and the mobs' state copies of the half tick
+    /// ([`SimWorld::states_now`]) with the gateway
     /// outputs that wait, at once.
     fn send_between_ticks(&mut self, states: Result<Vec<Outgoing>, nw_messages::MessageError>) {
         match states {
@@ -1232,38 +1233,18 @@ impl Loop {
         }
     }
 
-    /// Moves the player by the input's new records (movement study 2026-09-20), then attacks
-    /// once per rising edge of its attack bits (M6-B spec section 6).
+    /// Reads the player's input message ([`SimWorld::client_input`]) and counts its move and its
+    /// attacks.
     fn client_input(&mut self, connection: &ConnectionRef, body: &[u8]) {
         let Ok(input) = ClientInputMsg::decode(body) else {
             metrics::counter!(METRIC_BAD_MESSAGES).increment(1);
             return;
         };
-        self.world.travel_input(connection, &input.records);
-        // The mount keys first: a dash or a ride changes the speeds the move takes.
-        self.world
-            .mount_input(connection, &input.records, self.now_ms());
-        self.move_player(connection, &input.records);
-        let now_ms = self.now_ms();
-        match input.interaction() {
-            Some(request) => {
-                self.world
-                    .note_summoning_choice(connection, input.interaction_action());
-                self.world
-                    .interact(connection, request, &input.interaction_name(), now_ms);
-            }
-            None => self.world.interaction_over(connection, now_ms),
+        let outcome = self.world.client_input(connection, &input, self.now_ms());
+        if let Some((result, next)) = outcome.moved {
+            count_move(result, next);
         }
-        self.world
-            .swing_at_quest_objects(connection, &input.records, now_ms);
-        // With the fishing pole out the attack key casts and reels, and while performing it
-        // plays notes: no swing.
-        self.world.fishing_input(connection, &input.records, now_ms);
-        if self.world.fishing_holds_attack(connection) || self.world.music_holds_attack(connection)
-        {
-            return;
-        }
-        for result in self.world.attack_input(connection, &input.records, now_ms) {
+        for result in outcome.attacks {
             self.attack_result(result);
         }
     }
@@ -1566,41 +1547,6 @@ impl Loop {
         metrics::counter!(METRIC_RESPAWNS, RESULT_LABEL => result).increment(1);
     }
 
-    /// Moves the player of `connection` by the new records of its input `records`
-    /// ([`SimWorld::move_from_input`]), and counts a refusal.
-    fn move_player(&mut self, connection: &ConnectionRef, records: &[InputRecord]) {
-        let Some((result, next)) = self
-            .world
-            .move_from_input(connection, records, self.now_ms())
-        else {
-            return;
-        };
-        if result.is_ok() {
-            tracing::trace!(x = next.x, y = next.y, z = next.z, "client move");
-        }
-        match result {
-            Ok(GroundCheck::Checked) | Err(MoveError::NotInWorld | MoveError::Pushed) => {}
-            Ok(GroundCheck::NoGround) => {
-                metrics::counter!(METRIC_MOVES_WITHOUT_GROUND).increment(1);
-            }
-            Err(MoveError::Frozen) => metrics::counter!(METRIC_FROZEN_MOVES).increment(1),
-            Err(MoveError::Refused(refusal)) => {
-                tracing::debug!(
-                    reason = refusal.reason(),
-                    x = next.x,
-                    y = next.y,
-                    z = next.z,
-                    "refused client move"
-                );
-                metrics::counter!(METRIC_REFUSED_MOVES, REASON_LABEL => refusal.reason())
-                    .increment(1);
-            }
-            Err(MoveError::Dead) => {
-                metrics::counter!(METRIC_REFUSED_MOVES, REASON_LABEL => DEAD_REASON).increment(1);
-            }
-        }
-    }
-
     /// A handoff message at the loop's turn for it: its wait is counted, then it is read.
     fn handoff_arrived(&mut self, arrived: ArrivedHandoff) {
         metrics::histogram!(METRIC_HANDOFF_TAKE_SECONDS, PART_LABEL => HANDOFF_PART_WAIT)
@@ -1680,6 +1626,8 @@ impl Loop {
                     hit_stun: hit.hit_stun,
                     stagger: hit.stagger(),
                     breakout: hit.breakout(),
+                    // A mob's hit from another sim: a mob's hit never rolls a crit.
+                    critical: false,
                 },
                 now_ms,
             ),
@@ -1818,8 +1766,8 @@ impl Loop {
         let now_us = u64::try_from(self.started.elapsed().as_micros()).unwrap_or(u64::MAX);
         let due = clock.due(now_us);
         if due.count == 0 {
-            // Half a tick after a tick, the players' new states go: with the ticks, a steady
-            // beat of about 16.7 ms (`world/remote_now.rs`).
+            // Half a tick after a tick, the players' new states and the mobs' state copies go:
+            // with the ticks, a steady beat of about 16.7 ms (`world/remote_now.rs`).
             let half = clock
                 .half_deadline_us()
                 .filter(|half| now_us >= *half && self.half_tick_sent_us != Some(*half));
@@ -2526,6 +2474,34 @@ impl Loop {
                 waiting,
                 "positions, items, quests, progression or gather nodes not saved at shutdown"
             );
+        }
+    }
+}
+
+/// Counts the move of an input message at `next`: a place with no ground, a frozen player, a
+/// refused move (logged with its reason) and a dead player each have their counter.
+fn count_move(result: Result<GroundCheck, MoveError>, next: Position) {
+    if result.is_ok() {
+        tracing::trace!(x = next.x, y = next.y, z = next.z, "client move");
+    }
+    match result {
+        Ok(GroundCheck::Checked) | Err(MoveError::NotInWorld | MoveError::Pushed) => {}
+        Ok(GroundCheck::NoGround) => {
+            metrics::counter!(METRIC_MOVES_WITHOUT_GROUND).increment(1);
+        }
+        Err(MoveError::Frozen) => metrics::counter!(METRIC_FROZEN_MOVES).increment(1),
+        Err(MoveError::Refused(refusal)) => {
+            tracing::debug!(
+                reason = refusal.reason(),
+                x = next.x,
+                y = next.y,
+                z = next.z,
+                "refused client move"
+            );
+            metrics::counter!(METRIC_REFUSED_MOVES, REASON_LABEL => refusal.reason()).increment(1);
+        }
+        Err(MoveError::Dead) => {
+            metrics::counter!(METRIC_REFUSED_MOVES, REASON_LABEL => DEAD_REASON).increment(1);
         }
     }
 }
@@ -4253,14 +4229,14 @@ mod tests {
             }
         }
         CombatSettings {
-            data: Arc::new(
+            data: Arc::new(crate::combat::test_support::with_runner_tables(
                 nw_content::combat::CombatData::build(
                     source,
                     &nw_content::combat::CombatRows::default(),
                 )
                 .expect("rows")
                 .with_player_attacks(crate::combat::test_support::test_player_attacks()),
-            ),
+            )),
             ..test_combat()
         }
     }

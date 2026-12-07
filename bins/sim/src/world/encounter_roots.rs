@@ -43,10 +43,11 @@ use nw_messages::keyed_list::KeyedList;
 use nw_messages::position::{PositionInTheWorldReplicatedState, Rotation, WorldPosition};
 use nw_messages::timeline_state::{TIMELINE_TYPE_INDEX, TimelineState};
 use nw_messages::{
-    AssetId, BundleGroup, BundleMember, DYNAMIC_SLICE_SUB_ID, DelayedEventState, FullList,
-    GdeMetadataReplicatedState, InteractState, MemberState, OBJECTIVES_TYPE_INDEX, ObjectiveRecord,
-    ObjectivesState, PlacementObstructionState, Reader, ReplicatedList, TaskEntry, TaskKey,
-    TaskWireState, VitalsData, VitalsSlot0, VitalsState, Writer,
+    AssetId, BundleGroup, BundleMember, DYNAMIC_SLICE_SUB_ID, DelayedEventState,
+    FIRST_DAMAGE_FLAGS, FullList, GdeMetadataReplicatedState, InteractState, MemberState,
+    OBJECTIVES_TYPE_INDEX, ObjectiveRecord, ObjectivesState, PlacementObstructionState, Reader,
+    ReplicatedList, TaskEntry, TaskKey, TaskWireState, VitalsData, VitalsSlot0, VitalsState,
+    Writer,
 };
 use nw_sim_core::Position;
 use nw_world::dungeon_scripts::{Encounter, EncounterTasks};
@@ -60,6 +61,11 @@ use super::dungeon_script::{
 use super::gates::{merge_members, seconds_ms, timeline_member};
 use super::slots::Slot;
 use super::unix_ns;
+
+mod object_hits;
+mod object_scripts;
+
+use object_scripts::ScriptRun;
 
 /// The entity numbers of the encounter roots start here.
 pub(super) const ENCOUNTER_ROOT_ENTITY_BASE: u64 = 1 << 43;
@@ -882,9 +888,31 @@ struct ObjectKind {
     defended: Option<Defended>,
 }
 
-/// A start object slice that the mobs of its encounter attack, and that breaks: the
-/// `AIObjectiveMajor` tag of its slice (the AI's attack objective, `Attack_Objective_Pos` of
-/// `Base_ObjectiveBehaviors`), with a vitals component and an `AIDamageableStructure` body.
+/// A delayed event of a start object that starts when the object breaks.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct BreakEvent {
+    /// Its component.
+    component: u64,
+    /// Its delay from the break, seconds.
+    delay_s: f32,
+}
+
+/// Who hits a start object that takes hits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ObjectFoe {
+    /// The mobs of its encounter ([`EncounterObjects::defended_place`]).
+    Mobs,
+    /// The players ([`object_hits`]).
+    Players,
+}
+
+/// A start object slice that takes hits and breaks: its vitals lose the hits' health, and at 0
+/// its delayed events start; each one's completion goes out at its end and the object goes in
+/// the tick after the last one.
+///
+/// The supplies: the mobs of their encounter attack them (the `AIObjectiveMajor` tag of the
+/// slice: the AI's attack objective, `Attack_Objective_Pos` of `Base_ObjectiveBehaviors`), with
+/// a vitals component and an `AIDamageableStructure` body.
 ///
 /// Observed (a shared retail capture of the Preiddeu Farms defence, record time 1781615888 s
 /// on, two runs of `Wave 01 - Defend Three Destructible Supplies`): the three supplies come at
@@ -897,48 +925,119 @@ struct ObjectKind {
 /// tick after it (676.287 s). The stage counts a broken supply when it goes: its task count
 /// rose at 676.302 s and 721.700 s, and the wave failed with the third one's stop (741.585 s,
 /// its health 0 at 738.582 s).
+///
+/// The explosive barrels of the gimmick spawn groups ([`super::seasonal_spawns`]): the players
+/// hit them.
+///
+/// Observed (own retail capture of 2026-11-30, the pirate shore camp of Monarch's Bluffs; 27
+/// cards of `gimmick_static_pirate_explosive_barrel_10_12mb06`, asset `0fe19e4f...`): a barrel
+/// comes with its card, its place on component 3, the same vitals state on components 1, 8 and
+/// 9 (48 of 48 health, level 10, vitals id `Explosive_Barrel_10_12MB06`), damage receivers on 2
+/// and 7 and delayed events on 4 and 6, not started (3648112.299 s at 6852.78, 2314.38). One
+/// hit of the player broke each of 10 barrels: the vitals of components 1 and 8 (not 9) sent 0
+/// health, the dead head of their life block with the block's own time and `healthChangeFlags`
+/// 3 (`010f010d 00000000 01 ... ff 03`), event 6 started with 3 s and event 4 with 3.5 s
+/// (3648140.120 s, 50 ms after the hit's 2071). Event 6's completion came 2.997 to 3.000 s
+/// later (3648143.117 s), event 4's 3.499 to 3.500 s later (3648211.866 s, 3648276.630 s; in
+/// the other breaks the slot stopped in its tick), and the slot stopped 17 to 34 ms after that
+/// (3648143.617 s, 3648211.883 s, 3648276.664 s). The barrel
+/// `gimmick_static_pirate_explosive_barrel_6_12mb01` (asset `e676147d...`; a shared retail
+/// capture of a Monarch's Bluffs play, card at 3547.324 s) has the same vitals on components 1,
+/// 8, 9 and 10 (30 health, level 6) and delayed events on 4 and 5; its break sent the vitals of
+/// 1 and 8, event 5 with 3 s and event 4 with 3.5 s (3913.244 s), their completions 3.002 s and
+/// 3.503 s later, and its slot stopped at 3916.782 s.
+///
+/// Inferred: a first hit that breaks a supply carries `healthChangeFlags` 3 too, as the
+/// barrel's.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct DefendedKind {
     /// The slice.
     slice: &'static str,
-    /// The delay of its delayed event at its break, seconds.
-    break_delay_s: f32,
+    /// The vitals components that send its health; the first one's retail state gives its
+    /// first health, its level and its vitals id.
+    vitals: &'static [u64],
+    /// Its delayed events that start at its break, in the order of their ends.
+    break_events: &'static [BreakEvent],
+    /// Who hits it.
+    foe: ObjectFoe,
 }
 
-/// The start objects that the mobs of their encounter attack.
-const DEFENDED_OBJECTS: [DefendedKind; 1] = [DefendedKind {
-    slice: "slices/worldevents/monarchsbluffs/lakesidefarm/preddieufarms_destructiblesupplies_a.dynamicslice",
-    break_delay_s: 3.0,
-}];
+/// The start objects that take hits and break.
+const DEFENDED_OBJECTS: [DefendedKind; 3] = [
+    DefendedKind {
+        slice: "slices/worldevents/monarchsbluffs/lakesidefarm/preddieufarms_destructiblesupplies_a.dynamicslice",
+        vitals: &[1],
+        break_events: &[BreakEvent {
+            component: 5,
+            delay_s: 3.0,
+        }],
+        foe: ObjectFoe::Mobs,
+    },
+    DefendedKind {
+        slice: "slices/worldevents/universal/gimmicks/explosivebarrel/gimmick_static_pirate_explosive_barrel_10_12mb06.dynamicslice",
+        vitals: &[1, 8],
+        break_events: &[
+            BreakEvent {
+                component: 6,
+                delay_s: 3.0,
+            },
+            BreakEvent {
+                component: 4,
+                delay_s: 3.5,
+            },
+        ],
+        foe: ObjectFoe::Players,
+    },
+    DefendedKind {
+        slice: "slices/worldevents/universal/gimmicks/explosivebarrel/gimmick_static_pirate_explosive_barrel_6_12mb01.dynamicslice",
+        vitals: &[1, 8],
+        break_events: &[
+            BreakEvent {
+                component: 5,
+                delay_s: 3.0,
+            },
+            BreakEvent {
+                component: 4,
+                delay_s: 3.5,
+            },
+        ],
+        foe: ObjectFoe::Players,
+    },
+];
 
-/// How a defended start object takes hits and breaks: the components of its vitals and its
-/// delayed event, its first health and level (its slice's retail vitals) and its break delay.
+/// How a start object that takes hits does so: its kind, and the first health, the level and
+/// the vitals id of its slice's retail vitals.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Defended {
-    vitals: u64,
-    delayed_event: u64,
+    kind: &'static DefendedKind,
     health: u32,
     level: u32,
-    break_delay_s: f32,
+    vitals_id: Option<u32>,
 }
 
 impl Defended {
-    /// The defence of a start object of `slice` with `members`, for a slice of
-    /// [`DEFENDED_OBJECTS`] whose members hold its vitals with health and level and its delayed
-    /// event.
+    /// The rules of a start object of `slice` with `members`, for a slice of
+    /// [`DEFENDED_OBJECTS`] whose members hold its vitals with health and level and its break
+    /// events.
     fn of(slice: &str, members: &[BundleMember]) -> Option<Self> {
         let kind = DEFENDED_OBJECTS.iter().find(|kind| kind.slice == slice)?;
-        let (vitals, first) = members.iter().find_map(|member| match &member.state {
+        let vitals = *kind.vitals.first()?;
+        let first = members.iter().find_map(|member| match &member.state {
             MemberState::Vitals(VitalsState {
                 slot_0: Some(first),
                 ..
-            }) => Some((member.component, first)),
+            }) if member.component == vitals => Some(first),
             _ => None,
         })?;
-        let delayed_event = members
-            .iter()
-            .find(|member| matches!(member.state, MemberState::DelayedEvent(_)))?
-            .component;
+        let has_events = kind.break_events.iter().all(|event| {
+            members.iter().any(|member| {
+                member.component == event.component
+                    && matches!(member.state, MemberState::DelayedEvent(_))
+            })
+        });
+        if !has_events {
+            return None;
+        }
         // A health of a few thousand points.
         #[allow(
             clippy::cast_possible_truncation,
@@ -947,11 +1046,10 @@ impl Defended {
         )]
         let health = first.health_amount?.max(0.0).round() as u32;
         Some(Self {
-            vitals,
-            delayed_event,
+            kind,
             health,
             level: first.vitals_level?,
-            break_delay_s: kind.break_delay_s,
+            vitals_id: first.vitals_id,
         })
     }
 }
@@ -963,10 +1061,10 @@ struct DefendedRun {
     health: u32,
     /// It took a hit (the first one sends `healthChangeFlags`).
     hit: bool,
-    /// It broke: it goes when its delayed event ends.
-    broken: bool,
-    /// Its delayed event's completion went out: it goes in the next tick.
-    completed: bool,
+    /// When it broke: it goes after its break events end.
+    broken_at_ms: Option<u64>,
+    /// How many of its break events sent their completion: it goes in the tick after the last.
+    completed: usize,
 }
 
 /// A start object that a gather does not remove at once: the gather empties it and starts its
@@ -1040,9 +1138,35 @@ struct StartObject {
     defended: Option<DefendedRun>,
     /// The states its last change set, as a viewer that holds its slot gets them.
     changed: Vec<BundleMember>,
+    /// Where it is in its own script, for a slice that plays one ([`object_scripts`]).
+    script: Option<ScriptRun>,
 }
 
 impl StartObject {
+    /// Whether it is a whole object that takes the hits of `foe`.
+    fn takes_hits_of(&self, foe: ObjectFoe) -> bool {
+        self.defended
+            .is_some_and(|run| run.broken_at_ms.is_none() && run.rules.kind.foe == foe)
+    }
+
+    /// The changes of its script that are due by `now_ms` go out as one change. Whether it
+    /// stays: a scripted object goes in the tick after its last change.
+    fn plays(&mut self, now_ms: u64) -> bool {
+        let Some(run) = &mut self.script else {
+            return true;
+        };
+        if run.ended() {
+            return false;
+        }
+        let changes = run.due(now_ms);
+        if !changes.is_empty() {
+            merge_members(&mut self.members, &changes);
+            self.changed = changes;
+            self.version += 1;
+        }
+        true
+    }
+
     /// Its interact state takes the set children of `change` (the whole state stays for a new
     /// viewer) and `change` joins its last change; nothing for a slice without an interact
     /// state.
@@ -1086,30 +1210,32 @@ impl StartObject {
         self.version += 1;
     }
 
-    /// Its whole vitals state (what a new viewer gets) takes `change`'s health, and its
-    /// `vitalsData` when `change` sets one; `change` is its last change.
-    fn vitals_change(&mut self, component: u64, change: VitalsState) {
-        if let Some(BundleMember {
-            state:
-                MemberState::Vitals(VitalsState {
-                    slot_0: Some(whole),
-                    ..
-                }),
-            ..
-        }) = self
-            .members
-            .iter_mut()
-            .find(|member| member.component == component)
-            && let Some(changed) = &change.slot_0
-        {
-            whole.health_amount = changed.health_amount.or(whole.health_amount);
-            whole.vitals_data = changed.vitals_data.or(whole.vitals_data);
-        }
+    /// Its whole vitals states of `components` (what a new viewer gets) take `change`'s health,
+    /// and its `vitalsData` when `change` sets one; `change` on each of them is its last change.
+    fn vitals_change(&mut self, components: &[u64], change: &VitalsState) {
         self.changed.clear();
-        self.changed.push(BundleMember {
-            component,
-            state: MemberState::Vitals(change),
-        });
+        for component in components {
+            if let Some(BundleMember {
+                state:
+                    MemberState::Vitals(VitalsState {
+                        slot_0: Some(whole),
+                        ..
+                    }),
+                ..
+            }) = self
+                .members
+                .iter_mut()
+                .find(|member| member.component == *component)
+                && let Some(changed) = &change.slot_0
+            {
+                whole.health_amount = changed.health_amount.or(whole.health_amount);
+                whole.vitals_data = changed.vitals_data.or(whole.vitals_data);
+            }
+            self.changed.push(BundleMember {
+                component: *component,
+                state: MemberState::Vitals(change.clone()),
+            });
+        }
     }
 
     /// Its delayed event state, whole and as a change, is `state`.
@@ -1131,12 +1257,12 @@ impl StartObject {
     /// its health goes down (the first hit with `healthChangeFlags`); at 0 it breaks
     /// ([`Self::break_down`]). Whether it took the hit.
     fn take_hit(&mut self, amount: u32, now_ms: u64) -> bool {
-        let Some(mut run) = self.defended.filter(|run| !run.broken) else {
+        let Some(mut run) = self.defended.filter(|run| run.broken_at_ms.is_none()) else {
             return false;
         };
         let health = run.health.saturating_sub(amount);
         if health == 0 {
-            self.break_down(now_ms);
+            self.break_down(now_ms, !run.hit);
             return true;
         }
         let change = if run.hit {
@@ -1147,65 +1273,82 @@ impl StartObject {
         run.health = health;
         run.hit = true;
         self.defended = Some(run);
-        self.vitals_change(run.rules.vitals, change);
+        self.vitals_change(run.rules.kind.vitals, &change);
         self.version += 1;
         true
     }
 
     /// It breaks at `now_ms`, when it is a defended object that has not broken: its health goes
-    /// to 0 with the dead head of its life block (the block keeps its time), its delayed event
-    /// starts with its break delay, and it goes when the delay ends ([`EncounterObjects::tick`]).
-    fn break_down(&mut self, now_ms: u64) {
-        let Some(mut run) = self.defended.filter(|run| !run.broken) else {
+    /// to 0 with the dead head of its life block (the block keeps its time), with
+    /// `healthChangeFlags` when its `first_hit` broke it, its break events start with their
+    /// delays, and it goes after they end ([`EncounterObjects::tick`]).
+    fn break_down(&mut self, now_ms: u64, first_hit: bool) {
+        let Some(mut run) = self.defended.filter(|run| run.broken_at_ms.is_none()) else {
             return;
         };
+        let kind = run.rules.kind;
         let life = self.members.iter().find_map(|member| match &member.state {
             MemberState::Vitals(VitalsState {
                 slot_0: Some(whole),
                 ..
-            }) if member.component == run.rules.vitals => whole.vitals_data,
+            }) if kind.vitals.first() == Some(&member.component) => whole.vitals_data,
             _ => None,
         });
         let change = VitalsState {
             slot_0: Some(VitalsSlot0 {
                 health_amount: Some(0.0),
                 vitals_data: life.map(VitalsData::broken),
+                health_change_flags: first_hit.then_some(FIRST_DAMAGE_FLAGS),
                 ..VitalsSlot0::default()
             }),
             slot_1: None,
         };
         run.health = 0;
-        run.broken = true;
+        run.broken_at_ms = Some(now_ms);
         self.defended = Some(run);
-        self.vitals_change(run.rules.vitals, change);
-        self.delayed_event_change(
-            run.rules.delayed_event,
-            DelayedEventState {
-                total_delay_s: Some(run.rules.break_delay_s),
-                completed: None,
-            },
-        );
+        self.vitals_change(kind.vitals, &change);
+        for event in kind.break_events {
+            self.delayed_event_change(
+                event.component,
+                DelayedEventState {
+                    total_delay_s: Some(event.delay_s),
+                    completed: None,
+                },
+            );
+        }
         self.version += 1;
-        self.vanish_at_ms = Some(now_ms.saturating_add(seconds_ms(run.rules.break_delay_s)));
     }
 
     /// Whether it stays at `now_ms`: a gathered object goes when its delayed event ends; a broken
-    /// defended object then sends the event's completion and goes in the next tick.
+    /// defended object sends the completion of each break event at its end and goes in the tick
+    /// after the last one.
     fn stays_at(&mut self, now_ms: u64) -> bool {
-        if self
-            .vanish_at_ms
-            .is_none_or(|vanish_at_ms| now_ms < vanish_at_ms)
-        {
-            return true;
-        }
-        let Some(mut run) = self.defended.filter(|run| run.broken && !run.completed) else {
+        let Some((mut run, broken_at_ms)) =
+            self.defended.and_then(|run| Some((run, run.broken_at_ms?)))
+        else {
+            return self
+                .vanish_at_ms
+                .is_none_or(|vanish_at_ms| now_ms < vanish_at_ms);
+        };
+        let Some(waiting) = run.rules.kind.break_events.get(run.completed..) else {
             return false;
         };
-        run.completed = true;
-        self.defended = Some(run);
-        self.changed.clear();
-        self.delayed_event_change(run.rules.delayed_event, DELAY_DONE);
-        self.version += 1;
+        if waiting.is_empty() {
+            return false;
+        }
+        let due = waiting
+            .iter()
+            .take_while(|event| now_ms >= broken_at_ms.saturating_add(seconds_ms(event.delay_s)))
+            .count();
+        if due > 0 {
+            self.changed.clear();
+            for event in &waiting[..due] {
+                self.delayed_event_change(event.component, DELAY_DONE);
+            }
+            run.completed += due;
+            self.defended = Some(run);
+            self.version += 1;
+        }
         true
     }
 }
@@ -1229,6 +1372,8 @@ pub(super) struct EncounterObjects {
     /// The server time of the last tick (ms since 2000-01-01): the life block of a defended
     /// object that spawns.
     server_ms: u64,
+    /// The sim time of the last tick: the start of a scripted object's script.
+    now_ms: u64,
 }
 
 impl EncounterObjects {
@@ -1359,10 +1504,12 @@ impl EncounterObjects {
                     rules,
                     health: rules.health,
                     hit: false,
-                    broken: false,
-                    completed: false,
+                    broken_at_ms: None,
+                    completed: 0,
                 }),
                 changed: Vec::new(),
+                script: object_scripts::script_of(slice)
+                    .map(|script| ScriptRun::new(script, self.now_ms)),
             },
         );
         Some(number)
@@ -1505,14 +1652,18 @@ impl EncounterObjects {
     }
 
     /// The gathered start objects whose delayed event ended by `now_ms` go, and the broken
-    /// defended ones send its completion and go in the next tick ([`StartObject::stays_at`]).
-    /// `server_ms` is the server time of the tick.
+    /// defended ones send their completions and go in the tick after the last
+    /// ([`StartObject::stays_at`]);
+    /// the scripted ones send their due changes, and go after their last
+    /// ([`StartObject::plays`]). `server_ms` is the server time of the tick.
     pub(super) fn tick(&mut self, now_ms: u64, server_ms: u64) {
         self.server_ms = server_ms;
-        self.objects.retain(|_, object| object.stays_at(now_ms));
+        self.now_ms = now_ms;
+        self.objects
+            .retain(|_, object| object.stays_at(now_ms) && object.plays(now_ms));
     }
 
-    /// A mob's hit of `amount` on defended start object `number` at `now_ms`
+    /// A hit of `amount` on defended start object `number` at `now_ms`
     /// ([`StartObject::take_hit`]); whether it took the hit.
     pub(super) fn hurt(&mut self, number: u64, amount: u32, now_ms: u64) -> bool {
         self.objects
@@ -1528,7 +1679,7 @@ impl EncounterObjects {
     /// slots stopped 3 s later (209.623 s).
     pub(super) fn take_down(&mut self, number: u64, now_ms: u64) {
         match self.objects.get_mut(&number) {
-            Some(object) if object.defended.is_some() => object.break_down(now_ms),
+            Some(object) if object.defended.is_some() => object.break_down(now_ms, false),
             Some(_) => {
                 self.objects.remove(&number);
             }
@@ -1541,8 +1692,66 @@ impl EncounterObjects {
     pub(super) fn defended_place(&self, number: u64) -> Option<Position> {
         self.objects
             .get(&number)
-            .filter(|object| object.defended.is_some_and(|run| !run.broken))
+            .filter(|object| object.takes_hits_of(ObjectFoe::Mobs))
             .map(|object| object.position)
+    }
+
+    /// The start objects that a player's hit lands on (the whole ones of [`ObjectFoe::Players`]),
+    /// with their places.
+    pub(super) fn player_targets(&self) -> impl Iterator<Item = (u64, Position)> + '_ {
+        self.objects
+            .iter()
+            .filter(|(_, object)| object.takes_hits_of(ObjectFoe::Players))
+            .map(|(number, object)| (*number, object.position))
+    }
+
+    /// The vitals ids of the start object slices that a player's hit lands on (the barrels').
+    pub(super) fn player_target_vitals(&self) -> Vec<u32> {
+        self.kinds
+            .values()
+            .filter_map(|kind| kind.defended)
+            .filter(|rules| rules.kind.foe == ObjectFoe::Players)
+            .filter_map(|rules| rules.vitals_id)
+            .collect()
+    }
+
+    /// Whether a player's hit lands on start object `number` ([`Self::player_targets`]).
+    pub(super) fn is_player_target(&self, number: u64) -> bool {
+        self.objects
+            .get(&number)
+            .is_some_and(|object| object.takes_hits_of(ObjectFoe::Players))
+    }
+
+    /// The start object a player's hit lands on whose facet entity is `facet` (what a client's
+    /// spread shot names), with its place.
+    pub(super) fn player_target_of(&self, facet: u64) -> Option<(u64, Position)> {
+        self.objects
+            .iter()
+            .find(|(_, object)| {
+                object.takes_hits_of(ObjectFoe::Players)
+                    && nw_messages::facet_of_raw_id(&object.gde_ref) == facet
+            })
+            .map(|(number, object)| (*number, object.position))
+    }
+
+    /// The `GdeRef` and facet entity of standing start object `number`: what a hit's 2071 names.
+    pub(super) fn card_id_of(&self, number: u64) -> Option<([u8; nw_messages::RAW_ID_LEN], u64)> {
+        let gde_ref = self.objects.get(&number)?.gde_ref;
+        Some((gde_ref, nw_messages::facet_of_raw_id(&gde_ref)))
+    }
+
+    /// Where defended start object `number` stands and when it broke, once it broke.
+    pub(super) fn broken_at(&self, number: u64) -> Option<(Position, u64)> {
+        let object = self.objects.get(&number)?;
+        Some((object.position, object.defended?.broken_at_ms?))
+    }
+
+    /// Where defended start object `number` stands, with the vitals id and level of its slice's
+    /// retail vitals: the source of a hit of its own (a barrel's explosion).
+    pub(super) fn defended_source(&self, number: u64) -> Option<(Position, u32, u32)> {
+        let object = self.objects.get(&number)?;
+        let rules = object.defended?.rules;
+        Some((object.position, rules.vitals_id?, rules.level))
     }
 
     /// The vitals level of defended start object `number`: its armor's level row.
@@ -1556,6 +1765,11 @@ impl EncounterObjects {
     /// The health of defended start object `number`.
     pub(super) fn defended_health(&self, number: u64) -> Option<u32> {
         self.objects.get(&number)?.defended.map(|run| run.health)
+    }
+
+    /// Whether the table is built and holds a start object slice.
+    pub(super) fn has_kinds(&self) -> bool {
+        !self.kinds.is_empty()
     }
 
     /// Whether `slice` is the slice of a start object of the table.
@@ -2133,6 +2347,85 @@ pub(in crate::world) mod tests {
         assert_eq!(objects.numbers_near(near, 10.0).count(), 0);
     }
 
+    /// The storm priest's swarmer portal (own capture of the Windsward Demon Storm quests,
+    /// 2026-11-30, its first card at 575.247 s): a spawn sends its retail card and members, the
+    /// object then sends its script's six changes ([`object_scripts`]) and goes in the tick
+    /// after the last (the capture's slot was free 14,267 ms after the card).
+    #[test]
+    fn the_chaplain_portal_shows_as_retail_plays_its_script_and_goes() {
+        use nw_content::layout::{ENCOUNTER_OBJECTS, repo_layout};
+        const PORTAL: &str = "slices/encounters/msq/damned_cultist_chaplain_portal.dynamicslice";
+        const PORTAL_ASSET: [u8; 16] = [
+            0x89, 0x59, 0x1a, 0x0b, 0x32, 0x74, 0x50, 0x91, 0xb7, 0x3a, 0xae, 0xc9, 0xbc, 0xd0,
+            0x6f, 0xa3,
+        ];
+        /// Its retail members after the card and the position, in component order.
+        const RETAIL_MEMBERS: [&str; 7] = [
+            "02af19010300010201000001020100000000",
+            "03af19010300010201000001020100000000",
+            "0483310103000000",
+            "0583310103000000",
+            "0683310103000000",
+            "0783310103460000",
+            "0883310103460000",
+        ];
+        /// The retail turn of the first portal.
+        const YAW_DEG: f32 = 124.67;
+        const SCRIPT_STEPS: usize = 6;
+        /// The members of its six changes: 1, 5, 1, 1, 1 and 2.
+        const SCRIPT_CHANGES: usize = 11;
+        const START_MS: u64 = 1_000_000;
+        const STEP_MS: u64 = 16;
+        /// Its last change, and the slot free in the capture.
+        const LAST_CHANGE_MS: u64 = 14_000;
+        const SLOT_FREE_MS: u64 = 14_267;
+        let table = TownProps::load(&repo_layout(), ENCOUNTER_OBJECTS).expect("objects file");
+        let mut objects = EncounterObjects::build(&table);
+        objects.tick(START_MS, 0);
+        let number = objects.spawn(PORTAL, AT, YAW_DEG).expect("a start object");
+        let mut sent = HashMap::new();
+        let first = objects
+            .group(number, slot(true), &mut sent)
+            .expect("its card");
+        let MemberState::GdeMetadata(card) = &first.members[0].state else {
+            panic!("card first");
+        };
+        assert_eq!(card.asset.map(|asset| asset.id), Some(PORTAL_ASSET));
+        let MemberState::Position(place) = &first.members[1].state else {
+            panic!("the place second");
+        };
+        assert!((place.position.expect("place").y - AT[1]).abs() < 0.01);
+        let members: Vec<String> = first.members[2..]
+            .iter()
+            .map(|member| {
+                let bytes = member.encode().expect("member bytes");
+                bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+            })
+            .collect();
+        assert_eq!(members, RETAIL_MEMBERS);
+
+        let mut changes = Vec::new();
+        let mut now = START_MS;
+        while objects.stands(number) {
+            now += STEP_MS;
+            objects.tick(now, 0);
+            if let Some(change) = objects.group(number, slot(false), &mut sent) {
+                changes.push((now - START_MS, change.members.len()));
+            }
+            assert!(now - START_MS <= SLOT_FREE_MS, "still there");
+        }
+        assert_eq!(changes.len(), SCRIPT_STEPS, "{changes:?}");
+        assert_eq!(
+            changes.iter().map(|(_, members)| members).sum::<usize>(),
+            SCRIPT_CHANGES
+        );
+        assert!(changes.last().is_some_and(|(ms, _)| *ms >= LAST_CHANGE_MS));
+        assert!(
+            now - START_MS > LAST_CHANGE_MS,
+            "it goes after its last change"
+        );
+    }
+
     /// Retail `CATACOMBS5` 157.079 s: a gathered catacombs chest stays with its gatherable
     /// controller at 8; a viewer that saw it gets that state once, and no one can gather it.
     #[test]
@@ -2477,6 +2770,144 @@ pub(in crate::world) mod tests {
         let other = plain.spawn(OBJECT_SLICE, AT, 0.0).expect("spawned");
         plain.take_down(other, 0);
         assert!(!plain.stands(other));
+    }
+
+    /// The slice and asset of the explosive barrel of the pirate shore camp of Monarch's Bluffs,
+    /// and its retail members (own retail capture of 2026-11-30, 3648112.299 s at 6852.78,
+    /// 2314.38): the same vitals on components 1, 8 and 9 (48 of 48, level 10), damage
+    /// receivers on 2 and 7, the position on 3 and delayed events (not started) on 4 and 6.
+    pub(in crate::world) const BARREL_SLICE: &str = DEFENDED_OBJECTS[1].slice;
+    pub(in crate::world) const BARREL_ASSET: &str = "0fe19e4f7a29578cb5b06015ceab6b53";
+    pub(in crate::world) const BARREL_MEMBERS: [&str; 8] = [
+        "010f01ff4240000000000000000bc99526ff8fd52b0000000000000000ff004240000000003f8000004f00005fdbccf35fdbccf30000000a0030",
+        "02b81701030000000020",
+        "030d010345d626344510a620115d0084a27ab47fff",
+        "0483310103000000",
+        "0683310103000000",
+        "07b81701030000000020",
+        "080f01ff4240000000000000000bc99526ff8fd52b0000000000000000ff004240000000003f8000004f00005fdbccf35fdbccf30000000a0030",
+        "090f01ff4240000000000000000bc99526ff8fd52b0000000000000000ff004240000000003f8000004f00005fdbccf35fdbccf30000000a0030",
+    ];
+    /// The barrel's whole health (Observed).
+    pub(in crate::world) const BARREL_HEALTH: u32 = 48;
+    /// The life block of the retail barrel's vitals: head, two times and tail.
+    const BARREL_RETAIL_LIFE: &str = "000bc99526ff8fd52b0000000000000000ff";
+
+    /// An objects table of the barrel's retail row. With `vitals`, its vitals name that vitals
+    /// id and level (the rows of a test world's mob) in place of retail's.
+    pub(in crate::world) fn barrel_table(vitals: Option<(u32, u32)>) -> TownProps {
+        let members: Vec<String> = BARREL_MEMBERS
+            .iter()
+            .map(|retail| {
+                let bytes = hex::decode(retail).expect("hex");
+                let (mut member, _) = BundleMember::read_from(&bytes).expect("member");
+                if let (
+                    Some((vitals_id, level)),
+                    MemberState::Vitals(VitalsState {
+                        slot_0: Some(first),
+                        ..
+                    }),
+                ) = (vitals, &mut member.state)
+                {
+                    first.vitals_id = Some(vitals_id);
+                    first.vitals_level = Some(level);
+                }
+                format!("\"{}\"", hex::encode(member.encode().expect("encodes")))
+            })
+            .collect();
+        TownProps::parse(&format!(
+            r#"{{"props": [{{"asset": "{BARREL_ASSET}", "slice": "{BARREL_SLICE}", "members": [{}]}}]}}"#,
+            members.join(",")
+        ))
+        .expect("table")
+    }
+
+    /// The hex of the life block `life`: head, two big-endian times and its tail.
+    fn life_hex(life: VitalsData) -> String {
+        format!(
+            "{:02x}{:016x}{:016x}{:02x}",
+            life.head, life.a, life.b, life.tail
+        )
+    }
+
+    /// An explosive barrel (Observed, own retail capture of 2026-11-30): it comes with retail's
+    /// members and no other, its life block from its spawn; the hit that breaks it sends the
+    /// vitals of components 1 and 8 with 0 health, the dead head and `healthChangeFlags` 3, and
+    /// starts event 6 with 3 s and event 4 with 3.5 s (3648140.120 s); event 6 completes 3 s
+    /// later (3648143.117 s), event 4 3.5 s later (3648211.866 s), and it goes in the next tick
+    /// (3648211.883 s). The players hit it; it is no objective of the mobs.
+    #[test]
+    fn a_barrel_comes_with_retail_s_members_breaks_on_a_hit_and_goes_after_its_events() {
+        const SERVER_MS: u64 = 834_931_103_792;
+        const FUSE_MS: u64 = 3_000;
+        const END_MS: u64 = 3_500;
+        const TICK_MS: u64 = 33;
+        const BROKE_MS: u64 = 1_000;
+        let mut objects = EncounterObjects::build(&barrel_table(None));
+        objects.tick(0, SERVER_MS);
+        let number = objects.spawn(BARREL_SLICE, AT, 0.0).expect("spawned");
+        let mut sent = HashMap::new();
+        let first = objects.group(number, slot(true), &mut sent).expect("card");
+        let components: Vec<u64> = first
+            .members
+            .iter()
+            .map(|member| member.component)
+            .collect();
+        assert_eq!(
+            components,
+            [0, 1, 2, 3, 4, 6, 7, 8, 9],
+            "retail's members and no other"
+        );
+        let life = VitalsData::alive_since(SERVER_MS);
+        let shown = encoded_members(&first);
+        for retail in BARREL_MEMBERS {
+            if !retail.starts_with("030d") {
+                let ours = retail.replace(BARREL_RETAIL_LIFE, &life_hex(life));
+                assert!(shown.contains(&ours), "{ours} in {shown:?}");
+            }
+        }
+        assert!(objects.is_player_target(number));
+        assert_eq!(objects.player_targets().count(), 1);
+        assert_eq!(
+            objects.defended_place(number),
+            None,
+            "no objective of the mobs"
+        );
+        assert_eq!(objects.defended_health(number), Some(BARREL_HEALTH));
+        assert_eq!(objects.broken_at(number), None);
+        assert!(objects.hurt(number, BARREL_HEALTH, BROKE_MS));
+        let broken = objects
+            .group(number, slot(false), &mut sent)
+            .expect("break");
+        let dead = life_hex(life.broken());
+        assert_eq!(
+            encoded_members(&broken),
+            [
+                format!("010f010d00000000{dead}03"),
+                format!("080f010d00000000{dead}03"),
+                "06833101014200".to_owned(),
+                "04833101014300".to_owned(),
+            ]
+        );
+        assert!(!objects.is_player_target(number), "a broken barrel");
+        assert!(!objects.hurt(number, BARREL_HEALTH, BROKE_MS));
+        assert_eq!(
+            objects.broken_at(number).map(|(_, broke_ms)| broke_ms),
+            Some(BROKE_MS)
+        );
+        objects.tick(BROKE_MS + FUSE_MS - 1, SERVER_MS);
+        assert!(objects.group(number, slot(false), &mut sent).is_none());
+        objects.tick(BROKE_MS + FUSE_MS, SERVER_MS);
+        let fuse = objects.group(number, slot(false), &mut sent).expect("fuse");
+        assert_eq!(encoded_members(&fuse), ["0683310103000001"]);
+        objects.tick(BROKE_MS + END_MS - 1, SERVER_MS);
+        assert!(objects.group(number, slot(false), &mut sent).is_none());
+        objects.tick(BROKE_MS + END_MS, SERVER_MS);
+        let end = objects.group(number, slot(false), &mut sent).expect("end");
+        assert_eq!(encoded_members(&end), ["0483310103000001"]);
+        assert!(objects.stands(number));
+        objects.tick(BROKE_MS + END_MS + TICK_MS, SERVER_MS);
+        assert!(!objects.stands(number), "gone a tick after its last event");
     }
 
     #[test]

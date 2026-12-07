@@ -18,7 +18,7 @@ use nw_formats::azcs::{AzcsError, decode_azcs, is_azcs};
 use nw_formats::heightmap::{HeightmapError, parse_heightmap};
 use nw_formats::objectstream::{Element, ObjectStreamError, lowercase_crc32, parse_object_stream};
 use nw_world::capitals::parse_capitals_and_cookies;
-use nw_world::height::{VERIFIED_MOUNTAIN_HEIGHTS, rescaled_sample};
+use nw_world::height::{TerrainCookie, VERIFIED_MOUNTAIN_HEIGHTS, rescaled_sample};
 use nw_world::instanced_loot::{InstancedGather, instanced_object};
 use nw_world::interact_tags::{InteractTagged, TagOwner, interact_tags_of};
 use nw_world::metadata::{MetadataError, MetadataRecords, SkipCounts, read_metadata};
@@ -404,8 +404,16 @@ pub fn parse_region_folder(folder: &str) -> Option<(u32, u32)> {
     Some((x.parse().ok()?, y.parse().ok()?))
 }
 
-/// Builds the world of one level from its files (M1b spec section 6). The capitals' terrain
-/// cookies are put into the region heights ([`WorldFile::stamp_cookies`]).
+/// The region (x, y) of a file under a region folder (`regions/r_+XX_+YY/...`).
+fn region_of_path(path: &str) -> Option<(u32, u32)> {
+    path.strip_prefix(REGIONS_DIR)
+        .and_then(|rest| rest.split_once(PATH_SEPARATOR))
+        .and_then(|(folder, _)| parse_region_folder(folder))
+}
+
+/// Builds the world of one level from its files (M1b spec section 6). The terrain cookies of each
+/// region's capitals are stamped into that region's raw heights before they are rescaled
+/// ([`HeightGrid::stamp_cookies`]), as the client loads a region.
 pub fn build_level(
     level: &str,
     files: &LevelFiles,
@@ -413,6 +421,21 @@ pub fn build_level(
     let tracts: Tracts = parse_json(level, files, TRACTS_FILE)?;
     let terrain: Terrain = parse_json(level, files, TERRAIN_FILE)?;
     let has_terrain = VERIFIED_MOUNTAIN_HEIGHTS.contains(&terrain.mountain_height);
+    let mut capitals = Vec::new();
+    let mut cookies: HashMap<(u32, u32), Vec<TerrainCookie>> = HashMap::new();
+    for (path, bytes) in files
+        .iter()
+        .filter(|(path, _)| path.ends_with(CAPITALS_EXTENSION))
+    {
+        let read = parse_capitals_and_cookies(bytes).map_err(|source| WorldBuildError::Json {
+            path: entry_path(level, path),
+            source,
+        })?;
+        capitals.extend(read.capitals);
+        if let Some(region) = region_of_path(path) {
+            cookies.entry(region).or_default().extend(read.cookies);
+        }
+    }
     let mut regions = Vec::new();
     for (path, bytes) in files {
         let Some(folder) = path
@@ -437,12 +460,19 @@ pub fn build_level(
                     size: tracts.region_size,
                 });
             }
-            let samples = map
-                .samples
-                .into_iter()
-                .map(|raw| rescaled_sample(raw, terrain.mountain_height))
-                .collect();
-            Some(HeightGrid { samples })
+            let mut grid = HeightGrid {
+                samples: map.samples,
+            };
+            grid.stamp_cookies(
+                [x, y],
+                tracts.region_size as f32,
+                cookies.get(&(x, y)).map_or(&[], Vec::as_slice),
+                terrain.mountain_height,
+            );
+            for sample in &mut grid.samples {
+                *sample = rescaled_sample(*sample, terrain.mountain_height);
+            }
+            Some(grid)
         } else {
             None
         };
@@ -453,19 +483,6 @@ pub fn build_level(
     let mut skipped = SkipCounts::default();
     for path in metadata_paths(files) {
         read_metadata_file(level, path, &files[path], &mut records, &mut skipped)?;
-    }
-    let mut capitals = Vec::new();
-    let mut cookies = Vec::new();
-    for (path, bytes) in files
-        .iter()
-        .filter(|(path, _)| path.ends_with(CAPITALS_EXTENSION))
-    {
-        let read = parse_capitals_and_cookies(bytes).map_err(|source| WorldBuildError::Json {
-            path: entry_path(level, path),
-            source,
-        })?;
-        capitals.extend(read.capitals);
-        cookies.extend(read.cookies);
     }
     let mut spawners = SliceSpawners::default();
     for (path, bytes) in files
@@ -501,7 +518,6 @@ pub fn build_level(
         spawned,
         ..WorldFile::default()
     };
-    world.stamp_cookies(&cookies);
     world.fill_point_keys();
     Ok((world, skipped))
 }
@@ -1519,7 +1535,8 @@ mod tests {
     fn a_capitals_cookie_sets_the_built_terrain_height() {
         const COOKIE_CAPITALS: &[u8] = br#"{"Capitals": [{"id": "a",
             "worldPosition": {"x": 2100, "y": 100, "z": 10}, "rotation": {"x": 0, "y": 0, "z": 0, "w": 1},
-            "cookie": {"innerRadius": 5.0, "outerRadius": 20.0, "maxHeightBlend": 1.0},
+            "cookie": {"innerRadius": 5.0, "outerRadius": 20.0, "maxHeightBlend": 1.0,
+                "edgeNoise": 0.0, "edgeNoiseFeatureSize": 8.0, "groundNoiseScale": 0.0},
             "sliceName": "<PLOT>", "sliceAssetId": "b"}]}"#;
         const COOKIE_HEIGHT: f32 = 10.0;
         let mut files = terrain_level();
@@ -1530,6 +1547,46 @@ mod tests {
             world.height_at(2050.0, 10.0),
             Some((f64::from(RAW_HEIGHT) / HEIGHT_UNITS_PER_METRE) as f32)
         );
+    }
+
+    #[test]
+    fn overlapping_cookies_blend_one_after_another_from_the_lowest() {
+        // The higher cookie comes first in the file; the client sorts by height. Both have no
+        // noise. At the small cookie, the wide one sets 10 m in full, then the small one blends
+        // half way to 20 m: 15 m. The strongest weight alone would give 10 m.
+        const OVERLAPPING_CAPITALS: &[u8] = br#"{"Capitals": [{"id": "small",
+            "worldPosition": {"x": 2100, "y": 100, "z": 20}, "rotation": {"x": 0, "y": 0, "z": 0, "w": 1},
+            "cookie": {"innerRadius": 3.0, "outerRadius": 10.0, "maxHeightBlend": 0.5,
+                "edgeNoise": 0.0, "edgeNoiseFeatureSize": 8.0, "groundNoiseScale": 0.0},
+            "sliceName": "<PLOT>", "sliceAssetId": "b"}, {"id": "wide",
+            "worldPosition": {"x": 2110, "y": 100, "z": 10}, "rotation": {"x": 0, "y": 0, "z": 0, "w": 1},
+            "cookie": {"innerRadius": 30.0, "outerRadius": 40.0, "maxHeightBlend": 1.0,
+                "edgeNoise": 0.0, "edgeNoiseFeatureSize": 8.0, "groundNoiseScale": 0.0},
+            "sliceName": "<PLOT>", "sliceAssetId": "b"}]}"#;
+        const BLENDED_HEIGHT: f32 = 15.0;
+        let mut files = terrain_level();
+        files.insert(CAPITALS_FILE.to_owned(), OVERLAPPING_CAPITALS.to_vec());
+        let (world, _) = build_level(LEVEL, &files).unwrap();
+        assert_eq!(world.height_at(2100.0, 100.0), Some(BLENDED_HEIGHT));
+    }
+
+    #[test]
+    fn a_cookie_without_noise_keys_takes_the_client_noise() {
+        // Missing keys read as edgeNoise 0.5 and groundNoiseScale 0.5: inside the inner radius
+        // the height is the cookie's height plus a ground noise of at most half a metre either
+        // way, not the cookie's height alone.
+        const PLAIN_CAPITALS: &[u8] = br#"{"Capitals": [{"id": "a",
+            "worldPosition": {"x": 2100, "y": 100, "z": 10}, "rotation": {"x": 0, "y": 0, "z": 0, "w": 1},
+            "cookie": {"innerRadius": 5.0, "outerRadius": 20.0, "maxHeightBlend": 1.0},
+            "sliceName": "<PLOT>", "sliceAssetId": "b"}]}"#;
+        const COOKIE_HEIGHT: f32 = 10.0;
+        const MOST_GROUND_NOISE_M: f32 = 0.5;
+        let mut files = terrain_level();
+        files.insert(CAPITALS_FILE.to_owned(), PLAIN_CAPITALS.to_vec());
+        let (world, _) = build_level(LEVEL, &files).unwrap();
+        let height = world.height_at(2100.0, 100.0).unwrap();
+        assert_ne!(height, COOKIE_HEIGHT);
+        assert!((height - COOKIE_HEIGHT).abs() <= MOST_GROUND_NOISE_M);
     }
 
     #[test]

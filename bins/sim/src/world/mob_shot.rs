@@ -201,17 +201,43 @@ fn ownership_member(component: u64) -> BundleMember {
     }
 }
 
-/// The states of the impact entity of `impact` at `at`, turned to `yaw`: its ownership, its
-/// position and its delayed events, not yet run (Observed: `corrupted_miner_bomb_explosion`'s
-/// delayed event `01 03 4500 00`, 5 s not completed, newchar-retail-2026-09-18 803.988 s).
-/// Inferred: the entity is turned along the shot (retail's turn is not decoded).
-fn impact_members(impact: &ProjectileImpact, at: WorldPosition, yaw: f32) -> Vec<BundleMember> {
+/// The entity and the area hit of an impact slice, its damage row by name: a projectile's impact
+/// ([`ProjectileImpact`]) or the explosion of a gimmick object
+/// ([`nw_world::seasonal_spawns::GimmickExplosion`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct AreaImpact<'a> {
+    /// The impact slice's asset GUID.
+    pub asset: [u8; 16],
+    /// The unique id of the damage table of its hit.
+    pub table: &'a str,
+    /// The row of its hit.
+    pub row: &'a str,
+    /// The radius of its damage shape, m.
+    pub radius_m: f32,
+    /// The component of its ownership state, when it has one.
+    pub ownership_component: Option<u64>,
+    /// The component of its position state, when it has one.
+    pub position_component: Option<u64>,
+    /// Its delayed events, in component order.
+    pub delayed_events: &'a [DelayedEvent],
+}
+
+/// The states of the impact entity of `impact` at `at`, turned to `yaw` when it has a turn: its
+/// ownership, its position and its delayed events, not yet run (Observed:
+/// `corrupted_miner_bomb_explosion`'s delayed event `01 03 4500 00`, 5 s not completed,
+/// newchar-retail-2026-09-18 803.988 s).
+/// Inferred: a shot's impact is turned along the shot (retail's turn is not decoded).
+fn impact_members(
+    impact: &AreaImpact<'_>,
+    at: WorldPosition,
+    yaw: Option<f32>,
+) -> Vec<BundleMember> {
     let ownership = impact.ownership_component.map(ownership_member);
     let position = impact.position_component.map(|component| BundleMember {
         component,
         state: MemberState::Position(PositionInTheWorldReplicatedState {
             position: Some(at),
-            rotation: Some(yaw_rotation(yaw)),
+            rotation: yaw.map(yaw_rotation),
             scale: None,
         }),
     });
@@ -230,7 +256,7 @@ fn impact_members(impact: &ProjectileImpact, at: WorldPosition, yaw: f32) -> Vec
 }
 
 /// How long the impact entity of `impact` stays: until its last delayed event ends.
-fn impact_lasting_ms(impact: &ProjectileImpact) -> u64 {
+fn impact_lasting_ms(impact: &AreaImpact<'_>) -> u64 {
     impact
         .delayed_events
         .iter()
@@ -523,20 +549,42 @@ impl SimWorld {
         spared: Option<u64>,
         now_ms: u64,
     ) -> Vec<AttackOutcome> {
-        if let Some(at) = WorldPosition::from_metres(shot.aim.x, shot.aim.y, shot.aim.z) {
-            let members = impact_members(impact, at, yaw);
-            self.spawn_impact_entity(
-                impact.asset,
-                members,
-                shot.aim,
-                (impact_lasting_ms(impact), now_ms),
-            );
-        }
         let data = self.mobs.ai().data();
         let table = data.name(impact.table).to_owned();
         let row = data.name(impact.row).to_owned();
+        let area = AreaImpact {
+            asset: impact.asset,
+            table: &table,
+            row: &row,
+            radius_m: impact.radius_m,
+            ownership_component: impact.ownership_component,
+            position_component: impact.position_component,
+            delayed_events: &impact.delayed_events,
+        };
+        self.land_area_impact(shot.mob, (shot.aim, Some(yaw)), &area, spared, now_ms)
+    }
+
+    /// The area impact `impact` of mob `mob` at `at`, turned to `yaw` when it has a turn, at
+    /// `now_ms`: its entity spawns and its row hits each player within its radius but `spared`.
+    pub(super) fn land_area_impact(
+        &mut self,
+        mob: u64,
+        (at, yaw): (Position, Option<f32>),
+        impact: &AreaImpact<'_>,
+        spared: Option<u64>,
+        now_ms: u64,
+    ) -> Vec<AttackOutcome> {
+        if let Some(place) = WorldPosition::from_metres(at.x, at.y, at.z) {
+            let members = impact_members(impact, place, yaw);
+            self.spawn_impact_entity(
+                impact.asset,
+                members,
+                at,
+                (impact_lasting_ms(impact), now_ms),
+            );
+        }
         let inside: Vec<u64> = self
-            .players_within(shot.aim, impact.radius_m)
+            .players_within(at, impact.radius_m)
             .into_iter()
             .filter_map(|entity| self.world.get::<Player>(entity).map(|player| player.number))
             .filter(|number| Some(*number) != spared)
@@ -544,7 +592,7 @@ impl SimWorld {
         inside
             .into_iter()
             .filter_map(|target| {
-                self.mob_area_hit(shot.mob, (target, shot.aim), (&table, &row), now_ms)
+                self.mob_area_hit(mob, (target, at), (impact.table, impact.row), now_ms)
             })
             .collect()
     }
@@ -836,6 +884,7 @@ mod tests {
             creature_hit_stun: 0,
             stagger_mod: 0.0,
             stun_breakout: 0.0,
+            pull: nw_content::combat::PullRow::default(),
         }
     }
 
@@ -907,9 +956,11 @@ mod tests {
         source
             .attacks
             .extend([row(BOMB_ROW, 0.0), row(EXPLOSION_ROW, 1.0)]);
-        let combat_data = CombatData::build(source, &CombatRows::default())
-            .expect("combat data")
-            .with_player_attacks(test_player_attacks());
+        let combat_data = crate::combat::test_support::with_runner_tables(
+            CombatData::build(source, &CombatRows::default())
+                .expect("combat data")
+                .with_player_attacks(test_player_attacks()),
+        );
         let ai = Arc::new(test_ai_with(data, &[TEST_MOB]));
         let mut combat = committed().combat_settings(Arc::new(combat_data), Arc::from([]), ai);
         combat.spawns = vec![test_spawn(MOB_X)].into();

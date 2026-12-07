@@ -15,6 +15,10 @@
 //! maintain population. The location at 137.34, -568.66, 6.63 of the zone at 9238, 3169, 73 is
 //! where a retail present stood (9375.34, 2600.34).
 //!
+//! The file's gimmick spawn groups ([`GIMMICK_GROUPS`]) are the capitals whose area spawner names
+//! its slice itself (no alias): the explosive barrel groups, with the slice their barrel spawns
+//! when it breaks ([`nw_world::seasonal_spawns`]).
+//!
 //! The schedule id of each row is this server's switch: the retail slices hold no schedule
 //! constraint. Retail showed two such presents on 2026-11-30, in the Winter Convergence event.
 
@@ -22,8 +26,12 @@ use std::path::PathBuf;
 
 use nw_content::layout::{ContentLayout, OPEN_WORLD_LEVEL, SEASONAL_SPAWNS};
 use nw_world::level_script::{ScriptEntity, SliceScript, SpawnerKind, SpawnerRules, Transform};
-use nw_world::seasonal_spawns::{SeasonalSpawnGroup, SeasonalSpawns, SpawnLocation};
+use nw_world::seasonal_spawns::{
+    ExplosionEvent, GimmickExplosion, GimmickSpawnGroup, SeasonalSpawnGroup, SeasonalSpawns,
+    SpawnLocation,
+};
 
+use crate::ai_data::impact_parts;
 use crate::collision::PakIndex;
 use crate::dungeon_scripts::{
     PakSlices, SliceSource, file_name, position_of, read_alias, read_script, script_placements,
@@ -36,6 +44,12 @@ pub const SEASONAL_GROUPS: [(&str, &str); 1] = [(
     "wintconv_activity_lostpresent_spawngroup_standard_zone",
     "EventWinter",
 )];
+
+/// The gimmick spawn groups: the start of the slice file name (lower case) of a group's capital.
+pub const GIMMICK_GROUPS: [&str; 2] = [
+    "gimmick_spawngroup_pirate_explosive_barrel_standard",
+    "gimmick_vault_spawngroup_explosive_barrel_standard",
+];
 
 /// What `seasonal-spawns` wrote.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -50,6 +64,10 @@ pub struct SeasonalSpawnsReport {
     pub locations: usize,
     /// Capitals left out: no area spawner, or an alias without exactly one entry.
     pub skipped: usize,
+    /// The gimmick groups written.
+    pub gimmicks: usize,
+    /// The gimmick groups whose object spawns a slice that hurts.
+    pub explosions: usize,
     /// Slice or alias paths named but not in the paks.
     pub missing_slices: Vec<String>,
 }
@@ -61,6 +79,12 @@ pub fn schedule_of(path: &str) -> Option<&'static str> {
         .iter()
         .find(|(prefix, _)| file.starts_with(prefix))
         .map(|(_, schedule)| *schedule)
+}
+
+/// Whether the capital that places the slice at `path` is a gimmick spawn group.
+pub fn is_gimmick_group(path: &str) -> bool {
+    let file = file_name(path).to_lowercase();
+    GIMMICK_GROUPS.iter().any(|prefix| file.starts_with(prefix))
 }
 
 /// The world place of a location at `local` in the frame of a capital placed at `capital`.
@@ -155,11 +179,92 @@ pub fn build_seasonal_spawns(
         report.locations += group.locations.len();
         groups.push(group);
     }
-    let table = SeasonalSpawns::of(groups);
+    let mut table = SeasonalSpawns::of(groups);
+    table.gimmicks = gimmick_groups(index, &mut slices, &mut report)?;
     report.groups = table.groups.len();
+    report.gimmicks = table.gimmicks.len();
+    report.explosions = table
+        .gimmicks
+        .iter()
+        .filter(|group| group.explosion.is_some())
+        .count();
     report.path = layout.file(SEASONAL_SPAWNS);
     table.write(&report.path)?;
     Ok(report)
+}
+
+/// The explosion of the object slice `script`: the first slice one of its spawners names that
+/// holds an area hit.
+fn explosion_of(
+    slices: &mut PakSlices,
+    script: &SliceScript,
+) -> Result<Option<GimmickExplosion>, ToolError> {
+    for asset in script
+        .entities
+        .iter()
+        .filter_map(|entity| entity.spawner.as_ref()?.slice.as_ref())
+    {
+        let slice = slices.asset_path(asset)?;
+        let Some(parts) = slices.root(&slice)?.as_ref().and_then(impact_parts) else {
+            continue;
+        };
+        return Ok(Some(GimmickExplosion {
+            slice,
+            asset: asset.guid,
+            table: parts.table,
+            row: parts.row,
+            radius_m: parts.radius_m,
+            ownership_component: parts.ownership_component,
+            position_component: parts.position_component,
+            delayed_events: parts
+                .delayed_events
+                .iter()
+                .map(|event| ExplosionEvent {
+                    component: event.component,
+                    delay_s: event.delay_s,
+                })
+                .collect(),
+        }));
+    }
+    Ok(None)
+}
+
+/// The gimmick spawn groups of the open world: each capital of [`GIMMICK_GROUPS`] whose area
+/// spawner names a slice.
+fn gimmick_groups(
+    index: &PakIndex,
+    slices: &mut PakSlices,
+    report: &mut SeasonalSpawnsReport,
+) -> Result<Vec<GimmickSpawnGroup>, ToolError> {
+    let mut groups = Vec::new();
+    for (path, capital) in script_placements(index, OPEN_WORLD_LEVEL, is_gimmick_group)? {
+        report.capitals += 1;
+        let Some(script) = read_script(slices, &path, &mut report.missing_slices)? else {
+            continue;
+        };
+        let spawner = area_spawner(&script).and_then(|(entity, rules)| {
+            let asset = entity.spawner.as_ref()?.slice.clone()?;
+            Some((entity, rules, asset))
+        });
+        let Some((entity, rules, asset)) = spawner else {
+            report.skipped += 1;
+            continue;
+        };
+        let slice = slices.asset_path(&asset)?;
+        let explosion = match read_script(slices, &slice, &mut report.missing_slices)? {
+            Some(object) => explosion_of(slices, &object)?,
+            None => None,
+        };
+        let spawns = spawn_group("", &script, (entity, rules), slice, &capital);
+        report.locations += spawns.locations.len();
+        groups.push(GimmickSpawnGroup {
+            capital: position_of(&capital),
+            asset: asset.guid,
+            spawns,
+            explosion,
+        });
+    }
+    Ok(groups)
 }
 
 #[cfg(test)]
@@ -181,7 +286,7 @@ mod tests {
     /// The scale of a capital.
     const UNIT: f32 = 1.0;
     /// The location of the retail present in the zone's frame.
-    const PRESENT_LOCAL: [f32; 3] = [137.342_773_437_5, -568.657_226_562_5, 6.63];
+    const PRESENT_LOCAL: [f32; 3] = [137.342_77, -568.657_2, 6.63];
     /// Where the retail present stood (x, y).
     const RETAIL_PRESENT: [f32; 2] = [9375.34, 2600.34];
     /// How far a computed place may be from the retail one, metres.

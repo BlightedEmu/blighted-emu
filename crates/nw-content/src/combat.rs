@@ -8,18 +8,19 @@
 //! creature type (`VitalsModifierData`, for example `Solo+`: health 2, damage 1.2).
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use nw_formats::objectstream::lowercase_crc32;
 use thiserror::Error;
 
 use crate::Tables;
 use crate::character_points::{ATTRIBUTE_COUNT, DEXTERITY, FOCUS, INTELLIGENCE, STRENGTH};
+use crate::fragment_states::FragmentStates;
 use crate::gameplay_config::ITEM_CLASS_SEPARATOR;
 use crate::generated::VitalsBaseData;
-use crate::player_abilities::{AbilityList, PlayerAbilities, SpellRow};
-use crate::player_attacks::{
-    HitReaction, PlayerAttacks, ReactionFragment, ReactionKind, Stance, stance_key,
-};
+use crate::player_abilities::{PlayerAbilities, SpellRow};
+use crate::player_attacks::{PlayerAttacks, Stance, stance_key};
+use crate::player_cage::PlayerCage;
 use crate::player_sequences::PlayerSequences;
 use crate::status_effects::{DAMAGE_TYPE_COLUMNS, RowKey};
 
@@ -643,6 +644,53 @@ pub struct AttackRow {
     /// 0.25, 0.5 and 1); 0 for an empty cell. A creature's hit takes the base column, as the
     /// power level.
     pub stun_breakout: f64,
+    /// How far its hit pulls its target toward the attacker ([`PullRow`]).
+    pub pull: PullRow,
+}
+
+/// How far a hit of a `DamageData` row pulls its target toward the attacker, in metres, by the
+/// hit's outcome: the minus of a negative `ImpactDistanceY`, `BlockImpactDistanceY` and
+/// `CritImpactDistanceY` cell, else 0.
+///
+/// Observed (the damage tables of build 25810808): the cells are metres toward the attacker.
+/// The great axe's Reap pull rows hold -2, -4 and -6 (`GreatAxe_JudgementsReach_Pull`,
+/// `_upgrade`, `_upgrade2`) for pull capsules of its fragment 2.7 to 3.0 m, 4.2 to 4.5 m and 5.8
+/// to 6.1 m ahead: each pull ends about a metre or less in front of the attacker. The brute's
+/// `Attack_Pull_1` to `Attack_Pull_8` step -1, -3 ... -17, one row for each 2 m of distance,
+/// and their block cells are 0: a blocked hit of them does not pull. A positive cell (a push) is
+/// not read: its unit is Unknown (Wind Chill's 15 on a hit each 0.2 s cannot be metres).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct PullRow {
+    /// From `ImpactDistanceY`.
+    pub hit_m: f64,
+    /// From `BlockImpactDistanceY`: the hit was blocked.
+    pub blocked_m: f64,
+    /// From `CritImpactDistanceY`: the hit was a crit.
+    pub crit_m: f64,
+}
+
+impl PullRow {
+    /// The pull of the cells `hit`, `blocked` and `crit` (`ImpactDistanceY`,
+    /// `BlockImpactDistanceY`, `CritImpactDistanceY`).
+    fn of_cells(hit: Option<f64>, blocked: Option<f64>, crit: Option<f64>) -> Self {
+        let pull = |cell: Option<f64>| cell.map_or(0.0, |metres| (-metres).max(0.0));
+        Self {
+            hit_m: pull(hit),
+            blocked_m: pull(blocked),
+            crit_m: pull(crit),
+        }
+    }
+
+    /// The pull of a hit that was `blocked` or a `crit`.
+    pub fn of_hit(&self, blocked: bool, crit: bool) -> f64 {
+        if blocked {
+            self.blocked_m
+        } else if crit {
+            self.crit_m
+        } else {
+            self.hit_m
+        }
+    }
 }
 
 /// The stun in frames that a hit of a damage row of `HitStun_AI` cell `ai_cell` and `HitStun`
@@ -1058,6 +1106,11 @@ impl CombatSource {
                         .unwrap_or(0),
                     creature_hit_stun: creature_hit_stun(row.hit_stun_ai, row.hit_stun),
                     stun_breakout: row.stun_breakout_increment.unwrap_or(0.0),
+                    pull: PullRow::of_cells(
+                        row.impact_distance_y,
+                        row.block_impact_distance_y,
+                        row.crit_impact_distance_y,
+                    ),
                     stagger_mod: row
                         .stagger_dmg_modifier
                         .as_deref()
@@ -1188,8 +1241,12 @@ pub struct CombatData {
     player_table: String,
     /// The basic attacks of each weapon stance.
     player_attacks: PlayerAttacks,
-    /// The ability lists of the player grid.
+    /// The client's input action names ([`PlayerAbilities::inputs`]).
     player_abilities: PlayerAbilities,
+    /// The player grid: the action lists the player script runner runs.
+    player_cage: Arc<PlayerCage>,
+    /// The client state of each fragment, for the player script runner.
+    fragment_states: Arc<FragmentStates>,
     /// The item classes of each weapon item (`ItemClass`, split), by lower-case item id.
     item_weapon_classes: HashMap<String, Vec<String>>,
     /// The slayer sequences the server starts for each weapon stance.
@@ -1198,15 +1255,6 @@ pub struct CombatData {
     player_base_health: u32,
     /// [`CombatSource::power_level_shifts`].
     power_level_shifts: Vec<PowerLevelShift>,
-}
-
-/// The slayer sequence a reaction plays ([`CombatData::reaction_sequence`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ReactionSequence {
-    /// `slayerSequenceId` (child 15).
-    pub sequence: u64,
-    /// Whether it is the sequence of the nearest mined entry, not the entry's own (Inferred).
-    pub inferred: bool,
 }
 
 impl CombatData {
@@ -1427,6 +1475,8 @@ impl CombatData {
             player_table,
             player_attacks: PlayerAttacks::default(),
             player_abilities: PlayerAbilities::default(),
+            player_cage: Arc::default(),
+            fragment_states: Arc::default(),
             item_weapon_classes,
             player_sequences: PlayerSequences::default(),
             vision_offsets: source.vision_offsets.into_iter().collect(),
@@ -1580,7 +1630,7 @@ impl CombatData {
         }
     }
 
-    /// This data with the ability lists of the player grid, `abilities`.
+    /// This data with the client's input action names of `abilities`.
     #[must_use]
     pub fn with_player_abilities(self, abilities: PlayerAbilities) -> Self {
         Self {
@@ -1594,15 +1644,25 @@ impl CombatData {
         self.player_abilities.inputs_on(on)
     }
 
-    /// The ability lists that weapon item `item_id` turns on (any case), in grid order.
-    pub fn ability_lists_of_item(&self, item_id: &str) -> Vec<&AbilityList> {
-        self.item_weapon_classes
-            .get(&item_id.to_lowercase())
-            .map(|classes| {
-                let classes: Vec<&str> = classes.iter().map(String::as_str).collect();
-                self.player_abilities.lists_for(&classes)
-            })
-            .unwrap_or_default()
+    /// This data with the player grid `cage` and the fragment state table `states`: the tables
+    /// of the player script runner, shared with every holder of them.
+    #[must_use]
+    pub fn with_player_cage(self, cage: Arc<PlayerCage>, states: Arc<FragmentStates>) -> Self {
+        Self {
+            player_cage: cage,
+            fragment_states: states,
+            ..self
+        }
+    }
+
+    /// The player grid ([`Self::with_player_cage`]; empty without one).
+    pub fn player_cage(&self) -> &Arc<PlayerCage> {
+        &self.player_cage
+    }
+
+    /// The fragment state table ([`Self::with_player_cage`]; empty without one).
+    pub fn fragment_states(&self) -> &Arc<FragmentStates> {
+        &self.fragment_states
     }
 
     /// The item classes (`ItemClass`, split) of weapon item `item_id` (any case): a shield's
@@ -1625,13 +1685,6 @@ impl CombatData {
         self.mob_spells.get(&name.to_lowercase())
     }
 
-    /// The heart rune's ability lists ([`crate::player_abilities::HEARTGEM_CLASS`]): on while a
-    /// rune is in its slot, beside the lists of the weapon in hand.
-    pub fn rune_lists(&self) -> Vec<&AbilityList> {
-        self.player_abilities
-            .lists_for(&[crate::player_abilities::HEARTGEM_CLASS])
-    }
-
     /// The same data with the player sequence table `sequences`.
     #[must_use]
     pub fn with_player_sequences(self, sequences: PlayerSequences) -> Self {
@@ -1649,59 +1702,6 @@ impl CombatData {
     /// The stance of key `key` ([`WeaponRow::stance`]).
     pub fn stance(&self, key: u32) -> Option<&Stance> {
         self.player_attacks.stance(key)
-    }
-
-    /// The slayer sequence of the reaction row `row` of stance `stance` (key `stance_key`): the
-    /// mined sequence of its entry's animations (Observed), else the nearest entry with a mined
-    /// sequence (Inferred, no retail play of the entry was mined). An upper-body row takes only
-    /// an upper-body entry's sequence, a full-body row only a full-body one's. Nearest: of the
-    /// same reaction kind (guard break, stagger, knockdown, upper body) first, then of the same
-    /// stance, then of the nearest `R` level, then of the nearest side (quarter turns), then of
-    /// the same variant, then the lowest sequence (so the pick does not depend on the table's
-    /// order). `None` for a row without an entry or of no reaction fragment, or a table with no
-    /// mined sequence of its body part.
-    pub fn reaction_sequence(
-        &self,
-        stance_key: u32,
-        stance: &Stance,
-        row: &HitReaction,
-    ) -> Option<ReactionSequence> {
-        let entry = row.entry.as_ref()?;
-        let wanted = ReactionFragment::parse(&row.fragment)?;
-        let upper_body = |kind: ReactionKind| kind == ReactionKind::UpperBody;
-        if let Some(sequence) = self.player_sequences.reaction(&entry.animations) {
-            return Some(ReactionSequence {
-                sequence,
-                inferred: false,
-            });
-        }
-        let distance = |key: u32, known: &HitReaction, sequence: u64| {
-            let fragment = ReactionFragment::parse(&known.fragment)?;
-            (upper_body(fragment.kind) == upper_body(wanted.kind)).then(|| {
-                (
-                    fragment.kind != wanted.kind,
-                    key != stance_key,
-                    fragment.level.abs_diff(wanted.level),
-                    fragment.side_turns(&wanted),
-                    fragment.variant != wanted.variant,
-                    sequence,
-                )
-            })
-        };
-        std::iter::once((stance_key, stance))
-            .chain(self.player_attacks.stances())
-            .flat_map(|(key, stance)| stance.reactions.iter().map(move |known| (key, known)))
-            .filter_map(|(key, known)| {
-                let sequence = self
-                    .player_sequences
-                    .reaction(&known.entry.as_ref()?.animations)?;
-                distance(key, known, sequence)
-            })
-            .min()
-            .map(|(.., sequence)| ReactionSequence {
-                sequence,
-                inferred: true,
-            })
     }
 
     /// The stance of a character with no weapon.
@@ -1870,6 +1870,21 @@ mod tests {
             "the spear's first light"
         );
         assert_eq!(creature_hit_stun(None, None), 0, "no stun");
+    }
+
+    /// Build 25810808: Reap's pull row `GreatAxe_JudgementsReach_Pull` (-2 in all three cells),
+    /// the brute's `Attack_Pull_2` (-5, block 0, crit -5) and Wind Chill's push
+    /// `IceMagic_WindChill` (15, block 12).
+    #[test]
+    fn a_rows_negative_impact_cells_pull_by_outcome_and_a_push_is_not_read() {
+        let reap = PullRow::of_cells(Some(-2.0), Some(-2.0), Some(-2.0));
+        assert!((reap.of_hit(false, false) - 2.0).abs() < 1e-9);
+        let brute = PullRow::of_cells(Some(-5.0), Some(0.0), Some(-5.0));
+        assert!((brute.of_hit(false, true) - 5.0).abs() < 1e-9, "a crit");
+        assert!(brute.of_hit(true, false).abs() < 1e-9, "a blocked hit");
+        let wind_chill = PullRow::of_cells(Some(15.0), Some(12.0), Some(15.0));
+        assert_eq!(wind_chill, PullRow::default(), "a push");
+        assert_eq!(PullRow::of_cells(None, None, None), PullRow::default());
     }
 
     #[test]
@@ -2410,6 +2425,7 @@ mod tests {
                     creature_hit_stun: 0,
                     stagger_mod: 0.0,
                     stun_breakout: 0.0,
+                    pull: PullRow::default(),
                 })
                 .to_vec(),
             vision_offsets: vec![("Beast".to_owned(), VISION_OFFSET)],
@@ -2576,126 +2592,6 @@ mod tests {
         ));
     }
 
-    /// A stance of tags `tags` with reaction rows of `fragments` (fragment, animations).
-    fn reacting(tags: &str, fragments: &[(&str, &str)]) -> Stance {
-        use crate::player_attacks::{HitReaction, ReactionEntry};
-        use nw_formats::mannequin::Condition;
-        Stance {
-            tags: tags.to_owned(),
-            light: None,
-            light_from_ms: 0,
-            heavy_from_ms: None,
-            heavy: None,
-            charged_at_ms: None,
-            charged: None,
-            dodge_invulnerable_ms: None,
-            sheathe_ms: None,
-            uses: Vec::new(),
-            combo: Vec::new(),
-            variants: Vec::new(),
-            aimed: None,
-            aimed_charged: None,
-            reactions: fragments
-                .iter()
-                .map(|(fragment, animations)| HitReaction {
-                    power_level: None,
-                    fragment: (*fragment).to_owned(),
-                    condition: Condition::True,
-                    entry: Some(ReactionEntry {
-                        animations: (*animations).to_owned(),
-                        length_ms: 0,
-                        can_transition_ms: None,
-                        motion: None,
-                    }),
-                })
-                .collect(),
-        }
-    }
-
-    #[test]
-    fn a_reaction_without_a_mined_sequence_takes_the_nearest_mined_one() {
-        use crate::player_sequences::ReactionPlay;
-        const SWORD: &str = "1H_Melee,Sword";
-        let sword = reacting(
-            SWORD,
-            &[
-                ("r_R1_F", "sword_r1_f"),
-                ("r_R1_L", "sword_r1_l"),
-                ("r_R1_B", "sword_r1_b"),
-                ("r_R3_F", "sword_r3_f"),
-                ("r_R4_F", "sword_r4_f"),
-                ("r_B0_Break", "sword_break"),
-                ("r_R0_F", "sword_r0_f"),
-            ],
-        );
-        let great_sword = reacting(
-            "2H_Melee,GreatSword",
-            &[
-                ("r_R1_F", "great_r1_f"),
-                ("r_B0_Break", "great_break"),
-                ("r_R4_F", "great_r4_f"),
-                ("r_R0_F", "great_r0_f"),
-            ],
-        );
-        let mined = [
-            ("sword_r1_f", 100),
-            ("sword_r3_f", 300),
-            ("great_r1_f", 900),
-            ("great_break", 2125),
-            ("great_r4_f", 3486),
-            ("great_r0_f", 50),
-        ];
-        let data = data()
-            .with_player_attacks(PlayerAttacks::of_stances(vec![sword.clone(), great_sword]))
-            .with_player_sequences(
-                PlayerSequences::default().with_reactions(
-                    mined
-                        .iter()
-                        .map(|(animations, sequence)| ReactionPlay {
-                            animations: (*animations).to_owned(),
-                            sequence: *sequence,
-                        })
-                        .collect(),
-                ),
-            );
-        let key = stance_key(SWORD);
-        let sequence = |fragment: &str| {
-            let row = sword
-                .reactions
-                .iter()
-                .find(|row| row.fragment == fragment)
-                .expect("row");
-            data.reaction_sequence(key, &sword, row)
-                .map(|found| (found.sequence, found.inferred))
-        };
-        assert_eq!(sequence("r_R1_F"), Some((100, false)), "its own mined one");
-        assert_eq!(
-            sequence("r_R1_L"),
-            Some((100, true)),
-            "the same stance and level a quarter turn away"
-        );
-        assert_eq!(
-            sequence("r_R1_B"),
-            Some((100, true)),
-            "the same level before a nearer side of another level"
-        );
-        assert_eq!(
-            sequence("r_B0_Break"),
-            Some((2125, true)),
-            "a guard break of another stance before a stagger of its own"
-        );
-        assert_eq!(
-            sequence("r_R4_F"),
-            Some((3486, true)),
-            "a knockdown of another stance"
-        );
-        assert_eq!(
-            sequence("r_R0_F"),
-            Some((50, true)),
-            "an upper-body row takes an upper-body sequence only"
-        );
-    }
-
     #[test]
     fn a_weapon_finds_its_stance() {
         let stance = Stance {
@@ -2706,6 +2602,7 @@ mod tests {
             heavy: None,
             charged_at_ms: None,
             charged: None,
+            light_when_not_held: false,
             dodge_invulnerable_ms: Some([0, 500]),
             sheathe_ms: None,
             uses: Vec::new(),
@@ -2922,26 +2819,21 @@ mod tests {
     }
 
     #[test]
-    fn a_weapon_item_turns_on_the_ability_lists_of_its_classes() {
-        use crate::player_abilities::AbilityList;
-        let list = |class: &str| AbilityList {
-            weapon_classes: vec![class.to_owned()],
-            actions: Vec::new(),
-            fragments: Vec::new(),
-            cooldowns_ms: std::collections::BTreeMap::new(),
-            mana_costs: std::collections::BTreeMap::new(),
-            tag_groups: Vec::new(),
+    fn a_weapon_item_has_the_item_classes_of_its_row_and_no_cage_without_one() {
+        let data = CombatData::build(source(), &rows()).expect("data");
+        assert!(
+            data.weapon_item_classes("1hswordt1")
+                .iter()
+                .any(|class| class == "Sword")
+        );
+        assert!(data.weapon_item_classes("NoSuchItem").is_empty());
+        assert!(data.player_cage().lists.is_empty());
+        let cage = PlayerCage {
+            aliases: vec!["Attack".to_owned()],
+            ..PlayerCage::default()
         };
-        let data = CombatData::build(source(), &rows())
-            .expect("data")
-            .with_player_abilities(PlayerAbilities {
-                lists: vec![list("LifeStaff"), list("Sword")],
-                inputs: Vec::new(),
-            });
-        let lists = data.ability_lists_of_item("1hswordt1");
-        assert_eq!(lists.len(), 1);
-        assert_eq!(lists[0].weapon_classes, ["Sword"]);
-        assert!(data.ability_lists_of_item("NoSuchItem").is_empty());
+        let data = data.with_player_cage(Arc::new(cage), Arc::default());
+        assert_eq!(data.player_cage().aliases, ["Attack"]);
     }
 
     #[test]

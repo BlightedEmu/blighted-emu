@@ -774,7 +774,9 @@ mod tests {
         source.base_types.push((LEGION.to_owned(), MobType::PLAIN));
         source.levels.push((LEGION_LEVEL, level));
         let mut combat = crate::combat::tests::test_combat();
-        combat.data = Arc::new(CombatData::build(source, &CombatRows::default()).expect("rows"));
+        combat.data = Arc::new(crate::combat::test_support::with_runner_tables(
+            CombatData::build(source, &CombatRows::default()).expect("rows"),
+        ));
         combat.spawns = vec![VitalsSpawn {
             vitals_id: lowercase_crc32(LEGION),
             level: LEGION_LEVEL,

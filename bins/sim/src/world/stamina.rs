@@ -26,6 +26,11 @@ pub(super) const SWIM_DASH_STAMINA: f32 = 50.0;
 /// A dodge needs more stamina than this (`playeractions_dodge.actionlist`, action `Dodge`:
 /// `IfStaminaValue ComparisonValue="0.0" ComparisonType="GreaterThan"`).
 const DODGE_MIN_STAMINA: f32 = 0.0;
+/// A spend that leaves the stamina at or below this exhausts the player
+/// (`playeractions_global.actionlist`, action `Exhausted`: `IfStaminaValue ComparisonValue="0.00"
+/// ComparisonValueIsPercentage="true" ComparisonType="LessThanOrEqual"`); it stays exhausted until
+/// the stamina is full again (its deactivation `ComparisonValue="1.00"` `Equal`).
+const EXHAUSTED_AT_STAMINA: f32 = 0.0;
 /// The regen delay after a spend (vitals row `Player`, `StaminaRegenDelay` 1 s).
 const REGEN_DELAY_MS: u64 = 1_000;
 /// The regen delay that a blocked hit's first message shows: one tick of the delay is gone
@@ -83,6 +88,9 @@ pub(super) struct Stamina {
     /// A hit reaction that started while the player blocked holds the regen until then
     /// (`DisableStaminaRegen` of the `Reaction` action, [`Stamina::hold_regen_until`]).
     regen_held_until_ms: Option<u64>,
+    /// A spend took the stamina to [`EXHAUSTED_AT_STAMINA`] and it is not full again yet: the
+    /// player is exhausted and does not dodge.
+    exhausted: bool,
     /// The children that changed since the last [`Stamina::take_change`].
     change: StaminaState,
 }
@@ -97,6 +105,7 @@ impl Default for Stamina {
             regen_starting: false,
             block_held: false,
             regen_held_until_ms: None,
+            exhausted: false,
             change: StaminaState::default(),
         }
     }
@@ -133,18 +142,26 @@ impl Stamina {
         f64::from(self.cur / MAX_STAMINA)
     }
 
-    /// A dodge press at `now_ms`: while the stamina is above [`DODGE_MIN_STAMINA`] it takes its
-    /// stamina, at most all of it, and gives `true`; else it gives `false` and changes nothing.
-    /// The action list also refuses a dodge while the `Exhausted` condition holds; when the
-    /// client sets it is Unknown, so it is not checked here.
+    /// A dodge press at `now_ms`: while the stamina is above [`DODGE_MIN_STAMINA`] and the player
+    /// is not exhausted it takes its stamina, at most all of it, and gives `true`; else it gives
+    /// `false` and changes nothing (`Dodge`: `Not IfExternalCondition Exhausted`). Observed (live
+    /// 2026-12-03 17:21:48 UTC, a flail and shield, records 6214 and 6246): after four dodges the
+    /// client played its exhausted stand (`3973`) and started no roll at the next two presses;
+    /// ours rolled, and the client took our rolls over and was pulled 1.4 m.
     pub(super) fn dodge(&mut self, dodge: Dodge, now_ms: u64) -> bool {
-        if self.cur <= DODGE_MIN_STAMINA {
+        if !self.may_dodge() {
             return false;
         }
         self.spend(dodge.cost().min(self.cur), REGEN_DELAY_MS);
         self.restart_at_ms =
             (dodge == Dodge::Roll).then(|| now_ms.saturating_add(DODGE_RESTART_MS));
         true
+    }
+
+    /// Whether a dodge press may roll or dash now: the stamina is above [`DODGE_MIN_STAMINA`]
+    /// and the player is not exhausted ([`Stamina::dodge`]).
+    pub(super) fn may_dodge(&self) -> bool {
+        !self.exhausted && self.cur > DODGE_MIN_STAMINA
     }
 
     /// A mob hit on the blocking player takes `loss`, at most all the stamina; the hit that
@@ -166,6 +183,14 @@ impl Stamina {
         if gained > self.cur {
             self.cur = gained;
             self.change.cur = Some(self.cur);
+            self.note_full();
+        }
+    }
+
+    /// A full stamina ends the exhaustion.
+    fn note_full(&mut self) {
+        if self.cur >= MAX_STAMINA {
+            self.exhausted = false;
         }
     }
 
@@ -185,6 +210,7 @@ impl Stamina {
 
     fn spend(&mut self, amount: f32, delay_ms: u64) {
         self.cur -= amount;
+        self.exhausted |= self.cur <= EXHAUSTED_AT_STAMINA;
         self.delay_ms = delay_ms;
         self.regen_starting = false;
         self.change.cur = Some(self.cur);
@@ -221,6 +247,7 @@ impl Stamina {
             let step = REGEN_PER_SECOND * regen_scale * elapsed_ms as f32 / MS_PER_SECOND;
             self.cur = (self.cur + step).min(MAX_STAMINA);
             self.change.cur = Some(self.cur);
+            self.note_full();
             // Retail sends `regen` 0 once more with the first step.
             if std::mem::take(&mut self.regen_starting) {
                 self.change.regen = Some(0.0);
@@ -284,6 +311,29 @@ mod tests {
         );
         run(&mut stamina, held_until, held_until + 10 * TICK);
         assert!(stamina.current() > held, "it grows again after the hold");
+    }
+
+    /// `Exhausted` (`playeractions_global.actionlist`): from the spend that leaves no stamina
+    /// until the stamina is full, no dodge.
+    #[test]
+    fn a_dodge_that_takes_the_last_stamina_exhausts_until_it_is_full() {
+        let mut stamina = Stamina::default();
+        stamina.tick(NOW, PLAIN_REGEN);
+        assert!(stamina.dodge(Dodge::Roll, NOW));
+        assert!(stamina.dodge(Dodge::Roll, NOW + TICK));
+        assert!(stamina.dodge(Dodge::Roll, NOW + 2 * TICK), "the last 10");
+        assert_eq!(stamina.current(), 0.0);
+        let regen_ms = REGEN_DELAY_MS + DODGE_RESTART_MS + 2 * MS_PER_SECOND as u64;
+        let now = run(&mut stamina, NOW + 3 * TICK, NOW + regen_ms);
+        assert!(
+            stamina.current() > DODGE_STAMINA && stamina.current() < MAX_STAMINA,
+            "{}",
+            stamina.current()
+        );
+        assert!(!stamina.dodge(Dodge::Roll, now), "exhausted: no dodge");
+        let now = run(&mut stamina, now, now + 2 * MS_PER_SECOND as u64);
+        assert_eq!(stamina.current(), MAX_STAMINA);
+        assert!(stamina.dodge(Dodge::Roll, now), "full again: it dodges");
     }
 
     #[test]

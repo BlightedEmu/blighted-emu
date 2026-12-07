@@ -32,12 +32,15 @@
 use std::collections::{BTreeSet, HashMap};
 
 use nw_content::player_attacks::{MeleeShape, ShapeKind};
+use nw_formats::blend_space::BlendSpace;
 use nw_formats::caf::Caf;
 use nw_formats::character::CharacterDefinition;
 use nw_formats::mannequin::{AnimClip, AnimationList, AnimationSource, Fragment, ProcClip};
 use nw_formats::objectstream::{Element, lowercase_crc32};
 use nw_formats::rigid::{Rigid, quat_from_euler_deg};
 use nw_formats::skeleton::Skeleton;
+/// Seconds as whole milliseconds: the runner's one rule for the times of the lists.
+pub use nw_sim_core::cage_runner::list_ms as ms;
 
 /// The player's skeleton.
 pub const PLAYER_SKELETON: &str = "objects/characters/player/male/player_male.chr";
@@ -58,6 +61,8 @@ pub const ANIMATION_LIST_SUFFIX: &str = ".chrparams";
 pub const PROP_CLIP_FOLDER: &str = "animations/gameplay/prop/";
 /// The suffix of a clip file.
 pub const CLIP_SUFFIX: &str = ".caf";
+/// The file suffix of a blend space ([`BlendSpace`]): the database names it like a clip.
+pub const BLEND_SPACE_SUFFIX: &str = ".bspace";
 /// The suffix of a character definition.
 pub const DEFINITION_SUFFIX: &str = ".cdf";
 
@@ -86,6 +91,8 @@ const OFFSETS: [&str; 3] = ["OffsetX", "OffsetY", "OffsetZ"];
 const ROTATIONS: [&str; 3] = ["xRotationOffset", "yRotationOffset", "zRotationOffset"];
 const JOINT_NAME: &str = "JointName";
 const END_AS_CENTER: &str = "UseEndAsCenter";
+/// The clip's hit key: a target takes one hit per key of an attack (`MeleeShape::damage_key`).
+const DAMAGE_KEY: &str = "DamageKey";
 const TRUE_TEXT: &str = "true";
 /// Half, for half extents and half lengths.
 const HALF: f32 = 0.5;
@@ -114,6 +121,8 @@ pub struct Bodies {
     pub skeletons: HashMap<String, Skeleton>,
     /// Clips by lower-case animation name; `None` for a name two files share.
     pub clips: HashMap<String, Option<Caf>>,
+    /// Blend spaces by lower-case animation name; `None` for a name two files share.
+    pub blend_spaces: HashMap<String, Option<BlendSpace>>,
     /// The main-hand attachment of each equip type, by lower-case equip type.
     pub equip_attachments: HashMap<String, String>,
 }
@@ -190,9 +199,28 @@ impl Bodies {
             .collect()
     }
 
+    /// The length in seconds of animation `name`: its clip's, or its blend space's
+    /// ([`BlendSpace::length_s`], over the clips of its examples); `None` when no file or two
+    /// files have the name, or an example's clip is not known for sure.
+    pub fn animation_length_s(&self, name: &str) -> Option<f64> {
+        let clip_length_s = |name: &str| {
+            self.clip(name)
+                .ok()
+                .map(|clip| f64::from(clip.duration_s()))
+        };
+        clip_length_s(name).or_else(|| {
+            self.blend_spaces
+                .get(&name.to_lowercase())?
+                .as_ref()?
+                .length_s(&clip_length_s)
+        })
+    }
+
     /// The fragment's length: its longest animation layer, the last clip of each played to its
-    /// animation's end (a loop to its next clip only); `None` when a clip's file is missing or a
-    /// chained clip has no start ([`Fragment::awaits_clip_lengths`]).
+    /// animation's end (a loop to its next clip only; an empty clip, which ends its layer, at
+    /// its start); `None` when an animation's length is not known
+    /// ([`Bodies::animation_length_s`]) or a chained clip has no start
+    /// ([`Fragment::awaits_clip_lengths`]).
     pub fn fragment_length_s(&self, fragment: &Fragment) -> Option<f64> {
         if fragment.awaits_clip_lengths {
             return None;
@@ -201,8 +229,8 @@ impl Bodies {
         for clip in fragment.anim_layers.iter().flatten() {
             let end = match clip.end_s {
                 Some(end) => end,
-                None if clip.looped => clip.start_s,
-                None => clip.natural_end_s(f64::from(self.clip(&clip.name).ok()?.duration_s())),
+                None if clip.looped || clip.name.is_empty() => clip.start_s,
+                None => clip.natural_end_s(self.animation_length_s(&clip.name)?),
             };
             length = length.max(end);
         }
@@ -210,18 +238,28 @@ impl Bodies {
     }
 }
 
-/// Whether an animation layer of `fragment` ends in a looping clip: its last clip has `flags`
-/// `Loop` and no clip after it (an empty clip after it ends it). Such a fragment never finishes
-/// by itself; [`Bodies::fragment_length_s`] gives the start of the loop (Observed: the fire
-/// staff's `Ability_Fire_Staff_FlameThrower` plays `elm_fire_stf_idle_to_spc_3_aim_idle_ub`, then
-/// the looping `elm_fire_stf_spc_3_aim_idle_ub` from 0.633 s; its procedural clips run to
+/// Whether the first animation layer of `fragment` ends in a looping clip: its last clip has
+/// `flags` `Loop` and no clip after it (an empty clip after it ends it). Such a fragment never
+/// finishes by itself; [`Bodies::fragment_length_s`] gives the start of the loop (Observed: the
+/// fire staff's `Ability_Fire_Staff_FlameThrower` plays `elm_fire_stf_idle_to_spc_3_aim_idle_ub`,
+/// then the looping `elm_fire_stf_spc_3_aim_idle_ub` from 0.633 s; its procedural clips run to
 /// 25.09 s).
+///
+/// A loop on a later layer (an additive pose, a hand pose) does not make the fragment loop.
+/// Observed (retail, 1,221 own ledgers, 2026-12-07; the record the server stamped a `Nav_Stop`
+/// to the record of the next body state): the rows that loop only on a later layer end as the
+/// rows with no loop. The 0.733 s rows end in 16 records:
+/// `Nav_Stop_MagicGauntlet_Stand_Run_VoidGauntlet` (layers 1 and 2 loop) 44 of 49,
+/// `Nav_Stop_1H_Melee_Axe_Stand_Run` (layer 1 loops) 188 of 300, `Nav_Stop_Stand_Run` (no loop)
+/// 1,349 of 2,555. Inferred: the client's one-shot (the fragment query's byte `+0x30`, which
+/// `QueueFragment` `FUN_146dc23a0` keeps at scope `+0x140`) reads the first layer only; the
+/// query's own code was not read.
 pub fn ends_in_loop(fragment: &Fragment) -> bool {
-    fragment.anim_layers.iter().any(|layer| {
-        layer
-            .last()
-            .is_some_and(|clip| clip.looped && clip.end_s.is_none() && !clip.chained_end)
-    })
+    fragment
+        .anim_layers
+        .first()
+        .and_then(|layer| layer.last())
+        .is_some_and(|clip| clip.looped && clip.end_s.is_none() && !clip.chained_end)
 }
 
 /// A path as the paks name it: lower case, forward slashes.
@@ -374,7 +412,10 @@ pub type RootPath = Vec<(f64, [f32; 2])>;
 /// seconds between two steps (one frame of the clip at its speed) and, per step from the
 /// fragment's start to its end, the fragment time and the ground-plane offset of the skeleton's
 /// root (`Xform`, which carries the clip's root motion) from where it stood at the start, in the
-/// character's space (x right, y forward).
+/// character's space (x right, y forward). A looping clip goes on from where each turn of it
+/// ended: each finished turn adds the root's move over the whole clip (Observed: the fire staff's
+/// `Ability_Fire_Staff_Speed_Loop` loops `elm_fire_stf_dash_loop` and the client moved 18 m/s
+/// through it, live 2026-12-03 21:54:19 UTC).
 ///
 /// # Errors
 ///
@@ -407,13 +448,36 @@ pub fn root_path_on(
     if step_s <= 0.0 {
         return Err(format!("animation {}: no frame time", body_clip.name));
     }
-    let root_at = |time_s: f64| {
+    let root_of_frame = |frame: f32| {
         skeleton
-            .pose(body, frame_of(body_clip, body, time_s))
+            .pose(body, frame)
             .first()
             .copied()
             .unwrap_or_default()
             .translation
+    };
+    let duration_s = f64::from(body.duration_s());
+    // The root's move over one whole turn of a looping clip.
+    let turn = (body_clip.looped && duration_s > 0.0).then(|| {
+        let (first, last) = (
+            root_of_frame(body.frame_at(0.0)),
+            root_of_frame(body.frame_at(body.duration_s())),
+        );
+        [last[0] - first[0], last[1] - first[1]]
+    });
+    let root_at = |time_s: f64| {
+        let at = root_of_frame(frame_of(body_clip, body, time_s));
+        turn.map_or(at, |turn| {
+            let clip_s =
+                body_clip.anim_start_s + (time_s - body_clip.start_s).max(0.0) * body_clip.speed;
+            // A few turns of a clip of a second or two.
+            #[allow(clippy::cast_possible_truncation)]
+            let turns = (clip_s / duration_s).floor() as f32;
+            let mut at = at;
+            at[0] += turn[0] * turns;
+            at[1] += turn[1] * turns;
+            at
+        })
     };
     let start = root_at(0.0);
     let mut path = Vec::new();
@@ -427,18 +491,6 @@ pub fn root_path_on(
         time_s += step_s;
     }
     Ok((step_s, path))
-}
-
-/// Seconds as whole milliseconds.
-pub fn ms(seconds: f64) -> u64 {
-    // A clip time is a few seconds.
-    #[allow(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "a clip time of a few seconds"
-    )]
-    let ms = (seconds * MS_PER_SECOND).round().max(0.0) as u64;
-    ms
 }
 
 /// The shape path of damage clip `clip` playing in `context` of an attack whose body plays
@@ -579,6 +631,7 @@ pub fn melee_shape(
         poses,
         damage_row: None,
         condition: None,
+        damage_key: clip.param(DAMAGE_KEY).unwrap_or_default().to_owned(),
     }))
 }
 
@@ -658,6 +711,7 @@ pub(crate) mod test_support {
             weapon_definitions: HashMap::from([(SWORD_DEFINITION.to_owned(), sword)]),
             skeletons: HashMap::from([(SWORD_SKELETON.to_owned(), blade)]),
             clips: HashMap::from([(SWING.to_owned(), Some(clip))]),
+            blend_spaces: HashMap::new(),
             equip_attachments: HashMap::from([(
                 SWORD_EQUIP_TYPE.to_owned(),
                 "righthandattach".to_owned(),
@@ -828,6 +882,28 @@ mod tests {
         assert_eq!(
             bodies.clip("Missing").err().as_deref(),
             Some("animation Missing: no clip file")
+        );
+    }
+
+    /// `Ability_Fire_Staff_Speed_Loop` loops `elm_fire_stf_dash_loop` until its transition at
+    /// 0.867 s: each finished turn of a looping clip adds its root's move.
+    #[test]
+    fn a_looping_clip_s_root_goes_on_from_where_each_turn_ended() {
+        const CLOSE: f32 = 0.05;
+        /// Two and a half turns of the one-second clip.
+        const LENGTH_S: f64 = 2.5;
+        let bodies = bodies();
+        let looped = AnimClip {
+            looped: true,
+            ..swing()
+        };
+        let (_, path) = root_path(&bodies, &looped, LENGTH_S).expect("path");
+        let [_, forward] = path.last().expect("steps").1;
+        assert!((forward - 2.5).abs() < CLOSE, "2.5 turns of 1 m: {forward}");
+        let (_, once) = root_path(&bodies, &swing(), LENGTH_S).expect("path");
+        assert!(
+            (once.last().expect("steps").1[1] - 1.0).abs() < CLOSE,
+            "a clip that does not loop stops at its end"
         );
     }
 

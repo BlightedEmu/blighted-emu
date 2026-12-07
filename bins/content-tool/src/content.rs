@@ -14,7 +14,9 @@ use nw_content::layout::{
     RETAIL_BUNDLE, RETAIL_WORLD, STEPS, Scope, Source, Step, StepFile, StepSpec, Topic, WORLD,
     link_atomic, pack_files,
 };
-use nw_content::manifest::{FileStamp, MadeFrom, Manifest, ManifestEntry, record_at_file_times};
+use nw_content::manifest::{
+    FileStamp, MadeFrom, Manifest, ManifestEntry, record, record_at_file_times,
+};
 
 use crate::error::ToolError;
 
@@ -290,6 +292,38 @@ pub struct StatusRow {
     pub state: FileState,
     /// When it was written, from the manifest.
     pub made_at: Option<String>,
+}
+
+/// Records the pack files `names` in the manifest of `layout` as they are now, made by this
+/// program's commit: for a pack file that a tool outside this program wrote (the capture tools of
+/// the private tools repository). A step records its own files.
+///
+/// # Errors
+///
+/// Returns [`ToolError::NotAPackFile`] for a name that is no pack file of the registry,
+/// [`ToolError::PackFileMissing`] for one that is not in the content folder (nothing is recorded
+/// then), and [`ToolError::Layout`] when the manifest cannot be read or written.
+pub fn record_pack_files(
+    layout: &ContentLayout,
+    names: &[String],
+) -> Result<Vec<FileRef>, ToolError> {
+    let files = names
+        .iter()
+        .map(|name| {
+            let file = pack_files()
+                .find(|file| file.name == name.as_str())
+                .map(whole)
+                .ok_or_else(|| ToolError::NotAPackFile { name: name.clone() })?;
+            let path = layout.path(&file);
+            if path.exists() {
+                Ok(file)
+            } else {
+                Err(ToolError::PackFileMissing { path })
+            }
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    record(layout, &files, MADE_BY)?;
+    Ok(files)
 }
 
 /// The state of every content file of `layout`: a row per file, and per level for a level file
@@ -682,7 +716,6 @@ mod tests {
         AI_DATA, COLLISION, CREATURE_ANIMATIONS, FTUE_ENTITIES, MOB_PREFABS, OPEN_WORLD_LEVEL,
         TUTORIAL_LEVEL, write_atomic,
     };
-    use nw_content::manifest::record;
 
     use super::*;
 
@@ -856,6 +889,44 @@ mod tests {
             rows.iter()
                 .any(|row| row.key == "mob-prefabs" && row.made_at.is_some())
         );
+    }
+
+    #[test]
+    fn record_takes_a_pack_file_an_outside_tool_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = ContentLayout::new(dir.path(), BUILD);
+        write_atomic(&layout.file(MOB_PREFABS), b"[]").unwrap();
+        record(&layout, &[FileRef::build(MOB_PREFABS)], MADE_BY).unwrap();
+        write_atomic(&layout.file(MOB_PREFABS), b"[1, 2]").unwrap();
+        let state = |layout: &ContentLayout| {
+            content_status(layout, &options(dir.path()))
+                .unwrap()
+                .into_iter()
+                .find(|row| row.key == "mob-prefabs")
+                .expect("mob-prefabs row")
+                .state
+        };
+        assert_eq!(state(&layout), FileState::Old);
+        let recorded = record_pack_files(&layout, &["mob-prefabs".to_owned()]).unwrap();
+        assert_eq!(recorded, vec![FileRef::build(MOB_PREFABS)]);
+        assert_eq!(state(&layout), FileState::Ok);
+    }
+
+    #[test]
+    fn record_refuses_a_step_file_and_a_missing_pack_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = ContentLayout::new(dir.path(), BUILD);
+        write_atomic(&layout.file(CREATURE_ANIMATIONS), b"[]").unwrap();
+        assert!(matches!(
+            record_pack_files(&layout, &["creature-animations".to_owned()]),
+            Err(ToolError::NotAPackFile { name }) if name == "creature-animations"
+        ));
+        write_atomic(&layout.file(FTUE_ENTITIES), b"{}").unwrap();
+        assert!(matches!(
+            record_pack_files(&layout, &["ftue-entities".to_owned(), "mob-prefabs".to_owned()]),
+            Err(ToolError::PackFileMissing { path }) if path == layout.file(MOB_PREFABS)
+        ));
+        assert!(layout.read_manifest().unwrap().is_none());
     }
 
     /// An old flat folder: the retail bundle and world, a merged world equal to retail, a merged

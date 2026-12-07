@@ -678,7 +678,16 @@ for (const header of document.querySelectorAll('th.sortable')) {
 }
 
 // The players drawer shows the players in the game or every character of the world.
-const allCharacters = mountCharacters(document.getElementById('players-all'));
+/** Selects the player named `name` of the shown snapshots, with its GM controls. */
+function selectPlayerNamed(name) {
+  const wanted = name.toLowerCase();
+  const found = (view?.players ?? []).map(playerEntity).find((player) => player.name.toLowerCase() === wanted);
+  if (found) {
+    select(`${PLAYER_KEY}${found.entity}`);
+    selectedPanel.open = true;
+  }
+}
+const allCharacters = mountCharacters(document.getElementById('players-all'), selectPlayerNamed);
 const playerTabs = [
   [document.getElementById('players-tab-online'), document.getElementById('players-online')],
   [document.getElementById('players-tab-all'), document.getElementById('players-all')],

@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use nw_messages::wire::RAW_ID_LEN;
-use nw_messages::{Bit8, WorldPosition};
+use nw_messages::{Bit8, InputDevice, WorldPosition};
 use nw_reflect::REGISTRATION_STATUS_AUTHORIZED;
 use nw_sim_core::{Ground, Position};
 use reqwest::Client;
@@ -27,7 +27,7 @@ use crate::fleet::{
 };
 use crate::hunt::{planar, send_input};
 use crate::pair::{Check, SEND_INTERVAL};
-use crate::record_walk::{InputDevice, InteractionEnd, Mover, WalkGround};
+use crate::record_walk::{InteractionEnd, Mover, WalkGround};
 use crate::rep::{RepClient, RepError};
 use crate::udp::RepOutcome;
 use crate::view::{CombatView, InteractionAnswer};

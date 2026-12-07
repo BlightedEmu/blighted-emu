@@ -9,12 +9,9 @@
 //! newest record of every retail input after the spawn carries all three (41,669 records of the
 //! newchar capture; the 828 without were sent before the spawn).
 
+use nw_messages::client_input::INPUT_FRAME_S;
 use nw_messages::{InputRecord, LookDir};
 use nw_sim_core::{CameraView, CharacterInput, Intent, Position, TrackInput};
-
-/// The frame time of a record that never said one, s: the client's 30 Hz input (Observed: 0.0333
-/// s in every unthrottled retail record, 0.05 s while the server throttles the input to 20 Hz).
-const DEFAULT_FRAME_S: f32 = 1.0 / 30.0;
 
 /// The camera, view and frame time of one record, after the fields it left out.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -28,9 +25,9 @@ pub struct RecordView {
 }
 
 impl RecordView {
-    /// The frame time, s: the record's, else the client's 30 Hz input's.
+    /// The frame time, s: the record's, else the client's 30 Hz input's ([`INPUT_FRAME_S`]).
     pub fn frame_s(&self) -> f32 {
-        self.frame_s.unwrap_or(DEFAULT_FRAME_S)
+        self.frame_s.unwrap_or(INPUT_FRAME_S)
     }
 }
 
@@ -105,11 +102,23 @@ pub fn track_input(record: &InputRecord, seen: RecordView) -> Option<TrackInput>
 
 #[cfg(test)]
 mod tests {
-    use nw_messages::{InputPosition, InputSlots};
+    use nw_messages::{ClientControls, ClientKey, InputDevice, InputPosition};
 
     use super::*;
 
     const CLOSE: f32 = 1e-3;
+
+    /// A record of a keyboard player whose keys `keys` are down in it after the keys `before`.
+    fn keys_record(keys: &[ClientKey], before: &[ClientKey]) -> InputRecord {
+        let rest = ClientControls::new(InputDevice::Keys);
+        InputRecord::of_controls(0, &rest.clone().with_keys(keys), &rest.with_keys(before))
+    }
+
+    /// A record of a pad player whose left stick stays at `axes` (right, forward).
+    fn stick_record(axes: [f32; 2]) -> InputRecord {
+        let stick = ClientControls::new(InputDevice::Pad).with_stick(axes);
+        InputRecord::of_controls(0, &stick, &stick)
+    }
 
     fn camera(x: f32) -> InputPosition {
         InputPosition::from_metres(x, 850.0, 92.0).expect("finite")
@@ -146,27 +155,8 @@ mod tests {
 
     #[test]
     fn a_record_gives_the_keys_the_view_and_the_camera() {
-        // Retail running forward (clean running capture): value 6 bit 32 and value 0 bits 14
-        // and 43, with the standing values 7 and 8.
-        let record = InputRecord {
-            slots: InputSlots {
-                count: 19,
-                values: vec![
-                    0x0800_0000_4000,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0x1_0000_0000,
-                    0x0402_0000_0800_0000,
-                    0x0200_0000_4000_0000,
-                    0,
-                ],
-                bytes: [128; 4],
-            },
-            ..InputRecord::default()
-        };
+        // Retail running forward (clean running capture): the forward key's hold set.
+        let record = keys_record(&[ClientKey::Forward], &[ClientKey::Forward]);
         let seen = RecordView {
             frame_s: None,
             view: Some(LookDir {
@@ -184,7 +174,7 @@ mod tests {
             input.character.intent,
             Intent::of_keys(true, false, false, false)
         );
-        assert!((input.character.dt_s - DEFAULT_FRAME_S).abs() < f32::EPSILON);
+        assert!((input.character.dt_s - INPUT_FRAME_S).abs() < f32::EPSILON);
         assert!((input.character.yaw - 2.5).abs() < f32::EPSILON);
         assert!(input.view.is_some());
         assert!(!input.boom_key && !input.action_started);
@@ -199,16 +189,8 @@ mod tests {
 
     #[test]
     fn the_block_and_dodge_keys_go_to_the_character() {
-        // Slot value 1: bit 62 while block is held, bit 3 while the dodge key is (input note).
-        const BLOCK_AND_DODGE: u64 = 1 << 62 | 1 << 3;
-        let record = InputRecord {
-            slots: InputSlots {
-                count: 19,
-                values: vec![0, BLOCK_AND_DODGE],
-                bytes: [128; 4],
-            },
-            ..InputRecord::default()
-        };
+        let held = [ClientKey::Block, ClientKey::Dodge];
+        let record = keys_record(&held, &held);
         let seen = RecordView {
             frame_s: None,
             view: Some(LookDir {
@@ -224,9 +206,8 @@ mod tests {
     #[test]
     fn a_held_attack_key_acts_for_the_camera() {
         // Live 2026-11-18: a held heavy charge lifted the camera's body 1.8 m, and with no action
-        // the body took that height. Slot value 2: bit 63 the attack key held, bit 40 its press.
-        const HELD: u64 = 1 << 63;
-        const PRESS: u64 = 1 << 40;
+        // the body took that height.
+        const ATTACK: &[ClientKey] = &[ClientKey::Attack];
         let seen = RecordView {
             frame_s: None,
             view: Some(LookDir {
@@ -235,20 +216,14 @@ mod tests {
             }),
             camera: None,
         };
-        let acts = |attack: u64| {
-            let record = InputRecord {
-                slots: InputSlots {
-                    count: 19,
-                    values: vec![0, 0, attack],
-                    bytes: [128; 4],
-                },
-                ..InputRecord::default()
-            };
-            track_input(&record, seen).expect("a view").action_started
+        let acts = |keys: &[ClientKey], before: &[ClientKey]| {
+            track_input(&keys_record(keys, before), seen)
+                .expect("a view")
+                .action_started
         };
-        assert!(acts(HELD), "a held key");
-        assert!(acts(PRESS), "a press");
-        assert!(!acts(0), "no key");
+        assert!(acts(ATTACK, ATTACK), "a held key");
+        assert!(acts(ATTACK, &[]), "a press");
+        assert!(!acts(&[], &[]), "no key");
     }
 
     #[test]
@@ -263,42 +238,25 @@ mod tests {
             }),
             camera: None,
         };
-        // The slot values that hold every ability key (the highest, input 402, is in value 6).
-        const SLOT_VALUES: usize = 7;
-        for number in nw_messages::ABILITY_KEYS {
-            let mut values = vec![0; SLOT_VALUES];
-            values[(number / u64::BITS) as usize] = 1 << (number % u64::BITS);
-            let record = InputRecord {
-                slots: InputSlots {
-                    count: 19,
-                    values,
-                    bytes: [128; 4],
-                },
-                ..InputRecord::default()
-            };
-            assert!(record.ability_key().is_some(), "key {number}");
+        for key in [
+            ClientKey::Ability1,
+            ClientKey::Ability2,
+            ClientKey::Ability3,
+        ] {
+            let record = keys_record(&[key], &[]);
+            assert!(record.ability_key().is_some(), "{key:?}");
             assert!(
                 track_input(&record, seen).expect("a view").action_started,
-                "key {number}"
+                "{key:?}"
             );
         }
     }
 
     #[test]
     fn the_posture_toggles_and_the_walk_key_go_to_the_character() {
-        // Slot value 4 bit 57 the walk key; value 8 bit 31 a crouch press and value 3 bit 59 a
-        // prone press of any device (`crouch_toggle_virtual`, `prone_toggle_virtual`).
-        const WALK: u64 = 1 << 57;
-        const CROUCH: u64 = 1 << 31;
-        const PRONE: u64 = 1 << 59;
-        let record = InputRecord {
-            slots: InputSlots {
-                count: 19,
-                values: vec![0, 0, 0, PRONE, WALK, 0, 0, 0, CROUCH],
-                bytes: [128; 4],
-            },
-            ..InputRecord::default()
-        };
+        // The walk key and the crouch and prone presses (`crouch_toggle_virtual`,
+        // `prone_toggle_virtual`, which each device's press sets).
+        let record = keys_record(&[ClientKey::Walk, ClientKey::Crouch, ClientKey::Prone], &[]);
         let seen = RecordView {
             frame_s: None,
             view: Some(LookDir {
@@ -316,16 +274,9 @@ mod tests {
 
     #[test]
     fn the_left_stick_moves_the_character_without_a_key() {
-        // A game pad sends no direction key bit: scaled byte 1 is the left stick forward.
-        const STICK_FORWARD: [u8; 4] = [128, 255, 128, 128];
-        let record = InputRecord {
-            slots: InputSlots {
-                count: 19,
-                values: vec![0],
-                bytes: STICK_FORWARD,
-            },
-            ..InputRecord::default()
-        };
+        // A game pad sends no direction key input: scaled byte 1 is the left stick forward.
+        const STICK_FORWARD: [f32; 2] = [0.0, 1.0];
+        let record = stick_record(STICK_FORWARD);
         let seen = RecordView {
             frame_s: None,
             view: Some(LookDir {
@@ -344,15 +295,8 @@ mod tests {
     fn a_stick_pulled_back_runs_forward_facing_the_camera_s_back() {
         // Live 2026-11-17: a controller player turned round on its own screen; the others saw
         // it walk backwards.
-        const STICK_BACK: [u8; 4] = [128, 0, 128, 128];
-        let record = InputRecord {
-            slots: InputSlots {
-                count: 19,
-                values: vec![0],
-                bytes: STICK_BACK,
-            },
-            ..InputRecord::default()
-        };
+        const STICK_BACK: [f32; 2] = [0.0, -1.0];
+        let record = stick_record(STICK_BACK);
         let seen = RecordView {
             frame_s: None,
             view: Some(LookDir {

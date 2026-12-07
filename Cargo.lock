@@ -955,6 +955,7 @@ dependencies = [
  "clap",
  "crc32fast",
  "hex",
+ "iced-x86",
  "nw-ai",
  "nw-capture",
  "nw-carrier",
@@ -2486,6 +2487,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "iced-x86"
+version = "1.22.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c23ad4d19dca41180e835ef6fbd2c1ee655777eca086ad80dd517e0513322879"
+dependencies = [
+ "lazy_static",
+]
+
+[[package]]
 name = "ico"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3579,6 +3589,8 @@ name = "nw-sim-core"
 version = "0.1.0"
 dependencies = [
  "nw-content",
+ "nw-formats",
+ "nw-messages",
  "nw-world",
  "proptest",
  "thiserror 2.0.21",

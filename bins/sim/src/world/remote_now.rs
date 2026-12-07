@@ -11,14 +11,14 @@
 //!
 //! Half a tick after each tick, the players whose input gave them a new state number since
 //! that tick send it to their viewers ([`SimWorld::states_now`]); the next tick sends the next
-//! one. Only players' states go at the half tick: no mob, card or other entity, and no mob work.
-//! The states without a change count against the next tick's budget of remote states
-//! ([`super::replica`]).
+//! one. The mobs' copies of their newest states go too ([`super::mob_copies`]): no new mob
+//! state, card or other entity, and no mob work. The states without a change count against the
+//! next tick's budget of remote states ([`super::replica`]).
 
-use nw_messages::{BundleGroup, MessageError};
+use nw_messages::{AlcState, BundleGroup, BundleMember, MemberState, MessageError};
 use nw_sim_core::Position;
 
-use super::members::{log_player_state, own_state_counter};
+use super::members::{log_mob_group, log_player_state, own_state_counter};
 use super::replica::{RemoteCandidate, Replica};
 use super::{
     Body, Outgoing, Player, SimWorld, Vitals, others_held, positions_only, reliable_bundles,
@@ -27,8 +27,8 @@ use super::{
 
 impl SimWorld {
     /// The states of the players whose input since the last tick gave them a new state number,
-    /// at the half tick `now_ms` (server time `server_time`), for the players who see them:
-    /// each viewer gets them in one bundle. A player whose state already moved on since its last
+    /// and the copies of the mobs' newest states, at the half tick `now_ms` (server time
+    /// `server_time`), for the players who see them: each viewer gets them in one bundle. A player whose state already moved on since its last
     /// own state waits for the tick, so each own state carries one step of its slayer state.
     ///
     /// # Errors
@@ -62,7 +62,16 @@ impl SimWorld {
             self.replica_memory.insert(player.number, memory);
             sources.push((player.number, position, replica));
         }
-        if sources.is_empty() || positions_only() {
+        let copies = self
+            .mob_copies
+            .at_half_tick()
+            .into_iter()
+            .map(|(entity, component, step)| {
+                let state = MemberState::Alc(AlcState::mob_step(&step)?);
+                Ok((entity, BundleMember { component, state }))
+            })
+            .collect::<Result<Vec<_>, MessageError>>()?;
+        if (sources.is_empty() && copies.is_empty()) || positions_only() {
             return Ok(Vec::new());
         }
         let home_world = *self.settings.world_id.as_bytes();
@@ -97,6 +106,18 @@ impl SimWorld {
                     continue;
                 };
                 log_player_state(own, *number, &group);
+                groups.push(group);
+            }
+            for (entity, member) in &copies {
+                // A mob without a slot yet gets its card with the tick.
+                let Some(&interest) = viewer.slots.assigned().get(entity) else {
+                    continue;
+                };
+                let group = BundleGroup {
+                    interest: u64::from(interest),
+                    members: vec![member.clone()],
+                };
+                log_mob_group(*entity, false, &group);
                 groups.push(group);
             }
             outgoing.extend(Self::remote_bundles(&mut viewer, groups)?);

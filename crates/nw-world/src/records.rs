@@ -105,16 +105,18 @@ pub struct AiProfile {
     pub respawn_ms: Option<u64>,
 }
 
-/// How a path goes on after its last point.
+/// How a path goes on after a point.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PathMode {
-    /// Back to the first point.
+    /// On to the next point, and from the last back to the first.
     #[default]
     Loop,
     /// Back along the points, then forward again.
     BackAndForth,
     /// The mob stays at the last point.
     Once,
+    /// To a random point other than the one it is at.
+    Random,
 }
 
 /// A patrol path.

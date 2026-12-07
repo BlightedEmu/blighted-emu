@@ -30,7 +30,7 @@ use content_tool::collision::{CollisionError, CollisionReport, PakIndex, build_l
 use content_tool::combat::{CombatCheck, DEFAULT_LEVEL, DEFAULT_NWDB_DIR, check, read_nwdb};
 use content_tool::content::{
     BuildLine, BuildOptions, BuildOutcome, MADE_BY, MigratePlan, MoveKind, build_content,
-    content_status, made_from, migrate, plan_migration,
+    content_status, made_from, migrate, plan_migration, record_pack_files,
 };
 use content_tool::creature_animations::{CreatureAnimationsReport, build_rows};
 use content_tool::dungeon_gates::{DungeonGatesReport, build_dungeon_gates};
@@ -49,12 +49,15 @@ use content_tool::mob_prefabs::{
 use content_tool::music_charts::build_music_charts;
 use content_tool::player_abilities::{PlayerAbilitiesReport, build_abilities};
 use content_tool::player_attacks::{BundleRows, PlayerAttacksReport, build_stances, read_sources};
+use content_tool::player_cage::{PlayerCageReport, build_cage, read_source_tags};
+use content_tool::player_slayer::{PlayerSlayerReport, build_slayer};
 use content_tool::quest_volumes::{QuestVolumesReport, build_quest_volumes};
 use content_tool::quick_courses::build_quick_courses;
 use content_tool::realm_pack::install::{TableOutcome, install_pack};
 use content_tool::realm_pack::make::make_pack;
 use content_tool::roads::{RoadsReport, build_level_roads};
 use content_tool::seasonal_spawns::build_seasonal_spawns;
+use content_tool::slayer_recipes::{SlayerRecipesReport, build_recipes, recipes_text};
 use content_tool::source::GameSource;
 use content_tool::store::write_store_table;
 use content_tool::structure_boxes::build_structure_boxes;
@@ -71,13 +74,15 @@ use nw_content::layout::{
     CLAIM_PLOTS, COLLISION, COLLISION_LEVELS, CONTENT_DIR_ENV, CREATURE_ANIMATIONS, ContentLayout,
     DEFAULT_CONTENT_DIR, DUNGEON_GATES, DUNGEON_SCRIPTS, EFFECT_AREAS, FTUE_ENTITIES, FileRef,
     LEADERBOARDS, LEVEL_DOORS, LEVEL_DOORS_LEVELS, LevelFile, MOB_PREFABS, MUSIC_CHARTS,
-    OPEN_WORLD_LEVEL, PLAYER_ABILITIES, PLAYER_ATTACKS, QUEST_VOLUMES, QUEST_VOLUMES_LEVELS,
-    QUICK_COURSES, RETAIL_BUNDLE, RETAIL_WORLD, ROADS, ROADS_LEVELS, SEASONAL_SPAWNS, STEPS, STORE,
-    STRUCTURE_BOXES, Step, StepLevels, StepSpec, WATER, WATER_LEVELS,
+    OPEN_WORLD_LEVEL, PLAYER_ABILITIES, PLAYER_ATTACKS, PLAYER_CAGE, PLAYER_SLAYER, QUEST_VOLUMES,
+    QUEST_VOLUMES_LEVELS, QUICK_COURSES, RETAIL_BUNDLE, RETAIL_WORLD, ROADS, ROADS_LEVELS,
+    SEASONAL_SPAWNS, SLAYER_RECIPES, STEPS, STORE, STRUCTURE_BOXES, Step, StepLevels, StepSpec,
+    WATER, WATER_LEVELS, write_atomic,
 };
 use nw_content::manifest::{record, record_made_from};
 use nw_content::mob_prefabs::MobPrefabs;
 use nw_content::player_attacks::write_stances;
+use nw_content::player_slayer::{PlayerSlayer, PlayerSlayerError};
 use nw_design::{DesignMode, DesignPaths, DesignReport, run_design};
 use nw_world::WorldFile;
 use nw_world::metadata::SkipCounts;
@@ -242,7 +247,7 @@ enum Command {
     /// creatures of the creature animation table.
     AiData,
     /// Writes what the retail mobs of a capture ledger did (ALC states, FullBody animations),
-    /// the own player's positions and the hits on the player, as JSON (run it under a memory
+    /// the own player's positions, the hits on the player and the gatherables' states, as JSON (run it under a memory
     /// limit, for example `ulimit -v 4000000`).
     AiTrace {
         /// The `ledger.bin` file.
@@ -257,6 +262,15 @@ enum Command {
     /// Builds the player ability table (each weapon ability list's active abilities: hit,
     /// markers, cooldowns, mana cost, spells) from the game paks and the merged content bundle.
     PlayerAbilities,
+    /// Reads the recipes of the player's Slayer sequences (bases, clips, tags, names) out of the
+    /// game program `Bin64/NewWorld.exe`, with the clip names and entries of the game paks.
+    SlayerRecipes,
+    /// Builds the player's Slayer sequence table (which sequence number the client plays for a
+    /// fragment and a tag state) from the game paks and the sequence recipes.
+    PlayerSlayer,
+    /// Builds the player grid table (every action list of the player grid with its alias map,
+    /// the grid's aliases and transition rules) from the game paks and the merged content bundle.
+    PlayerCage,
     /// Makes the layouts of many runs of a generated game mode (the catacombs) and checks their
     /// tile slices against the paks; prints the counts and the first run's map.
     CatacombCheck {
@@ -311,7 +325,8 @@ enum Command {
     CampSlices,
     /// Writes the seasonal spawn group file: the area spawner, the spawned slice and the world
     /// place of each location of every seasonal spawn group capital of the open world (the
-    /// Winter Convergence lost presents), from the game paks.
+    /// Winter Convergence lost presents) and of every gimmick spawn group capital (the explosive
+    /// barrels, with the slice a broken barrel spawns), from the game paks.
     SeasonalSpawns,
     /// Writes the structure hit box file: the `DamageableStructure` box of every structure that
     /// a spawn group of the open world spawns (the Demon Storm veil), placed in the world, with
@@ -387,6 +402,13 @@ enum ContentAction {
     /// Prints every content file with its topic, source, state (ok, old, missing) and when it
     /// was made.
     Status,
+    /// Records pack files that a tool outside this program wrote (the capture tools of the
+    /// private tools repository) in the manifest as they are now. A step records its own files.
+    Record {
+        /// The registry names of the pack files (`content status` lists them as `pack`).
+        #[arg(required = true)]
+        files: Vec<String>,
+    },
     /// Moves an old flat content folder (`<table>-<build>.json`, `retail/`) into the layout:
     /// renames only, a merged file equal to its retail file becomes a hard link to it.
     Migrate {
@@ -662,13 +684,52 @@ fn run_step(
         }
         Step::PlayerAbilities => {
             let out = layout.file(PLAYER_ABILITIES);
-            let tables = ContentBundle::load(layout)?.tables;
-            let rows = BundleRows::of(&tables);
-            let (table, report) =
-                build_abilities(&read_sources(&source()?, &rows)?, &rows, &tables);
+            let rows = BundleRows::of(&ContentBundle::load(layout)?.tables);
+            let (table, report) = build_abilities(&read_sources(&source()?, &rows)?);
             table.write(&out)?;
             print_player_abilities(&report, &out);
             vec![FileRef::build(PLAYER_ABILITIES)]
+        }
+        Step::SlayerRecipes => {
+            let out = layout.file(SLAYER_RECIPES);
+            let (rows, report) = build_recipes(game_dir(context.game_dir)?, &source()?)?;
+            let text = recipes_text(&rows).map_err(PlayerSlayerError::from)?;
+            write_atomic(&out, &text).map_err(|source| PlayerSlayerError::Io {
+                path: out.clone(),
+                source,
+            })?;
+            print_slayer_recipes(&report, &out);
+            vec![FileRef::build(SLAYER_RECIPES)]
+        }
+        Step::PlayerSlayer => {
+            let out = layout.file(PLAYER_SLAYER);
+            let recipes_path = layout.file(SLAYER_RECIPES);
+            let recipes =
+                std::fs::read_to_string(&recipes_path).map_err(|source| PlayerSlayerError::Io {
+                    path: recipes_path,
+                    source,
+                })?;
+            let rows = BundleRows::of(&ContentBundle::load(layout)?.tables);
+            let (table, report) = build_slayer(&read_sources(&source()?, &rows)?, &recipes)
+                .map_err(PlayerSlayerError::from)?;
+            PlayerSlayer::write(&table, &out)?;
+            print_player_slayer(&report, &out);
+            vec![FileRef::build(PLAYER_SLAYER)]
+        }
+        Step::PlayerCage => {
+            let out = layout.file(PLAYER_CAGE);
+            let tables = ContentBundle::load(layout)?.tables;
+            let rows = BundleRows::of(&tables);
+            let source = source()?;
+            let (table, report) = build_cage(
+                &read_sources(&source, &rows)?,
+                &rows,
+                &tables,
+                read_source_tags(&source)?,
+            );
+            table.write(&out)?;
+            print_player_cage(&report, &out);
+            vec![FileRef::build(PLAYER_CAGE)]
         }
         Step::DungeonGates => {
             let tables = ContentBundle::load(layout)?.tables;
@@ -720,9 +781,12 @@ fn run_step(
         Step::SeasonalSpawns => {
             let report = build_seasonal_spawns(&paks()?, layout)?;
             println!(
-                "{}: {} groups, {} locations of {} seasonal capitals ({} skipped, missing {:?})",
+                "{}: {} seasonal groups, {} gimmick groups ({} with an explosion), {} locations \
+                 of {} capitals ({} skipped, missing {:?})",
                 report.path.display(),
                 report.groups,
+                report.gimmicks,
+                report.explosions,
                 report.locations,
                 report.capitals,
                 report.skipped,
@@ -904,6 +968,9 @@ fn run(cli: Cli) -> Result<(), ToolError> {
         Command::AiData => with_build_levels(Step::AiData)?,
         Command::PlayerAttacks => with_build_levels(Step::PlayerAttacks)?,
         Command::PlayerAbilities => with_build_levels(Step::PlayerAbilities)?,
+        Command::SlayerRecipes => with_build_levels(Step::SlayerRecipes)?,
+        Command::PlayerSlayer => with_build_levels(Step::PlayerSlayer)?,
+        Command::PlayerCage => with_build_levels(Step::PlayerCage)?,
         Command::DungeonScripts => with_build_levels(Step::DungeonScripts)?,
         Command::DungeonGates => with_build_levels(Step::DungeonGates)?,
         Command::MusicCharts => with_build_levels(Step::MusicCharts)?,
@@ -1053,6 +1120,11 @@ fn run_content(action: ContentAction, context: &StepContext<'_>) -> Result<(), T
                     row.state.label(),
                     row.made_at.as_deref().unwrap_or(NO_TIME)
                 );
+            }
+        }
+        ContentAction::Record { files } => {
+            for file in record_pack_files(layout, &files)? {
+                println!("recorded: {}", file.key());
             }
         }
         ContentAction::Migrate { dry_run } => {
@@ -1345,11 +1417,59 @@ fn print_player_attacks(report: &PlayerAttacksReport, out: &Path) {
     }
 }
 
-fn print_player_abilities(report: &PlayerAbilitiesReport, out: &Path) {
+fn print_slayer_recipes(report: &SlayerRecipesReport, out: &Path) {
     println!(
-        "player-abilities: {} lists, {} actions, {} input actions -> {}",
+        "slayer-recipes: {} script members ({} sequences, {} states, {} others), {} named, {} \
+         with clips, {} with tags, {} tag bits learned, {} clip names of {} databases ({} not \
+         read) -> {}",
+        report.members,
+        report.sequences,
+        report.states,
+        report.others,
+        report.named,
+        report.with_clips,
+        report.tagged,
+        report.tags_solved,
+        report.clip_names,
+        report.databases,
+        report.bad_databases,
+        out.display()
+    );
+}
+
+fn print_player_slayer(report: &PlayerSlayerReport, out: &Path) {
+    println!(
+        "player-slayer: {} fragments, {} entries, {} sequences ({} named, {} with tags), {} \
+         locomotion fragments with tags -> {}",
+        report.fragments,
+        report.entries,
+        report.sequences,
+        report.named,
+        report.tagged,
+        report.move_fragments,
+        out.display()
+    );
+}
+
+fn print_player_cage(report: &PlayerCageReport, out: &Path) {
+    println!(
+        "player-cage: {} lists, {} actions, {} fragment entries, {} rules, {} gather tags, {} station tags -> {}",
         report.lists,
         report.actions,
+        report.fragments,
+        report.rules,
+        report.source_tags.0,
+        report.source_tags.1,
+        out.display()
+    );
+    for (what, why) in &report.skipped {
+        println!("  skipped {what}: {why}");
+    }
+}
+
+fn print_player_abilities(report: &PlayerAbilitiesReport, out: &Path) {
+    println!(
+        "player-abilities: {} input actions -> {}",
         report.inputs,
         out.display()
     );

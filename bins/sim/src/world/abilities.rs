@@ -1,20 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Weapon abilities (abilities design note and ability-use-wire note, 2026-10-31): the server runs
-//! the ability list of the weapon in the hand as the client does. A press of ability key 1, 2 or 3
-//! (input 402, 115, 139) names the ability mapped to that key; the list's actions start while
-//! their activation holds and stop when their deactivation holds, tested against the player
-//! ([`CageWorld`]). The action that tests the pressed ability starts a chain; its follow-ups (the
-//! actions that test what the chain runs) belong to the same chain, and each action starts at
-//! most once per chain. A running action starts its cooldowns and applies its status effects
-//! when it starts, and casts each of its spells once, when the cast's branch conditions hold;
-//! a cast spends its spell's mana (retail: the cost is the `SpellData` `ManaCost`).
+//! Weapon abilities: the ability state of a player (abilities design note, ability-use-wire
+//! note). The player script runner ([`nw_sim_core::cage_runner`], [`super::cage`]) runs the
+//! game's own action lists on each input record, the ability keys' included. What its actions
+//! ask of the ability state ([`AbilityEffect`]: cooldowns, mana, heart rune charge, spells and
+//! hits) goes through [`AbilityRun::apply`], and the world carries out the events that gives
+//! once a tick ([`SimWorld::tick_abilities`]).
 //!
 //! Observed (general-other-01): the cooldown change (2932 `cdmapN`, N the pressed key) and the
 //! mana spend go out in one bundle; mana comes back at 3.259 per second in steps every 50 ms,
 //! with no pause after a spend. Inferred: the cooldown starts when its action starts (retail
 //! sends it at the cast, 160 to 935 ms after the press).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use bevy_ecs::entity::Entity;
@@ -23,20 +20,18 @@ use nw_content::attribute_bonuses::AbilityStats;
 use nw_content::character_points::FOCUS;
 use nw_content::combat::CombatData;
 use nw_content::passive_abilities::Trigger;
-use nw_content::player_abilities::{
-    AbilityList, FragmentRow, FragmentTransition, ListAction, SpellProjectile, SpellRow,
-    TransitionTo,
-};
-use nw_content::player_attacks::{AttackHit, BasicAttack, stance_tags};
+use nw_content::player_abilities::{SpellProjectile, SpellRow};
+use nw_content::player_attacks::BasicAttack;
 use nw_content::status_effects::StatusEffectRules;
-use nw_formats::mannequin::{
-    CageWorld, CastKind, Condition, GroupClear, ManaCompare, MoveClear, TagCase, TagChange,
-    TagGroup,
-};
+use nw_formats::mannequin::{CageWorld, CastKind, CooldownTest, ManaCompare, SlotTest, StatusTest};
 use nw_formats::objectstream::lowercase_crc32;
 use nw_messages::paperdoll::slot;
 use nw_messages::player_components::{CHARGE_COMPONENT, CHARGE_TYPE_INDEX};
-use nw_messages::{AbilityCooldown, BundleMember, InputRecord, LookDir, MemberState};
+use nw_messages::{AbilityCooldown, BundleMember, LookDir, MemberState};
+use nw_sim_core::cage_runner::{AbilityEffect, ActionRef, CageRunner, hit_start_ms};
+use nw_sim_core::cage_sources::{
+    ACTIVE_MAIN_HAND, MAIN_HAND_OPTIONS, OFF_HAND, SlotTags, slot_key,
+};
 use nw_sim_core::{Ground, Position, weapon_damage_scale};
 
 use super::ability_instances::AbilityInstances;
@@ -64,10 +59,6 @@ pub(super) const MANA_REGEN_PER_S: f32 = RETAIL_MANA_REGEN_PER_S / (1.0 + RETAIL
 pub(super) const MANA_MAX: f32 = 100.0;
 /// Retail sends the mana every 50 ms while it changes (Observed).
 const MANA_STEP_MS: u64 = 50;
-/// One client frame, the unit of an `IfActiveAbilityMoveName BackTicks` count (input note: 34 ms
-/// median; Inferred): `BackTicks="20"` names the press for 680 ms, a test without the count only
-/// in the tick of the press.
-const CLIENT_FRAME_MS: u64 = 34;
 /// Milliseconds per second.
 const MS_PER_S: f32 = 1_000.0;
 /// Microseconds per millisecond.
@@ -75,46 +66,21 @@ const US_PER_MS: u64 = 1_000;
 /// The end and the start of a cooldown that does not run, in a whole cooldown map (Observed:
 /// every entry of retail's login maps is `(1, 1)`).
 const NO_COOLDOWN_US: u64 = 1;
-/// Tests the server takes as passing for a standing player with a weapon in the hand, by element
-/// name (Inferred: the client's character fits its controller, the weapon its requirements and
-/// its slot (the abilities run only while a weapon is in the hand), and the client checks its own
-/// aim point, which it does not send).
-const PASSING_TESTS: [&str; 3] = [
-    "IfCanResizeCharacterController",
-    "IfHasWeaponPrerequisites",
-    "IfItemInSlotEquippable",
-];
-/// The test that the aim's raycast placed the spell. An aimed ability's cast action starts on it
-/// (the life staff's `Ability_Life_Staff_HealingWave_Loop` after the click of
-/// `Ability_Life_Staff_HealingWave`; retail `general-other-01`: the click at 79.458 s, the spell
-/// at 79.792 s, the 0.333 s of the cast fragment's `CAGE-CastSpell` clip). It holds once the
-/// chain cast a spell.
-const SPELL_PLACED_TEST: &str = "ActionConditionSpellSpawnLocationState";
 
 /// The client settings that `IfStackConfigVar` tests and that are on: each one's client default
 /// is on (the creation site of `NewWorld.exe` build 25810808 passes 1) and the retail remote
 /// configuration of 2026-09-18 does not set it. Weapons need no ammo
 /// (`javelin.enable-ammoless-weapons`). A setting not listed is off.
-const CLIENT_SETTINGS_ON: [&str; 4] = [
+pub(super) const CLIENT_SETTINGS_ON: [&str; 4] = [
     "javelin.enable-ammoless-weapons",
     "javelin.enable-inventory-while-running",
     "javelin.enable-running-on-roads",
     "javelin.musical-performances.enabled",
 ];
-/// The slot alias of the weapon in the hand.
-const ACTIVE_MAIN_HAND: &str = "ACTIVE_MAIN_HAND_WEAPON";
-/// The slot alias of the off-hand item worn with it (Observed: 19 `IfItemInSlot` tests of the
-/// player ability lists name it).
-const ACTIVE_OFF_HAND: &str = "ACTIVE_OFF_HAND_WEAPON";
-/// The slot aliases of the main-hand options, with their paperdoll slots.
-const MAIN_HAND_OPTIONS: [(&str, u32); 3] = [
-    ("MAIN_HAND_OPTION_1", slot::MAIN_HAND_OPTION_1),
-    ("MAIN_HAND_OPTION_2", slot::MAIN_HAND_OPTION_2),
-    ("MAIN_HAND_OPTION_3", slot::MAIN_HAND_OPTION_3),
-];
 
-/// Status effects an ability puts on a player are of this potency (the data's own).
-const OWN_EFFECT_POTENCY: f64 = 1.0;
+/// Status effects an ability or an action list puts on a player are of this potency (the
+/// data's own).
+pub(super) const OWN_EFFECT_POTENCY: f64 = 1.0;
 /// The multiple of a heal that its healer does not scale.
 const PLAIN_HEAL_SCALING: f64 = 1.0;
 /// `TargetTypes` that take enemies, and those that take friends.
@@ -123,76 +89,13 @@ pub(super) const FRIEND_TARGETS: [&str; 4] = ["Friend", SELF_TARGET, "Group", "A
 /// The `TargetTypes` of a spell on its caster only.
 pub(super) const SELF_TARGET: &str = "Self";
 
-/// What the action list reads from the player besides the run.
-pub(super) trait Holder {
-    /// Its Mannequin tags (the weapon stance's).
-    fn tags(&self) -> Vec<&str>;
-    /// It has status effect `effect`.
-    fn has_effect(&self, effect: &str) -> bool;
-    /// An item is in slot `slot` (`ACTIVE_MAIN_HAND_WEAPON`, ...).
-    fn item_in_slot(&self, slot: &str) -> bool;
-    /// The Mannequin tags of the item in slot `slot`: those of its weapon stance. By default
-    /// the weapon in the hand has the holder's tags and no other slot has any.
-    fn tags_in_slot(&self, slot: &str) -> Vec<&str> {
-        if slot == ACTIVE_MAIN_HAND {
-            self.tags()
-        } else {
-            Vec::new()
-        }
-    }
-    /// Its passive ability or upgrade `ability` is on.
-    fn ability_active(&self, ability: &str) -> bool;
-    /// An item it holds in a hand (the weapon in the hand or its off-hand shield) has one of the
-    /// item classes `classes` (`ActionConditionHasRequiredEquipment`). By default none does.
-    fn required_equipment(&self, _classes: &[String]) -> bool {
-        false
-    }
-    /// What its abilities that are on add to its mana and cooldowns.
-    fn stats(&self) -> AbilityStats;
-}
-
-/// A press of an ability key.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Press {
-    /// The key: 0, 1 or 2.
-    key: usize,
-    /// The client frame of its input record.
-    frame: u16,
-    /// CRC-32 of the lowercase id of the ability mapped to it.
-    ability: u32,
-    /// The time of the first tick that read it; `None` until that tick. A press comes with its
-    /// input message, between two ticks, and is of the frame of the tick that reads it first.
-    read_ms: Option<u64>,
-    /// It started a chain: it still names its ability to the chain's tests within the frames
-    /// each test counts back (`BackTicks`), but starts no other chain.
-    used: bool,
-    /// An action cleared it (`ClearActiveAbilityMoveInput`, [`MoveClear`]): it names its ability
-    /// to no test any more.
-    cleared: bool,
-}
-
-/// An action that runs.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Running {
-    /// It took its heart rune charge ([`ListAction::charge_take`]).
-    charge_taken: bool,
-    /// Its list ([`list_key`]): a weapon has up to three lists (the spear's own and the shared
-    /// `Ranged+Magic+Spear+Hatchet` one), each with its own action indices.
-    list: usize,
-    /// Its index in the list.
-    action: usize,
-    /// The fragment a transition clip switched it to ([`TransitionTo::Fragment`]); `None` while
-    /// it plays its action's own.
-    fragment: Option<String>,
-    /// When the fragment it plays started.
-    started_ms: u64,
-    /// Each of its tag activities: off, or on with the case it started with (`None`: no case).
-    tag_activities: Vec<Option<Option<TagCase>>>,
-    /// The transitions of its fragment, by index, whose input and condition held while their
-    /// buffered clip played ([`FragmentTransition::buffer_start_ms`]), each with the ability
-    /// press of then: each is taken once its instant clip starts, for that press.
-    buffered: Vec<(usize, Option<Press>)>,
-}
+/// The marker of a fragment entry that shows an ability's aim view ([`AbilityRun::aims`]).
+const ABILITY_AIM_MARKER: &str = "AimDownSightsAbility";
+/// The fragment marker that holds the body's moves in the strafe ([`AbilityRun::strafes`]).
+const FORCE_STRAFE_MARKER: &str = "ForceStrafeNav";
+/// The fragment marker that slows the body to `Stand_Walk` and cancels sprint
+/// ([`AbilityRun::force_walks`]).
+const FORCE_WALK_MARKER: &str = "ForceWalk";
 
 /// A running cooldown.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -209,31 +112,8 @@ struct Cooldown {
     end_us: u64,
 }
 
-impl Running {
-    /// The entry of the fragment it plays now, of its list `list`, for the tag state `tags`
-    /// ([`AbilityList::fragment_for`]). The entry follows the tag state while the fragment plays
-    /// (Inferred: Mannequin picks the entry when the fragment starts, after the tags its action
-    /// sets as it starts, which the server sets in the same tick; the bow's ability shots pick
-    /// theirs by the `PenetratingAim`, `HeavyAim` and `SmokeAim` tags of their ready actions).
-    fn fragment_in<'a>(&'a self, list: &'a AbilityList, tags: &[&str]) -> Option<&'a FragmentRow> {
-        let name = self
-            .fragment
-            .as_deref()
-            .or_else(|| Some(list.actions.get(self.action)?.fragment.as_str()))?;
-        list.fragment_for(name, tags)
-    }
-}
-
-/// What a transition clip of a running action does.
-enum Step<'a> {
-    /// The action stops and this action of this list starts, for the press a buffered clip kept
-    /// (`None`: the newest press).
-    Action(&'a AbilityList, usize, Option<Press>),
-    /// The action goes on with this fragment.
-    Fragment(&'a str),
-}
-
-/// What a tick of the run asks the world to do.
+/// What the world must do for a player's abilities ([`AbilityRun::apply`]), in the order the
+/// runner's actions asked for it.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum AbilityEvent {
     /// Cast `spell` (aimed as `kind`) for action `action`.
@@ -245,47 +125,79 @@ pub(super) enum AbilityEvent {
         /// How it aims.
         kind: CastKind,
     },
-    /// Apply the status effects `effects` to the player.
-    Effects(Vec<String>),
-    /// The ability whose lowercase id has CRC-32 `ability` started for the key press of client
-    /// frame `frame`: its animation starts (`SlayerTrack::ability_started`).
-    Started {
-        /// CRC-32 of the lowercase ability id.
-        ability: u32,
-        /// The press's client frame.
-        frame: u16,
-    },
-    /// The action that plays ability `ability` cast its first spell, or the aim that plays it
-    /// moved on to its shot ([`AbilityRun::tick_list`]): the ability fires.
-    Casting {
+    /// An action that started performs the ability whose lowercase id has CRC-32 `ability`
+    /// (`PerformActiveAbility`): the `OnPerform` abilities of its player's curse effects and its
+    /// held passives' `Performed` triggers fire ([`SimWorld::ability_performed`],
+    /// [`SimWorld::performed_passives`]).
+    Performed {
         /// CRC-32 of the lowercase ability id.
         ability: u32,
     },
-    /// The action that plays the newest pressed ability started a fragment with a hit (its
-    /// `CAGE-Damage` clips, or the shot of an action that casts no spell): the hit sweeps or
-    /// fires as a basic attack's (`SimWorld::start_ability_strike`). Observed in the data: the
-    /// abilities' damage rows (`1h_Flail_Ability_Trip`, `1H_Sword_Attack_Spin`, ...) are named
-    /// only by these clips, and no spell of the action deals them.
-    Strike(Box<BasicAttack>),
-    /// The action that played ability `ability` stopped, and no transition handed it on.
-    Ended {
+    /// The action that performed ability `ability` stopped, and no transition clip of it handed
+    /// it on to the action it asked for: the held passives' `AfterPerformed` triggers fire.
+    AfterPerformed {
         /// CRC-32 of the lowercase ability id.
         ability: u32,
     },
+    /// An ability step started a fragment with a hit (its `CAGE-Damage` clips, or the shot of an
+    /// action that casts no spell): the hit sweeps or fires as a basic attack's
+    /// (`SimWorld::start_ability_strike`). Observed in the data: the abilities' damage rows
+    /// (`1h_Flail_Ability_Trip`, `1H_Sword_Attack_Spin`, ...) are named only by these clips,
+    /// and no spell of the action deals them.
+    Strike {
+        /// The strike's number in the player's run: [`AbilityEvent::StrikeCut`] names it.
+        strike: u64,
+        /// The hit.
+        attack: Box<BasicAttack>,
+        /// How long (ms since fragment start) `ApplyRotation` / `ApplyCameraRelativeRotation`
+        /// steers the strike's root motion along the camera yaw.
+        steer_until_ms: f32,
+        /// The own state number of the input record it started in
+        /// ([`super::members::own_state_counter`]), as a basic shot's ([`FiredShot::record`]).
+        record: u16,
+        /// The fragment's own time in that record, ms: the strike's windows count from the
+        /// fragment's start ([`nw_sim_core::cage_runner::hit_start_ms`]).
+        fragment_elapsed_ms: u64,
+    },
+    /// The action that started strike `strike` stopped, or went on with another fragment: the
+    /// strike stops at once (`SimWorld::cut_ability_strike`). Observed (capture
+    /// `20261003-132318-223`, press at 254.015 s): retail's Flame Thrower struck every 0.5 s
+    /// while its channel played and not after it; its fragment's damage clips go on to 24.8 s.
+    StrikeCut(u64),
 }
 
-/// The running action that plays the ability of the newest chain started by a press: the
-/// chain's start action, or the action a transition moved it on to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct AbilityOwner {
-    /// Its list ([`list_key`]).
-    list: usize,
-    /// Its index in the list.
-    action: usize,
-    /// CRC-32 of the lowercase ability id.
-    ability: u32,
-    /// It cast a spell.
-    cast: bool,
+/// A basic shot that the player's actions fired (a bow's or a gun's shot fragment started:
+/// [`AbilityEffect::Shot`]): the server fires the same shot, so its projectile and its damage
+/// come with the shot the client and the others play. Live 2026-11-20: the server read a bow's
+/// and a gun's attack key as a melee weapon's; it fired a gun's aimed shot every 530 ms while the
+/// client and the others played one shot and its 1.7 s reload, and it fired no arrow for a bow's
+/// hip shots.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct FiredShot {
+    /// The own state number of the input record it started in
+    /// ([`super::members::own_state_counter`]).
+    pub(super) record: u16,
+    /// The hit of its fragment.
+    pub(super) attack: Box<BasicAttack>,
+    /// The fragment's own time in that record, ms: the shot's fire time counts from the
+    /// fragment's start ([`nw_sim_core::cage_runner::hit_start_ms`]).
+    pub(super) fragment_elapsed_ms: u64,
+}
+
+/// One input record of a player as its ability state reads it ([`AbilityRun::apply`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct AbilityRecord {
+    /// What the player's abilities that are on add to its mana and cooldowns.
+    pub(super) stats: AbilityStats,
+    /// The key (0, 1 or 2) of the newest ability press (`RunnerState::ability_key`; 0 before
+    /// the first).
+    pub(super) key: usize,
+    /// Its own state number ([`super::members::own_state_counter`]).
+    pub(super) counter: u16,
+    /// The sim time, ms.
+    pub(super) now_ms: u64,
+    /// The same time on the server clock, ms since 2000-01-01.
+    pub(super) server_ms: u64,
 }
 
 /// The most heart rune charge, in points: a point is a percent of the client's `chrgPcnt` (the
@@ -338,16 +250,6 @@ impl RuneCharge {
             percent
         })
     }
-}
-
-/// The ability lists on for a player with `gear` and weapon item `item` in hand: the weapon's,
-/// and the heart rune's while a rune is in its slot.
-fn lists_on<'a>(data: &'a CombatData, gear: Option<&Gear>, item: &str) -> Vec<&'a AbilityList> {
-    let mut lists = data.ability_lists_of_item(item);
-    if gear.is_some_and(|gear| gear.worn_item(slot::HEART_GEM).is_some()) {
-        lists.extend(data.rune_lists());
-    }
-    lists
 }
 
 /// The own charge state of `percent` (`chrgPcnt`; the own card's is `01 01 00`).
@@ -438,13 +340,6 @@ impl Mana {
     }
 }
 
-/// The stance tags of weapon item `item` (`1H_Melee,Sword`); `None` for an item of no stance.
-pub(super) fn weapon_tags(data: &CombatData, item: &str) -> Option<Vec<String>> {
-    data.weapon_of_item(item)
-        .and_then(|weapon| data.stance(weapon.stance))
-        .map(|stance| stance_tags(&stance.tags))
-}
-
 /// The abilities player `player` holds now: the points it spent in its weapon masteries (each an
 /// `AbilityID`), the `EquipAbility` of its worn perks and the threshold abilities of its
 /// attributes (food adds its points).
@@ -474,44 +369,58 @@ pub(super) fn held_abilities<'a>(
     abilities
 }
 
+/// The markers of a player's running fragments that hold its body's moves, after one record
+/// ([`CageRunner::marker`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct MoveMarkers {
+    /// A fragment shows the ability's aim view ([`ABILITY_AIM_MARKER`]).
+    aiming: bool,
+    /// A fragment holds the body's moves in the strafe ([`FORCE_STRAFE_MARKER`]).
+    strafing: bool,
+    /// A fragment holds the walk ([`FORCE_WALK_MARKER`]).
+    force_walking: bool,
+}
+
+impl MoveMarkers {
+    /// The markers that `marker_on` says a running fragment sets.
+    pub(super) fn read(marker_on: impl Fn(&str) -> bool) -> Self {
+        Self {
+            aiming: marker_on(ABILITY_AIM_MARKER),
+            strafing: marker_on(FORCE_STRAFE_MARKER),
+            force_walking: marker_on(FORCE_WALK_MARKER),
+        }
+    }
+}
+
 /// The ability state of one player.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(super) struct AbilityRun {
-    /// The newest input frame read.
-    last_frame: Option<u16>,
-    /// The newest ability key press.
-    press: Option<Press>,
-    /// The CAGE names of the inputs on in any new frame of the input messages read since the
-    /// tick before the last ([`AbilityRun::press`]).
-    inputs_on: Vec<String>,
-    /// A tick read [`AbilityRun::inputs_on`]: the next message's inputs take their place.
-    inputs_ticked: bool,
-    /// The running actions.
-    running: Vec<Running>,
-    /// The Mannequin tags its actions set and did not unset.
-    tags_on: Vec<String>,
-    /// The chain each action started in last, by list ([`list_key`]) and action index.
-    started_in: HashMap<(usize, usize), u64>,
-    /// The current chain.
-    chain: u64,
-    /// The spells the current chain cast. A chain casts each spell once: its list may cast one
-    /// spell in two aim forms and in two actions (Sacred Ground: `CastSpellTargeting` while the
-    /// staff readies, `CastSpellRaycast` once it is ready, and its loop action), and retail
-    /// spends the mana and spawns the spell once per press (ability-use-wire note).
-    chain_cast: Vec<String>,
-    /// A raycast cast of the current chain placed its spell ([`SPELL_PLACED_TEST`]).
-    chain_placed: bool,
     /// The running cooldowns.
     cooldowns: Vec<Cooldown>,
     /// The cooldowns started since the last send, with the key of their press.
     cooldown_changes: Vec<(usize, AbilityCooldown)>,
-    /// The action that plays the newest pressed ability.
-    owner: Option<AbilityOwner>,
-    /// The abilities whose action stopped since the last tick's events.
-    ended: Vec<u32>,
-    /// After the last tick: a running action's fragment shows the ability's aim view
-    /// ([`AbilityRun::aims`]).
-    aiming: bool,
+    /// The running actions that perform abilities (`PerformActiveAbility`), with those
+    /// abilities (CRC-32 of their lowercase ids).
+    performing: HashMap<ActionRef, Vec<u32>>,
+    /// The strikes started so far: the next strike's number.
+    strikes_started: u64,
+    /// The strike each running action's fragment started ([`AbilityEvent::Strike`]).
+    strikes: HashMap<ActionRef, u64>,
+    /// The running actions whose fragment's cast clips paid their spell's mana: the other cast
+    /// clips of that fragment pay none.
+    clips_paid: HashSet<ActionRef>,
+    /// A raycast cast placed the spell of the newest ability start (`IfSpellSpawnLocationState`).
+    spell_placed: bool,
+    /// The move markers of the running fragments after the newest record.
+    markers: MoveMarkers,
+    /// What the world must do, until the next tick takes it ([`AbilityRun::take_events`]).
+    events: Vec<AbilityEvent>,
+    /// The newest input record read: its own state number and the sim time its message came
+    /// at ([`AbilityRecord`]). The time of an older record of that message counts back from it
+    /// ([`AbilityRun::record_ms`]).
+    newest_record: Option<(u16, u64)>,
+    /// The basic shots fired, until the attack input takes them ([`AbilityRun::take_shots`]).
+    shots: Vec<FiredShot>,
     /// The mana.
     pub mana: Mana,
     /// The heart rune charge.
@@ -520,312 +429,276 @@ pub(super) struct AbilityRun {
     pub instances: AbilityInstances,
 }
 
-/// The tests of a list, for the run of one player and the action `current` that tests. The lists
-/// of the weapon run as one: a test of a fragment, a marker or an action sees the actions of
-/// every list (the bow's ability list aims with the archery list's `Bow_Aim_UpperBody`).
-struct RunWorld<'a> {
-    run: &'a AbilityRun,
-    lists: &'a [&'a AbilityList],
-    list: &'a AbilityList,
-    holder: &'a dyn Holder,
-    tags: Vec<&'a str>,
-    current: Option<usize>,
-    now_ms: u64,
-}
-
-impl RunWorld<'_> {
-    /// The running actions of every list, with their list and action.
-    fn all_running(&self) -> impl Iterator<Item = (&Running, &AbilityList, &ListAction)> {
-        self.run.running.iter().filter_map(|running| {
-            let list = self
-                .lists
-                .iter()
-                .find(|list| list_key(list) == running.list)?;
-            Some((running, *list, list.actions.get(running.action)?))
+impl AbilityRun {
+    /// The `IfCooldownTimer` test at `now_ms`: the cooldown of its ability runs; with
+    /// `IsInfinite`, only a cooldown with no end counts (Observed: the client's test
+    /// `FUN_142c02090` asks for the end value `u64::MAX`).
+    pub(super) fn cooldown_test(&self, test: &CooldownTest, now_ms: u64) -> bool {
+        let crc = lowercase_crc32(&test.ability);
+        self.cooldowns.iter().any(|cooldown| {
+            cooldown.ability == crc
+                && if test.infinite {
+                    cooldown.end_ms == u64::MAX
+                } else {
+                    cooldown.end_ms > now_ms
+                }
         })
     }
 
-    /// The running actions that play fragment `fragment` now (any case; `None`: the testing
-    /// action), each with its fragment's row (`None` for an action whose fragment the table
-    /// does not hold) and how long it plays it.
-    fn playing(&self, fragment: Option<&str>) -> Vec<(Option<&FragmentRow>, u64)> {
-        let elapsed = |running: &Running| self.now_ms.saturating_sub(running.started_ms);
-        match fragment {
-            None => self
-                .run
-                .running_in(self.list)
-                .filter(|running| Some(running.action) == self.current)
-                .map(|running| (running.fragment_in(self.list, &self.tags), elapsed(running)))
-                .collect(),
-            Some(name) => self
-                .all_running()
-                .filter(|(running, list, action)| {
-                    running
-                        .fragment
-                        .as_deref()
-                        .unwrap_or(&action.fragment)
-                        .eq_ignore_ascii_case(name)
-                        && list.fragment(name).is_some()
-                })
-                .map(|(running, list, _)| (running.fragment_in(list, &self.tags), elapsed(running)))
-                .collect(),
-        }
-    }
-}
-
-/// The tests of a clip of a basic attack, for one player: what its [`Holder`] knows (tags,
-/// status effects, slots, abilities on, equipment); no running action, marker or input.
-struct HolderWorld<'a> {
-    holder: &'a dyn Holder,
-    tags: Vec<&'a str>,
-}
-
-impl CageWorld for HolderWorld<'_> {
-    fn tag(&self, tag: &str) -> bool {
-        self.tags.iter().any(|own| own.eq_ignore_ascii_case(tag))
-    }
-
-    fn marker(&self, _marker: &str) -> bool {
-        false
-    }
-
-    fn input(&self, _input: &str) -> bool {
-        false
-    }
-
-    fn status_effect(&self, effect: &str) -> bool {
-        self.holder.has_effect(effect)
-    }
-
-    fn ability_active(&self, ability: &str) -> bool {
-        self.holder.ability_active(ability)
-    }
-
-    fn item_in_slot(&self, slot: &str) -> bool {
-        self.holder.item_in_slot(slot)
-    }
-
-    fn tag_in_slot(&self, tag: &str, slot: &str) -> bool {
-        self.holder
-            .tags_in_slot(slot)
-            .iter()
-            .any(|own| own.eq_ignore_ascii_case(tag))
-    }
-
-    fn config_var(&self, variable: &str) -> bool {
-        CLIENT_SETTINGS_ON.contains(&variable)
-    }
-
-    fn required_equipment(&self, classes: &[String]) -> bool {
-        self.holder.required_equipment(classes)
-    }
-}
-
-impl CageWorld for RunWorld<'_> {
-    fn tag(&self, tag: &str) -> bool {
-        self.tags.iter().any(|own| own.eq_ignore_ascii_case(tag))
-    }
-
-    fn marker(&self, marker: &str) -> bool {
-        self.all_running().any(|(running, list, _)| {
-            running
-                .fragment_in(list, &self.tags)
-                .is_some_and(|fragment| {
-                    fragment
-                        .markers_at(self.now_ms.saturating_sub(running.started_ms))
-                        .contains(&marker)
-                })
-        })
-    }
-
-    fn input(&self, input: &str) -> bool {
-        self.run
-            .inputs_on
-            .iter()
-            .any(|own| own.eq_ignore_ascii_case(input))
-    }
-
-    fn action_status(&self, action: &str, installed: bool) -> bool {
-        installed && self.all_running().any(|(_, _, own)| own.name == action)
-    }
-
-    /// Whether a running action plays the fragment: it holds its scopes until its action
-    /// stops or another fragment takes them, also past its length (an aim fragment ends in a
-    /// loop, and the cast that follows it tests that it plays).
-    fn fragment_playing(&self, fragment: Option<&str>) -> bool {
-        !self.playing(fragment).is_empty()
-    }
-
-    /// Whether a running action's fragment is done ([`FragmentRow::done_at`]): a fragment that
-    /// ends in a loop never is, so its action plays until its other deactivation or a
-    /// transition ends it; an action whose fragment the table does not hold is done at once.
-    fn fragment_done(&self, fragment: Option<&str>, exit_offset_ms: u32) -> bool {
-        self.playing(fragment)
-            .into_iter()
-            .any(|(row, elapsed)| row.is_none_or(|row| row.done_at(elapsed, exit_offset_ms)))
-    }
-
-    fn ability_move(&self, ability: &str, back_ticks: u32) -> bool {
-        self.run.press.is_some_and(|press| {
-            !press.cleared
-                && press.ability == lowercase_crc32(ability)
-                && press
-                    .read_ms
-                    .map_or(0, |read_ms| self.now_ms.saturating_sub(read_ms))
-                    <= u64::from(back_ticks) * CLIENT_FRAME_MS
-        })
-    }
-
-    fn cooldown(&self, ability: &str) -> bool {
-        let crc = lowercase_crc32(ability);
-        self.run
-            .cooldowns
-            .iter()
-            .any(|cooldown| cooldown.ability == crc && cooldown.end_ms > self.now_ms)
-    }
-
-    fn charge_amount(&self, compare: ManaCompare, value: u32) -> bool {
+    /// The heart rune charge compares with `value` so (`IfChargeAmount`).
+    pub(super) fn charge_holds(&self, compare: ManaCompare, value: u32) -> bool {
         // A charge of some tens of points.
         #[allow(clippy::cast_precision_loss, reason = "charge points up to 100")]
         let value = value as f32;
-        compare.holds(self.run.charge.points().floor(), value)
+        compare.holds(self.charge.points().floor(), value)
     }
 
-    fn mana_cost(&self, cost: &str, compare: ManaCompare) -> bool {
-        compare.holds(
-            self.run.mana.current,
-            self.list.mana_cost(cost).unwrap_or_default(),
-        )
+    /// The mana compares with the cost `cost` so (`IfManaCost`).
+    pub(super) fn mana_holds(&self, cost: f32, compare: ManaCompare) -> bool {
+        compare.holds(self.mana.current, cost)
     }
 
-    fn status_effect(&self, effect: &str) -> bool {
-        self.holder.has_effect(effect)
+    /// A raycast cast placed the spell of the newest ability start: the action that starts on
+    /// the placed spell may start (`IfSpellSpawnLocationState`). Observed: the life staff's
+    /// `Ability_Life_Staff_HealingWave_Loop` starts on it after the click of
+    /// `Ability_Life_Staff_HealingWave` (retail `general-other-01`: the click at 79.458 s, the
+    /// spell at 79.792 s, the 0.333 s of the cast fragment's `CAGE-CastSpell` clip).
+    pub(super) const fn spell_placed(&self) -> bool {
+        self.spell_placed
     }
 
-    fn item_in_slot(&self, slot: &str) -> bool {
-        self.holder.item_in_slot(slot)
+    /// The time of input record `record` (an own state number), counted back from the newest
+    /// record read as the attack input counts a basic shot's ([`super::attack::record_ms`]), not
+    /// from the tick that takes its events: the tick comes up to a record time after it.
+    /// `now_ms` before the first record.
+    fn record_ms(&self, record: u16, now_ms: u64) -> u64 {
+        let lead = super::members::own_state_lead();
+        let (read_ms, newest) = self
+            .newest_record
+            .map_or((now_ms, None), |(newest, read_ms)| {
+                (read_ms, Some(newest.wrapping_sub(lead)))
+            });
+        super::attack::record_ms(read_ms, newest, record.wrapping_sub(lead))
     }
 
-    fn ability_active(&self, ability: &str) -> bool {
-        self.holder.ability_active(ability)
-    }
-
-    fn tag_in_slot(&self, tag: &str, slot: &str) -> bool {
-        self.holder
-            .tags_in_slot(slot)
-            .iter()
-            .any(|own| own.eq_ignore_ascii_case(tag))
-    }
-
-    fn config_var(&self, variable: &str) -> bool {
-        CLIENT_SETTINGS_ON.contains(&variable)
-    }
-
-    fn required_equipment(&self, classes: &[String]) -> bool {
-        self.holder.required_equipment(classes)
-    }
-
-    fn other(&self, test: &str) -> bool {
-        if test == SPELL_PLACED_TEST {
-            // The raycast of the aim found the spell's place: a raycast cast of this chain.
-            return self.run.chain_placed;
-        }
-        PASSING_TESTS.contains(&test)
-    }
-}
-
-impl AbilityRun {
-    /// Reads the presses of the ability keys in `records` (newest first, older frames repeated:
-    /// each frame id once, oldest first); the newest names the ability that `mapped` maps to its
-    /// key (CRC-32 of its lowercase id, 0 for an empty slot). The CAGE inputs on are those that
-    /// `inputs_of` names in the new frames of this message and of the messages before it since
-    /// the last tick: messages come between the ticks, and two can come before one tick. Live
-    /// 2026-11-21 03:13:05.306 and 08.306: a click in the aim of Rain of Arrows (its
-    /// `attack_shoot` only in the frame of the press) came 29 ms before the next message and
-    /// both before a tick; the next message took the click's inputs away, and only the third
-    /// click, whose next message came 40 ms later, after a tick, placed the rain.
-    pub fn press(
+    /// Takes in the ability effects `effects` of the runner `runner`'s actions for one input
+    /// record `record`, in their order: cooldowns, mana and charge change here, what the world
+    /// must do waits for the next tick ([`AbilityRun::take_events`]) and the basic shots for the
+    /// attack input ([`AbilityRun::take_shots`]).
+    ///
+    /// An action that starts starts its ability's cooldowns (`SetCooldownTimer`) and performs
+    /// its abilities (`PerformActiveAbility`); an action with a mapped ability's move
+    /// (`IfActiveAbilityMoveName`) starts a new use, whose spell no raycast placed yet. An
+    /// action that stops ends the abilities it performed, unless one of its transition clips
+    /// asked for the action that starts in its place: the ability goes on there (Observed:
+    /// `Bow_RainOfArrows_Shoot` starts on the aim of `Bow_RainOfArrows_AimSubState`). A cast
+    /// pays its spell's mana: a channel nothing as it starts (its fragment's `CAGE-PayManaCost`
+    /// clips pay it: the flame thrower's channel spell `FireStaff_FlameThrower` costs its cost
+    /// id's 2.5, which the fragment's 49 clips of that id pay), and the cast clips of one
+    /// fragment one spell's mana (Inferred: the ice gauntlet's Ice Shower fragment casts five
+    /// segment spells of 25 each from 0.4 to 0.67 s, one ability use). A cast with too little
+    /// mana casts nothing.
+    pub(super) fn apply(
         &mut self,
-        records: &[InputRecord],
-        mapped: impl Fn(usize) -> Option<u32>,
-        inputs_of: impl Fn(&InputRecord) -> Vec<String>,
+        effects: Vec<AbilityEffect>,
+        runner: &CageRunner,
+        record: &AbilityRecord,
     ) {
-        if std::mem::take(&mut self.inputs_ticked) {
-            self.inputs_on.clear();
-        }
-        for record in records.iter().rev() {
-            let frame = record.u16_after_mask;
-            if self
-                .last_frame
-                .is_some_and(|last| !super::attack::counter_is_newer(frame, last))
-            {
-                continue;
-            }
-            self.last_frame = Some(frame);
-            for input in inputs_of(record) {
-                if !self.inputs_on.contains(&input) {
-                    self.inputs_on.push(input);
+        self.newest_record = Some((record.counter, record.now_ms));
+        let mut stopped: Vec<ActionRef> = Vec::new();
+        for effect in effects {
+            match effect {
+                AbilityEffect::Started { action, from } => {
+                    self.started(runner, (action, from), record, &mut stopped);
                 }
+                AbilityEffect::Stopped(action) => {
+                    self.fragment_over(action);
+                    if self.performing.contains_key(&action) {
+                        stopped.push(action);
+                    }
+                }
+                AbilityEffect::Fragment(action) => self.fragment_over(action),
+                AbilityEffect::Cast {
+                    action,
+                    spell,
+                    kind,
+                    from_clip,
+                } => self.cast(runner, action, spell, (kind, from_clip)),
+                AbilityEffect::Cooldown { ability, .. } => {
+                    self.start_cooldown(runner, &ability, record);
+                }
+                AbilityEffect::ManaPay { cost, .. } => self.mana.add(-cost),
+                AbilityEffect::ChargeTake { amount, .. } => self.charge.take(amount),
+                AbilityEffect::Strike {
+                    action,
+                    hit,
+                    steer_until_ms,
+                    fragment_elapsed_ms,
+                } => {
+                    let strike = self.strikes_started;
+                    self.strikes_started += 1;
+                    self.strikes.insert(action, strike);
+                    self.events.push(AbilityEvent::Strike {
+                        strike,
+                        attack: hit,
+                        steer_until_ms,
+                        record: record.counter,
+                        fragment_elapsed_ms,
+                    });
+                }
+                AbilityEffect::Shot {
+                    hit,
+                    fragment_elapsed_ms,
+                    ..
+                } => self.shots.push(FiredShot {
+                    record: record.counter,
+                    attack: hit,
+                    fragment_elapsed_ms,
+                }),
             }
-            let Some(key) = record.ability_key() else {
-                continue;
-            };
-            if let Some(ability) = mapped(key).filter(|ability| *ability != 0) {
-                self.press = Some(Press {
-                    key,
-                    frame,
-                    ability,
-                    read_ms: None,
-                    used: false,
-                    cleared: false,
-                });
+        }
+        for action in stopped {
+            if let Some(abilities) = self.performing.remove(&action) {
+                self.events.extend(
+                    abilities
+                        .into_iter()
+                        .map(|ability| AbilityEvent::AfterPerformed { ability }),
+                );
             }
         }
     }
 
-    /// A tick read the inputs on ([`AbilityRun::press`]): the next message's inputs take their
-    /// place. A tick of a weapon without ability lists reads them too, so they do not pile up
-    /// until the next weapon with lists comes in the hand.
-    pub(super) fn inputs_read(&mut self) {
-        self.inputs_ticked = true;
-    }
-
-    /// One tick of the lists `lists` of the weapon in the hand at `now_ms` (`server_ms`: the same
-    /// time on the server clock, ms since 2000-01-01): the mana comes back, and in each list
-    /// actions move on, stop and start, and the running ones cast; gives what the world must do.
-    pub fn tick(
+    /// Action `action` started, asked for by the transition clip of `from` when one did; the
+    /// actions in `stopped` stopped before it in the same record.
+    fn started(
         &mut self,
-        lists: &[&AbilityList],
-        holder: &dyn Holder,
-        now_ms: u64,
-        server_ms: u64,
-    ) -> Vec<AbilityEvent> {
-        let stats = holder.stats();
-        self.mana.set_stats(stats);
-        self.mana.regen(now_ms);
-        if let Some(press) = self.press.as_mut() {
-            press.read_ms.get_or_insert(now_ms);
+        runner: &CageRunner,
+        (action, from): (ActionRef, Option<ActionRef>),
+        record: &AbilityRecord,
+        stopped: &mut Vec<ActionRef>,
+    ) {
+        if let Some(from) = from
+            && let Some(at) = stopped.iter().position(|own| *own == from)
+        {
+            stopped.swap_remove(at);
+            if let Some(abilities) = self.performing.remove(&from) {
+                self.performing.entry(action).or_default().extend(abilities);
+            }
         }
-        self.leave_lists_not_in(lists);
-        let mut events = Vec::new();
-        for list in lists {
-            self.tick_list(lists, list, holder, (now_ms, server_ms), &mut events);
+        let (_, list_action) = runner.list_action(action);
+        let Some(ability) = &list_action.ability else {
+            return;
+        };
+        if ability.move_name.is_some() {
+            self.spell_placed = false;
         }
-        events.extend(
-            std::mem::take(&mut self.ended)
-                .into_iter()
-                .map(|ability| AbilityEvent::Ended { ability }),
-        );
-        self.inputs_read();
-        let tags = holder.tags();
-        self.aiming = lists.first().is_some_and(|list| {
-            self.world(lists, list, holder, &tags, None, now_ms)
-                .marker(ABILITY_AIM_MARKER)
-        });
-        events
+        for id in &ability.starts_cooldowns {
+            self.start_cooldown(runner, id, record);
+        }
+        for id in &ability.performs {
+            let crc = lowercase_crc32(id);
+            let own = self.performing.entry(action).or_default();
+            if !own.contains(&crc) {
+                own.push(crc);
+            }
+            self.events.push(AbilityEvent::Performed { ability: crc });
+        }
     }
 
-    /// Whether, after the last tick, the entry of a running action's fragment sets the
+    /// The fragment that action `action` played is over (the action stopped, or went on with
+    /// another fragment): its strike stops and its cast clips paid nothing yet.
+    fn fragment_over(&mut self, action: ActionRef) {
+        if let Some(strike) = self.strikes.remove(&action) {
+            self.events.push(AbilityEvent::StrikeCut(strike));
+        }
+        self.clips_paid.remove(&action);
+    }
+
+    /// Action `action` casts `spell` as `kind` (`from_clip`: a cast clip of its fragment) when
+    /// the mana covers its cost ([`AbilityRun::apply`]). A raycast cast (`CastSpellRaycast`)
+    /// spawns no spell and pays nothing: it places the spawn point of the use
+    /// ([`AbilityRun::spell_placed`]), and a later plain cast or `CAGE-CastSpell` clip of the
+    /// chain spawns the spell. Observed (`player-cage` table, build 25810808): each spell of a
+    /// `CastSpellRaycast` is cast again later in its chain, by a plain cast or a clip:
+    /// `Spell_LifeStaff_SacredGround` (`Ability_Life_Staff_HealingWave`, then the clip of
+    /// `Ability_Life_Staff_HealingWave_Loop`, which starts only on `SpellSpawnLocationState
+    /// RaycastPassed`), `Spell_Bow_Spell_RainOfArrows` (`Bow_RainOfArrows_AimSubState`, then
+    /// `Bow_RainOfArrows_Shoot`), `FireStaff_PillarOfFire`, `Spell_Ability_FireStaff_Storm`,
+    /// `IceMagic_Spell_IceStorm` (`IceMagic_IceStorm`, then `IceMagic_IceStorm_Cast`),
+    /// `Spell_LifeStaff_DivineEmbrace` and `Rune_Spell_Sandworm_Cast`. Live 2026-11-10: one
+    /// Sacred Ground per press.
+    fn cast(
+        &mut self,
+        runner: &CageRunner,
+        action: ActionRef,
+        spell: Box<SpellRow>,
+        (kind, from_clip): (CastKind, bool),
+    ) {
+        if kind == CastKind::Raycast {
+            self.spell_placed = true;
+            return;
+        }
+        let paid_by_clip = from_clip && self.clips_paid.contains(&action);
+        let cost = match kind {
+            CastKind::Channel => 0.0,
+            _ if paid_by_clip => 0.0,
+            _ => spell.mana_cost.unwrap_or_default(),
+        };
+        let (_, list_action) = runner.list_action(action);
+        if self.mana.current < cost {
+            tracing::debug!(
+                action = %list_action.name,
+                spell = %spell.id,
+                cost,
+                mana = self.mana.current,
+                "too little mana to cast"
+            );
+            return;
+        }
+        if from_clip && cost > 0.0 {
+            self.clips_paid.insert(action);
+        }
+        self.mana.current -= cost;
+        self.events.push(AbilityEvent::Cast {
+            action: list_action.name.clone(),
+            spell,
+            kind,
+        });
+    }
+
+    /// What the world must do since the last call, in order.
+    pub(super) fn take_events(&mut self) -> Vec<AbilityEvent> {
+        std::mem::take(&mut self.events)
+    }
+
+    /// The basic shots fired since the last call, oldest first.
+    pub(super) fn take_shots(&mut self) -> Vec<FiredShot> {
+        std::mem::take(&mut self.shots)
+    }
+
+    /// Takes the move markers of the running fragments after a record ([`MoveMarkers`]).
+    pub(super) const fn set_markers(&mut self, markers: MoveMarkers) {
+        self.markers = markers;
+    }
+
+    /// Whether, after the newest record, a running fragment sets the [`FORCE_STRAFE_MARKER`]:
+    /// the client moves its body in the strafe, with no sprint, while it holds. Observed (client
+    /// trace 2026-12-03 21:53:47 to 21:53:54 UTC, Flame Thrower, whose loop sets
+    /// `ForceStrafeNav` and `ForceRun` from its start): the client moved in
+    /// `Strafe_MagicStaff_HeavyAim_Fire` (`2278`) while the server sent `Sprint_Start` (`1872`),
+    /// and took the server's back 44 times.
+    pub(super) const fn strafes(&self) -> bool {
+        self.markers.strafing
+    }
+
+    /// Whether, after the newest record, a running fragment sets the [`FORCE_WALK_MARKER`]
+    /// (e.g. `Ability_Hatchet_DistancingThrow_Upperbody` 0..733 ms): the client cancels sprint
+    /// into strafe and walks at `Stand_Walk` speed (1.65 m/s).
+    pub(super) const fn force_walks(&self) -> bool {
+        self.markers.force_walking
+    }
+
+    /// Whether, after the newest record, the entry of a running fragment sets the
     /// [`ABILITY_AIM_MARKER`]: the client shows the ability's aim view, whose camera boom is
     /// shorter, and the boom's change is no body motion. Observed (client trace of a live run,
     /// 2026-11-19, `local-data/scratch-work/live-2026-11-19c/trace.log`): Penetrating Shot's
@@ -837,783 +710,22 @@ impl AbilityRun {
     /// `Bow_Aim_UpperBody`, in the `PenetratingAim` entry of `Bow_Shoot_UpperBody` and from 0 to
     /// 0.567 s of `Bow_Shoot_RainOfArrows`; never in `Ability_Bow_ExplosiveArrow` or the plain
     /// `Bow` aim.
-    pub fn aims(&self) -> bool {
-        self.aiming
+    pub(super) const fn aims(&self) -> bool {
+        self.markers.aiming
     }
 
-    /// The ability of the newest chain fires, once: its owner casts its first spell or moves on
-    /// to its shot ([`AbilityEvent::Casting`]).
-    fn fire_owner(&mut self, events: &mut Vec<AbilityEvent>) {
-        if let Some(owner) = self.owner.as_mut().filter(|owner| !owner.cast) {
-            owner.cast = true;
-            events.push(AbilityEvent::Casting {
-                ability: owner.ability,
-            });
-        }
-    }
-
-    /// The chain of the press just used starts with action `index` of list `list`: it owns the
-    /// press's ability, whose animation starts.
-    fn own_press(&mut self, list: &AbilityList, index: usize, events: &mut Vec<AbilityEvent>) {
-        let Some(press) = self.press else {
-            return;
-        };
-        self.owner = Some(AbilityOwner {
-            list: list_key(list),
-            action: index,
-            ability: press.ability,
-            cast: false,
-        });
-        events.push(AbilityEvent::Started {
-            ability: press.ability,
-            frame: press.frame,
-        });
-    }
-
-    /// The hit of fragment `fragment` of list `list`, which action `index` starts to play, goes in
-    /// `events` ([`AbilityEvent::Strike`]) when the action plays the newest pressed ability
-    /// ([`AbilityOwner`]): a passive action or a basic attack of the list strikes nothing here (the
-    /// bow's `Bow_Shoot` fires through the attack key). A shot of an action that casts a spell is
-    /// the spell's ([`AbilityEvent::Cast`]), so it fires only once (Inferred: the fragment's
-    /// `CAGE-CastSpell` clip and the action's cast name the same spell). A shape whose clip has a
-    /// run-time condition strikes only when its condition holds for `holder` at `now_ms`
-    /// (Observed: the flail slam's standard sphere needs `Ability_Flail_Slam` on and no kite
-    /// shield with its second upgrade, its stagger sphere the kite shield), and a hit of cases
-    /// strikes as its first case that holds ([`BasicAttack::pick_case`]: Splinter Shot's base or
-    /// upgraded spell).
-    fn strike(
-        &self,
-        (lists, list): (&[&AbilityList], &AbilityList),
-        index: usize,
-        fragment: &str,
-        (holder, now_ms): (&dyn Holder, u64),
-        events: &mut Vec<AbilityEvent>,
-    ) {
-        let owned = self
-            .owner
-            .is_some_and(|owner| owner.list == list_key(list) && owner.action == index);
-        let tags = holder.tags();
-        let world = self.world(lists, list, holder, &tags, Some(index), now_ms);
-        let Some(hit) = list
-            .fragment_for(fragment, &world.tags)
-            .and_then(|row| row.hit.as_ref())
-            .filter(|_| owned)
-        else {
-            return;
-        };
-        let shot = !matches!(hit.hit, AttackHit::Melee { .. });
-        if shot && !list.actions[index].casts.is_empty() {
-            return;
-        }
-        let mut hit = hit.clone();
-        hit.keep_held(|condition| condition.holds_in(&world));
-        if hit.pick_case(|condition| condition.holds_in(&world)) {
-            events.push(AbilityEvent::Strike(Box::new(hit)));
-        }
-    }
-
-    /// One tick of list `list` of `lists` at `now_ms` (`server_ms` on the server clock): a
-    /// running action whose fragment's transition clip holds now moves on to the clip's action,
-    /// in its own list or else in another list of the weapon (the bow's ready step goes on to the
-    /// archery list's aim), before the stops (a clip at the fragment's end still moves it on);
-    /// then actions stop and start, and the running ones cast; what the world must do goes in
-    /// `events`.
-    fn tick_list(
-        &mut self,
-        lists: &[&AbilityList],
-        list: &AbilityList,
-        holder: &dyn Holder,
-        (now_ms, server_ms): (u64, u64),
-        events: &mut Vec<AbilityEvent>,
-    ) {
-        let stats = holder.stats();
-        let key = list_key(list);
-        let tags = holder.tags();
-        let holds = |world: &RunWorld<'_>, transition: &FragmentTransition| {
-            transition
-                .input
-                .as_ref()
-                .is_none_or(|input| world.input(input))
-                && transition
-                    .condition
-                    .as_ref()
-                    .is_none_or(|condition| condition.holds_in(world))
-        };
-        let kept: Vec<(usize, usize)> = self
-            .running_in(list)
-            .filter_map(|running| {
-                let world = self.world(lists, list, holder, &tags, Some(running.action), now_ms);
-                let fragment = running.fragment_in(list, &world.tags)?;
-                let since_ms = now_ms.saturating_sub(running.started_ms);
-                Some(
-                    fragment
-                        .transitions
-                        .iter()
-                        .enumerate()
-                        .filter(|(index, transition)| {
-                            transition.buffer_start_ms.is_some_and(|buffer_start_ms| {
-                                (buffer_start_ms..transition.start_ms).contains(&since_ms)
-                            }) && !running.buffered.iter().any(|(own, _)| own == index)
-                                && holds(&world, transition)
-                        })
-                        .map(|(index, _)| (running.action, index))
-                        .collect::<Vec<_>>(),
-                )
-            })
-            .flatten()
-            .collect();
-        for (action, index) in kept {
-            if let Some(running) = self
-                .running
-                .iter_mut()
-                .find(|running| running.list == key && running.action == action)
-            {
-                running.buffered.push((index, self.press));
-            }
-        }
-        let steps: Vec<(usize, Step<'_>)> = self
-            .running_in(list)
-            .filter_map(|running| {
-                let world = self.world(lists, list, holder, &tags, Some(running.action), now_ms);
-                let fragment = running.fragment_in(list, &world.tags)?;
-                let since_ms = now_ms.saturating_sub(running.started_ms);
-                fragment
-                    .transitions
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(index, transition)| {
-                        let kept = running
-                            .buffered
-                            .iter()
-                            .find(|(own, _)| *own == index)
-                            .map(|(_, press)| *press);
-                        (transition.on_at(since_ms)
-                            && (kept.is_some() || holds(&world, transition)))
-                        .then_some((transition, kept.flatten()))
-                    })
-                    .find_map(|(transition, kept)| match &transition.to {
-                        TransitionTo::Action(name) => std::iter::once(list)
-                            .chain(lists.iter().copied().filter(|other| list_key(other) != key))
-                            .find_map(|target| {
-                                let index = target
-                                    .actions
-                                    .iter()
-                                    .position(|action| action.name == *name)?;
-                                Some((target, index))
-                            })
-                            .filter(|(target, next)| {
-                                !self.running_in(target).any(|other| other.action == *next)
-                            })
-                            .map(|(target, next)| Step::Action(target, next, kept)),
-                        TransitionTo::Fragment(name) => list
-                            .fragment(name)
-                            .filter(|next| next.name != fragment.name)
-                            .map(|next| Step::Fragment(next.name.as_str())),
-                    })
-                    .map(|step| (running.action, step))
-            })
-            .collect();
-        for (from, step) in steps {
-            match step {
-                Step::Action(target, to, kept) => {
-                    let hands_on = self
-                        .owner
-                        .is_some_and(|owner| owner.list == key && owner.action == from);
-                    // A transition to the start of an ability (the flail's abilities chain from
-                    // each other's windows) begins its chain and uses the press, as a start from
-                    // the press does.
-                    let move_name = target.actions[to]
-                        .ability
-                        .as_ref()
-                        .and_then(|ability| ability.move_name.as_deref());
-                    let starts_chain = move_name.is_some();
-                    // A start of the ability the moving action plays is that ability's shot:
-                    // Penetrating Shot's aim goes on to `Bow_Penetrating_Shoot` at the click.
-                    // The ability plays on and fires (retail, 733 own shots: `18=36` at the
-                    // click, the aim's end 834 ms later). Live 2026-11-21 03:12:51.174: the
-                    // shot ended the ability and started it again, and the own state closed the
-                    // second slot (`16=45 18=0 48=0`) with no shot.
-                    let shoots = hands_on
-                        && move_name.is_some_and(|name| {
-                            self.owner
-                                .is_some_and(|owner| owner.ability == lowercase_crc32(name))
-                        });
-                    if hands_on
-                        && (!starts_chain || shoots)
-                        && let Some(owner) = self.owner.as_mut()
-                    {
-                        owner.list = list_key(target);
-                        owner.action = to;
-                    }
-                    self.leave(list, &[from]);
-                    if starts_chain {
-                        self.begin_chain(self.chain + 1);
-                        if kept.is_some() {
-                            self.press = kept;
-                        }
-                        if let Some(press) = self.press.as_mut() {
-                            press.used = true;
-                        }
-                    }
-                    self.start(
-                        (lists, &tags),
-                        target,
-                        to,
-                        self.chain,
-                        stats,
-                        (now_ms, server_ms),
-                        events,
-                    );
-                    if shoots {
-                        self.fire_owner(events);
-                    } else if starts_chain {
-                        self.own_press(target, to, events);
-                    }
-                    self.update_tags(lists, target, holder, &tags, now_ms);
-                    self.strike(
-                        (lists, target),
-                        to,
-                        &target.actions[to].fragment,
-                        (holder, now_ms),
-                        events,
-                    );
-                }
-                Step::Fragment(fragment) => {
-                    self.switch_fragment(key, from, fragment, now_ms);
-                    self.strike((lists, list), from, fragment, (holder, now_ms), events);
-                }
-            }
-        }
-        let stops: Vec<usize> = self
-            .running_in(list)
-            .map(|running| running.action)
-            .filter(|index| {
-                let world = self.world(lists, list, holder, &tags, Some(*index), now_ms);
-                match list.actions[*index].deactivation.as_ref() {
-                    Some(condition) => condition.holds_in(&world),
-                    None => world.fragment_done(None, 0),
-                }
-            })
-            .collect();
-        self.leave(list, &stops);
-        for index in 0..list.actions.len() {
-            let action = &list.actions[index];
-            let Some(activation) = action.activation.as_ref() else {
-                continue;
-            };
-            let starts_chain = action
-                .ability
-                .as_ref()
-                .is_some_and(|ability| ability.move_name.is_some());
-            let in_chain = starts_chain || action.ability.is_some() || !action.casts.is_empty();
-            if !in_chain || self.running_in(list).any(|running| running.action == index) {
-                continue;
-            }
-            if starts_chain && self.press.is_none_or(|press| press.used) {
-                continue;
-            }
-            let chain = if starts_chain {
-                self.chain + 1
-            } else {
-                self.chain
-            };
-            if self.started_in.get(&(key, index)) == Some(&chain)
-                || (!starts_chain && self.chain == 0)
-            {
-                continue;
-            }
-            if !activation.holds_in(&self.world(lists, list, holder, &tags, Some(index), now_ms)) {
-                self.report_refusal(action, now_ms, "its activation does not hold");
-                continue;
-            }
-            let starts_cooldowns = action
-                .ability
-                .as_ref()
-                .is_some_and(|ability| !ability.starts_cooldowns.is_empty());
-            if starts_cooldowns && self.mana.current < chain_cost(list, index) {
-                // Too little mana for the spells it starts: no cooldown and no spell.
-                self.report_refusal(action, now_ms, "too little mana");
-                continue;
-            }
-            if starts_chain {
-                self.begin_chain(chain);
-            }
-            self.start(
-                (lists, &tags),
-                list,
-                index,
-                chain,
-                stats,
-                (now_ms, server_ms),
-                events,
-            );
-            if starts_chain && let Some(press) = self.press.as_mut() {
-                press.used = true;
-                self.own_press(list, index, events);
-            }
-            self.update_tags(lists, list, holder, &tags, now_ms);
-            self.strike(
-                (lists, list),
-                index,
-                &action.fragment,
-                (holder, now_ms),
-                events,
-            );
-        }
-        self.update_tags(lists, list, holder, &tags, now_ms);
-        let mut casts = Vec::new();
-        let mut charge_takes = Vec::new();
-        for running in self.running_in(list) {
-            let action = &list.actions[running.action];
-            let world = self.world(lists, list, holder, &tags, Some(running.action), now_ms);
-            if !running.charge_taken
-                && let Some(take) = &action.charge_take
-                && take.condition.holds_in(&world)
-            {
-                charge_takes.push((running.action, take.amount));
-            }
-            // An action that casts by raycast shows its aim first with a targeting cast of the
-            // spell (Sacred Ground: `CastSpellTargeting` of the plain spell while the staff
-            // readies, then `CastSpellRaycast` of the plain spell or of the upgrade the player
-            // holds). The aim spawns nothing: retail spawned one spell per press, and with both
-            // a player who held the upgrade got two areas (live 2026-11-10).
-            let aims_first = action
-                .casts
-                .iter()
-                .any(|cast| cast.kind == CastKind::Raycast);
-            for (cast_index, cast) in action.casts.iter().enumerate() {
-                if aims_first && cast.kind == CastKind::Targeting {
-                    continue;
-                }
-                let spell = &cast.spell.id;
-                let cast_before = self.chain_cast.contains(spell)
-                    || casts.iter().any(|(own, index): &(usize, usize)| {
-                        list.actions[*own].casts[*index].spell.id == *spell
-                    });
-                if !cast_before && cast.condition.holds_in(&world) {
-                    casts.push((running.action, cast_index));
-                }
-            }
-        }
-        let key = list_key(list);
-        for (action_index, amount) in charge_takes {
-            self.charge.take(amount);
-            if let Some(running) = self
-                .running
-                .iter_mut()
-                .find(|running| running.list == key && running.action == action_index)
-            {
-                running.charge_taken = true;
-            }
-        }
-        for (action_index, cast_index) in casts {
-            let cast = &list.actions[action_index].casts[cast_index];
-            self.chain_cast.push(cast.spell.id.clone());
-            let cost = cast.spell.mana_cost.unwrap_or_default();
-            if self.mana.current < cost {
-                continue;
-            }
-            self.mana.current -= cost;
-            self.chain_placed |= cast.kind == CastKind::Raycast;
-            if self
-                .owner
-                .is_some_and(|owner| owner.list == key && owner.action == action_index)
-            {
-                self.fire_owner(events);
-            }
-            events.push(AbilityEvent::Cast {
-                action: list.actions[action_index].name.clone(),
-                spell: Box::new(cast.spell.clone()),
-                kind: cast.kind,
-            });
-        }
-    }
-
-    /// Logs that `action`, the start of the ability of the newest press, did not start at
-    /// `now_ms` for `reason`: in each tick while the press still counts for the action's
-    /// activation ([`press_window_ms`]). An action of another ability logs nothing, and a press
-    /// past its window logs nothing: it can start nothing more (live 2026-11-12: a refused Trip
-    /// press logged every tick for 13 minutes, because the client holds the inputs
-    /// `Stop_Crafting` and `Test_AlwaysTrue` on in every frame).
-    fn report_refusal(&self, action: &ListAction, now_ms: u64, reason: &str) {
-        let Some(press) = self.press.filter(|press| !press.used) else {
-            return;
-        };
-        let of_press = action
-            .ability
-            .as_ref()
-            .and_then(|ability| ability.move_name.as_deref())
-            .is_some_and(|name| lowercase_crc32(name) == press.ability);
-        let age_ms = press
-            .read_ms
-            .map_or(0, |read_ms| now_ms.saturating_sub(read_ms));
-        let counts = action
-            .activation
-            .as_ref()
-            .and_then(|activation| press_window_ms(activation, press.ability))
-            .is_some_and(|window_ms| age_ms <= window_ms);
-        if !of_press || !counts {
-            return;
-        }
-        let on_cooldown = self
-            .cooldowns
-            .iter()
-            .any(|cooldown| cooldown.ability == press.ability && cooldown.end_ms > now_ms);
-        tracing::debug!(
-            action = %action.name,
-            key = press.key,
-            reason,
-            inputs_on = ?self.inputs_on,
-            tags_on = ?self.tags_on,
-            mana = self.mana.current,
-            on_cooldown,
-            running = self.running.len(),
-            "ability press starts no action"
-        );
-    }
-
-    /// The running action `action` of the list of key `list` goes on with fragment `fragment`
-    /// from `now_ms`.
-    fn switch_fragment(&mut self, list: usize, action: usize, fragment: &str, now_ms: u64) {
-        if let Some(running) = self
-            .running
-            .iter_mut()
-            .find(|running| running.list == list && running.action == action)
-        {
-            running.fragment = Some(fragment.to_owned());
-            running.started_ms = now_ms;
-            running.buffered.clear();
-        }
-    }
-
-    /// Starts action `index` of list `list` ([`AbilityRun::enter`]) after the running actions
-    /// of `lists` whose fragments play on a scope of its fragment stopped: a fragment that
-    /// starts on a Mannequin scope takes it from the one that played there (the life staff's
-    /// `Ability_Life_Staff_HealingWave_Loop` on `UpperBody+Weapon` ends the aim of
-    /// `Ability_Life_Staff_HealingWave` on `UpperBody`, whose own end test is only the
-    /// `Magic_AimExit` marker of a left aim; live 2026-11-10: that aim ran on after the cast, and
-    /// no press cast again). A fragment without known scopes takes none.
-    ///
-    /// An action of the ability's own steps (it starts no chain, and performs the ability or
-    /// starts its cooldown) that takes the scope of the action that plays the press's ability
-    /// plays that ability on: the ability does not end there ([`AbilityOwner`]). Observed
-    /// (`playeractions_ability_bow`, build 25810808): `Bow_RainOfArrows_Shoot` starts by its
-    /// activation on the aim of `Bow_RainOfArrows_AimSubState`, performs
-    /// `Ability_Bow_RainofArrows` and starts its cooldown. Inferred: the client's ability plays
-    /// on through the shot, since the shot is a step of the ability. Before, live 2026-11-19
-    /// 20:35:11.246: the shot's start ended the ability, and the own state closed the second
-    /// slot (state 45, sequence 0, marker 0) as the shot began.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "the arguments of `enter` and the lists"
-    )]
-    fn start(
-        &mut self,
-        (lists, tags): (&[&AbilityList], &[&str]),
-        list: &AbilityList,
-        index: usize,
-        chain: u64,
-        stats: AbilityStats,
-        times: (u64, u64),
-        events: &mut Vec<AbilityEvent>,
-    ) {
-        let state = self.tag_state(tags);
-        let scopes: &[String] = list
-            .fragment_for(&list.actions[index].fragment, &state)
-            .map_or(&[], |fragment| &fragment.scopes);
-        let taken: Vec<(&AbilityList, Vec<usize>)> = lists
-            .iter()
-            .map(|other| {
-                let actions = self
-                    .running_in(other)
-                    .filter(|running| {
-                        running.fragment_in(other, &state).is_some_and(|fragment| {
-                            fragment.scopes.iter().any(|scope| scopes.contains(scope))
-                        })
-                    })
-                    .map(|running| running.action)
-                    .collect();
-                (*other, actions)
-            })
-            .collect();
-        let steps_of = |owner: &AbilityOwner| {
-            list.actions[index].ability.as_ref().is_some_and(|ability| {
-                ability.move_name.is_none()
-                    && ability
-                        .performs
-                        .iter()
-                        .chain(&ability.starts_cooldowns)
-                        .any(|id| lowercase_crc32(id) == owner.ability)
-            })
-        };
-        if let Some(owner) = self.owner.as_mut().filter(|owner| steps_of(owner))
-            && taken.iter().any(|(other, actions)| {
-                list_key(other) == owner.list && actions.contains(&owner.action)
-            })
-        {
-            owner.list = list_key(list);
-            owner.action = index;
-        }
-        for (other, actions) in taken {
-            self.leave(other, &actions);
-        }
-        self.enter(list, index, chain, stats, times, events);
-    }
-
-    /// Starts action `index` of list `list` in chain `chain` at `now_ms` (`server_ms` on the
-    /// server clock): it starts its ability's cooldowns, and its effects go in `events`.
-    fn enter(
-        &mut self,
-        list: &AbilityList,
-        index: usize,
-        chain: u64,
-        stats: AbilityStats,
-        (now_ms, server_ms): (u64, u64),
-        events: &mut Vec<AbilityEvent>,
-    ) {
-        let key = list_key(list);
-        self.started_in.insert((key, index), chain);
-        self.running.push(Running {
-            list: key,
-            action: index,
-            fragment: None,
-            started_ms: now_ms,
-            tag_activities: vec![None; list.actions[index].tag_activities.len()],
-            charge_taken: false,
-            buffered: Vec::new(),
-        });
-        self.clear_presses(&list.actions[index], |clear| clear.on_enter);
-        self.clear_groups(list, &list.actions[index], |clear| clear.on_enter);
-        if let Some(ability) = &list.actions[index].ability {
-            for id in &ability.starts_cooldowns {
-                self.start_cooldown(list, id, stats, (now_ms, server_ms));
-            }
-            if !ability.applies_on_enter.is_empty() {
-                events.push(AbilityEvent::Effects(ability.applies_on_enter.clone()));
-            }
-        }
-    }
-
-    /// Actions `actions` of list `list` stop: they clear the presses they clear as they stop,
-    /// their tag activities that are on end, then they clear the tag groups they clear as they
-    /// stop (the activities' file order in the bow's aims).
-    fn leave(&mut self, list: &AbilityList, actions: &[usize]) {
-        let key = list_key(list);
-        let stopping: Vec<usize> = self
-            .running_in(list)
-            .map(|running| running.action)
-            .filter(|action| actions.contains(action))
-            .collect();
-        for action in &stopping {
-            self.clear_presses(&list.actions[*action], |clear| clear.on_exit);
-        }
-        self.leave_where(Some(list), |running| {
-            running.list == key && actions.contains(&running.action)
-        });
-        for action in stopping {
-            self.clear_groups(list, &list.actions[action], |clear| clear.on_exit);
-        }
-    }
-
-    /// The tags of each group of list `list` that `action` clears at the step `at` picks (its
-    /// start or its stop, [`GroupClear`]) go off.
-    fn clear_groups(
-        &mut self,
-        list: &AbilityList,
-        action: &ListAction,
-        at: impl Fn(&GroupClear) -> bool,
-    ) {
-        for group in action
-            .group_clears
-            .iter()
-            .filter(|clear| at(clear))
-            .filter_map(|clear| list.tag_group(&clear.group))
-        {
-            self.tags_on
-                .retain(|own| !group.tags.iter().any(|tag| tag.eq_ignore_ascii_case(own)));
-        }
-    }
-
-    /// The current chain becomes `chain`: no spell of it is cast or placed yet.
-    fn begin_chain(&mut self, chain: u64) {
-        self.chain = chain;
-        self.chain_cast.clear();
-        self.chain_placed = false;
-    }
-
-    /// The newest press stops naming its ability to the tests when `action` clears that
-    /// ability's presses at the step `at` picks (its start or its stop, [`MoveClear`]).
-    fn clear_presses(&mut self, action: &ListAction, at: impl Fn(&MoveClear) -> bool) {
-        if let Some(press) = self.press.as_mut()
-            && action
-                .move_clears
-                .iter()
-                .any(|clear| at(clear) && lowercase_crc32(&clear.ability) == press.ability)
-        {
-            press.cleared = true;
-        }
-    }
-
-    /// The running actions of the lists not in `lists` stop: the weapon whose lists they are left
-    /// the hand, and no tick tests their ends any more. Live 2026-11-14: a swap to the flail
-    /// while the life staff's Sacred Ground aimed kept its two actions running and its `Aim` tag
-    /// on; no flail press started a chain (no cooldown, no animation) until a swap back to the
-    /// staff let the aim end.
-    fn leave_lists_not_in(&mut self, lists: &[&AbilityList]) {
-        let held: Vec<usize> = lists.iter().map(|list| list_key(list)).collect();
-        self.leave_where(None, |running| !held.contains(&running.list));
-    }
-
-    /// The running actions that `stops` picks stop: the press owner among them ends its ability,
-    /// and their tag activities that are on end (a tag set as one ends takes the place of the
-    /// tags of its group in `list`, when given).
-    fn leave_where(&mut self, list: Option<&AbilityList>, stops: impl Fn(&Running) -> bool) {
-        let (left, kept): (Vec<Running>, Vec<Running>) = std::mem::take(&mut self.running)
-            .into_iter()
-            .partition(|running| stops(running));
-        self.running = kept;
-        if let Some(owner) = self.owner.filter(|owner| {
-            left.iter()
-                .any(|running| running.list == owner.list && running.action == owner.action)
-        }) {
-            self.owner = None;
-            self.ended.push(owner.ability);
-        }
-        for case in left
-            .into_iter()
-            .flat_map(|running| running.tag_activities)
-            .flatten()
-            .flatten()
-        {
-            let group = list.and_then(|list| list.group_of_tag(&case.tag));
-            self.change_tag(&case.tag, case.on_exit, group);
-        }
-    }
-
-    /// The tag activities of the running actions of list `list` start when the conditions of
-    /// their branches come to hold, with the case that holds then, and end when they stop
-    /// holding.
-    fn update_tags(
-        &mut self,
-        lists: &[&AbilityList],
-        list: &AbilityList,
-        holder: &dyn Holder,
-        tags: &[&str],
-        now_ms: u64,
-    ) {
-        let key = list_key(list);
-        let mut changes = Vec::new();
-        for (position, running) in self.running.iter().enumerate() {
-            if running.list != key {
-                continue;
-            }
-            let world = self.world(lists, list, holder, tags, Some(running.action), now_ms);
-            let activities = &list.actions[running.action].tag_activities;
-            for (index, (activity, state)) in
-                activities.iter().zip(&running.tag_activities).enumerate()
-            {
-                let holds = activity.condition.holds_in(&world);
-                match state {
-                    None if holds => {
-                        changes.push((position, index, Some(activity.case_in(&world).cloned())));
-                    }
-                    Some(_) if !holds => changes.push((position, index, None)),
-                    _ => {}
-                }
-            }
-        }
-        for (position, index, now) in changes {
-            let before = std::mem::replace(
-                &mut self.running[position].tag_activities[index],
-                now.clone(),
-            );
-            let change = match (before, now) {
-                (None, Some(Some(case))) => Some((case.on_enter, case.tag)),
-                (Some(Some(case)), None) => Some((case.on_exit, case.tag)),
-                _ => None,
-            };
-            if let Some((change, tag)) = change {
-                self.change_tag(&tag, change, list.group_of_tag(&tag));
-            }
-        }
-    }
-
-    /// Sets or unsets tag `tag` of group `group` (`None`: of no group) as `change` says: a tag
-    /// set takes the place of the other tags of its group, as one value of the tag state holds
-    /// the group (`playermaletags.xml`, build 25810808: `PenetratingAim`, `HeavyAim`,
-    /// `SmokeAim`, `Aim`, `HipAim` and `ChargedAim` are the `Aiming` group).
-    fn change_tag(&mut self, tag: &str, change: TagChange, group: Option<&TagGroup>) {
-        if change == TagChange::Set
-            && let Some(group) = group
-        {
-            self.tags_on.retain(|own| {
-                own.eq_ignore_ascii_case(tag)
-                    || !group
-                        .tags
-                        .iter()
-                        .any(|other| other.eq_ignore_ascii_case(own))
-            });
-        }
-        let on = self
-            .tags_on
-            .iter()
-            .position(|own| own.eq_ignore_ascii_case(tag));
-        match (change, on) {
-            (TagChange::Set, None) => self.tags_on.push(tag.to_owned()),
-            (TagChange::Unset, Some(at)) => {
-                self.tags_on.remove(at);
-            }
-            _ => {}
-        }
-    }
-
-    /// The running actions of list `list`.
-    fn running_in<'a>(&'a self, list: &AbilityList) -> impl Iterator<Item = &'a Running> + use<'a> {
-        let key = list_key(list);
-        self.running
-            .iter()
-            .filter(move |running| running.list == key)
-    }
-
-    /// The tag state of a player whose weapon's stance has the tags `tags`: those and the tags
-    /// its actions set ([`AbilityRun::tags_on`]).
-    fn tag_state<'a>(&'a self, tags: &[&'a str]) -> Vec<&'a str> {
-        let mut state = tags.to_vec();
-        state.extend(self.tags_on.iter().map(String::as_str));
-        state
-    }
-
-    fn world<'a>(
-        &'a self,
-        lists: &'a [&'a AbilityList],
-        list: &'a AbilityList,
-        holder: &'a dyn Holder,
-        tags: &[&'a str],
-        current: Option<usize>,
-        now_ms: u64,
-    ) -> RunWorld<'a> {
-        RunWorld {
-            run: self,
-            lists,
-            list,
-            holder,
-            tags: self.tag_state(tags),
-            current,
+    /// Starts the cooldown of ability `id` (its `Cooldowns_Player` time in the runner's tables
+    /// times 1 plus the `CooldownTimer` share of the record's stats) for the record's press key,
+    /// at the record's times.
+    fn start_cooldown(&mut self, runner: &CageRunner, id: &str, record: &AbilityRecord) {
+        let AbilityRecord {
+            stats,
+            key,
             now_ms,
-        }
-    }
-
-    /// Starts the cooldown of ability `id` (its `Cooldowns_Player` time times 1 plus the
-    /// `CooldownTimer` share of `stats`) for the key of the newest press, at `now_ms` and
-    /// `server_ms`.
-    fn start_cooldown(
-        &mut self,
-        list: &AbilityList,
-        id: &str,
-        stats: AbilityStats,
-        (now_ms, server_ms): (u64, u64),
-    ) {
-        let Some(table_ms) = list.cooldown_ms(id) else {
+            server_ms,
+            ..
+        } = *record;
+        let Some(table_ms) = runner.cooldown_ms(id) else {
             return;
         };
         // A cooldown of some seconds; a share of a few tenths.
@@ -1626,6 +738,7 @@ impl AbilityRun {
         let ability = lowercase_crc32(id);
         tracing::debug!(
             ability = id,
+            key,
             table_ms,
             share = stats.cooldown,
             time_ms,
@@ -1633,7 +746,6 @@ impl AbilityRun {
         );
         self.cooldowns
             .retain(|cooldown| cooldown.ability != ability && cooldown.end_ms > now_ms);
-        let key = self.press.map_or(0, |press| press.key);
         let start_us = server_ms.saturating_mul(US_PER_MS);
         let end_us = start_us + time_ms * US_PER_MS;
         self.cooldowns.push(Cooldown {
@@ -1780,69 +892,22 @@ impl AbilityRun {
                 .collect()
         })
     }
-
-    /// Whether `condition` holds for the player now (for the world's own checks).
-    #[cfg(test)]
-    fn holds(
-        &self,
-        list: &AbilityList,
-        holder: &dyn Holder,
-        condition: &Condition,
-        now_ms: u64,
-    ) -> bool {
-        let tags = holder.tags();
-        condition.holds_in(&self.world(&[list], list, holder, &tags, None, now_ms))
-    }
 }
 
-/// The identity of ability list `list`: its place in memory. The lists live in the content for
-/// as long as the server runs, so the key of a list never changes or names another list.
-fn list_key(list: &AbilityList) -> usize {
-    std::ptr::from_ref(list).addr()
-}
-
-/// How long after the tick that reads it a press of the ability `ability` (CRC-32 of the
-/// lowercase id) still counts for `condition`: the longest `BackTicks` of its `AbilityMove`
-/// tests of that ability, in client frames ([`RunWorld::ability_move`]); `None` when no test
-/// names the ability.
-fn press_window_ms(condition: &Condition, ability: u32) -> Option<u64> {
-    match condition {
-        Condition::All(parts) | Condition::Any(parts) => parts
-            .iter()
-            .filter_map(|part| press_window_ms(part, ability))
-            .max(),
-        Condition::Not(part) => press_window_ms(part, ability),
-        Condition::AbilityMove {
-            ability: name,
-            back_ticks,
-        } => (lowercase_crc32(name) == ability).then(|| u64::from(*back_ticks) * CLIENT_FRAME_MS),
-        _ => None,
-    }
-}
-
-/// The ability that a key whose mapped abilities are `mapped` (CRC-32 of lowercase ids) starts
-/// in the lists `lists`: the first that one of their actions tests (`IfActiveAbilityMoveName`).
-fn ability_of_key(lists: &[&AbilityList], mut mapped: impl Iterator<Item = u32>) -> Option<u32> {
-    mapped.find(|crc| {
-        lists
-            .iter()
-            .flat_map(|list| &list.actions)
-            .filter_map(|action| action.ability.as_ref()?.move_name.as_deref())
-            .any(|name| lowercase_crc32(name) == *crc)
-    })
-}
-
-/// A player as its ability lists read it: the tags of the weapon stance in its hand, its status
+/// A player as its action lists read it: the tags of the weapon stance in its hand, its status
 /// effects, the abilities that are on (the progression points it spent, the `EquipAbility` of
 /// the perks it wears, the threshold abilities of its attribute values) and their stats.
-struct PlayerHolder<'a> {
-    tags: Vec<String>,
-    /// The stance tags of the weapon in each main-hand option slot that holds one, by alias.
-    option_tags: Vec<(&'static str, Vec<String>)>,
-    effects: &'a super::status_effects::StatusEffects,
+pub(super) struct PlayerHolder<'a> {
+    /// The stance tags of the weapon in its hand and in each main-hand option slot.
+    slots: SlotTags,
+    effects: &'a StatusEffects,
     rules: &'a StatusEffectRules,
+    /// The player's number: the source of the effects it applied.
+    owner: u64,
     /// The slot aliases that hold an item ([`filled_slots`]).
     filled_slots: Vec<&'static str>,
+    /// The alias of the main-hand option slot in the hand ([`Gear::held_option`]).
+    active_option: Option<&'static str>,
     abilities_on: Vec<&'a str>,
     /// The item classes of the weapon in the hand and of the off-hand item.
     hand_classes: Vec<&'a str>,
@@ -1850,24 +915,21 @@ struct PlayerHolder<'a> {
 }
 
 impl<'a> PlayerHolder<'a> {
-    /// The player with `masteries`, `gear`, `attributes` and `effects` whose hand holds weapon
-    /// item `item`, as its ability lists and its clips read it.
+    /// The player number `owner` with `masteries`, `gear`, `attributes` and `effects` whose hand
+    /// holds weapon item `item` (empty: none), as its action lists and its clips read it.
     pub(super) fn of(
         (data, content): (&'a CombatData, &'a PlayerContent),
-        (masteries, gear, attributes, effects): (
+        (masteries, gear, attributes, effects, owner): (
             &'a Masteries,
             Option<&'a Gear>,
             &Attributes,
             &'a StatusEffects,
+            u64,
         ),
         item: &str,
     ) -> Self {
-        let tags_of = |item: &str| weapon_tags(data, item);
-        let option_tags = gear.map_or_else(Vec::new, |gear| {
-            MAIN_HAND_OPTIONS
-                .iter()
-                .filter_map(|(alias, slot_id)| Some((*alias, tags_of(gear.worn_item(*slot_id)?)?)))
-                .collect()
+        let slots = SlotTags::of(data, Some(item), |slot_id| {
+            gear.and_then(|gear| gear.worn_item(slot_id))
         });
         let mut abilities_on = held_abilities((masteries, gear, attributes, effects), content);
         // A worn heart rune grants its ability (`Ability_Rune_Detonate`): the rune list's
@@ -1885,51 +947,55 @@ impl<'a> PlayerHolder<'a> {
             .attribute_bonuses
             .stats_of(abilities_on.iter().copied());
         Self {
-            tags: tags_of(item).unwrap_or_default(),
-            option_tags,
+            slots,
             effects,
             rules: &content.status_effects,
+            owner,
             filled_slots: gear.map_or_else(Vec::new, filled_slots),
+            active_option: gear.and_then(Gear::held_option).and_then(|held| {
+                MAIN_HAND_OPTIONS
+                    .iter()
+                    .find(|(_, slot_id)| *slot_id == held)
+                    .map(|(alias, _)| *alias)
+            }),
             abilities_on,
             hand_classes,
             stats,
         }
     }
-}
 
-impl Holder for PlayerHolder<'_> {
-    fn tags(&self) -> Vec<&str> {
-        self.tags.iter().map(String::as_str).collect()
+    /// The Mannequin tags of the weapon stance in its hand.
+    pub(super) fn tags(&self) -> Vec<&str> {
+        self.slots.active().iter().map(String::as_str).collect()
     }
 
-    fn has_effect(&self, effect: &str) -> bool {
-        self.rules
-            .by_id(effect)
-            .is_some_and(|rule| self.effects.holds(rule.crc))
+    /// It passes the status effect test `test` (`IfHasStatusEffect`,
+    /// [`StatusEffects::holds_test`]).
+    pub(super) fn status_holds(&self, test: &StatusTest) -> bool {
+        self.effects.holds_test(self.rules, test, self.owner)
     }
 
-    fn item_in_slot(&self, slot: &str) -> bool {
-        self.filled_slots.contains(&slot)
+    /// An item is in the slot of alias `slot` (`ACTIVE_MAIN_HAND_WEAPON`, `MAIN_HAND_OPTION_2`,
+    /// `ACTIVE_OFF_HAND_WEAPON`, ...; [`slot_key`]).
+    pub(super) fn item_in_slot(&self, slot: &str) -> bool {
+        self.filled_slots.contains(&slot_key(slot))
     }
 
-    fn tags_in_slot(&self, slot: &str) -> Vec<&str> {
-        if slot == ACTIVE_MAIN_HAND {
-            return self.tags();
-        }
-        self.option_tags
-            .iter()
-            .find(|(alias, _)| *alias == slot)
-            .map(|(_, tags)| tags.iter().map(String::as_str).collect())
-            .unwrap_or_default()
+    /// The Mannequin tags of the item in slot `slot`: those of its weapon stance.
+    pub(super) fn tags_in_slot(&self, slot: &str) -> Vec<&str> {
+        self.slots.in_slot(slot)
     }
 
-    fn ability_active(&self, ability: &str) -> bool {
+    /// Its passive ability or upgrade `ability` is on.
+    pub(super) fn ability_active(&self, ability: &str) -> bool {
         self.abilities_on
             .iter()
             .any(|own| own.eq_ignore_ascii_case(ability))
     }
 
-    fn required_equipment(&self, classes: &[String]) -> bool {
+    /// An item it holds in a hand (the weapon in the hand or its off-hand shield) has one of the
+    /// item classes `classes` (`ActionConditionHasRequiredEquipment`).
+    pub(super) fn required_equipment(&self, classes: &[String]) -> bool {
         classes.iter().any(|class| {
             self.hand_classes
                 .iter()
@@ -1937,61 +1003,105 @@ impl Holder for PlayerHolder<'_> {
         })
     }
 
-    fn stats(&self) -> AbilityStats {
+    /// What its abilities that are on add to its mana and cooldowns.
+    pub(super) const fn stats(&self) -> AbilityStats {
         self.stats
+    }
+
+    /// It passes the slot test `test` ([`SlotTest::holds`]): a main-hand option is active while
+    /// it is the option in the hand.
+    fn slot_holds(&self, test: &SlotTest) -> bool {
+        test.holds(
+            || self.item_in_slot(&test.slot),
+            || {
+                self.active_option
+                    .is_some_and(|option| option.eq_ignore_ascii_case(&test.slot))
+            },
+        )
     }
 }
 
-/// The mana action `index` of `list` needs to start: the highest of its activation's
-/// `IfManaCost` cost, the spell costs of its own casts and those of the casts of the actions that
-/// run while its fragment plays (`IfFragmentPlaying`: the follow-ups that cast its spells).
-/// Inferred: retail's own check is the activation's `IfManaCost`, which 89 of the 111 actions
-/// that start a cooldown lack; without this check such an action started its cooldown and its
-/// cast was then refused for the mana.
-fn chain_cost(list: &AbilityList, index: usize) -> f32 {
-    let action = &list.actions[index];
-    let own = action
-        .ability
-        .as_ref()
-        .and_then(|ability| ability.mana_cost.as_deref())
-        .and_then(|cost| list.mana_cost(cost));
-    let follow_ups = list.actions.iter().filter(|other| {
-        !action.fragment.is_empty()
-            && other
-                .activation
-                .as_ref()
-                .is_some_and(|activation| tests_fragment(activation, &action.fragment))
-    });
-    std::iter::once(action)
-        .chain(follow_ups)
-        .flat_map(|action| &action.casts)
-        .filter_map(|cast| cast.spell.mana_cost)
-        .chain(own)
-        .fold(0.0, f32::max)
+/// The tests that a player's own facts answer ([`PlayerHolder`]: tags, status effects, slots,
+/// abilities on, equipment, client settings); no running action, marker or input. The clips of
+/// a basic attack read them ([`SimWorld::keep_held_shapes`]), and the player script runner's
+/// engine answers them so ([`super::cage::CageEngine`]).
+pub(super) struct HolderWorld<'a> {
+    holder: &'a PlayerHolder<'a>,
+    tags: Vec<&'a str>,
 }
 
-/// Whether `condition` tests that `fragment` plays (`IfFragmentPlaying`), outside a `Not`.
-fn tests_fragment(condition: &Condition, fragment: &str) -> bool {
-    match condition {
-        Condition::All(parts) | Condition::Any(parts) => {
-            parts.iter().any(|part| tests_fragment(part, fragment))
+impl<'a> HolderWorld<'a> {
+    /// The tests of `holder`, with the tags of the weapon stance in its hand.
+    pub(super) fn of(holder: &'a PlayerHolder<'a>) -> Self {
+        Self {
+            tags: holder.tags(),
+            holder,
         }
-        Condition::FragmentPlaying(Some(name)) => name.eq_ignore_ascii_case(fragment),
-        _ => false,
+    }
+
+    /// The player's own facts.
+    pub(super) const fn holder(&self) -> &PlayerHolder<'a> {
+        self.holder
+    }
+}
+
+impl CageWorld for HolderWorld<'_> {
+    fn tag(&self, tag: &str) -> bool {
+        self.tags.iter().any(|own| own.eq_ignore_ascii_case(tag))
+    }
+
+    fn marker(&self, _marker: &str) -> bool {
+        false
+    }
+
+    fn input(&self, _input: &str) -> bool {
+        false
+    }
+
+    fn status_effect(&self, test: &StatusTest) -> bool {
+        self.holder.status_holds(test)
+    }
+
+    fn ability_active(&self, ability: &str) -> bool {
+        self.holder.ability_active(ability)
+    }
+
+    fn item_in_slot(&self, test: &SlotTest) -> bool {
+        self.holder.slot_holds(test)
+    }
+
+    fn slot_holds_item(&self, slot: &str) -> bool {
+        self.holder.item_in_slot(slot)
+    }
+
+    fn tag_in_slot(&self, tag: &str, slot: &str) -> bool {
+        self.holder
+            .tags_in_slot(slot)
+            .iter()
+            .any(|own| own.eq_ignore_ascii_case(tag))
+    }
+
+    fn config_var(&self, variable: &str) -> bool {
+        CLIENT_SETTINGS_ON.contains(&variable)
+    }
+
+    fn required_equipment(&self, classes: &[String]) -> bool {
+        self.holder.required_equipment(classes)
     }
 }
 
 /// The slot aliases that `IfItemInSlot` tests (Observed in the player ability lists:
 /// `MAIN_HAND_OPTION_1` and `_2` 762 times each, `ACTIVE_MAIN_HAND_WEAPON` 39,
-/// `ACTIVE_OFF_HAND_WEAPON` 19) that hold an item of `gear`: the weapon in the hand, the off-hand
-/// item worn with it, and each main-hand option slot with a weapon.
+/// `ACTIVE_OFF_HAND_WEAPON` 19) that hold an item of `gear`, by their keys ([`slot_key`]): the
+/// weapon in the hand, the off-hand item worn with it ([`OFF_HAND`]), and each main-hand option
+/// slot with a weapon.
 fn filled_slots(gear: &Gear) -> Vec<&'static str> {
     let mut filled = Vec::new();
     if gear.main_weapon().is_some() {
         filled.push(ACTIVE_MAIN_HAND);
     }
     if gear.off_hand_weapon().is_some() {
-        filled.push(ACTIVE_OFF_HAND);
+        filled.push(OFF_HAND);
     }
     filled.extend(
         MAIN_HAND_OPTIONS
@@ -2001,7 +1111,6 @@ fn filled_slots(gear: &Gear) -> Vec<&'static str> {
     );
     filled
 }
-
 /// A player that casts a spell.
 pub(super) struct Caster {
     pub(super) entity: Entity,
@@ -2037,63 +1146,15 @@ pub(super) struct EffectFlight {
     land_ms: u64,
 }
 
-/// The marker of a fragment entry that shows an ability's aim view ([`AbilityRun::aims`]).
-const ABILITY_AIM_MARKER: &str = "AimDownSightsAbility";
-/// The CAGE input names of the ability keys (`ability1` to `ability3`).
-const ABILITY_INPUT_PREFIX: &str = "ability";
-
 impl SimWorld {
-    /// Reads the ability key presses in the input `records` of player `entity`: a key names the
-    /// mapped ability that the lists of the weapon in its hand start.
-    pub(super) fn ability_presses(&mut self, entity: Entity, records: &[InputRecord]) {
-        // A silence or a stun keeps the ability keys from starting anything.
-        if !self.player_control(entity).may_cast() {
-            return;
-        }
-        let data = Arc::clone(&self.combat.data);
-        let Some(mut player) = self.world.get_mut::<Player>(entity) else {
-            return;
-        };
-        let player = &mut *player;
-        let Some((item, _)) = player.gear.as_ref().and_then(Gear::main_weapon) else {
-            return;
-        };
-        let lists = lists_on(&data, player.gear.as_ref(), item);
-        let mapped: Vec<Option<u32>> = (0..nw_messages::MAX_MAPPED_SLOTS)
-            .map(|key| ability_of_key(&lists, player.masteries.mapped_to(key)))
-            .collect();
-        if tracing::enabled!(tracing::Level::DEBUG) {
-            let keys: Vec<String> = records
-                .iter()
-                .flat_map(|record| data.ability_inputs_on(|number| record.input_on(number)))
-                .filter(|input| input.starts_with(ABILITY_INPUT_PREFIX))
-                .collect();
-            if !keys.is_empty() {
-                tracing::debug!(
-                    player = player.number,
-                    item,
-                    lists = lists.len(),
-                    ?mapped,
-                    ?keys,
-                    "ability keys"
-                );
-            }
-        }
-        player.abilities.press(
-            records,
-            |key| mapped.get(key).copied().flatten(),
-            |record| data.ability_inputs_on(|number| record.input_on(number)),
-        );
-    }
-
     /// Keeps the melee shapes of the basic attack `attack` of player `entity` that strike now: a
     /// shape whose clip has a run-time condition strikes while it holds for the player's
     /// abilities, effects and hands ([`MeleeShape::condition`]; Observed: the great axe's heavy
     /// attack has a plain sphere and a `ReaperPass1PullHeavy` pull sphere,
     /// `playermaleanims_2h_meleeattach.adb`). Its grit windows are kept the same way
     /// ([`GritWindow::condition`]: `GRIT_On_Basic_Attacks` is `IfAbilityActive`). The test reads
-    /// no ability run: a basic attack is not an action of the ability lists. A player with no
-    /// weapon item has no abilities of one: only the shapes and windows without a condition stay.
+    /// the player's own facts only ([`SimWorld::with_holder_world`]). A player with no weapon
+    /// item has no abilities of one: only the shapes and windows without a condition stay.
     ///
     /// [`MeleeShape::condition`]: nw_content::player_attacks::MeleeShape::condition
     /// [`GritWindow::condition`]: nw_content::player_attacks::GritWindow::condition
@@ -2101,13 +1162,23 @@ impl SimWorld {
         if !attack.has_run_time_conditions() {
             return;
         }
-        let Some((item, player)) = self.world.get::<Player>(entity).and_then(|player| {
-            let (item, _) = player.gear.as_ref().and_then(Gear::main_weapon)?;
-            Some((item, player))
-        }) else {
+        let kept = self.with_holder_world(entity, |world| {
+            attack.keep_held(|condition| condition.holds_in(world));
+        });
+        if kept.is_none() {
             attack.keep_held(|_| false);
-            return;
-        };
+        }
+    }
+
+    /// What `read` gives over the tests that the own facts of player `entity` answer, with the
+    /// weapon item in its main hand ([`HolderWorld`]); `None` for a player with no weapon item.
+    pub(super) fn with_holder_world<T>(
+        &self,
+        entity: Entity,
+        read: impl FnOnce(&HolderWorld<'_>) -> T,
+    ) -> Option<T> {
+        let player = self.world.get::<Player>(entity)?;
+        let (item, _) = player.gear.as_ref().and_then(Gear::main_weapon)?;
         let holder = PlayerHolder::of(
             (&self.combat.data, &self.content),
             (
@@ -2115,111 +1186,101 @@ impl SimWorld {
                 player.gear.as_ref(),
                 &player.attributes,
                 &player.status_effects,
+                player.number,
             ),
             item,
         );
-        let world = HolderWorld {
-            tags: holder.tags(),
-            holder: &holder,
-        };
-        attack.keep_held(|condition| condition.holds_in(&world));
+        Some(read(&HolderWorld::of(&holder)))
     }
 
-    /// Runs the ability lists of the weapon in each player's hand at `now_ms`: the status effects
-    /// an ability applies go on its player; its casts go to [`SimWorld::cast_ability_spell`]; a
-    /// started ability fires the `OnPerform` abilities of its player's curse effects
-    /// ([`SimWorld::ability_performed`]).
-    /// Gives the hits of the spells; lands the status effects of friendly projectiles due and
-    /// runs the spell areas ([`super::spell_areas`]).
+    /// Gives each player's mana back at `now_ms` (its max and regen by the stats of the
+    /// abilities it holds), and carries out what its ability state asked since the last tick
+    /// ([`AbilityRun::take_events`]): the casts go to [`SimWorld::cast_ability_spell`], the
+    /// strikes start and stop, and a performed ability fires the `OnPerform` abilities of its
+    /// player's curse effects ([`SimWorld::ability_performed`]) and the held passives'
+    /// triggers. Gives the hits of the spells; lands the status effects of friendly projectiles
+    /// due and runs the spell areas ([`super::spell_areas`]).
     pub(super) fn tick_abilities(
         &mut self,
         now_ms: u64,
     ) -> Vec<Result<AttackOutcome, AttackRefusal>> {
         let data = Arc::clone(&self.combat.data);
         let content = Arc::clone(&self.content);
-        let rules = &content.status_effects;
-        let server_ms = self.server_ms;
         let mut casts: Vec<(Entity, String, Box<SpellRow>, CastKind)> = Vec::new();
-        let mut strikes: Vec<(Entity, Box<BasicAttack>)> = Vec::new();
-        // The abilities used and ended this tick, by player (CRC-32 of the lowercase id).
-        let mut performed: Vec<(Entity, u32)> = Vec::new();
-        let mut ended: Vec<(Entity, u32)> = Vec::new();
+        // Each strike with its start ([`hit_start_ms`]).
+        let mut strikes: Vec<(Entity, u64, Box<BasicAttack>, f32, u64)> = Vec::new();
+        let mut cuts: Vec<(Entity, u64)> = Vec::new();
+        // The abilities performed and those whose action ended, by player (CRC-32 of the
+        // lowercase id).
+        let mut performed: Vec<(Entity, Trigger, u32)> = Vec::new();
         let mut query = self.world.query::<(Entity, &mut Player)>();
         for (entity, mut player) in query.iter_mut(&mut self.world) {
             let player = &mut *player;
-            let held = player.gear.as_ref().and_then(Gear::main_weapon);
-            let Some((item, _)) = held else {
-                continue;
-            };
-            let lists = lists_on(&data, player.gear.as_ref(), item);
-            if lists.is_empty() {
-                player.abilities.inputs_read();
-                continue;
-            }
-            let holder = PlayerHolder::of(
+            let item = player
+                .gear
+                .as_ref()
+                .and_then(Gear::main_weapon)
+                .map_or("", |(item, _)| item);
+            let stats = PlayerHolder::of(
                 (&data, &content),
                 (
                     &player.masteries,
                     player.gear.as_ref(),
                     &player.attributes,
                     &player.status_effects,
+                    player.number,
                 ),
                 item,
-            );
-            let events = player.abilities.tick(&lists, &holder, now_ms, server_ms);
-            let number = player.number;
-            for event in events {
+            )
+            .stats();
+            player.abilities.mana.set_stats(stats);
+            player.abilities.mana.regen(now_ms);
+            for event in player.abilities.take_events() {
                 match event {
-                    AbilityEvent::Effects(effects) => {
-                        for effect in effects {
-                            player.status_effects.add_by_id(
-                                rules,
-                                &effect,
-                                OWN_EFFECT_POTENCY,
-                                number,
-                                server_ms,
-                            );
-                        }
-                    }
                     AbilityEvent::Cast {
                         action,
                         spell,
                         kind,
                     } => casts.push((entity, action, spell, kind)),
-                    AbilityEvent::Started { ability, frame } => {
-                        performed.push((entity, ability));
-                        if let Some(play) = data.player_sequences().ability(ability) {
-                            player.slayer.ability_started(
-                                ability,
-                                play,
-                                super::members::own_state_counter(frame),
-                            );
-                        }
+                    AbilityEvent::Performed { ability } => {
+                        performed.push((entity, Trigger::Performed, ability));
                     }
-                    AbilityEvent::Casting { ability } => {
-                        if let Some(play) = data.player_sequences().ability(ability) {
-                            player.slayer.ability_cast(ability, play);
-                        }
+                    AbilityEvent::AfterPerformed { ability } => {
+                        performed.push((entity, Trigger::AfterPerformed, ability));
                     }
-                    AbilityEvent::Ended { ability } => {
-                        player.slayer.ability_ended(ability);
-                        ended.push((entity, ability));
-                    }
-                    AbilityEvent::Strike(attack) => strikes.push((entity, attack)),
+                    AbilityEvent::Strike {
+                        strike,
+                        attack,
+                        steer_until_ms,
+                        record,
+                        fragment_elapsed_ms,
+                    } => strikes.push((
+                        entity,
+                        strike,
+                        attack,
+                        steer_until_ms,
+                        hit_start_ms(
+                            player.abilities.record_ms(record, now_ms),
+                            fragment_elapsed_ms,
+                        ),
+                    )),
+                    AbilityEvent::StrikeCut(strike) => cuts.push((entity, strike)),
                 }
             }
         }
-        for (entity, attack) in strikes {
-            self.start_ability_strike(entity, *attack, now_ms);
+        for (entity, strike, attack, steer_until_ms, started_ms) in strikes {
+            self.start_ability_strike(entity, (strike, *attack, steer_until_ms), started_ms);
+        }
+        for (entity, strike) in cuts {
+            self.cut_ability_strike(entity, Some(strike), now_ms);
         }
         // The `OnPerform` abilities of the curse effects ([`super::afflictions`]) and the
         // held passives' `AbilityTrigger` rows ([`super::passives`]).
-        for (entity, ability) in performed {
-            self.ability_performed(entity);
-            self.performed_passives(entity, (Trigger::Performed, ability), now_ms);
-        }
-        for (entity, ability) in ended {
-            self.performed_passives(entity, (Trigger::AfterPerformed, ability), now_ms);
+        for (entity, trigger, ability) in performed {
+            if trigger == Trigger::Performed {
+                self.ability_performed(entity);
+            }
+            self.performed_passives(entity, (trigger, ability), now_ms);
         }
         let mut results = Vec::new();
         for (entity, action, spell, kind) in casts {
@@ -2229,7 +1290,6 @@ impl SimWorld {
         results.extend(self.tick_spell_areas(now_ms));
         results
     }
-
     /// Casts `spell` of ability action `action` for player `entity` at `now_ms`: a spell with a
     /// projectile flies ([`SimWorld::fire_ability_spell`]), any other opens its area at once
     /// ([`SimWorld::ability_spell_area`]).
@@ -2255,7 +1315,7 @@ impl SimWorld {
         match spell.projectile {
             Some(projectile) => self.fire_ability_spell(&caster, spell, projectile, now_ms),
             None => {
-                self.ability_spell_area(&caster, spell, now_ms);
+                self.ability_spell_area(&caster, action, spell, now_ms);
                 Vec::new()
             }
         }
@@ -2449,9 +1509,43 @@ impl SimWorld {
     /// (live 2026-11-12: without it the upgraded Slam left no damage over time). Inferred: an
     /// area that flies nowhere opens its secondary where it opens itself, as a projectile's
     /// opens where the projectile ends.
-    fn ability_spell_area(&mut self, caster: &Caster, spell: &SpellRow, now_ms: u64) {
+    fn ability_spell_area(&mut self, caster: &Caster, action: &str, spell: &SpellRow, now_ms: u64) {
         let reach_m = spell.cast_distance_m.unwrap_or_default().max(0.0);
-        let at = aimed_point(&*self.ground, caster, reach_m, now_ms);
+        // Self-cast Life Staff spells (`*_SelfCast`, `*_SelfLoop`, `*_Self*` in
+        // `player-abilities.json`: `Spell_LifeStaff_LightsEmbrace_Self`,
+        // `Spell_LifeStaff_DivineEmbrace_Self*`, `Spell_LifeStaff_SacredGround_Self*`) carry
+        // `cast_distance_m: 25.0` from the shared spell row, yet target the caster at `caster.from`.
+        // Single-target friendly heals (`target_types: "Friend"`, `radius_m <= 1.0`, `reach_m > 0`,
+        // i.e. `Spell_LifeStaff_LightsEmbrace` and `Spell_LifeStaff_DivineEmbrace*`) snap to a
+        // friendly player near the aim point when one is present and default to `caster.from`
+        // otherwise (live 2026-12-05 `live-20261205a` 01:00:26 UTC: `Spell_LifeStaff_LightsEmbrace`
+        // with `radius_m = 0.5` landed 1.08 m ahead on the ground and missed the solo caster).
+        let self_cast = action.ends_with("_SelfCast")
+            || action.ends_with("_SelfLoop")
+            || spell.id.contains("_Self");
+        let single_friend_heal = spell.target_types.as_deref() == Some("Friend")
+            && spell.radius_m.is_some_and(|radius| radius <= 1.0)
+            && reach_m > 0.0;
+        let at = if self_cast {
+            caster.from
+        } else if single_friend_heal {
+            let aimed = aimed_point(&*self.ground, caster, reach_m, now_ms);
+            const FRIEND_SNAP_M: f32 = 2.5;
+            self.friend_places(caster.entity)
+                .into_iter()
+                .map(|(_, pos, _)| pos)
+                .filter(|pos| {
+                    pos.horizontal_distance(caster.from) <= reach_m
+                        && pos.horizontal_distance(aimed) <= FRIEND_SNAP_M
+                })
+                .min_by(|a, b| {
+                    a.horizontal_distance(aimed)
+                        .total_cmp(&b.horizontal_distance(aimed))
+                })
+                .unwrap_or(caster.from)
+        } else {
+            aimed_point(&*self.ground, caster, reach_m, now_ms)
+        };
         let heal_base = self.spell_heal_base(caster.entity);
         self.open_spell_area(SpellArea::new(caster, spell, at, now_ms, heal_base));
         if let Some(secondary) = &spell.secondary {
@@ -2472,6 +1566,20 @@ impl SimWorld {
             || self.combat.data.weapon().base_damage,
             |(weapon, gear_score)| weapon.base_damage * weapon_damage_scale(gear_score),
         )
+    }
+
+    /// The base of the `HealthModifierDamageBased` damage of the spell effects of player
+    /// `caster` on its enemies: the heal base ([`SimWorld::spell_heal_base`]) times the
+    /// attribute scaling of the weapon in its hand (else the config's), as a hit of it scales
+    /// ([`SimWorld::hit_paced`]). Inferred from the data: Ice Storm's damage row
+    /// `IceMagic_IceStorm` holds `DmgCoef` 0.17 and its effect `IceMagic_IceStorm_Damage`
+    /// `HealthModifierDamageBased` -0.17, so a tick takes what the storm's first hit takes
+    /// before the target's armor.
+    pub(super) fn spell_damage_base(&self, caster: Entity) -> f64 {
+        let weapon = self
+            .held_weapon(caster)
+            .map_or_else(|| *self.combat.data.weapon(), |(weapon, _)| weapon);
+        self.spell_heal_base(caster) * self.damage_scaling(caster, &weapon)
     }
 
     /// The living players within `radius` of `centre`.
@@ -2549,14 +1657,18 @@ impl SimWorld {
         self.content.attribute_damage.heal_scaling(level, focus) * outgoing
     }
 
-    /// Puts the spell `effects` of player `source` on mob `mob` of this sim (a mob of another
-    /// sim holds its effects there: Unknown how retail moves them, so they stay off); with
-    /// `keep_held`, an effect it holds stays as it is.
+    /// Puts the spell `effects` of `source`, whose spell hits for `hit_amount`, on mob `mob` of
+    /// this sim (a mob of another sim holds its effects there: Unknown how retail moves them,
+    /// so they stay off); with `keep_held`, an effect it holds stays as it is. An effect with
+    /// `HealthModifierDamageBased` changes the mob's health by its share of `hit_amount` each
+    /// tick: Ice Storm's `IceMagic_IceStorm_Damage` (-0.17 each 0.33 s). Before, live
+    /// 2026-12-03: the mob's effects held no hit, so the storm's ticks took 0 and only its first
+    /// hit hurt.
     pub(super) fn spell_effects_on_mob(
         &mut self,
         mob: u64,
         effects: &[String],
-        source: u64,
+        (source, hit_amount): (u64, f64),
         keep_held: bool,
     ) {
         if effects.is_empty() || self.mobs.get(mob).is_none() {
@@ -2570,7 +1682,7 @@ impl SimWorld {
             if keep_held && holds_effect(held, rules, effect) {
                 continue;
             }
-            held.add_by_id(rules, effect, OWN_EFFECT_POTENCY, source, server_ms);
+            held.add_spell_effect(rules, effect, source, hit_amount, server_ms);
         }
     }
 
@@ -2806,13 +1918,12 @@ fn effect_crcs(rules: &StatusEffectRules, effects: &[String]) -> Vec<u32> {
 mod tests {
     use std::collections::BTreeMap;
 
-    use nw_content::player_abilities::{
-        AbilityCast, FragmentMarker, FragmentRow, FragmentTransition,
-    };
+    use nw_content::player_abilities::{AbilityList, ListAction};
     use nw_content::player_attacks::Flight;
+    use nw_content::player_cage::{CageList, PlayerCage};
     use nw_content::status_effects::{EffectSourceRow, StatusEffectSource};
-    use nw_formats::mannequin::{AbilityUse, TagActivity};
-    use nw_messages::InputSlots;
+    use nw_formats::mannequin::AbilityUse;
+    use nw_sim_core::cage_runner::RunnerSide;
 
     use super::*;
     use crate::combat::test_support::TEST_SWORD_DAMAGE;
@@ -2876,18 +1987,21 @@ mod tests {
         );
     }
 
+    /// The ability of the ledger tests ([`ledger_runner`]), its cooldown and its spell's cost.
     const SMITE: &str = "Ability_Life_Staff_Smite";
-    /// The upgrade the test staff holder has.
-    const UPGRADE: &str = "Upgrade_LifeStaff_Smite";
-    const FOLLOW_UP: &str = "Smite_Cast";
-    const MARKER: &str = "Magic_IsReadying_Smite";
     const COOLDOWN_MS: u64 = 4_000;
     const COST: f32 = 16.0;
-    const FRAGMENT_MS: u64 = 1_000;
-    const MARKER_START_MS: u64 = 200;
     const SERVER_MS: u64 = 846_279_677_606;
-    /// The input value and bit of ability key 1 (402 = 6 x 64 + 18).
-    const KEY_1: (usize, u32) = (6, 18);
+    /// The use of [`SMITE`] in the ledger test list: its move, its cooldown and its perform.
+    const USE: ActionRef = ActionRef { list: 0, action: 0 };
+    /// The step a transition clip of [`USE`] asks for: it performs [`SMITE`] too.
+    const FOLLOW_UP: ActionRef = ActionRef { list: 0, action: 1 };
+    /// The key of the test press.
+    const KEY: usize = 1;
+    /// The own state number of the test record.
+    const COUNTER: u16 = 7_700;
+    /// A mana clip's cost (the flame thrower's cost id).
+    const CLIP_COST: f32 = 2.5;
     /// Yaw toward -x.
     const FACING_WEST: f32 = std::f32::consts::FRAC_PI_2;
     const MOB_X: f32 = CELL_M / 2.0;
@@ -2912,36 +2026,418 @@ mod tests {
     const FOCUS_MANA_MAX: f32 = 110.0;
     /// [`COOLDOWN_MS`] x 0.97.
     const FOCUS_COOLDOWN_MS: u64 = 3_880;
+    /// One second of mana regen.
+    const REGEN_PROBE_MS: u64 = 1_000;
+
+    /// An action of the ledger test list named `name` with the ability parts `ability`.
+    fn action(name: &str, ability: AbilityUse) -> ListAction {
+        ListAction {
+            name: name.to_owned(),
+            fragment: String::new(),
+            activation: None,
+            deactivation: None,
+            tag_activities: Vec::new(),
+            ability: Some(ability),
+            casts: Vec::new(),
+            charge_take: None,
+            move_clears: Vec::new(),
+            group_clears: Vec::new(),
+            fragment_cases: Vec::new(),
+            state_activities: Vec::new(),
+        }
+    }
+
+    /// A runner whose one list holds [`USE`] and [`FOLLOW_UP`], with [`SMITE`]'s cooldown.
+    fn ledger_runner() -> CageRunner {
+        let list = AbilityList {
+            actions: vec![
+                action(
+                    "Smite",
+                    AbilityUse {
+                        move_name: Some(SMITE.to_owned()),
+                        performs: vec![SMITE.to_owned()],
+                        starts_cooldowns: vec![SMITE.to_owned()],
+                        ..AbilityUse::default()
+                    },
+                ),
+                action(
+                    "Smite_Cast",
+                    AbilityUse {
+                        performs: vec![SMITE.to_owned()],
+                        ..AbilityUse::default()
+                    },
+                ),
+            ],
+            cooldowns_ms: BTreeMap::from([(SMITE.to_owned(), COOLDOWN_MS)]),
+            ..AbilityList::default()
+        };
+        CageRunner::new(
+            Arc::new(PlayerCage {
+                lists: vec![CageList {
+                    list,
+                    ..CageList::default()
+                }],
+                ..PlayerCage::default()
+            }),
+            Arc::default(),
+            Arc::default(),
+            RunnerSide::Server,
+        )
+    }
+
+    /// The test record at sim time `now_ms` with the ability stats `stats`.
+    fn record(stats: AbilityStats, now_ms: u64) -> AbilityRecord {
+        AbilityRecord {
+            stats,
+            key: KEY,
+            counter: COUNTER,
+            now_ms,
+            server_ms: SERVER_MS + now_ms,
+        }
+    }
+
+    /// The test record at sim time 0 with no ability stats.
+    fn first_record() -> AbilityRecord {
+        record(AbilityStats::default(), 0)
+    }
+
+    /// A hit of the test combat data.
+    fn hit() -> Box<BasicAttack> {
+        Box::new(
+            crate::combat::test_support::test_player_attacks()
+                .stance(nw_content::player_attacks::stance_key(
+                    crate::combat::test_support::TEST_SWORD_STANCE,
+                ))
+                .and_then(|stance| stance.light.clone())
+                .expect("light attack"),
+        )
+    }
+
+    /// The cast of the test spell by [`USE`] as `kind`, from a cast clip or not.
+    fn cast(kind: CastKind, from_clip: bool) -> AbilityEffect {
+        AbilityEffect::Cast {
+            action: USE,
+            spell: Box::new(spell()),
+            kind,
+            from_clip,
+        }
+    }
+
+    /// The spells `events` cast.
+    fn casts(events: &[AbilityEvent]) -> usize {
+        events
+            .iter()
+            .filter(|event| matches!(event, AbilityEvent::Cast { .. }))
+            .count()
+    }
+
+    #[test]
+    fn a_started_use_starts_its_cooldown_for_the_press_key_and_performs_its_ability() {
+        let runner = ledger_runner();
+        let mut run = AbilityRun::default();
+        let smite = lowercase_crc32(SMITE);
+        run.apply(
+            vec![AbilityEffect::Started {
+                action: USE,
+                from: None,
+            }],
+            &runner,
+            &first_record(),
+        );
+        let start_us = SERVER_MS * US_PER_MS;
+        assert_eq!(
+            run.take_cooldown_changes(),
+            [(
+                KEY,
+                AbilityCooldown {
+                    ability: smite,
+                    end_us: start_us + COOLDOWN_MS * US_PER_MS,
+                    start_us,
+                }
+            )]
+        );
+        let test = CooldownTest {
+            ability: SMITE.to_owned(),
+            infinite: false,
+        };
+        assert!(run.cooldown_test(&test, COOLDOWN_MS - 1));
+        assert!(!run.cooldown_test(&test, COOLDOWN_MS), "over at its end");
+        assert_eq!(
+            run.take_events(),
+            [AbilityEvent::Performed { ability: smite }]
+        );
+    }
+
+    #[test]
+    fn a_performed_ability_ends_with_its_action_unless_its_clip_hands_it_on() {
+        let runner = ledger_runner();
+        let smite = lowercase_crc32(SMITE);
+        let mut run = AbilityRun::default();
+        let use_starts = AbilityEffect::Started {
+            action: USE,
+            from: None,
+        };
+        run.apply(vec![use_starts.clone()], &runner, &first_record());
+        run.take_events();
+        run.apply(
+            vec![
+                AbilityEffect::Stopped(USE),
+                AbilityEffect::Started {
+                    action: FOLLOW_UP,
+                    from: Some(USE),
+                },
+            ],
+            &runner,
+            &first_record(),
+        );
+        assert_eq!(
+            run.take_events(),
+            [AbilityEvent::Performed { ability: smite }],
+            "handed on: the follow-up performs it, nothing ends"
+        );
+        run.apply(
+            vec![AbilityEffect::Stopped(FOLLOW_UP)],
+            &runner,
+            &first_record(),
+        );
+        assert_eq!(
+            run.take_events(),
+            [AbilityEvent::AfterPerformed { ability: smite }]
+        );
+        run.apply(
+            vec![use_starts, AbilityEffect::Stopped(USE)],
+            &runner,
+            &first_record(),
+        );
+        assert_eq!(
+            run.take_events(),
+            [
+                AbilityEvent::Performed { ability: smite },
+                AbilityEvent::AfterPerformed { ability: smite }
+            ],
+            "a stop with no hand-on ends it"
+        );
+    }
+
+    #[test]
+    fn a_cast_pays_its_spell_a_channel_nothing_and_a_fragment_s_clips_once() {
+        let runner = ledger_runner();
+        let mut run = AbilityRun::default();
+        run.apply(vec![cast(CastKind::Plain, false)], &runner, &first_record());
+        assert!((run.mana.current - (MANA_MAX - COST)).abs() < f32::EPSILON);
+        run.apply(
+            vec![cast(CastKind::Channel, false)],
+            &runner,
+            &first_record(),
+        );
+        assert!(
+            (run.mana.current - (MANA_MAX - COST)).abs() < f32::EPSILON,
+            "a channel's clips pay it"
+        );
+        run.apply(
+            vec![cast(CastKind::Plain, true), cast(CastKind::Plain, true)],
+            &runner,
+            &first_record(),
+        );
+        assert!(
+            (run.mana.current - (MANA_MAX - 2.0 * COST)).abs() < f32::EPSILON,
+            "the clips of one fragment pay one spell"
+        );
+        run.apply(
+            vec![AbilityEffect::Fragment(USE), cast(CastKind::Plain, true)],
+            &runner,
+            &first_record(),
+        );
+        assert!(
+            (run.mana.current - (MANA_MAX - 3.0 * COST)).abs() < f32::EPSILON,
+            "the next fragment's clips pay again"
+        );
+        assert_eq!(casts(&run.take_events()), 5);
+    }
+
+    #[test]
+    fn a_cast_with_too_little_mana_casts_nothing() {
+        let runner = ledger_runner();
+        let mut run = AbilityRun::default();
+        run.mana.restore(COST - 1.0);
+        run.apply(vec![cast(CastKind::Plain, false)], &runner, &first_record());
+        assert!((run.mana.current - (COST - 1.0)).abs() < f32::EPSILON);
+        assert!(run.take_events().is_empty());
+    }
+
+    #[test]
+    fn a_raycast_places_the_spell_until_the_next_use_starts() {
+        let runner = ledger_runner();
+        let mut run = AbilityRun::default();
+        let mana = run.mana.current;
+        run.apply(
+            vec![cast(CastKind::Raycast, false)],
+            &runner,
+            &first_record(),
+        );
+        assert!(run.spell_placed());
+        assert!(run.take_events().is_empty(), "a raycast spawns no spell");
+        assert!(
+            (run.mana.current - mana).abs() < f32::EPSILON,
+            "a raycast pays nothing"
+        );
+        run.apply(
+            vec![AbilityEffect::Started {
+                action: USE,
+                from: None,
+            }],
+            &runner,
+            &first_record(),
+        );
+        assert!(!run.spell_placed(), "a new use: no spell placed yet");
+    }
+
+    #[test]
+    fn a_strike_is_cut_when_its_fragment_ends() {
+        let runner = ledger_runner();
+        let mut run = AbilityRun::default();
+        let strike = || AbilityEffect::Strike {
+            action: USE,
+            hit: hit(),
+            steer_until_ms: 0.0,
+            fragment_elapsed_ms: TICK_MS,
+        };
+        run.apply(
+            vec![strike(), AbilityEffect::Fragment(USE), strike()],
+            &runner,
+            &first_record(),
+        );
+        run.apply(vec![AbilityEffect::Stopped(USE)], &runner, &first_record());
+        let numbers: Vec<(bool, u64)> = run
+            .take_events()
+            .into_iter()
+            .filter_map(|event| match event {
+                AbilityEvent::Strike { strike, .. } => Some((true, strike)),
+                AbilityEvent::StrikeCut(strike) => Some((false, strike)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(numbers, [(true, 0), (false, 0), (true, 1), (false, 1)]);
+    }
+
+    #[test]
+    fn mana_clips_pay_and_a_rune_takes_its_charge() {
+        let runner = ledger_runner();
+        let mut run = AbilityRun::default();
+        run.charge.gain(MAX_CHARGE);
+        run.apply(
+            vec![
+                AbilityEffect::ManaPay {
+                    action: USE,
+                    cost: CLIP_COST,
+                },
+                AbilityEffect::ChargeTake {
+                    action: USE,
+                    amount: 100,
+                },
+            ],
+            &runner,
+            &first_record(),
+        );
+        assert!((run.mana.current - (MANA_MAX - CLIP_COST)).abs() < f32::EPSILON);
+        assert!(run.charge.points().abs() < f32::EPSILON);
+        run.mana.restore(1.0);
+        run.apply(
+            vec![AbilityEffect::ManaPay {
+                action: USE,
+                cost: CLIP_COST,
+            }],
+            &runner,
+            &first_record(),
+        );
+        assert!(run.mana.current.abs() < f32::EPSILON, "down to 0");
+    }
+
+    /// A shot waits for the attack input with its record and its fragment's own time in that
+    /// record, from which its fire time counts ([`hit_start_ms`]).
+    #[test]
+    fn a_basic_shot_waits_for_the_attack_input_with_its_record() {
+        let runner = ledger_runner();
+        let mut run = AbilityRun::default();
+        run.apply(
+            vec![AbilityEffect::Shot {
+                action: USE,
+                hit: hit(),
+                fragment_elapsed_ms: TICK_MS,
+            }],
+            &runner,
+            &first_record(),
+        );
+        assert!(run.take_events().is_empty());
+        assert_eq!(
+            run.take_shots(),
+            [FiredShot {
+                record: COUNTER,
+                attack: hit(),
+                fragment_elapsed_ms: TICK_MS,
+            }]
+        );
+    }
+
+    #[test]
+    fn the_markers_of_the_running_fragments_hold_the_moves() {
+        let mut run = AbilityRun::default();
+        run.set_markers(MoveMarkers::read(|marker| marker == FORCE_STRAFE_MARKER));
+        assert!(run.strafes());
+        assert!(!run.aims() && !run.force_walks());
+        run.set_markers(MoveMarkers::read(|marker| {
+            marker == FORCE_WALK_MARKER || marker == ABILITY_AIM_MARKER
+        }));
+        assert!(!run.strafes());
+        assert!(run.aims() && run.force_walks());
+    }
+
+    #[test]
+    fn focus_shares_raise_the_mana_max_and_regen_and_shorten_the_cooldown() {
+        let runner = ledger_runner();
+        let stats = AbilityStats {
+            max_mana: FOCUS_MAX_MANA_SHARE,
+            mana_rate: 0.0,
+            cooldown: FOCUS_COOLDOWN_SHARE,
+        };
+        let mut run = AbilityRun::default();
+        run.mana.set_stats(stats);
+        assert!((run.mana.max - FOCUS_MANA_MAX).abs() < 1e-3);
+        run.apply(
+            vec![AbilityEffect::Started {
+                action: USE,
+                from: None,
+            }],
+            &runner,
+            &record(stats, 0),
+        );
+        let test = CooldownTest {
+            ability: SMITE.to_owned(),
+            infinite: false,
+        };
+        assert!(run.cooldown_test(&test, FOCUS_COOLDOWN_MS - 1));
+        assert!(!run.cooldown_test(&test, FOCUS_COOLDOWN_MS));
+        // Focus 250 (`Foc_Bonus_25_1`, `Foc_Bonus_100_1`) adds its `ManaRate` share: one second
+        // gives back the retail rate.
+        run.mana.set_stats(AbilityStats {
+            mana_rate: f64::from(RETAIL_MANA_RATE_SHARE),
+            ..stats
+        });
+        run.mana.current = 0.0;
+        run.mana.regen(0);
+        run.mana.regen(REGEN_PROBE_MS);
+        assert!(
+            (run.mana.current - RETAIL_MANA_REGEN_PER_S).abs() < 1e-3,
+            "the retail rate at Focus 250: {}",
+            run.mana.current
+        );
+    }
     const GROUND: &str = "Status_Ability_Lifestaff_SacredGround";
     const GROUND_EFFECT_S: f64 = 30.0;
     /// Sacred Ground's `Duration`.
     const GROUND_MS: i64 = 12_000;
     /// To the mob (10 m) at 30 m/s, and a little.
     const BOLT_TO_FAR_MS: u64 = 340;
-
-    struct Staff;
-
-    impl Holder for Staff {
-        fn tags(&self) -> Vec<&str> {
-            vec!["MagicStaff", "Heal"]
-        }
-
-        fn has_effect(&self, _: &str) -> bool {
-            false
-        }
-
-        fn item_in_slot(&self, _: &str) -> bool {
-            true
-        }
-
-        fn ability_active(&self, ability: &str) -> bool {
-            ability == UPGRADE
-        }
-
-        fn stats(&self) -> AbilityStats {
-            AbilityStats::default()
-        }
-    }
 
     fn spell() -> SpellRow {
         SpellRow {
@@ -2960,591 +2456,6 @@ mod tests {
             clear_on_end: false,
             secondary: None,
         }
-    }
-
-    /// Smite: a start action on its key (mana, no cooldown, the staff's tag) that starts the
-    /// cooldown, and a follow-up while the start's fragment plays that casts at its marker.
-    fn list() -> AbilityList {
-        let start = ListAction {
-            charge_take: None,
-            move_clears: Vec::new(),
-            group_clears: Vec::new(),
-            name: SMITE.to_owned(),
-            fragment: SMITE.to_owned(),
-            activation: Some(Condition::All(vec![
-                Condition::AbilityMove {
-                    ability: SMITE.to_owned(),
-                    back_ticks: 0,
-                },
-                Condition::ManaCost {
-                    cost: "LifeStaff_Smite".to_owned(),
-                    compare: ManaCompare::AtLeast,
-                },
-                Condition::Not(Box::new(Condition::Cooldown(SMITE.to_owned()))),
-                Condition::Tag("Heal".to_owned()),
-            ])),
-            deactivation: None,
-            tag_activities: vec![TagActivity {
-                condition: Condition::True,
-                cases: Vec::new(),
-                default: Some(TagCase {
-                    tag: "AttackAction".to_owned(),
-                    on_enter: TagChange::Set,
-                    on_exit: TagChange::Unset,
-                    delay_ms: 0,
-                }),
-            }],
-            ability: Some(AbilityUse {
-                move_name: Some(SMITE.to_owned()),
-                mana_cost: Some("LifeStaff_Smite".to_owned()),
-                needs_ready: vec![SMITE.to_owned()],
-                performs: vec![SMITE.to_owned()],
-                starts_cooldowns: vec![SMITE.to_owned()],
-                applies_on_enter: vec!["Smite_Self".to_owned()],
-            }),
-            casts: Vec::new(),
-        };
-        let follow_up = ListAction {
-            charge_take: None,
-            move_clears: Vec::new(),
-            group_clears: Vec::new(),
-            name: FOLLOW_UP.to_owned(),
-            fragment: String::new(),
-            activation: Some(Condition::All(vec![
-                Condition::FragmentPlaying(Some(SMITE.to_owned())),
-                Condition::Tag("AttackAction".to_owned()),
-            ])),
-            deactivation: Some(Condition::Not(Box::new(Condition::FragmentPlaying(Some(
-                SMITE.to_owned(),
-            ))))),
-            tag_activities: Vec::new(),
-            ability: None,
-            casts: vec![AbilityCast {
-                condition: Condition::Marker(MARKER.to_owned()),
-                kind: CastKind::Raycast,
-                spell: spell(),
-            }],
-        };
-        AbilityList {
-            weapon_classes: vec!["LifeStaff".to_owned()],
-            actions: vec![start, follow_up],
-            fragments: vec![FragmentRow {
-                name: SMITE.to_owned(),
-                tags: Vec::new(),
-                scopes: Vec::new(),
-                length_ms: FRAGMENT_MS,
-                loops: false,
-                markers: vec![FragmentMarker {
-                    name: MARKER.to_owned(),
-                    start_ms: MARKER_START_MS,
-                    end_ms: Some(FRAGMENT_MS),
-                }],
-                transitions: Vec::new(),
-                hit: None,
-            }],
-            cooldowns_ms: BTreeMap::from([(SMITE.to_owned(), COOLDOWN_MS)]),
-            mana_costs: BTreeMap::from([("LifeStaff_Smite".to_owned(), COST)]),
-            tag_groups: Vec::new(),
-        }
-    }
-
-    pub(super) fn key_1(frame: u16) -> InputRecord {
-        let mut values = vec![0_u64; KEY_1.0 + 1];
-        values[KEY_1.0] = 1 << KEY_1.1;
-        InputRecord {
-            u16_after_mask: frame,
-            slots: InputSlots {
-                values,
-                ..InputSlots::default()
-            },
-            ..InputRecord::default()
-        }
-    }
-
-    pub(super) fn no_inputs(_: &InputRecord) -> Vec<String> {
-        Vec::new()
-    }
-
-    fn mapped(key: usize) -> Option<u32> {
-        (key == 0).then(|| lowercase_crc32(SMITE))
-    }
-
-    /// How many abilities `events` start.
-    fn starts(events: &[AbilityEvent]) -> usize {
-        events
-            .iter()
-            .filter(|event| matches!(event, AbilityEvent::Started { .. }))
-            .count()
-    }
-
-    /// A pressed ability's action ends: its animation ends with it, once.
-    /// `playermaletags.xml` (build 25810808): one value of the tag state holds the `Aiming`
-    /// group, so a tag of it that goes on takes the other's place; the bow's aims clear the
-    /// group as they stop (`ClearMannequinTagGroup`), and a tag of no group stays.
-    #[test]
-    fn a_tag_takes_the_place_of_its_group_and_a_group_clear_takes_the_group_off() {
-        const AIMING: &str = "Aiming";
-        const AIM: &str = "Aim";
-        const PENETRATING_AIM: &str = "PenetratingAim";
-        const DOWN_SIGHTS: &str = "AimDownSights";
-        let group = TagGroup {
-            name: AIMING.to_owned(),
-            tags: vec![AIM.to_owned(), PENETRATING_AIM.to_owned()],
-        };
-        let mut run = AbilityRun::default();
-        run.change_tag(PENETRATING_AIM, TagChange::Set, Some(&group));
-        run.change_tag(DOWN_SIGHTS, TagChange::Set, None);
-        run.change_tag(AIM, TagChange::Set, Some(&group));
-        assert_eq!(run.tags_on, [DOWN_SIGHTS, AIM]);
-        let mut aiming = list();
-        aiming.tag_groups = vec![group];
-        let aim = ListAction {
-            group_clears: vec![GroupClear {
-                group: AIMING.to_owned(),
-                on_enter: false,
-                on_exit: true,
-            }],
-            ..aiming.actions[0].clone()
-        };
-        run.clear_groups(&aiming, &aim, |clear| clear.on_enter);
-        assert_eq!(run.tags_on, [DOWN_SIGHTS, AIM], "no clear as it starts");
-        run.clear_groups(&aiming, &aim, |clear| clear.on_exit);
-        assert_eq!(run.tags_on, [DOWN_SIGHTS]);
-    }
-
-    #[test]
-    fn an_ability_ends_when_its_action_stops() {
-        let list = list();
-        let mut run = AbilityRun::default();
-        run.press(&[key_1(10)], mapped, no_inputs);
-        run.tick(&[&list], &Staff, 0, SERVER_MS);
-        let ended = |events: Vec<AbilityEvent>| {
-            events
-                .into_iter()
-                .filter(|event| matches!(event, AbilityEvent::Ended { .. }))
-                .collect::<Vec<_>>()
-        };
-        assert!(ended(run.tick(&[&list], &Staff, 100, SERVER_MS)).is_empty());
-        assert_eq!(
-            ended(run.tick(&[&list], &Staff, FRAGMENT_MS, SERVER_MS)),
-            [AbilityEvent::Ended {
-                ability: lowercase_crc32(SMITE)
-            }]
-        );
-        assert!(ended(run.tick(&[&list], &Staff, FRAGMENT_MS + 100, SERVER_MS)).is_empty());
-    }
-
-    /// A pressed ability whose fragment ends in a loop (the fire staff's
-    /// `Ability_Fire_Staff_Speed_Loop`: `elm_fire_stf_dash_loop` loops from 0 s, and its action
-    /// stops when the fragment is done) plays past any length; it goes on until its transition
-    /// holds, here on the key's release, and the ability ends when the action it moved on to
-    /// is done. Before, a loop was 0 ms long and its action stopped at its first tick.
-    #[test]
-    fn a_looping_fragment_plays_its_action_until_a_transition_moves_it_on() {
-        const RELEASE: &str = "ability1_release";
-        const STOP: &str = "Smite_Stop";
-        const HELD_MS: u64 = 20_000;
-        const RELEASE_FRAME: u16 = 600;
-        let mut list = list();
-        list.fragments[0].length_ms = 0;
-        list.fragments[0].loops = true;
-        list.fragments[0].transitions = vec![FragmentTransition {
-            to: TransitionTo::Action(STOP.to_owned()),
-            input: Some(RELEASE.to_owned()),
-            condition: None,
-            start_ms: 0,
-            end_ms: None,
-            buffer_start_ms: None,
-        }];
-        list.actions.push(ListAction {
-            charge_take: None,
-            move_clears: Vec::new(),
-            group_clears: Vec::new(),
-            name: STOP.to_owned(),
-            fragment: STOP.to_owned(),
-            activation: None,
-            deactivation: None,
-            tag_activities: Vec::new(),
-            ability: None,
-            casts: Vec::new(),
-        });
-        list.fragments.push(FragmentRow {
-            name: STOP.to_owned(),
-            tags: Vec::new(),
-            scopes: Vec::new(),
-            length_ms: FRAGMENT_MS,
-            loops: false,
-            markers: Vec::new(),
-            transitions: Vec::new(),
-            hit: None,
-        });
-        let ended = |events: &[AbilityEvent]| {
-            events
-                .iter()
-                .any(|event| matches!(event, AbilityEvent::Ended { .. }))
-        };
-        let mut run = AbilityRun::default();
-        run.press(&[key_1(10)], mapped, no_inputs);
-        assert!(!ended(&run.tick(&[&list], &Staff, 0, SERVER_MS)));
-        for now_ms in (1..=HELD_MS / TICK_MS).map(|tick| tick * TICK_MS) {
-            assert!(
-                !ended(&run.tick(&[&list], &Staff, now_ms, SERVER_MS)),
-                "the loop still plays at {now_ms} ms"
-            );
-        }
-        assert!(
-            run.running.iter().any(|running| running.action == 0),
-            "the loop's action runs"
-        );
-        let release = InputRecord {
-            u16_after_mask: RELEASE_FRAME,
-            ..InputRecord::default()
-        };
-        run.press(&[release], mapped, |_| vec![RELEASE.to_owned()]);
-        let released_ms = HELD_MS + TICK_MS;
-        assert!(!ended(&run.tick(&[&list], &Staff, released_ms, SERVER_MS)));
-        let stop = list.actions.len() - 1;
-        assert!(
-            run.running.iter().any(|running| running.action == stop)
-                && !run.running.iter().any(|running| running.action == 0),
-            "the release moved the loop on: {:?}",
-            run.running
-        );
-        assert!(
-            ended(&run.tick(&[&list], &Staff, released_ms + FRAGMENT_MS, SERVER_MS)),
-            "the ability ends with the action it moved on to"
-        );
-    }
-
-    /// The Smite list whose start fragment has two entries, as the bow's ready fragment has
-    /// (`player_bow.adb`, build 25810808: `Bow_ReadyWeapon_UpperBody` goes on to the plain aim in
-    /// its `Bow` entry and to Penetrating Shot's aim in its `Bow+PenetratingAim` one): the
-    /// default entry goes on to `PLAIN_AIM` at 100 ms, the `AttackAction` entry (the tag the
-    /// start action sets) to `ABILITY_AIM` and shows the ability's aim view. The default entry is
-    /// the first of the table.
-    fn list_with_entries() -> (AbilityList, usize, usize) {
-        const PLAIN_AIM: &str = "Smite_PlainAim";
-        const ABILITY_AIM: &str = "Smite_AbilityAim";
-        const TRANSITION_MS: u64 = 100;
-        let mut list = list();
-        let to = |action: &str| FragmentTransition {
-            to: TransitionTo::Action(action.to_owned()),
-            input: None,
-            condition: None,
-            start_ms: TRANSITION_MS,
-            end_ms: None,
-            buffer_start_ms: None,
-        };
-        list.fragments[0].transitions = vec![to(PLAIN_AIM)];
-        let mut tagged = list.fragments[0].clone();
-        tagged.tags = vec!["AttackAction".to_owned()];
-        tagged.transitions = vec![to(ABILITY_AIM)];
-        tagged.markers.push(FragmentMarker {
-            name: ABILITY_AIM_MARKER.to_owned(),
-            start_ms: 0,
-            end_ms: None,
-        });
-        list.fragments.push(tagged);
-        for name in [PLAIN_AIM, ABILITY_AIM] {
-            list.actions.push(ListAction {
-                charge_take: None,
-                move_clears: Vec::new(),
-                group_clears: Vec::new(),
-                name: name.to_owned(),
-                fragment: name.to_owned(),
-                activation: None,
-                deactivation: None,
-                tag_activities: Vec::new(),
-                ability: None,
-                casts: Vec::new(),
-            });
-            list.fragments.push(FragmentRow {
-                name: name.to_owned(),
-                tags: Vec::new(),
-                scopes: Vec::new(),
-                length_ms: FRAGMENT_MS,
-                loops: false,
-                markers: Vec::new(),
-                transitions: Vec::new(),
-                hit: None,
-            });
-        }
-        let plain = list.actions.len() - 2;
-        (list, plain, plain + 1)
-    }
-
-    /// The running action of `run` moved on by the start fragment's entry: `plain` or `ability`.
-    fn moved_on_to(run: &AbilityRun, (plain, ability): (usize, usize)) -> Option<usize> {
-        run.running
-            .iter()
-            .map(|running| running.action)
-            .find(|action| *action == plain || *action == ability)
-    }
-
-    /// A fragment plays the entry of the tag state: the start action sets `AttackAction`, so its
-    /// fragment goes on as its `AttackAction` entry says, and without the tag as its default
-    /// entry says. Before, the table held one entry per fragment and the server read the first,
-    /// so the bow's ready step went on to the plain aim and no ability shot was fired (live
-    /// 2026-11-19).
-    #[test]
-    fn a_fragment_plays_the_entry_of_the_tag_state() {
-        let (list, plain, ability) = list_with_entries();
-        let run_to = |list: &AbilityList| {
-            let mut run = AbilityRun::default();
-            run.press(&[key_1(10)], mapped, no_inputs);
-            for now_ms in (0..=4).map(|tick| tick * TICK_MS) {
-                run.tick(&[list], &Staff, now_ms, SERVER_MS);
-            }
-            moved_on_to(&run, (plain, ability))
-        };
-        assert_eq!(run_to(&list), Some(ability));
-        let mut untagged = list.clone();
-        untagged.actions[0].tag_activities.clear();
-        assert_eq!(run_to(&untagged), Some(plain), "the default entry");
-    }
-
-    /// The run aims while the entry of a running action's fragment sets the ability's aim
-    /// marker, and stops aiming when the action moves on to a fragment without it.
-    #[test]
-    fn the_run_aims_while_a_fragment_entry_shows_the_ability_aim() {
-        let (list, plain, ability) = list_with_entries();
-        let mut run = AbilityRun::default();
-        assert!(!run.aims(), "no tick yet");
-        run.press(&[key_1(10)], mapped, no_inputs);
-        run.tick(&[&list], &Staff, 0, SERVER_MS);
-        assert!(run.aims(), "the start's tagged entry shows the aim");
-        for now_ms in (1..=4).map(|tick| tick * TICK_MS) {
-            run.tick(&[&list], &Staff, now_ms, SERVER_MS);
-        }
-        assert_eq!(moved_on_to(&run, (plain, ability)), Some(ability));
-        assert!(!run.aims(), "the aim action's fragment has no aim marker");
-    }
-
-    /// An action that clears its ability's press as it starts (`Bow_Penetrating_Ready`:
-    /// `ClearActiveAbilityMoveInput` of `Ability_Bow_PenetratingShot`, `OnEnter="Clear"`) leaves
-    /// the press naming its ability to no test, so the aim that follows waits for a click or a
-    /// new press; a new press names it again. Before, the press that readied Penetrating Shot
-    /// still held the aim's `IfActiveAbilityMoveName BackTicks="15"` when the aim started.
-    #[test]
-    fn a_cleared_press_names_its_ability_to_no_test() {
-        const BACK_TICKS: u32 = 20;
-        let pressed_after = |list: &AbilityList, frames: &[u16]| {
-            let mut run = AbilityRun::default();
-            for (step, frame) in frames.iter().enumerate() {
-                run.press(&[key_1(*frame)], mapped, no_inputs);
-                let now_ms = u64::try_from(step).expect("steps") * TICK_MS;
-                run.tick(&[list], &Staff, now_ms, SERVER_MS);
-            }
-            let tags = Staff.tags();
-            let lists = [list];
-            let world = run.world(&lists, list, &Staff, &tags, None, TICK_MS);
-            world.ability_move(SMITE, BACK_TICKS)
-        };
-        let plain = list();
-        assert!(pressed_after(&plain, &[10]), "a press counts");
-        let mut clearing = list();
-        clearing.actions[0].move_clears = vec![MoveClear {
-            ability: SMITE.to_owned(),
-            on_enter: true,
-            on_exit: false,
-        }];
-        assert!(!pressed_after(&clearing, &[10]), "the start cleared it");
-        assert!(pressed_after(&clearing, &[10, 11]), "a new press counts");
-    }
-
-    /// The test sword's light attack, as the hit of an ability fragment.
-    fn fragment_hit() -> BasicAttack {
-        crate::combat::test_support::test_player_attacks()
-            .stance(nw_content::player_attacks::stance_key(
-                crate::combat::test_support::TEST_SWORD_STANCE,
-            ))
-            .and_then(|stance| stance.light.clone())
-            .expect("light attack")
-    }
-
-    /// The damage rows of the hits that `events` strike.
-    pub(super) fn strikes(events: &[AbilityEvent]) -> Vec<String> {
-        events
-            .iter()
-            .filter_map(|event| match event {
-                AbilityEvent::Strike(attack) => Some(attack.damage_row.clone()),
-                _ => None,
-            })
-            .collect()
-    }
-
-    /// The pressed ability's action strikes the hit of its fragment once, as it starts; an
-    /// action that plays no pressed ability (the follow-up) strikes nothing, though its fragment
-    /// holds a hit too.
-    #[test]
-    fn the_pressed_ability_strikes_its_fragment_hit_once() {
-        const FOLLOW_UP_FRAGMENT: &str = "Smite_FollowUp";
-        let mut list = list();
-        list.fragments[0].hit = Some(fragment_hit());
-        list.actions[1].fragment = FOLLOW_UP_FRAGMENT.to_owned();
-        list.fragments.push(FragmentRow {
-            name: FOLLOW_UP_FRAGMENT.to_owned(),
-            ..list.fragments[0].clone()
-        });
-        let mut run = AbilityRun::default();
-        run.press(&[key_1(10)], mapped, no_inputs);
-        let first = run.tick(&[&list], &Staff, 0, SERVER_MS);
-        assert_eq!(strikes(&first), [fragment_hit().damage_row]);
-        let later: Vec<String> = (1..=FRAGMENT_MS / TICK_MS)
-            .flat_map(|tick| strikes(&run.tick(&[&list], &Staff, tick * TICK_MS, SERVER_MS)))
-            .collect();
-        assert!(later.is_empty(), "once, and not the follow-up's: {later:?}");
-    }
-
-    /// The flail's Arcane Smite (`Ability_Flail_Slam`, `playermaleanims_1h_meleeattach.adb`): a
-    /// 2.75 m sphere of `1H_Flail_Ability_Slam` while `Slam_Upgrade_Standard_Damage` holds, a
-    /// 2.75 m sphere of `1H_Flail_Ability_Slam_Stagger` while `Slam_Upgrade_KiteShield_Stagger`
-    /// holds (the slam on, its second upgrade on and a kite shield in the hand). The strike keeps
-    /// the shape whose condition holds for the holder.
-    #[test]
-    fn the_slam_strikes_its_standard_sphere_and_with_a_kite_shield_its_stagger_sphere() {
-        use nw_content::player_attacks::{MeleeShape, ShapeKind};
-        const SLAM: &str = "Ability_Flail_Slam";
-        const UPGRADE_2: &str = "Upgrade_Flail_Slam_Upgrade2";
-        const KITE_SHIELD: &str = "KiteShield";
-        const STANDARD_ROW: &str = "1H_Flail_Ability_Slam";
-        const STAGGER_ROW: &str = "1H_Flail_Ability_Slam_Stagger";
-        const SLAM_RADIUS_M: f32 = 2.75;
-        struct Flail {
-            kite_shield: bool,
-        }
-        impl Holder for Flail {
-            fn tags(&self) -> Vec<&str> {
-                // "Heal": the tag that the activation of the test list's action needs.
-                vec!["1H_Melee", "Flail", "Heal"]
-            }
-            fn has_effect(&self, _: &str) -> bool {
-                false
-            }
-            fn item_in_slot(&self, _: &str) -> bool {
-                true
-            }
-            fn ability_active(&self, ability: &str) -> bool {
-                [SLAM, UPGRADE_2, UPGRADE].contains(&ability)
-            }
-            fn required_equipment(&self, classes: &[String]) -> bool {
-                self.kite_shield && classes.iter().any(|class| class == KITE_SHIELD)
-            }
-            fn stats(&self) -> AbilityStats {
-                AbilityStats::default()
-            }
-        }
-        let kite = || Condition::RequiredEquipment(vec![KITE_SHIELD.to_owned()]);
-        let active = |ability: &str| Condition::AbilityActive(ability.to_owned());
-        let standard = Condition::All(vec![
-            active(SLAM),
-            Condition::Any(vec![
-                Condition::Not(Box::new(Condition::All(vec![active(UPGRADE_2)]))),
-                Condition::Not(Box::new(Condition::All(vec![kite()]))),
-            ]),
-        ]);
-        let stagger = Condition::All(vec![active(SLAM), active(UPGRADE_2), kite()]);
-        let sphere = |row: Option<&str>, condition: Condition| MeleeShape {
-            window_ms: [0, FRAGMENT_MS],
-            shape: ShapeKind::Sphere {
-                radius_m: SLAM_RADIUS_M,
-            },
-            step_ms: 0.0,
-            poses: vec![nw_formats::rigid::Rigid::translation([0.0; 3])],
-            damage_row: row.map(str::to_owned),
-            condition: Some(condition),
-        };
-        let mut list = list();
-        list.fragments[0].hit = Some(BasicAttack {
-            damage_row: STANDARD_ROW.to_owned(),
-            hit: AttackHit::Melee {
-                window_ms: [0, FRAGMENT_MS],
-                homing: None,
-                shapes: vec![sphere(None, standard), sphere(Some(STAGGER_ROW), stagger)],
-            },
-            ..fragment_hit()
-        });
-        let struck = |holder: &Flail| {
-            let mut run = AbilityRun::default();
-            run.press(&[key_1(10)], mapped, no_inputs);
-            run.tick(&[&list], holder, 0, SERVER_MS)
-                .into_iter()
-                .find_map(|event| match event {
-                    AbilityEvent::Strike(attack) => Some(*attack),
-                    _ => None,
-                })
-                .expect("a strike")
-        };
-        let rows = |attack: &BasicAttack| match &attack.hit {
-            AttackHit::Melee { shapes, .. } => shapes
-                .iter()
-                .map(|shape| {
-                    assert_eq!(
-                        shape.shape,
-                        ShapeKind::Sphere {
-                            radius_m: SLAM_RADIUS_M
-                        }
-                    );
-                    shape
-                        .damage_row
-                        .clone()
-                        .unwrap_or_else(|| attack.damage_row.clone())
-                })
-                .collect::<Vec<_>>(),
-            other => panic!("a melee hit: {other:?}"),
-        };
-        assert_eq!(
-            rows(&struck(&Flail { kite_shield: false })),
-            [STANDARD_ROW],
-            "without a kite shield: the standard sphere"
-        );
-        assert_eq!(
-            rows(&struck(&Flail { kite_shield: true })),
-            [STAGGER_ROW],
-            "with a kite shield and the second upgrade: the stagger sphere"
-        );
-    }
-
-    /// A shot in the fragment of an action that casts a spell is the spell's: the action strikes
-    /// nothing more.
-    #[test]
-    fn a_shot_of_an_action_that_casts_is_left_to_its_spell() {
-        let mut list = list();
-        list.fragments[0].hit = Some(BasicAttack {
-            hit: AttackHit::HitScan {
-                fire_ms: MARKER_START_MS,
-                range_m: BOLT_RANGE_M,
-            },
-            ..fragment_hit()
-        });
-        list.actions[0].casts = list.actions[1].casts.clone();
-        let mut run = AbilityRun::default();
-        run.press(&[key_1(10)], mapped, no_inputs);
-        assert!(strikes(&run.tick(&[&list], &Staff, 0, SERVER_MS)).is_empty());
-    }
-
-    /// The window of a press is the longest `BackTicks` of its ability's tests, in client frames;
-    /// a test of another ability gives none.
-    #[test]
-    fn a_press_counts_for_the_longest_back_ticks_of_its_ability() {
-        const SHORT_TICKS: u32 = 15;
-        const LONG_TICKS: u32 = 20;
-        let test = |ticks: u32| Condition::AbilityMove {
-            ability: SMITE.to_owned(),
-            back_ticks: ticks,
-        };
-        let activation = Condition::All(vec![
-            test(SHORT_TICKS),
-            Condition::Not(Box::new(Condition::Any(vec![test(LONG_TICKS)]))),
-        ]);
-        assert_eq!(
-            press_window_ms(&activation, lowercase_crc32(SMITE)),
-            Some(u64::from(LONG_TICKS) * CLIENT_FRAME_MS)
-        );
-        assert_eq!(
-            press_window_ms(&activation, lowercase_crc32(FOLLOW_UP)),
-            None
-        );
     }
 
     /// An area spell with a secondary spell opens both where it aims: the upgraded Slam's damage
@@ -3571,10 +2482,6 @@ mod tests {
         assert!(holds_effect(held, &world.content.status_effects, GROUND));
     }
 
-    /// The fire staff's Incinerate: the intro's fragment moves on to the loop by a transition
-    /// clip, and the loop starts the cooldown. Here the loop is in the weapon's second list,
-    /// whose one action is fewer than the first list's two running ones (the run once read the
-    /// first list's action numbers in the second list and panicked).
     #[test]
     fn the_rune_charge_fills_to_full_sends_whole_percents_and_a_rune_takes_it() {
         let mut charge = RuneCharge::default();
@@ -3595,304 +2502,6 @@ mod tests {
         assert_eq!(charge.points(), 0.0, "not below 0");
     }
 
-    #[test]
-    fn a_transition_clip_moves_the_running_action_on_into_another_list() {
-        const LOOP: &str = "Ability_Life_Staff_Smite_Loop";
-        const LOOP_COOLDOWN_MS: u64 = 9_000;
-        const TRANSITION_MS: u64 = 500;
-        let mut first = list();
-        first.fragments[0].transitions = vec![FragmentTransition {
-            to: TransitionTo::Action(LOOP.to_owned()),
-            input: None,
-            condition: None,
-            start_ms: TRANSITION_MS,
-            end_ms: Some(FRAGMENT_MS),
-            buffer_start_ms: None,
-        }];
-        let second = AbilityList {
-            weapon_classes: vec!["LifeStaff".to_owned()],
-            actions: vec![ListAction {
-                charge_take: None,
-                move_clears: Vec::new(),
-                group_clears: Vec::new(),
-                name: LOOP.to_owned(),
-                fragment: LOOP.to_owned(),
-                activation: None,
-                deactivation: None,
-                tag_activities: Vec::new(),
-                ability: Some(AbilityUse {
-                    starts_cooldowns: vec![LOOP.to_owned()],
-                    ..AbilityUse::default()
-                }),
-                casts: Vec::new(),
-            }],
-            fragments: vec![FragmentRow {
-                name: LOOP.to_owned(),
-                tags: Vec::new(),
-                scopes: Vec::new(),
-                length_ms: FRAGMENT_MS,
-                loops: false,
-                markers: Vec::new(),
-                transitions: Vec::new(),
-                hit: None,
-            }],
-            cooldowns_ms: BTreeMap::from([(LOOP.to_owned(), LOOP_COOLDOWN_MS)]),
-            mana_costs: BTreeMap::new(),
-            tag_groups: Vec::new(),
-        };
-        let lists = [&first, &second];
-        let mut run = AbilityRun::default();
-        run.press(&[key_1(10)], mapped, no_inputs);
-        run.tick(&lists, &Staff, 0, SERVER_MS);
-        run.tick(&lists, &Staff, 100, SERVER_MS);
-        assert_eq!(run.running.len(), 2, "the start and its follow-up");
-        run.take_cooldown_changes();
-        run.tick(&lists, &Staff, TRANSITION_MS, SERVER_MS);
-        let loop_key = list_key(&second);
-        assert!(
-            run.running.iter().any(|running| running.list == loop_key),
-            "the loop runs in the second list"
-        );
-        let changes = run.take_cooldown_changes();
-        assert_eq!(
-            changes
-                .iter()
-                .map(|(_, cooldown)| (cooldown.ability, cooldown.end_us - cooldown.start_us))
-                .collect::<Vec<_>>(),
-            [(lowercase_crc32(LOOP), LOOP_COOLDOWN_MS * US_PER_MS)]
-        );
-    }
-
-    /// The list of [`list`] with a second ability that only a transition of the start's
-    /// fragment starts (the flail's abilities: `CanAttack_Flail_*` from 1.4 s of each other's
-    /// fragment, buffered from 0.1 s); `buffer_start_ms` is its buffered clip's start.
-    fn chained_list(buffer_start_ms: Option<u64>) -> AbilityList {
-        let mut chained = list();
-        chained.fragments[0].transitions = vec![FragmentTransition {
-            to: TransitionTo::Action(CHAINED.to_owned()),
-            input: None,
-            condition: Some(Condition::AbilityMove {
-                ability: CHAINED.to_owned(),
-                back_ticks: 0,
-            }),
-            start_ms: CHAIN_WINDOW_MS,
-            end_ms: Some(FRAGMENT_MS),
-            buffer_start_ms,
-        }];
-        chained.actions.push(ListAction {
-            charge_take: None,
-            move_clears: Vec::new(),
-            group_clears: Vec::new(),
-            name: CHAINED.to_owned(),
-            fragment: CHAINED.to_owned(),
-            activation: None,
-            deactivation: None,
-            tag_activities: Vec::new(),
-            ability: Some(AbilityUse {
-                move_name: Some(CHAINED.to_owned()),
-                starts_cooldowns: vec![CHAINED.to_owned()],
-                ..AbilityUse::default()
-            }),
-            casts: Vec::new(),
-        });
-        chained.fragments.push(FragmentRow {
-            name: CHAINED.to_owned(),
-            tags: Vec::new(),
-            scopes: Vec::new(),
-            length_ms: FRAGMENT_MS,
-            loops: false,
-            markers: Vec::new(),
-            transitions: Vec::new(),
-            hit: None,
-        });
-        chained
-            .cooldowns_ms
-            .insert(CHAINED.to_owned(), CHAINED_COOLDOWN_MS);
-        chained
-    }
-
-    const CHAINED: &str = "Ability_Flail_Slam";
-    const CHAINED_COOLDOWN_MS: u64 = 12_000;
-    const CHAIN_WINDOW_MS: u64 = 500;
-
-    fn mapped_chained(key: usize) -> Option<u32> {
-        (key == 0).then(|| lowercase_crc32(CHAINED))
-    }
-
-    /// The running ability's start and how many cooldowns of the chained ability the client got.
-    fn chained_run(list: &AbilityList, press_ms: u64) -> (bool, usize) {
-        let mut run = AbilityRun::default();
-        run.press(&[key_1(10)], mapped, no_inputs);
-        run.tick(&[list], &Staff, 0, SERVER_MS);
-        run.take_cooldown_changes();
-        run.press(&[key_1(11)], mapped_chained, no_inputs);
-        for now_ms in [
-            press_ms,
-            CHAIN_WINDOW_MS - 1,
-            CHAIN_WINDOW_MS,
-            CHAIN_WINDOW_MS + 50,
-        ] {
-            if now_ms >= press_ms {
-                run.tick(&[list], &Staff, now_ms, SERVER_MS);
-            }
-        }
-        let chained = list
-            .actions
-            .iter()
-            .position(|action| action.name == CHAINED)
-            .expect("chained action");
-        let started = run.running.iter().any(|running| running.action == chained);
-        let cooldowns = run
-            .take_cooldown_changes()
-            .iter()
-            .filter(|(key, cooldown)| *key == 0 && cooldown.ability == lowercase_crc32(CHAINED))
-            .count();
-        (started, cooldowns)
-    }
-
-    #[test]
-    fn a_press_in_a_transition_window_starts_the_chained_ability_and_its_cooldown() {
-        assert_eq!(
-            chained_run(&chained_list(None), CHAIN_WINDOW_MS + 50),
-            (true, 1)
-        );
-    }
-
-    #[test]
-    fn a_buffered_press_starts_the_chained_ability_when_its_window_opens() {
-        const BUFFER_START_MS: u64 = 100;
-        const PRESS_MS: u64 = 300;
-        assert_eq!(
-            chained_run(&chained_list(Some(BUFFER_START_MS)), PRESS_MS),
-            (true, 1),
-            "kept by the buffer"
-        );
-        assert_eq!(
-            chained_run(&chained_list(None), PRESS_MS),
-            (false, 0),
-            "without a buffer, a press before the window is lost"
-        );
-        assert_eq!(
-            chained_run(&chained_list(Some(BUFFER_START_MS)), BUFFER_START_MS - 50),
-            (false, 0),
-            "before the buffer"
-        );
-    }
-
-    #[test]
-    fn a_key_press_runs_the_ability_chain_once_with_its_cooldown_mana_and_cast() {
-        let list = list();
-        let mut run = AbilityRun::default();
-        assert!(
-            run.tick(&[&list], &Staff, 0, SERVER_MS).is_empty(),
-            "no press"
-        );
-        run.press(&[key_1(10)], mapped, no_inputs);
-        let start = run.tick(&[&list], &Staff, 0, SERVER_MS);
-        assert_eq!(
-            start,
-            [
-                AbilityEvent::Effects(vec!["Smite_Self".to_owned()]),
-                AbilityEvent::Started {
-                    ability: lowercase_crc32(SMITE),
-                    frame: 10
-                }
-            ]
-        );
-        let changes = run.take_cooldown_changes();
-        assert_eq!(changes.len(), 1);
-        let (key, cooldown) = changes[0];
-        assert_eq!((key, cooldown.ability), (0, lowercase_crc32(SMITE)));
-        assert_eq!(cooldown.end_us - cooldown.start_us, COOLDOWN_MS * US_PER_MS);
-        // The follow-up starts on the start's fragment and tag, and casts at the marker.
-        assert!(
-            run.tick(&[&list], &Staff, 100, SERVER_MS).is_empty(),
-            "before the marker"
-        );
-        let cast = run.tick(&[&list], &Staff, MARKER_START_MS, SERVER_MS);
-        assert!(
-            matches!(&cast[..], [AbilityEvent::Cast { spell, kind: CastKind::Raycast, .. }] if spell.id == "LifeStaff_Smite"),
-            "{cast:?}"
-        );
-        assert!(
-            (run.mana.current - (MANA_MAX - COST)).abs() < 1.0,
-            "spent, a little back"
-        );
-        assert!(
-            run.tick(&[&list], &Staff, MARKER_START_MS + 50, SERVER_MS)
-                .is_empty(),
-            "one cast per run"
-        );
-        // A second press during the cooldown starts nothing.
-        run.press(&[key_1(11)], mapped, no_inputs);
-        assert_eq!(
-            run.tick(&[&list], &Staff, 2_000, SERVER_MS),
-            [AbilityEvent::Ended {
-                ability: lowercase_crc32(SMITE)
-            }],
-            "the first press's ability ended; the second starts nothing"
-        );
-        assert!(run.take_cooldown_changes().is_empty());
-        // After the cooldown it runs again.
-        run.press(&[key_1(12)], mapped, no_inputs);
-        assert_eq!(starts(&run.tick(&[&list], &Staff, 5_000, SERVER_MS)), 1);
-    }
-
-    /// A press comes with its input message, between two ticks. The start's test names the press
-    /// only in its own frame (`BackTicks` 0): the first tick after the message is that frame, and
-    /// the tick after it is not. Before, the press was timed by its message, so no tick was ever
-    /// in its frame and no ability started on the live server.
-    #[test]
-    fn a_press_between_two_ticks_starts_its_ability_in_the_next_tick_only() {
-        /// The server's tick.
-        const TICK_MS: u64 = 33;
-        let list = list();
-        let mut run = AbilityRun::default();
-        assert!(run.tick(&[&list], &Staff, 0, SERVER_MS).is_empty());
-        run.press(&[key_1(10)], mapped, no_inputs);
-        assert_eq!(starts(&run.tick(&[&list], &Staff, TICK_MS, SERVER_MS)), 1);
-        let mut late = AbilityRun::default();
-        late.mana.current = 0.0;
-        late.press(&[key_1(10)], mapped, no_inputs);
-        assert!(
-            late.tick(&[&list], &Staff, 0, SERVER_MS).is_empty(),
-            "no mana"
-        );
-        late.mana.current = MANA_MAX;
-        assert!(
-            late.tick(&[&list], &Staff, TICK_MS, SERVER_MS).is_empty(),
-            "the press is one frame old"
-        );
-    }
-
-    /// An ability whose start does not test the mana itself (89 of the 111 retail starts that set
-    /// a cooldown lack `IfManaCost`) does not start with too little mana for the spell its
-    /// follow-up casts: no cooldown, no effect; with the mana it starts.
-    #[test]
-    fn too_little_mana_starts_no_cooldown_and_no_spell() {
-        let mut list = list();
-        let start = &mut list.actions[0];
-        if let Some(Condition::All(parts)) = start.activation.as_mut() {
-            parts.retain(|part| !matches!(part, Condition::ManaCost { .. }));
-        }
-        if let Some(ability) = start.ability.as_mut() {
-            ability.mana_cost = None;
-        }
-        assert!(
-            (chain_cost(&list, 0) - COST).abs() < f32::EPSILON,
-            "the follow-up's spell"
-        );
-        let mut run = AbilityRun::default();
-        run.mana.current = COST - 1.0;
-        run.press(&[key_1(10)], mapped, no_inputs);
-        assert!(run.tick(&[&list], &Staff, 0, SERVER_MS).is_empty());
-        assert!(run.take_cooldown_changes().is_empty(), "no cooldown");
-        run.mana.current = MANA_MAX;
-        run.press(&[key_1(11)], mapped, no_inputs);
-        assert_eq!(starts(&run.tick(&[&list], &Staff, 100, SERVER_MS)), 1);
-        assert_eq!(run.take_cooldown_changes().len(), 1);
-    }
-
     /// `IfItemInSlot` holds for the slots of the gear that hold an item: the weapon in the hand
     /// and the main-hand options with a weapon, not an empty option.
     #[test]
@@ -3902,74 +2511,7 @@ mod tests {
         assert!(filled.contains(&ACTIVE_MAIN_HAND));
         assert!(filled.contains(&"MAIN_HAND_OPTION_1") && filled.contains(&"MAIN_HAND_OPTION_2"));
         assert!(!filled.contains(&"MAIN_HAND_OPTION_3"), "an empty option");
-        assert_eq!(
-            filled.contains(&ACTIVE_OFF_HAND),
-            gear.off_hand_weapon().is_some()
-        );
-    }
-
-    /// The test staff holder with the shares of Focus 250 (`Foc_Bonus_25_1`, `Foc_Bonus_100_1`).
-    struct FocusedStaff;
-
-    impl Holder for FocusedStaff {
-        fn tags(&self) -> Vec<&str> {
-            Staff.tags()
-        }
-
-        fn has_effect(&self, effect: &str) -> bool {
-            Staff.has_effect(effect)
-        }
-
-        fn item_in_slot(&self, slot: &str) -> bool {
-            Staff.item_in_slot(slot)
-        }
-
-        fn ability_active(&self, ability: &str) -> bool {
-            Staff.ability_active(ability)
-        }
-
-        fn stats(&self) -> AbilityStats {
-            AbilityStats {
-                max_mana: FOCUS_MAX_MANA_SHARE,
-                mana_rate: f64::from(RETAIL_MANA_RATE_SHARE),
-                cooldown: FOCUS_COOLDOWN_SHARE,
-            }
-        }
-    }
-
-    #[test]
-    fn focus_shares_raise_the_mana_max_and_regen_and_shorten_the_cooldown() {
-        let list = list();
-        let mut run = AbilityRun::default();
-        run.tick(&[&list], &FocusedStaff, 0, SERVER_MS);
-        assert!((run.mana.max - FOCUS_MANA_MAX).abs() < 1e-3, "retail 110");
-        run.mana.current = 0.0;
-        run.tick(&[&list], &FocusedStaff, 1_000, SERVER_MS);
-        assert!(
-            (run.mana.current - RETAIL_MANA_REGEN_PER_S).abs() < 1e-3,
-            "the retail rate at Focus 250"
-        );
-        run.mana.current = run.mana.max;
-        run.press(&[key_1(10)], mapped, no_inputs);
-        run.tick(&[&list], &FocusedStaff, 2_000, SERVER_MS);
-        let changes = run.take_cooldown_changes();
-        let (_, cooldown) = changes[0];
-        assert_eq!(
-            cooldown.end_us - cooldown.start_us,
-            FOCUS_COOLDOWN_MS * US_PER_MS,
-            "4 s less 3 %"
-        );
-    }
-
-    #[test]
-    fn a_repeated_frame_is_one_press_and_an_empty_slot_none() {
-        let mut run = AbilityRun::default();
-        run.press(&[key_1(10), key_1(10)], |_| Some(0), no_inputs);
-        assert_eq!(run.press, None, "an empty slot names no ability");
-        run.press(&[key_1(10)], mapped, no_inputs);
-        assert_eq!(run.press, None, "frame 10 was read");
-        run.press(&[key_1(11)], mapped, no_inputs);
-        assert!(run.press.is_some());
+        assert_eq!(filled.contains(&OFF_HAND), gear.off_hand_weapon().is_some());
     }
 
     #[test]
@@ -4085,6 +2627,54 @@ mod tests {
         assert!(holds_effect(held, &world.content.status_effects, GROUND));
     }
 
+    /// Ice Storm on a mob: its effect `IceMagic_IceStorm_Damage` (`HealthModifierDamageBased`
+    /// -0.17, a tick each 0.33 s; build 25810808) takes the share of the caster's damage base
+    /// each tick. Before, live 2026-12-03: the mob's effect held no hit, so the storm's ticks
+    /// took nothing and only its first hit hurt.
+    #[test]
+    fn a_lasting_area_s_damage_effect_hurts_the_mob_each_tick_by_the_casters_damage() {
+        const STORM_DAMAGE: &str = "IceMagic_IceStorm_Damage";
+        const SHARE: f64 = -0.17;
+        const TICK_S: f64 = 0.33;
+        const STORM_MS: i64 = 10_000;
+        const ONE_SECOND_MS: u64 = 1_000;
+        /// Ticks at 0, 0.33, 0.66 and 0.99 s: the effect has no delay before its first tick.
+        const TICKS_IN_ONE_SECOND: u32 = 4;
+        let (mut world, caster) = spell_fight(&[MOB_X]);
+        Arc::make_mut(&mut world.content).status_effects =
+            StatusEffectRules::build(StatusEffectSource {
+                effects: vec![EffectSourceRow {
+                    status_id: STORM_DAMAGE.to_owned(),
+                    tick_s: Some(TICK_S),
+                    hit_share: Some(SHARE),
+                    ..EffectSourceRow::default()
+                }],
+                ..StatusEffectSource::default()
+            });
+        let storm = SpellRow {
+            radius_m: Some(SPLASH_M),
+            cast_distance_m: Some(CASTER_X - MOB_X),
+            duration_ms: Some(STORM_MS),
+            status_effects: vec![STORM_DAMAGE.to_owned()],
+            ..spell()
+        };
+        world.cast_ability_spell(caster, "Test", &storm, CastKind::Raycast, NOW);
+        world.tick_spell_areas(NOW);
+        let mob = mob_entity(0);
+        let health = |world: &SimWorld| world.mobs.get(mob).expect("mob").health.current();
+        let before = health(&world);
+        world.server_ms += ONE_SECOND_MS;
+        world.tick_status_effects(NOW + ONE_SECOND_MS);
+        // A tick of a few dozen points.
+        let tick = (world.spell_damage_base(caster) * -SHARE).round() as u32;
+        assert!(tick > 0, "the caster's damage base");
+        assert_eq!(
+            before - health(&world),
+            tick * TICKS_IN_ONE_SECOND,
+            "four ticks of {tick}"
+        );
+    }
+
     #[test]
     fn an_area_spell_hits_the_mobs_in_its_radius_ahead() {
         let (mut world, caster) = spell_fight(&[MOB_X, MOB_X - FAR_M]);
@@ -4160,6 +2750,61 @@ mod tests {
         world.tick_spell_areas(NOW + GROUND_MS as u64);
         assert!(!holds_ground(&mut world, 1), "the area ended");
         assert!(world.spell_areas.is_empty());
+    }
+
+    #[test]
+    fn lifestaff_lights_embrace_self_cast_and_solo_cast_land_on_caster() {
+        // Live 2026-12-05 (`live-20261205a` 01:00:26 UTC): `Spell_LifeStaff_LightsEmbrace`
+        // (`radius_m = 0.5`, `cast_distance_m = 25.0`, `target_types = "Friend"`) landed 1.08 m
+        // ahead on the ground and missed the solo caster, and `*_SelfCast` spells also carry
+        // `cast_distance_m = 25.0`. Both must place the heal area on `caster.from` when solo.
+        let (mut world, caster) = spell_fight(&[]);
+        with_ground_effect(&mut world);
+        let lights_embrace = SpellRow {
+            id: "Spell_LifeStaff_LightsEmbrace".to_owned(),
+            radius_m: Some(0.5),
+            cast_distance_m: Some(25.0),
+            duration_ms: Some(500),
+            status_effects: vec![GROUND.to_owned()],
+            target_types: Some("Friend".to_owned()),
+            ..spell()
+        };
+        world.cast_ability_spell(
+            caster,
+            "Ability_Life_Staff_LightsEmbrace",
+            &lights_embrace,
+            CastKind::Raycast,
+            NOW,
+        );
+        world.tick_spell_areas(NOW);
+        assert!(
+            holds_ground(&mut world, 1),
+            "solo Light's Embrace must heal the caster"
+        );
+
+        let (mut self_world, self_caster) = spell_fight(&[]);
+        with_ground_effect(&mut self_world);
+        join(&mut self_world, 2, CASTER_X - 10.0);
+        let self_embrace = SpellRow {
+            id: "Spell_LifeStaff_LightsEmbrace_Self".to_owned(),
+            ..lights_embrace
+        };
+        self_world.cast_ability_spell(
+            self_caster,
+            "Ability_Life_Staff_LightsEmbrace_SelfCast",
+            &self_embrace,
+            CastKind::Plain,
+            NOW,
+        );
+        self_world.tick_spell_areas(NOW);
+        assert!(
+            holds_ground(&mut self_world, 1),
+            "explicit SelfCast must heal the caster even when another friend is ahead"
+        );
+        assert!(
+            !holds_ground(&mut self_world, 2),
+            "explicit SelfCast must not jump to the far friend"
+        );
     }
 
     /// A mob's spell area hits each player in it once by its row of the mob's damage table,
@@ -4968,997 +3613,3767 @@ mod tests {
         assert!(holds_effect(held, &world.content.status_effects, GROUND));
     }
 
-    #[test]
-    fn the_run_answers_the_tests_of_the_list() {
-        let list = list();
-        let mut run = AbilityRun::default();
-        let staff = Staff;
-        let ready = Condition::Not(Box::new(Condition::Cooldown(SMITE.to_owned())));
-        assert!(run.holds(&list, &staff, &ready, 0));
-        run.press(&[key_1(10)], mapped, no_inputs);
-        run.tick(&[&list], &staff, 0, SERVER_MS);
-        assert!(!run.holds(&list, &staff, &ready, 1), "on cooldown");
-        let resize = Condition::Other("IfCanResizeCharacterController".to_owned());
-        assert!(run.holds(&list, &staff, &resize, 0), "a passing guard");
-        let installed = Condition::ActionStatus {
-            action: SMITE.to_owned(),
-            installed: true,
+    /// The ability tests on the sim's own path: a test player joins a test world and sends its
+    /// input records through [`SimWorld::client_input`] as a live client does (the player script
+    /// runner of [`super::super::cage::step`], its ability effects in [`AbilityRun::apply`], the
+    /// shots the attack input takes), and the world ticks after each record (the ledger's
+    /// strikes and casts). Each key sends the retail input sets of the shared record builder
+    /// ([`ClientControls::slots_after`]), never one input alone.
+    mod runner_path {
+        use std::sync::OnceLock;
+
+        use nw_content::character_points::{CharacterPoints, PointRow};
+        use nw_content::combat::{CombatRows, WeaponRow};
+        use nw_content::player_abilities::{
+            AbilityCast, FragmentCast, FragmentMarker, FragmentRow, FragmentTransition, ManaPay,
+            TransitionTo,
         };
-        assert!(run.holds(&list, &staff, &installed, 1));
-        let upgraded = Condition::AbilityActive(UPGRADE.to_owned());
-        assert!(run.holds(&list, &staff, &upgraded, 0), "the upgrade is on");
-        let other = Condition::AbilityActive("Upgrade_LifeStaff_Other".to_owned());
-        assert!(!run.holds(&list, &staff, &other, 0));
-        let shoot = Condition::Input("attack_shoot".to_owned());
-        assert!(!run.holds(&list, &staff, &shoot, 0), "not pressed");
-        run.press(&[key_1(11)], mapped, |_| vec!["attack_shoot".to_owned()]);
-        assert!(run.holds(&list, &staff, &shoot, 0), "named by the record");
-        run.press(&[key_1(12)], mapped, no_inputs);
-        assert!(
-            run.holds(&list, &staff, &shoot, 0),
-            "a message before the tick keeps it"
-        );
-        run.tick(&[&list], &staff, 0, SERVER_MS);
-        run.press(&[key_1(13)], mapped, no_inputs);
-        assert!(
-            !run.holds(&list, &staff, &shoot, 0),
-            "the first message after the tick lets it go"
-        );
-    }
-}
+        use nw_content::player_attacks::{AttackHit, MeleeShape, ShapeKind, stance_key};
+        use nw_formats::mannequin::{Condition, MoveClear, TagActivity, TagCase, TagChange};
+        use nw_messages::{ClientControls, ClientInputMsg, ClientKey, InputDevice, InputRecord};
+        use nw_sim_core::cage_runner::{RunnerState, clock_ms, frame_us};
 
-/// The life staff list of the ability table of `local-data/content` (run `content-tool
-/// player-abilities` first).
-#[cfg(all(test, feature = "local-data"))]
-mod retail_tests {
-    use std::collections::BTreeSet;
+        use super::*;
+        use crate::combat::test_support::{LIFE_STAFF, Weapon};
+        use crate::world::Body;
+        use crate::world::gear::{self, unix_ns};
+        use crate::world::tests::{
+            MANY, MAX_PLAYERS, SERVER_TIME, camera_record, connection, settings, world_with_combat,
+        };
 
-    use nw_content::player_abilities::PlayerAbilities;
+        /// The first ability key, Q.
+        const Q: ClientKey = ClientKey::Ability1;
+        /// The second ability key, R.
+        const R: ClientKey = ClientKey::Ability2;
+        /// The hold records of one tap of Q. Observed (live 2026-12-01 16:55,
+        /// `bow-live-keys-2026-12-01.txt` records 2958 to 2962): a press, three holds, a release.
+        const Q_TAP_HOLDS: usize = 3;
+        /// The hold records of one tap of R. Observed (live 2026-12-03 17:21:07.490 UTC, a great
+        /// sword, records 4989 to 4994): a press, four holds, a release.
+        const R_TAP_HOLDS: usize = 4;
+        /// The hold records of one tap of F. Observed (live 2026-12-01 16:55, records 2855 to
+        /// 2860): a press, four holds, a release.
+        const F_TAP_HOLDS: usize = 4;
+        /// The hold records of one click. Observed (live 2026-12-01 16:55, records 2812 to 2819):
+        /// a press, six holds, a release.
+        const CLICK_TAP_HOLDS: usize = 6;
+        /// The hold records of one tap of the right mouse button. Observed (live 2026-12-01
+        /// 16:55, records 2967 to 2971): a press, three holds, a release.
+        const RIGHT_BUTTON_TAP_HOLDS: usize = 3;
 
-    use super::tests::{key_1, no_inputs, strikes};
-    use super::*;
-
-    const SACRED_GROUND: &str = "Ability_Lifestaff_SacredGround";
-    const SACRED_GROUND_SPELL: &str = "Spell_LifeStaff_SacredGround";
-    const SACRED_GROUND_UPGRADE: &str = "Upgrade_Lifestaff_SacredGround_Dmg";
-    const SACRED_GROUND_UPGRADE_SPELL: &str = "Spell_LifeStaff_SacredGround_Upgrade";
-    /// `Cooldowns_Player` `Ability_Lifestaff_SacredGround`: 20 s.
-    const SACRED_GROUND_COOLDOWN_MS: u64 = 20_000;
-    const SERVER_MS: u64 = 846_279_677_606;
-    const TICK_MS: u64 = 33;
-    /// Longer than the start's fragment.
-    const RUN_MS: u64 = 3_000;
-
-    /// A player with a life staff (`MagicStaff,Heal`), no inputs, effects or upgrades.
-    struct LifeStaff;
-
-    impl Holder for LifeStaff {
-        fn tags(&self) -> Vec<&str> {
-            vec!["MagicStaff", "Heal"]
-        }
-
-        fn has_effect(&self, _: &str) -> bool {
-            false
-        }
-
-        fn item_in_slot(&self, _: &str) -> bool {
-            true
-        }
-
-        fn ability_active(&self, _: &str) -> bool {
-            false
-        }
-
-        fn stats(&self) -> AbilityStats {
-            AbilityStats::default()
-        }
-    }
-
-    /// A player with a weapon of stance `tags`, the abilities `active` (the mastery abilities
-    /// it spent points in) and the status effects its abilities gave it.
-    struct Armed {
-        tags: &'static [&'static str],
-        active: Vec<String>,
-        effects: Vec<String>,
-    }
-
-    impl Holder for Armed {
-        fn tags(&self) -> Vec<&str> {
-            self.tags.to_vec()
-        }
-
-        fn has_effect(&self, effect: &str) -> bool {
-            self.effects
-                .iter()
-                .any(|own| own.eq_ignore_ascii_case(effect))
-        }
-
-        fn item_in_slot(&self, _: &str) -> bool {
-            true
-        }
-
-        fn ability_active(&self, ability: &str) -> bool {
-            self.active
-                .iter()
-                .any(|own| own.eq_ignore_ascii_case(ability))
-        }
-
-        fn stats(&self) -> AbilityStats {
-            AbilityStats::default()
-        }
-    }
-
-    /// The stance tags of the player bows (`WeaponItemDefinitions` of build 25810808:
-    /// `MannequinTag` `Bow,LongBow` for `BowT1` to `BowT5`).
-    const BOW_TAGS: &[&str] = &["Bow", "LongBow"];
-
-    /// Each weapon's ability list class and the stance tags of its weapons (the
-    /// `MannequinTag` cells of the player attack table).
-    const WEAPONS: [(&str, &[&str]); 15] = [
-        ("Sword", &["1H_Melee", "Sword"]),
-        ("Rapier", &["1H_Melee", "Rapier"]),
-        ("Hatchet", &["1H_Melee", "Axe", "Throwable"]),
-        ("Flail", &["1H_Melee", "Flail"]),
-        ("Spear", &["2H_Melee", "Spear", "Throwable"]),
-        ("2HAxe", &["2H_Melee", "GreatAxe"]),
-        ("2hhammer", &["2H_Melee", "Warhammer"]),
-        ("GreatSword", &["2H_Melee", "GreatSword"]),
-        ("Bow", BOW_TAGS),
-        ("Musket", &["2H_Ranged", "Rifle"]),
-        ("Blunderbuss", &["2H_Ranged", "Blunderbuss"]),
-        ("FireStaff", &["MagicStaff", "Fire"]),
-        ("LifeStaff", &["MagicStaff", "Heal"]),
-        ("IceMagic", &["MagicGauntlet", "Ice"]),
-        ("VoidGauntlet", &["MagicGauntlet", "VoidGauntlet"]),
-    ];
-
-    fn table() -> PlayerAbilities {
-        PlayerAbilities::load(&nw_content::layout::repo_layout()).expect("ability table")
-    }
-
-    #[test]
-    fn the_table_numbers_the_ability_keys_as_retail() {
-        let table = table();
-        let names: Vec<&str> = nw_messages::ABILITY_KEYS
-            .iter()
-            .map(|number| table.inputs[*number as usize].as_str())
-            .collect();
-        assert_eq!(names, ["ability1", "ability2", "ability3"]);
-    }
-
-    /// A player's steps for one ability, each in one input message, by tick: the key, a click
-    /// about 0.5 s later (the spear's ready step throws on a click from 433 to 600 ms, and clears
-    /// the press on its start: `ClearActiveAbilityMoveInput`), a click that fires an aimed
-    /// ability (the shoot and attack inputs) about 0.7 s after the key, then the key again (a
-    /// second press fires some aimed abilities) about 1.2 s after the first. Each step's message
-    /// [`STEP_TICKS`] later holds no key and no input.
-    const STEPS: [(u64, bool, bool); 4] = [
-        (0, true, false),
-        (15, false, true),
-        (21, false, true),
-        (36, true, false),
-    ];
-    /// The inputs of a click.
-    const CLICK_INPUTS: [&str; 3] = ["attack_shoot", "attack_primary", "aim_shoot_release"];
-    /// How many ticks after a step its key or click ends.
-    const STEP_TICKS: u64 = 3;
-
-    /// The input record of frame `frame`, with the first ability key down or not.
-    fn record(frame: u16, key: bool) -> InputRecord {
-        if key {
-            key_1(frame)
-        } else {
-            InputRecord {
-                u16_after_mask: frame,
-                ..InputRecord::default()
+        /// The hold records of one tap of `key`, as the live taps held them; a key without a
+        /// hold set (a weapon key: live 2026-12-03 17:19:25.200 UTC, record 1920) none.
+        const fn tap_holds(key: ClientKey) -> usize {
+            match key {
+                ClientKey::Ability1 => Q_TAP_HOLDS,
+                ClientKey::Ability2 => R_TAP_HOLDS,
+                ClientKey::Ability3 => F_TAP_HOLDS,
+                ClientKey::Attack => CLICK_TAP_HOLDS,
+                ClientKey::Block => RIGHT_BUTTON_TAP_HOLDS,
+                _ => 0,
             }
         }
-    }
 
-    /// What the [`STEPS`] of one ability did.
-    struct Stepped {
-        /// The events of every tick, in order.
-        events: Vec<AbilityEvent>,
-        /// Whether the run aimed after each tick ([`AbilityRun::aims`]).
-        aims: Vec<bool>,
-        /// The ability's cooldown started.
-        cooldown: bool,
-    }
+        /// The test player's number.
+        const PLAYER: u64 = 1;
+        /// How far east of [`MOB_X`] the player stands, facing west: inside the flame thrower's
+        /// capsule (2.75 m ahead, 1 m each way) and Wind Chill's (2.55 m ahead, 2 m each way).
+        const STRIKE_MOB_DISTANCE_M: f32 = 2.5;
+        /// Where the test player stands, on x.
+        const PLAYER_X: f32 = MOB_X + STRIKE_MOB_DISTANCE_M;
+        /// The view of the test client: level, toward the mob.
+        const VIEW: LookDir = LookDir {
+            yaw: FACING_WEST,
+            pitch: 0.0,
+        };
+        /// The counter of the first record.
+        const FIRST_COUNTER: u16 = 1;
+        /// The level of each weapon point the test player holds.
+        const POINT_LEVEL: u16 = 1;
+        /// The version of each weapon tree of the test points.
+        const TREE_VERSION: i64 = 1;
+        /// The kit items the test player wears in its first and second main-hand options
+        /// ([`gear::tests::kits`]); each takes the weapon row of its [`Armed`].
+        const OPTION_ITEMS: [&str; 2] = [gear::tests::SWORD, gear::tests::STAFF];
+        /// The test player's shield, a made-up item.
+        const SHIELD_ITEM: &str = "TestShield";
+        /// The stance of a shield in the player attack table (`MannequinTag` `Shield_OH`).
+        const SHIELD_STANCE: &str = "Shield_OH";
+        /// A kite shield. Observed (content bundle 25810808): `ItemClass`
+        /// `Weapon+EquippableOffHand+Shield+KiteShield`.
+        const KITE_SHIELD_CLASS: &str = "Weapon+EquippableOffHand+Shield+KiteShield";
 
-    /// The [`STEPS`] of ability `ability` (its id, mapped to the first key) on the lists `lists`,
-    /// for a player with a weapon of stance `tags` that holds the ability (it spent the mastery
-    /// point) and takes the status effects its abilities give it, over [`RUN_MS`].
-    fn stepped(lists: &[&AbilityList], tags: &'static [&'static str], ability: &str) -> Stepped {
-        let crc = lowercase_crc32(ability);
-        let mapped = |key: usize| (key == 0).then_some(crc);
-        let mut run = AbilityRun::default();
-        let mut holder = Armed {
-            tags,
-            active: vec![ability.to_owned()],
-            effects: Vec::new(),
-        };
-        let mut done = Stepped {
-            events: Vec::new(),
-            aims: Vec::new(),
-            cooldown: false,
-        };
-        let mut frame = 10;
-        for tick in 0..=RUN_MS / TICK_MS {
-            let now = tick * TICK_MS;
-            for (at, key, click) in STEPS {
-                if tick != at && tick != at + STEP_TICKS {
-                    continue;
-                }
-                let down = tick == at;
-                let inputs = |_: &InputRecord| {
-                    CLICK_INPUTS
-                        .iter()
-                        .filter(|_| click && down)
-                        .map(|input| (*input).to_owned())
-                        .collect()
-                };
-                frame += 1;
-                run.press(&[record(frame, key && down)], mapped, inputs);
-            }
-            for event in run.tick(lists, &holder, now, SERVER_MS) {
-                if let AbilityEvent::Effects(effects) = &event {
-                    holder.effects.extend(effects.iter().cloned());
-                }
-                done.events.push(event);
-            }
-            done.aims.push(run.aims());
+        /// A weapon the test player wears: the abilities on its keys (its active weapon points,
+        /// key Q first, mapped as a save without slots maps them), the other points it holds
+        /// (upgrades, passives), and the item class cell of a shield in its off hand.
+        #[derive(Debug, Clone)]
+        struct Armed {
+            weapon: Weapon,
+            keys: Vec<String>,
+            held: Vec<String>,
+            shield: Option<&'static str>,
         }
-        done.cooldown = run
-            .take_cooldown_changes()
-            .iter()
-            .any(|(_, cooldown)| cooldown.ability == crc);
-        done
-    }
 
-    /// The abilities whose fire step the [`STEPS`] do not make: the two storms fire through an
-    /// action that no transition of the parsed fragments leads to
-    /// (`Ability_Fire_Staff_Storm_Loop`, `IceMagic_IceStorm_Cast`; Unknown: the cause), and the
-    /// ice pylon starts its cooldown when its placed pylon's ownership message comes
-    /// (`IfOwnershipMessageReceived`; the server places no pylon). The bow's aimed shots start
-    /// since the table keeps every fragment entry of the tag states: their ready actions set
-    /// `PenetratingAim`, `HeavyAim` and `SmokeAim`, whose entries go on to their aims.
-    const HELD_AIM_OR_PLACED: [&str; 3] = [
-        "Ability_Firestaff_MeteorShower",
-        "IceMagic_IcePylon",
-        "IceMagic_IceStorm",
-    ];
-
-    /// Every active ability of every weapon (an ability with a `Cooldowns_Player` row) but the
-    /// [`HELD_AIM_OR_PLACED`] ones starts from the [`STEPS`] of a player with full mana and no
-    /// cooldown running: it starts its cooldown.
-    #[test]
-    fn every_weapon_ability_starts_from_its_key() {
-        let table = table();
-        let mut refused = Vec::new();
-        let mut started = 0;
-        for (class, tags) in WEAPONS {
-            let lists = table.lists_for(&[class]);
-            // The abilities a key of this weapon starts: the shared musket and blunderbuss list
-            // names Stopping Power's cooldown, whose key action is in the musket's own list.
-            let keyed: BTreeSet<&String> = lists
-                .iter()
-                .flat_map(|list| &list.actions)
-                .filter_map(|action| action.ability.as_ref()?.move_name.as_ref())
-                .collect();
-            let abilities: BTreeSet<&String> = lists
-                .iter()
-                .flat_map(|list| list.cooldowns_ms.keys())
-                .filter(|ability| keyed.contains(ability))
-                .collect();
-            assert!(!abilities.is_empty(), "{class} has abilities");
-            for ability in abilities {
-                if stepped(&lists, tags, ability).cooldown {
-                    started += 1;
-                } else if !HELD_AIM_OR_PLACED.contains(&ability.as_str()) {
-                    refused.push(format!("{class} {ability}"));
+        impl Armed {
+            /// `weapon` with the abilities `keys` on its keys.
+            fn of(weapon: Weapon, keys: &[&str]) -> Self {
+                Self {
+                    weapon,
+                    keys: keys.iter().map(|key| (*key).to_owned()).collect(),
+                    held: Vec::new(),
+                    shield: None,
                 }
             }
+
+            /// This weapon with the points `held` too.
+            fn holding(mut self, held: &[&str]) -> Self {
+                self.held = held.iter().map(|point| (*point).to_owned()).collect();
+                self
+            }
+
+            /// This weapon with a shield of item class cell `item_class` in the off hand.
+            const fn with_shield(mut self, item_class: &'static str) -> Self {
+                self.shield = Some(item_class);
+                self
+            }
+
+            /// Its points: the keys' first.
+            fn points(&self) -> impl Iterator<Item = &String> {
+                self.keys.iter().chain(&self.held)
+            }
         }
-        assert!(
-            refused.is_empty(),
-            "{started} started; refused: {refused:#?}"
-        );
-    }
 
-    /// The bow's ability lists for a player bow.
-    fn bow_run(ability: &str) -> Stepped {
-        let table = table();
-        let lists = table.lists_for(&["Bow"]);
-        stepped(&lists, BOW_TAGS, ability)
-    }
-
-    /// The spells `events` cast, with how they aim.
-    fn casts(events: &[AbilityEvent]) -> Vec<(String, CastKind)> {
-        events
-            .iter()
-            .filter_map(|event| match event {
-                AbilityEvent::Cast { spell, kind, .. } => Some((spell.id.clone(), *kind)),
-                _ => None,
-            })
-            .collect()
-    }
-
-    /// The bow's ability shots fire from their key and a click, as the client data says
-    /// (`player_bow.adb` and `playeractions_ability_bow.actionlist`, build 25810808):
-    /// Penetrating Shot readies (`Bow+PenetratingAim` entry), aims and shoots its
-    /// `PenetratingShot` arrow of `Bow_Penetrating_Attack`; Splinter Shot shoots the
-    /// `Spell_Ability_Bow_Explosive_Base` arrow of `Bow_ExplosionShot_Projectile` from its
-    /// `Bow+LongBow` entry; Rain of Arrows readies (`Bow+HeavyAim`), aims and on the click places
-    /// `Spell_Bow_Spell_RainOfArrows` where the aim ray meets the ground; Poison Shot readies
-    /// (`Bow+SmokeAim`), aims and shoots `Spell_Ability_Bow_PoisonShot_Projectile`. Each starts
-    /// its cooldown. Before, live 2026-11-19: Penetrating Shot and Rain of Arrows started no
-    /// cooldown, Splinter Shot fired no shot.
-    #[test]
-    fn the_bow_ability_shots_fire_from_their_key_and_click() {
-        let penetrating = bow_run("Ability_Bow_PenetratingShot");
-        assert!(penetrating.cooldown);
-        assert_eq!(strikes(&penetrating.events), ["Bow_Penetrating_Attack"]);
-        let splinter = bow_run("Ability_Bow_SplinterShot");
-        assert!(splinter.cooldown);
-        assert_eq!(strikes(&splinter.events), ["Bow_ExplosionShot_Projectile"]);
-        let rain = bow_run("Ability_Bow_RainofArrows");
-        assert!(rain.cooldown);
-        assert_eq!(
-            casts(&rain.events),
-            [("Spell_Bow_Spell_RainOfArrows".to_owned(), CastKind::Raycast)]
-        );
-        let poison = bow_run("Ability_Bow_PoisonShot");
-        assert!(poison.cooldown);
-        assert_eq!(
-            casts(&poison.events),
-            [(
-                "Spell_Ability_Bow_PoisonShot_Projectile".to_owned(),
-                CastKind::Plain
+        /// What one input record and the tick after it gave.
+        #[derive(Debug, Default)]
+        struct Read {
+            /// The ledger's world events of the record, as the tick takes them.
+            events: Vec<AbilityEvent>,
+            /// The cooldowns the record started, with the key of their press.
+            cooldowns: Vec<(usize, AbilityCooldown)>,
+            /// The attacks the record's input started (the ledger's shots and the attack keys'):
+            /// each one's action and start, ms after the world's first tick.
+            swings: Vec<(String, u64)>,
+            /// The attacks of [`Read::swings`], in their order.
+            #[cfg_attr(
+                not(feature = "local-data"),
+                expect(dead_code, reason = "only the retail tests read the played attacks")
             )]
-        );
-    }
+            attacks: Vec<BasicAttack>,
+            /// The mana the record took (its casts and clips; the tick's regen left out).
+            spent: f32,
+        }
 
-    /// Penetrating Shot and Rain of Arrows show the ability's aim view ([`AbilityRun::aims`]),
-    /// Splinter Shot does not (client trace of the live run of 2026-11-19: the boom moved in
-    /// for the first two only).
-    #[test]
-    fn the_bow_ability_aims_show_the_aim_view() {
-        assert!(bow_run("Ability_Bow_PenetratingShot").aims.contains(&true));
-        assert!(bow_run("Ability_Bow_RainofArrows").aims.contains(&true));
-        assert!(!bow_run("Ability_Bow_SplinterShot").aims.contains(&true));
-    }
+        /// A test world whose player [`PLAYER`] holds a drawn weapon, and the input records it
+        /// sends.
+        struct Driven {
+            world: SimWorld,
+            entity: Entity,
+            /// The counter of the next record.
+            counter: u16,
+            /// The time of the newest record, microseconds after the world's first tick: the
+            /// sum of the records' frame times, each as the world reads it ([`frame_us`]).
+            now_us: u64,
+            /// The frame time of each record [`Driven::read`] sends, seconds.
+            frame_s: f32,
+            /// How long after each record's message the world ticks, ms (live: 0 up to a record
+            /// time).
+            tick_after_ms: u64,
+            /// The device of the records.
+            device: InputDevice,
+            /// The left stick of the records; `None` at rest.
+            stick: Option<[f32; 2]>,
+            /// The keys that are down, each with the records it stays down in (`None`: until
+            /// [`Driven::let_go`]).
+            down: Vec<(ClientKey, Option<usize>)>,
+            /// The controls of the newest record.
+            controls: ClientControls,
+        }
 
-    /// The flail's abilities strike their fragments' hits (`player_flail.adb`: the `CAGE-Damage`
-    /// clips of `Ability_Flail_Trip`, `Ability_Flail_Blast`, `Ability_Flail_Burst` and its
-    /// follow-up, `Ability_Flail_DefensiveStrike`, and `Ability_Flail_Slam`, whose fragment holds
-    /// its standard sphere while Slam is active and its stagger sphere only with
-    /// `Upgrade_Flail_Slam_Upgrade2` and a kite shield, which a plain flail holder does not
-    /// hold: Observed, the content table since the conditioned clips were kept, 2026-11-12).
-    #[test]
-    fn the_flail_abilities_strike_their_damage_rows() {
-        const FLAIL_TAGS: &[&str] = &["1H_Melee", "Flail"];
-        let table = table();
-        let lists = table.lists_for(&["Flail"]);
-        let struck = |ability: &str| {
-            let crc = lowercase_crc32(ability);
-            let mapped = |key: usize| (key == 0).then_some(crc);
-            let mut run = AbilityRun::default();
-            let holder = Armed {
-                tags: FLAIL_TAGS,
-                active: Vec::new(),
-                effects: Vec::new(),
-            };
-            run.press(&[key_1(10)], mapped, no_inputs);
-            (0..=RUN_MS / TICK_MS)
-                .flat_map(|tick| strikes(&run.tick(&lists, &holder, tick * TICK_MS, SERVER_MS)))
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(struck("Ability_Flail_Trip"), ["1h_Flail_Ability_Trip"]);
-        assert_eq!(struck("Ability_Flail_Blast"), ["1H_Flail_Ability_Blast"]);
-        // Burst goes on to its follow-up by a transition clip that needs no second press.
-        assert_eq!(
-            struck("Ability_Flail_Burst"),
-            ["1h_Flail_Ability_Burst", "1H_Flail_Ability_Burst_FollowUp"]
-        );
-        assert_eq!(
-            struck("Ability_Flail_DefensiveStrike"),
-            ["1H_Flail_Ability_DefensiveStrike"]
-        );
-        assert_eq!(struck("Ability_Flail_Slam"), ["1H_Flail_Ability_Slam"]);
-    }
+        /// A record's frame time of `frame_ms`, seconds, as the record carries it.
+        fn frame_s_of(frame_ms: u64) -> f32 {
+            u16::try_from(frame_ms)
+                .map(f32::from)
+                .expect("a short frame")
+                / MS_PER_S
+        }
 
-    /// `playeractions_ability_musket.actionlist`: Shooter's Stance readies, aims, and a click in
-    /// the aim shoots and starts its cooldown; then the musket reloads. Before, the aim ended at
-    /// once (its exit test on a key press of this frame read the press as 20 frames long) and the
-    /// click reloaded (`ReloadRequired`, set by a branch only after a shot, counted as always
-    /// set).
-    #[test]
-    fn shooters_stance_aims_and_a_click_shoots_and_starts_its_cooldown() {
-        const STANCE: &str = "Ability_Musket_ShootersStance";
-        /// `Cooldowns_Player` `Ability_Musket_ShootersStance`: 18 s.
-        const STANCE_COOLDOWN_MS: u64 = 18_000;
-        /// The key, then a click 0.7 s later (in the aim, which starts at 333 ms).
-        const STANCE_STEPS: [(u64, bool, bool); 2] = [(0, true, false), (21, false, true)];
-        let table = table();
-        let lists = table.lists_for(&["Musket"]);
-        let crc = lowercase_crc32(STANCE);
-        let mapped = |key: usize| (key == 0).then_some(crc);
-        let mut run = AbilityRun::default();
-        let holder = Armed {
-            tags: &["2H_Ranged", "Rifle"],
-            active: Vec::new(),
-            effects: Vec::new(),
-        };
-        let mut frame = 10;
-        let mut actions: Vec<String> = Vec::new();
-        for tick in 0..=RUN_MS / TICK_MS {
-            let now = tick * TICK_MS;
-            for (at, key, click) in STANCE_STEPS {
-                if tick != at && tick != at + STEP_TICKS {
-                    continue;
-                }
-                let down = tick == at;
-                let inputs = |_: &InputRecord| {
-                    CLICK_INPUTS
-                        .iter()
-                        .filter(|_| click && down)
-                        .map(|input| (*input).to_owned())
-                        .collect()
+        /// The player content of a test world of the installed runner tables: the status effect
+        /// rules of the installed content bundle, read once. The retail lists apply their status
+        /// effects (`Hatchet_Berserk`, `Blunderbuss_MortarShotActiveTimer`) through these rules,
+        /// as the sim does, and their cooldown actions wait for those effects
+        /// (`Hatchet_Berserk_Cooldown` and `Ability_Blunderbuss_MortarShot_Active`, build
+        /// 25810808).
+        fn installed_content() -> Arc<PlayerContent> {
+            static CONTENT: OnceLock<Arc<PlayerContent>> = OnceLock::new();
+            Arc::clone(CONTENT.get_or_init(|| {
+                let bundle = nw_content::ContentBundle::load(&nw_content::layout::repo_layout())
+                    .expect("the content bundle");
+                Arc::new(PlayerContent {
+                    status_effects: StatusEffectRules::from_tables(&bundle.tables),
+                    ..PlayerContent::default()
+                })
+            }))
+        }
+
+        impl Driven {
+            /// A test world of the retail attack and sequence tables, of the installed runner
+            /// tables and status effect rules ([`installed_content`]), or of the hand-made `lists`
+            /// when given, whose player wears `loadout` (its first weapon drawn in the first
+            /// main-hand option, a second one in the second).
+            fn new(lists: Option<Vec<AbilityList>>, loadout: &[Armed]) -> Self {
+                Self::build(lists, loadout, false)
+            }
+
+            /// [`Driven::new`], with a test mob at [`MOB_X`] when `mob`.
+            fn build(lists: Option<Vec<AbilityList>>, loadout: &[Armed], mob: bool) -> Self {
+                let mut source = crate::combat::test_support::test_source();
+                let base_row = source.weapons[0].1;
+                let mut wear = |item: &str, row: WeaponRow, item_class: &str| {
+                    let row_id = format!("{item}Row");
+                    source.weapons.push((row_id.clone(), row));
+                    source.item_stats.push((item.to_owned(), row_id));
+                    source
+                        .item_classes
+                        .push((item.to_owned(), item_class.to_owned()));
                 };
-                frame += 1;
-                run.press(&[record(frame, key && down)], mapped, inputs);
+                for (armed, item) in loadout.iter().zip(OPTION_ITEMS) {
+                    let weapon = armed.weapon;
+                    let row = WeaponRow {
+                        stance: weapon.stance(),
+                        max_loaded_ammo: weapon.shots,
+                        reload_ms: weapon.reload_ms,
+                        spread_shot: weapon.spread_shot,
+                        ..base_row
+                    };
+                    wear(item, row, weapon.item_class);
+                }
+                let shield = loadout.first().and_then(|armed| armed.shield);
+                if let Some(item_class) = shield {
+                    let row = WeaponRow {
+                        stance: stance_key(SHIELD_STANCE),
+                        ..base_row
+                    };
+                    wear(SHIELD_ITEM, row, item_class);
+                }
+                let data =
+                    crate::combat::test_support::with_runner_tables(
+                        CombatData::build(source, &CombatRows::default())
+                            .expect("data")
+                            .with_player_attacks(crate::combat::test_support::test_player_attacks())
+                            .with_player_sequences(
+                                crate::combat::test_support::test_player_sequences(),
+                            ),
+                    );
+                let installed = lists.is_none();
+                let data = match lists {
+                    Some(lists) => data.with_player_cage(
+                        Arc::new(PlayerCage {
+                            lists: lists
+                                .into_iter()
+                                .map(|list| CageList {
+                                    list,
+                                    ..CageList::default()
+                                })
+                                .collect(),
+                            ..PlayerCage::default()
+                        }),
+                        Arc::default(),
+                    ),
+                    None => data,
+                };
+                let mut combat = crate::config::tests::committed().combat_settings(
+                    Arc::new(data),
+                    Arc::from([]),
+                    crate::combat::tests::test_mob_ai(),
+                );
+                combat.spawns = mob.then(|| test_spawn(MOB_X)).into_iter().collect();
+                let mut world = world_with_combat(settings(MANY, MAX_PLAYERS), combat);
+                if installed {
+                    world.content = installed_content();
+                }
+                world.set_table(&table(&["sim-a", "sim-b"])).expect("table");
+                join(&mut world, PLAYER, PLAYER_X);
+                let entity = world.player_by_number(PLAYER).expect("player");
+                let masteries = masteries(&mut world, loadout);
+                let shield_rows: Vec<(&str, &str)> = shield
+                    .map(|item_class| (SHIELD_ITEM, item_class))
+                    .into_iter()
+                    .collect();
+                let kits = gear::tests::kits_with(&shield_rows);
+                let mut worn =
+                    Gear::starter(&kits, gear::tests::CHARACTER, Some(gear::tests::BACKSTORY))
+                        .expect("kit");
+                if loadout.len() > 1 {
+                    let second = kits.item(OPTION_ITEMS[1]).expect("second weapon");
+                    worn.wear_new(second, slot::MAIN_HAND_OPTION_2)
+                        .expect("worn");
+                }
+                if shield.is_some() {
+                    let item = kits.item(SHIELD_ITEM).expect("shield");
+                    worn.wear_new(item, slot::OFF_HAND_OPTION_1).expect("worn");
+                }
+                assert!(worn.draw_to_attack(unix_ns(SERVER_TIME)), "drawn");
+                {
+                    let mut player = world.world.get_mut::<Player>(entity).expect("player");
+                    player.masteries = masteries;
+                    player.gear = Some(worn);
+                }
+                tick(&mut world, NOW);
+                Self {
+                    world,
+                    entity,
+                    counter: FIRST_COUNTER,
+                    now_us: 0,
+                    frame_s: frame_s_of(TICK_MS),
+                    tick_after_ms: 0,
+                    device: InputDevice::Keys,
+                    stick: None,
+                    down: Vec::new(),
+                    controls: ClientControls::new(InputDevice::Keys),
+                }
             }
-            run.tick(&lists, &holder, now, SERVER_MS);
-            for running in &run.running {
-                let list = lists
+
+            /// The time of the newest record, ms, as the runner counts its own ([`clock_ms`]).
+            const fn now_ms(&self) -> u64 {
+                clock_ms(self.now_us)
+            }
+
+            /// Sends one record of [`Driven::frame_s`] in which `keys` go down for a tap; the
+            /// keys that are down go on.
+            fn read(&mut self, keys: &[ClientKey]) -> Read {
+                self.step(keys, &[], self.frame_s)
+            }
+
+            /// Sends one record of `frame_s` in which `keys` go down for a tap and `held` are
+            /// down too; the keys that are down go on.
+            fn step(&mut self, keys: &[ClientKey], held: &[ClientKey], frame_s: f32) -> Read {
+                for key in keys {
+                    self.press(*key, Some(1 + tap_holds(*key)));
+                }
+                let mut down: Vec<ClientKey> = self.down.iter().map(|(key, _)| *key).collect();
+                down.extend_from_slice(held);
+                let mut controls = ClientControls::new(self.device).with_keys(&down);
+                if let Some(stick) = self.stick {
+                    controls = controls.with_stick(stick);
+                }
+                let record = self.frame(&controls, frame_s);
+                for (_, left) in &mut self.down {
+                    *left = left.map(|left| left - 1);
+                }
+                self.down.retain(|(_, left)| *left != Some(0));
+                self.controls = controls;
+                self.send(record)
+            }
+
+            /// `key` goes down in the next record and stays down until [`Driven::let_go`].
+            fn hold(&mut self, key: ClientKey) {
+                self.press(key, None);
+            }
+
+            /// `key` comes up in the next record.
+            fn let_go(&mut self, key: ClientKey) {
+                self.down.retain(|(own, _)| *own != key);
+            }
+
+            /// `key` goes down in the next record, for `records` records (`None`: until let go).
+            /// A key goes down again only after the record of its release.
+            fn press(&mut self, key: ClientKey, records: Option<usize>) {
+                assert!(
+                    !self.down.iter().any(|(own, _)| *own == key)
+                        && !self.controls.keys.contains(&key),
+                    "{key:?} is not up yet"
+                );
+                self.down.push((key, records));
+            }
+
+            /// Sends empty records until every tapped key is up.
+            fn keys_up(&mut self) {
+                while self.down.iter().any(|(_, left)| left.is_some())
+                    || self
+                        .controls
+                        .keys
+                        .iter()
+                        .any(|key| !self.down.iter().any(|(own, _)| own == key))
+                {
+                    self.read(&[]);
+                }
+            }
+
+            /// Sends empty records up to time `until_ms`; what each gave, with its time.
+            fn idle_until(&mut self, until_ms: u64) -> Vec<(u64, Read)> {
+                let mut reads = Vec::new();
+                while self.now_ms() + TICK_MS <= until_ms {
+                    let read = self.read(&[]);
+                    reads.push((self.now_ms(), read));
+                }
+                reads
+            }
+
+            /// The next record of `frame_s` with the action slots of `controls` after the
+            /// newest record's, and the camera of a still client at its body.
+            fn frame(&self, controls: &ClientControls, frame_s: f32) -> InputRecord {
+                let body = self
+                    .world
+                    .world
+                    .get::<Body>(self.entity)
+                    .expect("body")
+                    .motion
+                    .position();
+                let mut record =
+                    camera_record(self.counter, body, VIEW, [0.0; 2], controls, &self.controls);
+                record.bit_5 = Some(frame_s);
+                record
+            }
+
+            /// Sends `record`, its frame time after the newest one, as a live input message,
+            /// then ticks the world [`Driven::tick_after_ms`] later: what the record gave.
+            fn send(&mut self, record: InputRecord) -> Read {
+                self.counter = self.counter.wrapping_add(1);
+                self.now_us += frame_us(record.bit_5.expect("the record's frame time"));
+                let now = NOW + self.now_ms();
+                let before = self.run().mana.current;
+                let input = ClientInputMsg {
+                    records: vec![record],
+                    ..ClientInputMsg::default()
+                };
+                let started_before = self.world.player_swings.len();
+                let _ = self.world.client_input(&connection(PLAYER), &input, now);
+                let (swings, attacks) = self
+                    .world
+                    .player_swings
                     .iter()
-                    .find(|list| list_key(list) == running.list)
-                    .expect("its list");
-                let name = &list.actions[running.action].name;
-                if actions.last() != Some(name) {
-                    actions.push(name.clone());
+                    .skip(started_before)
+                    .map(|swing| {
+                        (
+                            (swing.attack.action.clone(), swing.started_ms - NOW),
+                            swing.attack.clone(),
+                        )
+                    })
+                    .unzip();
+                let (events, cooldowns, after) = {
+                    let mut player = self
+                        .world
+                        .world
+                        .get_mut::<Player>(self.entity)
+                        .expect("player");
+                    (
+                        player.abilities.events.clone(),
+                        player.abilities.take_cooldown_changes(),
+                        player.abilities.mana.current,
+                    )
+                };
+                self.world
+                    .tick(
+                        now + self.tick_after_ms,
+                        SERVER_TIME + self.now_ms() + self.tick_after_ms,
+                    )
+                    .expect("tick");
+                Read {
+                    events,
+                    cooldowns,
+                    swings,
+                    attacks,
+                    spent: (before - after).max(0.0),
                 }
             }
+
+            fn player(&self) -> &Player {
+                self.world.world.get::<Player>(self.entity).expect("player")
+            }
+
+            /// The player's ability ledger.
+            fn run(&self) -> &AbilityRun {
+                &self.player().abilities
+            }
+
+            /// Sets the player's mana.
+            fn set_mana(&mut self, current: f32) {
+                self.world
+                    .world
+                    .get_mut::<Player>(self.entity)
+                    .expect("player")
+                    .abilities
+                    .mana
+                    .current = current;
+            }
+
+            /// The world's player script runner.
+            fn runner(&self) -> &CageRunner {
+                &self.world.cage_runner
+            }
+
+            /// The player's runner state.
+            fn state(&self) -> &RunnerState {
+                self.player().slayer.cage_state()
+            }
+
+            /// The running actions ([`CageRunner::running`]).
+            fn running(&self) -> Vec<String> {
+                self.runner().running(self.state())
+            }
+
+            /// An action named `action` runs.
+            fn runs(&self, action: &str) -> bool {
+                self.runner().runs(self.state(), action)
+            }
         }
-        assert_eq!(
-            actions,
-            [
-                "Musket_ShootersStance_Ready",
-                "Musket_ShootersStance_Aim_SubState",
-                "Musket_ShootersStance_Shoot",
-                "Firearm_Reload_SubState",
-            ]
-        );
-        let changes = run.take_cooldown_changes();
-        assert_eq!(changes.len(), 1, "{changes:?}");
-        let (key, cooldown) = changes[0];
-        assert_eq!((key, cooldown.ability), (0, crc));
-        assert_eq!(
-            cooldown.end_us - cooldown.start_us,
-            STANCE_COOLDOWN_MS * US_PER_MS
-        );
-    }
 
-    /// A life staff player who holds Sacred Ground's first upgrade.
-    struct UpgradedLifeStaff;
-
-    impl Holder for UpgradedLifeStaff {
-        fn tags(&self) -> Vec<&str> {
-            LifeStaff.tags()
-        }
-
-        fn has_effect(&self, effect: &str) -> bool {
-            LifeStaff.has_effect(effect)
-        }
-
-        fn item_in_slot(&self, slot: &str) -> bool {
-            LifeStaff.item_in_slot(slot)
-        }
-
-        fn ability_active(&self, ability: &str) -> bool {
-            ability == SACRED_GROUND_UPGRADE
-        }
-
-        fn stats(&self) -> AbilityStats {
-            LifeStaff.stats()
-        }
-    }
-
-    /// The key of an aimed ability, then the click that casts it [`CLICK_TICK`] ticks later
-    /// (retail `general-other-01`: Sacred Ground's key at 78.857 s, the click at 79.458 s, the
-    /// spell at 79.792 s): the run after [`RUN_MS`] and the spells it cast.
-    fn press_then_click(
-        lists: &[&AbilityList],
-        holder: &dyn Holder,
-        mapped: impl Fn(usize) -> Option<u32>,
-    ) -> (AbilityRun, Vec<String>) {
-        /// The tick of the click: about 0.6 s after the key.
-        const CLICK_TICK: u64 = 18;
-        let click = |_: &InputRecord| {
-            CLICK_INPUTS
+        /// The weapon points of `loadout` in the content of `world` (one tree per weapon, by its
+        /// [`Weapon::tree`]), and the masteries that hold them: the keys' points are active and
+        /// fill the mapped slots in key order.
+        fn masteries(world: &mut SimWorld, loadout: &[Armed]) -> Masteries {
+            Arc::make_mut(&mut world.content).progression.points = CharacterPoints::build(
+                Vec::new(),
+                Vec::new(),
+                [],
+                loadout
+                    .iter()
+                    .flat_map(|armed| armed.keys.iter().map(String::as_str)),
+                loadout
+                    .iter()
+                    .map(|armed| (armed.weapon.tree(), TREE_VERSION)),
+                loadout.iter().flat_map(|armed| {
+                    armed.points().map(|id| PointRow {
+                        id,
+                        pool: armed.weapon.tree(),
+                        max_level: i64::from(POINT_LEVEL),
+                        requires: None,
+                    })
+                }),
+            );
+            let saved: Vec<(String, u16)> = loadout
                 .iter()
-                .map(|input| (*input).to_owned())
-                .collect()
-        };
-        let mut run = AbilityRun::default();
-        run.press(&[key_1(10)], &mapped, no_inputs);
-        let mut casts = Vec::new();
-        for tick in 0..=RUN_MS / TICK_MS {
-            if tick == CLICK_TICK {
-                run.press(&[record(11, false)], &mapped, click);
-            } else if tick == CLICK_TICK + STEP_TICKS {
-                run.press(&[record(12, false)], &mapped, no_inputs);
-            }
-            for event in run.tick(lists, holder, tick * TICK_MS, SERVER_MS) {
-                if let AbilityEvent::Cast { spell, .. } = event {
-                    casts.push(spell.id.clone());
-                }
-            }
+                .flat_map(Armed::points)
+                .map(|id| (id.clone(), POINT_LEVEL))
+                .collect();
+            let progression = &world.content.progression;
+            Masteries::default()
+                .with_points(&saved, progression)
+                .with_slots(&[], progression)
         }
-        (run, casts)
-    }
 
-    /// Live 2026-11-10: a player with the upgrade got two areas for one press, the plain spell
-    /// of the aim and the upgrade of the raycast.
-    #[test]
-    fn a_sacred_ground_press_with_the_upgrade_casts_the_upgrade_only() {
-        let table = table();
-        let lists = table.lists_for(&["LifeStaff"]);
-        let mapped = |key: usize| (key == 0).then(|| lowercase_crc32(SACRED_GROUND));
-        let (_, casts) = press_then_click(&lists, &UpgradedLifeStaff, mapped);
-        assert_eq!(casts, [SACRED_GROUND_UPGRADE_SPELL]);
-    }
-
-    /// Live 2026-11-14: a swap to the flail in the middle of Sacred Ground's aim left the staff's
-    /// actions running with their `Aim` tag; the flail's Trip did not start.
-    #[test]
-    fn a_weapon_swap_ends_the_old_weapons_actions_and_the_new_ones_start() {
-        const AIM_TICKS: u64 = 10;
-        const TRIP: &str = "Ability_Flail_Trip";
-        let table = table();
-        let staff = table.lists_for(&["LifeStaff"]);
-        let flail = table.lists_for(&["Flail"]);
-        let ground = |key: usize| (key == 0).then(|| lowercase_crc32(SACRED_GROUND));
-        let trip = |key: usize| (key == 0).then(|| lowercase_crc32(TRIP));
-        let flail_holder = Armed {
-            tags: &["1H_Melee", "Flail"],
-            active: Vec::new(),
-            effects: Vec::new(),
-        };
-        let mut run = AbilityRun::default();
-        run.press(&[key_1(1)], ground, no_inputs);
-        for tick in 0..AIM_TICKS {
-            run.tick(&staff, &LifeStaff, tick * TICK_MS, SERVER_MS);
-        }
-        assert!(!run.running.is_empty(), "Sacred Ground aims");
-        let swap = run.tick(&flail, &flail_holder, AIM_TICKS * TICK_MS, SERVER_MS);
-        assert!(
-            run.running.is_empty(),
-            "the staff's actions end with the swap"
-        );
-        assert!(
-            !run.tags_on
+        /// The abilities `events` perform, then end ([`AbilityEvent::Performed`],
+        /// [`AbilityEvent::AfterPerformed`]): `true` for a perform.
+        fn performs(events: &[AbilityEvent]) -> Vec<(bool, u32)> {
+            events
                 .iter()
-                .any(|tag| tag.eq_ignore_ascii_case("Aim")),
-            "{:?}",
-            run.tags_on
-        );
-        assert!(swap.iter().any(|event| matches!(
-            event,
-            AbilityEvent::Ended { ability } if *ability == lowercase_crc32(SACRED_GROUND)
-        )));
-        run.press(&[key_1(2)], trip, no_inputs);
-        let started = (AIM_TICKS + 1..AIM_TICKS + 5)
-            .flat_map(|tick| run.tick(&flail, &flail_holder, tick * TICK_MS, SERVER_MS));
-        assert!(
-            started.into_iter().any(|event| matches!(
-                event,
-                AbilityEvent::Started { ability, .. } if ability == lowercase_crc32(TRIP)
-            )),
-            "the Trip starts after the swap"
-        );
-    }
-
-    /// Live 2026-11-10: Sacred Ground cast once, then no press cast again (its aim action ran on
-    /// after the cast), and a click later than the 0.67 s of the ready fragment cast nothing
-    /// (the aim loop it goes on with was not in the table).
-    #[test]
-    fn sacred_ground_casts_after_a_long_aim_and_again_after_its_cooldown() {
-        /// The click of the first press: 2 s after the key, in the aim loop.
-        const LONG_AIM_TICK: u64 = 60;
-        /// The second key, after the 20 s cooldown, and its click 0.6 s later.
-        const SECOND_KEY_TICK: u64 = 700;
-        const SECOND_CLICK_TICK: u64 = SECOND_KEY_TICK + 18;
-        const LAST_TICK: u64 = SECOND_CLICK_TICK + 30;
-        const FIRST_FRAME: u16 = 10;
-        let table = table();
-        let lists = table.lists_for(&["LifeStaff"]);
-        let mapped = |key: usize| (key == 0).then(|| lowercase_crc32(SACRED_GROUND));
-        let click = |_: &InputRecord| {
-            CLICK_INPUTS
-                .iter()
-                .map(|input| (*input).to_owned())
-                .collect()
-        };
-        let mut run = AbilityRun::default();
-        let mut frame = FIRST_FRAME;
-        let mut cast_ticks = Vec::new();
-        for tick in 0..=LAST_TICK {
-            let is_key = tick == 0 || tick == SECOND_KEY_TICK;
-            let is_click = tick == LONG_AIM_TICK || tick == SECOND_CLICK_TICK;
-            let click_ends =
-                tick == LONG_AIM_TICK + STEP_TICKS || tick == SECOND_CLICK_TICK + STEP_TICKS;
-            if is_key || is_click || click_ends {
-                frame += 1;
-            }
-            if is_key {
-                run.press(&[key_1(frame)], mapped, no_inputs);
-            } else if is_click {
-                run.press(&[record(frame, false)], mapped, click);
-            } else if click_ends {
-                run.press(&[record(frame, false)], mapped, no_inputs);
-            }
-            for event in run.tick(&lists, &LifeStaff, tick * TICK_MS, SERVER_MS) {
-                if let AbilityEvent::Cast { spell, .. } = event {
-                    assert_eq!(spell.id, SACRED_GROUND_SPELL);
-                    cast_ticks.push(tick);
-                }
-            }
-        }
-        assert_eq!(cast_ticks.len(), 2, "one cast per press: {cast_ticks:?}");
-        assert!(
-            cast_ticks[0] >= LONG_AIM_TICK,
-            "the first at its late click"
-        );
-        assert!(
-            cast_ticks[1] >= SECOND_CLICK_TICK,
-            "the second at its click"
-        );
-    }
-
-    #[test]
-    fn a_sacred_ground_press_casts_its_spell_once_with_its_cooldown_and_mana() {
-        let table = table();
-        let lists = table.lists_for(&["LifeStaff"]);
-        let mapped = |key: usize| (key == 0).then(|| lowercase_crc32(SACRED_GROUND));
-        let (mut run, casts) = press_then_click(&lists, &LifeStaff, mapped);
-        assert_eq!(casts, [SACRED_GROUND_SPELL], "one cast, no upgrade");
-        let changes = run.take_cooldown_changes();
-        assert_eq!(changes.len(), 1, "{changes:?}");
-        let (key, cooldown) = changes[0];
-        assert_eq!(key, 0);
-        assert_eq!(cooldown.ability, lowercase_crc32(SACRED_GROUND));
-        assert_eq!(
-            cooldown.end_us - cooldown.start_us,
-            SACRED_GROUND_COOLDOWN_MS * US_PER_MS
-        );
-        assert!(run.mana.current < MANA_MAX, "the cast spent mana");
-    }
-
-    /// The player's input messages of the live bow test (VM, 2026-11-19), in sections.
-    const LIVE_BOW_KEYS: &str = include_str!("testdata/bow-live-keys-2026-11-19.txt");
-    /// The player's input messages of the live bow test of 2026-11-21 (VM), in sections.
-    const LIVE_BOW_KEYS_NOV_21: &str = include_str!("testdata/bow-live-keys-2026-11-21.txt");
-    /// The ids of the abilities on the keys Q, R and F in the live test (its `ability keys`
-    /// lines: `mapped=[Some(3511089424), Some(1088631440), Some(813723660)]`).
-    const LIVE_MAPPED: [&str; 3] = [PENETRATING_SHOT, SPLINTER_SHOT, RAIN_OF_ARROWS];
-    const PENETRATING_SHOT: &str = "Ability_Bow_PenetratingShot";
-    const SPLINTER_SHOT: &str = "Ability_Bow_SplinterShot";
-    const RAIN_OF_ARROWS: &str = "Ability_Bow_RainofArrows";
-    const RAIN_SPELL: &str = "Spell_Bow_Spell_RainOfArrows";
-    const RAIN_SHOT_FRAGMENT: &str = "Bow_Shoot_RainOfArrows";
-    /// The passive the live player held: its action ran all the time and cast its spell in each
-    /// chain (live log: `ability spell cast ... Passive_Bow_Skirmish_HasteWhenFoesNear` 13 ms
-    /// after each press).
-    const HASTE_PASSIVE: &str = "Passive_Bow_Skirmish_HasteWhenFoesNear";
-    /// The input words of a record: the input numbers 0 to 595 of build 25810808.
-    const INPUT_VALUES: usize = 10;
-    /// Ticks run after a section's last message.
-    const TAIL_MS: u64 = 3_000;
-
-    /// What the live messages of a section did, each with the time (ms after the section's first
-    /// message) of the tick that gave it.
-    struct LiveRun {
-        events: Vec<(u64, AbilityEvent)>,
-        /// The started cooldowns: when, and the ability's CRC-32.
-        cooldowns: Vec<(u64, u32)>,
-        /// The length of the rain's shot fragment ([`RAIN_SHOT_FRAGMENT`]), ms.
-        rain_shot_ms: u64,
-    }
-
-    impl LiveRun {
-        fn strikes(&self) -> Vec<(u64, String)> {
-            self.events
-                .iter()
-                .filter_map(|(at, event)| match event {
-                    AbilityEvent::Strike(attack) => Some((*at, attack.damage_row.clone())),
+                .filter_map(|event| match event {
+                    AbilityEvent::Performed { ability } => Some((true, *ability)),
+                    AbilityEvent::AfterPerformed { ability } => Some((false, *ability)),
                     _ => None,
                 })
                 .collect()
         }
 
-        fn casts_of(&self, spell: &str) -> Vec<(u64, CastKind)> {
-            self.events
+        /// The damage rows of the hits `events` strike.
+        fn struck_rows(events: &[AbilityEvent]) -> Vec<String> {
+            events
                 .iter()
-                .filter_map(|(at, event)| match event {
-                    AbilityEvent::Cast {
-                        spell: own, kind, ..
-                    } if own.id == spell => Some((*at, *kind)),
+                .filter_map(|event| match event {
+                    AbilityEvent::Strike { attack, .. } => Some(attack.damage_row.clone()),
                     _ => None,
                 })
                 .collect()
         }
 
-        fn cooldowns_of(&self, ability: &str) -> Vec<u64> {
-            let crc = lowercase_crc32(ability);
-            self.cooldowns
+        /// The spells `events` cast, with how they aim.
+        fn cast_spells(events: &[AbilityEvent]) -> Vec<(String, CastKind)> {
+            events
                 .iter()
-                .filter(|(_, own)| *own == crc)
+                .filter_map(|event| match event {
+                    AbilityEvent::Cast { spell, kind, .. } => Some((spell.id.clone(), *kind)),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        /// The events of `reads`, in order.
+        fn events_of(reads: &[(u64, Read)]) -> Vec<AbilityEvent> {
+            reads
+                .iter()
+                .flat_map(|(_, read)| read.events.iter().cloned())
+                .collect()
+        }
+
+        /// The tag that the start action of the test list sets while it runs, and that its
+        /// follow-up asks for.
+        const ATTACK_TAG: &str = "AttackAction";
+        /// The follow-up of [`SMITE`] in the test list: it casts at [`CAST_MARKER`].
+        const SMITE_CAST: &str = "Smite_Cast";
+        /// The mana cost row of [`SMITE`]'s spell.
+        const SMITE_COST_ROW: &str = "LifeStaff_Smite";
+        /// The marker of [`SMITE`]'s fragment at which the follow-up casts.
+        const CAST_MARKER: &str = "Magic_IsReadying_Smite";
+        /// The length of [`SMITE`]'s fragment.
+        const SMITE_FRAGMENT_MS: u64 = 1_000;
+        /// The start of [`CAST_MARKER`] in [`SMITE`]'s fragment.
+        const CAST_MARKER_MS: u64 = 200;
+        /// Within this of an expected spend: more than the regen of one record.
+        const MANA_TOLERANCE: f32 = 0.5;
+
+        /// An action of the test list.
+        fn list_action(name: &str, fragment: &str, activation: Option<Condition>) -> ListAction {
+            ListAction {
+                fragment: fragment.to_owned(),
+                activation,
+                ability: None,
+                ..action(name, AbilityUse::default())
+            }
+        }
+
+        /// A fragment row of the test list: `length_ms` long, no loop.
+        fn fragment_row(name: &str, length_ms: u64) -> FragmentRow {
+            FragmentRow {
+                name: name.to_owned(),
+                tags: Vec::new(),
+                scopes: Vec::new(),
+                length_ms,
+                loops: false,
+                markers: Vec::new(),
+                transitions: Vec::new(),
+                hit: None,
+                casts: Vec::new(),
+                mana_pays: Vec::new(),
+            }
+        }
+
+        /// The playing fragment `fragment`.
+        fn playing(fragment: &str) -> Condition {
+            Condition::FragmentPlaying {
+                fragment: Some(fragment.to_owned()),
+                time: None,
+            }
+        }
+
+        /// The press of `ability` in this record (`IfActiveAbilityMoveName`, `BackTicks` 0).
+        fn pressed(ability: &str) -> Condition {
+            Condition::AbilityMove {
+                ability: ability.to_owned(),
+                back_ticks: 0,
+                hold_ticks: 0,
+            }
+        }
+
+        /// The life staff's Smite as a list of the old ability table's shape: a start action on
+        /// its key (its press, its mana, no cooldown, the staff's tag) that starts the cooldown,
+        /// sets [`ATTACK_TAG`] and performs Smite, and a follow-up while the start's fragment
+        /// plays that casts the spell by a raycast at [`CAST_MARKER`].
+        fn smite_list() -> AbilityList {
+            let start = ListAction {
+                fragment: SMITE.to_owned(),
+                activation: Some(Condition::All(vec![
+                    pressed(SMITE),
+                    Condition::ManaCost {
+                        cost: SMITE_COST_ROW.to_owned(),
+                        compare: ManaCompare::AtLeast,
+                    },
+                    Condition::Not(Box::new(Condition::Cooldown(CooldownTest {
+                        ability: SMITE.to_owned(),
+                        infinite: false,
+                    }))),
+                    Condition::Tag(LIFE_STAFF.tags[1].to_owned()),
+                ])),
+                tag_activities: vec![TagActivity {
+                    condition: Condition::True,
+                    resets: false,
+                    cases: Vec::new(),
+                    default: Some(TagCase {
+                        tag: ATTACK_TAG.to_owned(),
+                        on_enter: TagChange::Set,
+                        on_exit: TagChange::Unset,
+                        delay_ms: 0,
+                    }),
+                }],
+                ..action(
+                    SMITE,
+                    AbilityUse {
+                        move_name: Some(SMITE.to_owned()),
+                        mana_cost: Some(SMITE_COST_ROW.to_owned()),
+                        needs_ready: vec![SMITE.to_owned()],
+                        performs: vec![SMITE.to_owned()],
+                        starts_cooldowns: vec![SMITE.to_owned()],
+                        fragment_cooldowns: Vec::new(),
+                    },
+                )
+            };
+            let follow_up = ListAction {
+                deactivation: Some(Condition::Not(Box::new(playing(SMITE)))),
+                casts: vec![AbilityCast {
+                    condition: Condition::Marker(CAST_MARKER.to_owned()),
+                    kind: CastKind::Raycast,
+                    spell: spell(),
+                }],
+                ..list_action(
+                    SMITE_CAST,
+                    "",
+                    Some(Condition::All(vec![
+                        playing(SMITE),
+                        Condition::Tag(ATTACK_TAG.to_owned()),
+                    ])),
+                )
+            };
+            AbilityList {
+                weapon_classes: vec![LIFE_STAFF.tree().to_owned()],
+                actions: vec![start, follow_up],
+                fragments: vec![FragmentRow {
+                    markers: vec![FragmentMarker {
+                        name: CAST_MARKER.to_owned(),
+                        start_ms: CAST_MARKER_MS,
+                        end_ms: Some(SMITE_FRAGMENT_MS),
+                    }],
+                    ..fragment_row(SMITE, SMITE_FRAGMENT_MS)
+                }],
+                cooldowns_ms: BTreeMap::from([(SMITE.to_owned(), COOLDOWN_MS)]),
+                mana_costs: BTreeMap::from([(SMITE_COST_ROW.to_owned(), COST)]),
+                ..AbilityList::default()
+            }
+        }
+
+        /// A life staff player on the hand-made `lists` with Smite on Q.
+        fn staff(lists: Vec<AbilityList>) -> Driven {
+            Driven::new(Some(lists), &[Armed::of(LIFE_STAFF, &[SMITE])])
+        }
+
+        /// The tap of Q and the records over Smite's fragment and one past it, on the hand-made
+        /// `lists`: every read, with its time.
+        fn pressed_through(lists: Vec<AbilityList>) -> (Driven, Vec<(u64, Read)>) {
+            let mut driven = staff(lists);
+            let pressed = driven.read(&[Q]);
+            let mut reads = vec![(driven.now_ms(), pressed)];
+            reads.extend(driven.idle_until(driven.now_ms() + SMITE_FRAGMENT_MS + TICK_MS));
+            (driven, reads)
+        }
+
+        /// The tap of Q over Smite's fragment on `list`: the events, and the mana the casts and
+        /// clips took (each record's drop, so the regen between records is left out).
+        fn pressed_spend(list: AbilityList) -> (Vec<AbilityEvent>, f32) {
+            let (_, reads) = pressed_through(vec![list]);
+            let spent = reads.iter().map(|(_, read)| read.spent).sum();
+            (events_of(&reads), spent)
+        }
+
+        /// The runner time from which a fragment that starts in the record of time `record_ms`
+        /// ([`Driven::read`], a frame of [`TICK_MS`]) counts: the start of that record's frame.
+        /// The runner counts the start record's own frame in the fragment's time
+        /// (`RunnerState::record_start_ms`), as the sequence time on the wire does; retail proof:
+        /// the musket's windows of 267, 633, 633 and 300 ms pass 267, 599, 599 and 267 ms after
+        /// the record that started them (retail own rifle ledgers; findings 6.12 of
+        /// `2026-12-03-cage-engine.md`).
+        const fn fragment_start_ms(record_ms: u64) -> u64 {
+            record_ms - TICK_MS
+        }
+
+        /// A pressed ability's action ends once, as its fragment ends: the ledger gives its
+        /// perform at the press and its `AfterPerformed` in the record that reaches the
+        /// fragment's end, its time counted from the start of the press record's frame
+        /// ([`fragment_start_ms`]), not before or after (the old test of the second interpreter:
+        /// `an_ability_ends_when_its_action_stops`).
+        #[test]
+        fn a_pressed_ability_performs_at_its_press_and_ends_once_with_its_fragment() {
+            let (driven, reads) = pressed_through(vec![smite_list()]);
+            let smite = lowercase_crc32(SMITE);
+            let pressed_ms = reads[0].0;
+            assert_eq!(performs(&reads[0].1.events), [(true, smite)]);
+            let ends: Vec<u64> = reads
+                .iter()
+                .filter(|(_, read)| performs(&read.events).contains(&(false, smite)))
                 .map(|(at, _)| *at)
-                .collect()
+                .collect();
+            let [end_ms] = ends[..] else {
+                panic!("one end: {ends:?}");
+            };
+            let done_ms = fragment_start_ms(pressed_ms) + SMITE_FRAGMENT_MS;
+            assert!(
+                (done_ms..done_ms + TICK_MS).contains(&end_ms),
+                "the end at {end_ms}, the fragment of {SMITE_FRAGMENT_MS} ms from the record at \
+                 {pressed_ms}"
+            );
+            assert!(!driven.runs(SMITE));
         }
 
-        fn ends_of(&self, ability: &str) -> Vec<u64> {
-            let crc = lowercase_crc32(ability);
-            self.events
+        /// A pressed ability whose fragment loops (the fire staff's
+        /// `Ability_Fire_Staff_Speed_Loop`: `elm_fire_stf_dash_loop` loops from 0 s, and its
+        /// action stops when the fragment is done) plays past any length; it goes on until its
+        /// transition holds, here on the key's release (Q held, then let go), and the ability
+        /// ends when the action it moved on to is done.
+        #[test]
+        fn a_looping_fragment_plays_its_action_until_a_transition_moves_it_on() {
+            /// The input of Q's release record.
+            const RELEASE: &str = "ability1_release";
+            const STOP: &str = "Smite_Stop";
+            const HELD_MS: u64 = 20_000;
+            let mut list = smite_list();
+            list.fragments[0].length_ms = 0;
+            list.fragments[0].loops = true;
+            list.fragments[0].transitions = vec![FragmentTransition {
+                to: TransitionTo::Action(STOP.to_owned()),
+                input: Some(RELEASE.to_owned()),
+                condition: None,
+                start_ms: 0,
+                end_ms: None,
+                buffer_start_ms: None,
+            }];
+            list.actions.push(list_action(STOP, STOP, None));
+            list.fragments.push(fragment_row(STOP, SMITE_FRAGMENT_MS));
+            let mut driven = staff(vec![list]);
+            let smite = lowercase_crc32(SMITE);
+            let ended = |read: &Read| performs(&read.events).contains(&(false, smite));
+            driven.hold(Q);
+            assert!(!ended(&driven.read(&[])));
+            let held = driven.idle_until(HELD_MS);
+            assert!(
+                !held.iter().any(|(_, read)| ended(read)),
+                "the loop still plays"
+            );
+            assert!(driven.runs(SMITE), "the loop's action runs");
+            driven.let_go(Q);
+            assert!(!ended(&driven.read(&[])));
+            assert!(
+                driven.runs(STOP) && !driven.runs(SMITE),
+                "the release moved the loop on: {:?}",
+                driven.running()
+            );
+            let released_ms = driven.now_ms();
+            let after = driven.idle_until(released_ms + SMITE_FRAGMENT_MS + TICK_MS);
+            let ends: Vec<u64> = after
                 .iter()
-                .filter_map(|(at, event)| {
-                    matches!(event, AbilityEvent::Ended { ability } if *ability == crc)
-                        .then_some(*at)
-                })
-                .collect()
+                .filter(|(_, read)| ended(read))
+                .map(|(at, _)| *at)
+                .collect();
+            assert_eq!(
+                ends.len(),
+                1,
+                "the ability ends with the action it moved on to: {ends:?}"
+            );
+            let done_ms = fragment_start_ms(released_ms) + SMITE_FRAGMENT_MS;
+            assert!((done_ms..done_ms + TICK_MS).contains(&ends[0]), "{ends:?}");
         }
-    }
 
-    /// Runs the messages of section `name` of the live keys file `keys` ([`LIVE_BOW_KEYS`],
-    /// [`LIVE_BOW_KEYS_NOV_21`]) through the bow's lists for the live player (a bow, the
-    /// [`LIVE_MAPPED`] abilities and the [`HASTE_PASSIVE`]): the ticks come every [`TICK_MS`]
-    /// from `tick_phase_ms`, and each message is read before the first tick at or after its time.
-    fn live_run(keys: &str, name: &str, tick_phase_ms: u64) -> LiveRun {
-        let table = table();
-        let lists = table.lists_for(&["Bow"]);
-        let number = |input: &str| {
-            let at = table.inputs.iter().position(|own| own == input);
-            u32::try_from(at.expect(input)).expect("input number")
-        };
-        let header = format!("@ {name} ");
-        let messages: Vec<(u64, Vec<InputRecord>)> = keys
-            .lines()
-            .skip_while(|line| !line.starts_with(&header))
-            .skip(1)
-            .take_while(|line| !line.starts_with('@'))
-            .filter(|line| !line.starts_with('#'))
-            .map(|line| {
-                let mut fields = line.split(' ');
-                let at_ms = fields.next().and_then(|ms| ms.parse().ok()).expect("time");
-                let records = fields
-                    .map(|record| {
-                        let (counter, inputs) = record.split_once(':').expect("counter:inputs");
-                        let mut values = vec![0_u64; INPUT_VALUES];
-                        for input in inputs.split(',').filter(|input| !input.is_empty()) {
-                            let bit = number(input);
-                            values[(bit / u64::BITS) as usize] |= 1 << (bit % u64::BITS);
+        /// The Smite list whose start fragment has two entries, as the bow's ready fragment has
+        /// (`player_bow.adb`, build 25810808: `Bow_ReadyWeapon_UpperBody` goes on to the plain aim
+        /// in its `Bow` entry and to Penetrating Shot's aim in its `Bow+PenetratingAim` one): the
+        /// default entry goes on to [`PLAIN_AIM`] at 100 ms, the [`ATTACK_TAG`] entry (the tag the
+        /// start action sets) to [`ABILITY_AIM`] and shows the ability's aim view.
+        fn list_with_entries() -> AbilityList {
+            const TRANSITION_MS: u64 = 100;
+            let mut list = smite_list();
+            let to = |action: &str| FragmentTransition {
+                to: TransitionTo::Action(action.to_owned()),
+                input: None,
+                condition: None,
+                start_ms: TRANSITION_MS,
+                end_ms: None,
+                buffer_start_ms: None,
+            };
+            list.fragments[0].transitions = vec![to(PLAIN_AIM)];
+            let mut tagged = list.fragments[0].clone();
+            tagged.tags = vec![ATTACK_TAG.to_owned()];
+            tagged.transitions = vec![to(ABILITY_AIM)];
+            tagged.markers.push(FragmentMarker {
+                name: ABILITY_AIM_MARKER.to_owned(),
+                start_ms: 0,
+                end_ms: None,
+            });
+            list.fragments.push(tagged);
+            for name in [PLAIN_AIM, ABILITY_AIM] {
+                list.actions.push(list_action(name, name, None));
+                list.fragments.push(fragment_row(name, SMITE_FRAGMENT_MS));
+            }
+            list
+        }
+
+        /// The default entry's next action in [`list_with_entries`].
+        const PLAIN_AIM: &str = "Smite_PlainAim";
+        /// The tagged entry's next action in [`list_with_entries`].
+        const ABILITY_AIM: &str = "Smite_AbilityAim";
+        /// Records past the entries' 100 ms transition.
+        const ENTRY_RECORDS: u64 = 5;
+
+        /// A fragment plays the entry of the tag state: the start action sets [`ATTACK_TAG`], so
+        /// its fragment goes on as its tagged entry says, and without the tag as its default
+        /// entry says. Live 2026-11-19: a table of one entry per fragment sent the bow's ready
+        /// step on to the plain aim, and no ability shot was fired.
+        #[test]
+        fn a_fragment_plays_the_entry_of_the_tag_state() {
+            let moved_on = |list: AbilityList| {
+                let mut driven = staff(vec![list]);
+                driven.read(&[Q]);
+                driven.idle_until(driven.now_ms() + ENTRY_RECORDS * TICK_MS);
+                (driven.runs(PLAIN_AIM), driven.runs(ABILITY_AIM))
+            };
+            assert_eq!(moved_on(list_with_entries()), (false, true));
+            let mut untagged = list_with_entries();
+            untagged.actions[0].tag_activities.clear();
+            assert_eq!(moved_on(untagged), (true, false), "the default entry");
+        }
+
+        /// The ledger aims while the entry of a running action's fragment sets the ability's aim
+        /// marker ([`ABILITY_AIM_MARKER`]), and stops aiming when the action moves on to a
+        /// fragment without it.
+        #[test]
+        fn the_run_aims_while_a_fragment_entry_shows_the_ability_aim() {
+            let mut driven = staff(vec![list_with_entries()]);
+            driven.read(&[]);
+            assert!(!driven.run().aims(), "no press yet");
+            driven.read(&[Q]);
+            assert!(
+                driven.run().aims(),
+                "the start's tagged entry shows the aim"
+            );
+            driven.idle_until(driven.now_ms() + ENTRY_RECORDS * TICK_MS);
+            assert!(driven.runs(ABILITY_AIM));
+            assert!(
+                !driven.run().aims(),
+                "the aim action's fragment has no aim marker"
+            );
+        }
+
+        /// An action that clears its ability's press as it starts (`Bow_Penetrating_Ready`:
+        /// `ClearActiveAbilityMoveInput` of `Ability_Bow_PenetratingShot`, `OnEnter="Clear"`)
+        /// leaves the press naming its ability to no test, so the aim that follows waits for a
+        /// click or a new press; a new press names it again. Here a probe action starts while
+        /// Smite's fragment plays and the press names Smite within 20 records
+        /// (`IfActiveAbilityMoveName BackTicks="20"`).
+        #[test]
+        fn a_cleared_press_names_its_ability_to_no_test() {
+            const PROBE: &str = "Smite_Probe";
+            const BACK_TICKS: u32 = 20;
+            let with_probe = |clears: bool| {
+                let mut list = smite_list();
+                if clears {
+                    list.actions[0].move_clears = vec![MoveClear {
+                        ability: SMITE.to_owned(),
+                        on_enter: true,
+                        on_exit: false,
+                    }];
+                }
+                list.actions.push(list_action(
+                    PROBE,
+                    "",
+                    Some(Condition::All(vec![
+                        playing(SMITE),
+                        Condition::AbilityMove {
+                            ability: SMITE.to_owned(),
+                            back_ticks: BACK_TICKS,
+                            hold_ticks: 0,
+                        },
+                    ])),
+                ));
+                staff(vec![list])
+            };
+            let mut driven = with_probe(false);
+            driven.read(&[Q]);
+            driven.read(&[]);
+            assert!(driven.runs(PROBE), "a press counts");
+            let mut driven = with_probe(true);
+            driven.read(&[Q]);
+            driven.read(&[]);
+            assert!(!driven.runs(PROBE), "the start cleared it");
+            driven.keys_up();
+            assert!(
+                !driven.runs(PROBE),
+                "the holds and the release name nothing"
+            );
+            driven.read(&[Q]);
+            assert!(driven.runs(PROBE), "a new press counts");
+        }
+
+        /// The pressed ability's action strikes the hit of its fragment once, as it starts; an
+        /// action that plays no ability (the follow-up) strikes nothing, though its fragment holds
+        /// a hit too.
+        #[test]
+        fn the_pressed_ability_strikes_its_fragment_hit_once() {
+            const FOLLOW_UP_FRAGMENT: &str = "Smite_FollowUp";
+            let mut list = smite_list();
+            list.fragments[0].hit = Some(*hit());
+            list.actions[1].fragment = FOLLOW_UP_FRAGMENT.to_owned();
+            list.fragments.push(FragmentRow {
+                name: FOLLOW_UP_FRAGMENT.to_owned(),
+                ..list.fragments[0].clone()
+            });
+            let (_, reads) = pressed_through(vec![list]);
+            assert_eq!(struck_rows(&reads[0].1.events), [hit().damage_row]);
+            let later = struck_rows(&events_of(&reads[1..]));
+            assert!(later.is_empty(), "once, and not the follow-up's: {later:?}");
+        }
+
+        /// The action that struck stops as its fragment ends: the record it stops in cuts its
+        /// strike, by the strike's number, once ([`AbilityEvent::StrikeCut`]).
+        #[test]
+        fn the_strike_is_cut_when_its_action_stops() {
+            /// Records past the fragment's end.
+            const AFTER_RECORDS: u64 = 5;
+            let mut list = smite_list();
+            list.fragments[0].hit = Some(*hit());
+            let (mut driven, mut reads) = pressed_through(vec![list]);
+            reads.extend(driven.idle_until(driven.now_ms() + AFTER_RECORDS * TICK_MS));
+            let pressed_ms = reads[0].0;
+            let (mut started, mut cut) = (Vec::new(), Vec::new());
+            for (at, read) in &reads {
+                for event in &read.events {
+                    match event {
+                        AbilityEvent::Strike { strike, .. } => started.push((*strike, *at)),
+                        AbilityEvent::StrikeCut(strike) => cut.push((*strike, *at)),
+                        _ => {}
+                    }
+                }
+            }
+            let [(strike, struck_ms)] = started[..] else {
+                panic!("one strike: {started:?}");
+            };
+            let [(cut_strike, cut_ms)] = cut[..] else {
+                panic!("one cut: {cut:?}");
+            };
+            assert_eq!(cut_strike, strike);
+            assert!(
+                cut_ms > struck_ms && cut_ms >= fragment_start_ms(pressed_ms) + SMITE_FRAGMENT_MS,
+                "cut at {cut_ms} ms, as the fragment of {SMITE_FRAGMENT_MS} ms ends"
+            );
+        }
+
+        /// The world starts a strike at its fragment's start, counted back from its input
+        /// record's time as a basic shot's ([`AbilityRun::record_ms`], [`hit_start_ms`]), however
+        /// late the tick that takes it comes: in live the tick after a record's message comes up
+        /// to a record time later.
+        #[test]
+        fn a_strike_starts_at_its_record_however_late_the_tick_comes() {
+            /// A tick at once, and one later than the message by less than a record time.
+            const TICKS_AFTER_MS: [u64; 2] = [0, 20];
+            for tick_after_ms in TICKS_AFTER_MS {
+                let mut list = smite_list();
+                list.fragments[0].hit = Some(*hit());
+                let mut driven = staff(vec![list]);
+                driven.tick_after_ms = tick_after_ms;
+                let pressed_ms = driven.now_ms() + TICK_MS;
+                driven.read(&[Q]);
+                let started: Vec<u64> = driven
+                    .world
+                    .player_swings
+                    .iter()
+                    .filter(|swing| swing.attack.damage_row == hit().damage_row)
+                    .map(|swing| swing.started_ms - NOW)
+                    .collect();
+                assert_eq!(
+                    started,
+                    [fragment_start_ms(pressed_ms)],
+                    "a tick {tick_after_ms} ms after the record's message"
+                );
+            }
+        }
+
+        /// A fragment's cast clips cast their spells once their start passes, the first paying
+        /// its spell's mana and the others of the play nothing (the ice gauntlet's five Ice
+        /// Shower segments), and its mana clips pay their costs as they start (the fire staff's
+        /// Flame Thrower). Live 2026-12-01: a table with neither clip cast and paid nothing for
+        /// Incinerate, Ice Shower and Flame Thrower.
+        #[test]
+        fn a_fragment_casts_its_clips_and_pays_its_mana_clips() {
+            const SEGMENT_MS: [u64; 2] = [100, 300];
+            const PAY_MS: [u64; 2] = [0, 500];
+            let mut list = smite_list();
+            list.actions[1].casts.clear();
+            let segment = |index: usize| FragmentCast {
+                spell: SpellRow {
+                    id: format!("Segment{index}"),
+                    ..spell()
+                },
+                start_ms: SEGMENT_MS[index],
+                condition: None,
+            };
+            list.fragments[0].casts = vec![segment(0), segment(1)];
+            list.fragments[0].mana_pays = PAY_MS
+                .iter()
+                .map(|start_ms| ManaPay {
+                    cost: CLIP_COST,
+                    start_ms: *start_ms,
+                })
+                .collect();
+            let (events, spent) = pressed_spend(list);
+            assert_eq!(
+                cast_spells(&events),
+                [
+                    ("Segment0".to_owned(), CastKind::Plain),
+                    ("Segment1".to_owned(), CastKind::Plain)
+                ]
+            );
+            let expected = COST + CLIP_COST * 2.0;
+            assert!(
+                (spent - expected).abs() < MANA_TOLERANCE,
+                "spent {spent}, expected {expected}"
+            );
+        }
+
+        /// A targeting cast is the aim: it spawns nothing and takes no mana, also in an action
+        /// without a raycast cast (the ice gauntlet's `IceMagic_IceStorm_AimSubState`). Live
+        /// 2026-12-01: each Ice Storm aim spawned the storm and took its mana.
+        #[test]
+        fn a_targeting_cast_spawns_nothing() {
+            let mut list = smite_list();
+            list.actions[1].casts[0].kind = CastKind::Targeting;
+            let (events, spent) = pressed_spend(list);
+            assert!(cast_spells(&events).is_empty());
+            assert!(spent < MANA_TOLERANCE, "no mana taken: {spent}");
+        }
+
+        /// A marker test holds for the fragment's marker of another case (the ice gauntlet's
+        /// `Magic_IsReady_IceStorm` test and `Magic_IsReady_Icestorm` clip): the follow-up's
+        /// raycast at the marker places the spawn point. A raycast spawns no spell: the client's
+        /// `CastSpellRaycast` (enter `FUN_142aa3040`, vtable `0x148108690`) only sets
+        /// `SpellRaycastState` Pending and starts a ray; the cast is another call
+        /// (`CAGECastSpell`, `FUN_14488c690`).
+        #[test]
+        fn a_marker_test_holds_for_a_marker_of_another_case() {
+            let mut list = smite_list();
+            list.actions[1].casts[0].condition = Condition::Marker(CAST_MARKER.to_uppercase());
+            let (driven, reads) = pressed_through(vec![list]);
+            assert!(
+                driven.run().spell_placed(),
+                "the raycast placed the spawn point"
+            );
+            assert!(
+                cast_spells(&events_of(&reads)).is_empty(),
+                "a raycast spawns no spell"
+            );
+        }
+
+        /// The flail's Arcane Smite (`Ability_Flail_Slam`, `playermaleanims_1h_meleeattach.adb`):
+        /// a 2.75 m sphere of `1H_Flail_Ability_Slam` while `Slam_Upgrade_Standard_Damage` holds,
+        /// a 2.75 m sphere of `1H_Flail_Ability_Slam_Stagger` while
+        /// `Slam_Upgrade_KiteShield_Stagger` holds (the slam on, its second upgrade on and a kite
+        /// shield in the hand). The strike keeps the shape whose condition holds for the player:
+        /// here the player holds the slam and its second upgrade, with a kite shield in its off
+        /// hand or not.
+        #[test]
+        fn the_slam_strikes_its_standard_sphere_and_with_a_kite_shield_its_stagger_sphere() {
+            const SLAM: &str = "Ability_Flail_Slam";
+            const UPGRADE_2: &str = "Upgrade_Flail_Slam_Upgrade2";
+            const KITE_SHIELD: &str = "KiteShield";
+            const STANDARD_ROW: &str = "1H_Flail_Ability_Slam";
+            const STAGGER_ROW: &str = "1H_Flail_Ability_Slam_Stagger";
+            const SLAM_RADIUS_M: f32 = 2.75;
+            let kite = || Condition::RequiredEquipment(vec![KITE_SHIELD.to_owned()]);
+            let active = |ability: &str| Condition::AbilityActive(ability.to_owned());
+            let standard = Condition::All(vec![
+                active(SLAM),
+                Condition::Any(vec![
+                    Condition::Not(Box::new(Condition::All(vec![active(UPGRADE_2)]))),
+                    Condition::Not(Box::new(Condition::All(vec![kite()]))),
+                ]),
+            ]);
+            let stagger = Condition::All(vec![active(SLAM), active(UPGRADE_2), kite()]);
+            let sphere = |row: Option<&str>, condition: Condition| MeleeShape {
+                window_ms: [0, SMITE_FRAGMENT_MS],
+                shape: ShapeKind::Sphere {
+                    radius_m: SLAM_RADIUS_M,
+                },
+                step_ms: 0.0,
+                poses: vec![nw_formats::rigid::Rigid::translation([0.0; 3])],
+                damage_row: row.map(str::to_owned),
+                condition: Some(condition),
+                damage_key: String::new(),
+            };
+            let mut list = smite_list();
+            list.fragments[0].hit = Some(BasicAttack {
+                damage_row: STANDARD_ROW.to_owned(),
+                hit: AttackHit::Melee {
+                    window_ms: [0, SMITE_FRAGMENT_MS],
+                    homing: None,
+                    shapes: vec![sphere(None, standard), sphere(Some(STAGGER_ROW), stagger)],
+                },
+                ..*hit()
+            });
+            let struck = |kite_shield: bool| {
+                let mut armed = Armed::of(LIFE_STAFF, &[SMITE]).holding(&[SLAM, UPGRADE_2]);
+                if kite_shield {
+                    armed = armed.with_shield(KITE_SHIELD_CLASS);
+                }
+                let mut driven = Driven::new(Some(vec![list.clone()]), &[armed]);
+                let attack = driven
+                    .read(&[Q])
+                    .events
+                    .into_iter()
+                    .find_map(|event| match event {
+                        AbilityEvent::Strike { attack, .. } => Some(*attack),
+                        _ => None,
+                    })
+                    .expect("a strike");
+                match attack.hit {
+                    AttackHit::Melee { shapes, .. } => shapes
+                        .into_iter()
+                        .map(|shape| {
+                            assert_eq!(
+                                shape.shape,
+                                ShapeKind::Sphere {
+                                    radius_m: SLAM_RADIUS_M
+                                }
+                            );
+                            shape
+                                .damage_row
+                                .unwrap_or_else(|| attack.damage_row.clone())
+                        })
+                        .collect::<Vec<_>>(),
+                    other => panic!("a melee hit: {other:?}"),
+                }
+            };
+            assert_eq!(
+                struck(false),
+                [STANDARD_ROW],
+                "without a kite shield: the standard sphere"
+            );
+            assert_eq!(
+                struck(true),
+                [STAGGER_ROW],
+                "with a kite shield and the second upgrade: the stagger sphere"
+            );
+        }
+
+        /// A shot in the fragment of an action that casts a spell is the spell's: the action
+        /// strikes and shoots nothing more.
+        #[test]
+        fn a_shot_of_an_action_that_casts_is_left_to_its_spell() {
+            let mut list = smite_list();
+            list.fragments[0].hit = Some(BasicAttack {
+                hit: AttackHit::HitScan {
+                    fire_ms: CAST_MARKER_MS,
+                    range_m: BOLT_RANGE_M,
+                },
+                ..*hit()
+            });
+            list.actions[0].casts = list.actions[1].casts.clone();
+            let mut driven = staff(vec![list]);
+            let read = driven.read(&[Q]);
+            assert!(struck_rows(&read.events).is_empty());
+            assert!(read.swings.is_empty(), "no shot: {:?}", read.swings);
+        }
+
+        /// A transition clip moves the running action on into an action of another list that is
+        /// on (the fire staff's Incinerate: the intro's fragment moves on to the loop, which
+        /// starts the cooldown); the loop's cooldown comes from its own list.
+        #[test]
+        fn a_transition_clip_moves_the_running_action_on_into_another_list() {
+            const LOOP: &str = "Ability_Life_Staff_Smite_Loop";
+            const LOOP_COOLDOWN_MS: u64 = 9_000;
+            const TRANSITION_MS: u64 = 500;
+            let mut first = smite_list();
+            first.fragments[0].transitions = vec![FragmentTransition {
+                to: TransitionTo::Action(LOOP.to_owned()),
+                input: None,
+                condition: None,
+                start_ms: TRANSITION_MS,
+                end_ms: Some(SMITE_FRAGMENT_MS),
+                buffer_start_ms: None,
+            }];
+            let second = AbilityList {
+                weapon_classes: vec![LIFE_STAFF.tree().to_owned()],
+                actions: vec![ListAction {
+                    fragment: LOOP.to_owned(),
+                    ..action(
+                        LOOP,
+                        AbilityUse {
+                            starts_cooldowns: vec![LOOP.to_owned()],
+                            ..AbilityUse::default()
+                        },
+                    )
+                }],
+                fragments: vec![fragment_row(LOOP, SMITE_FRAGMENT_MS)],
+                cooldowns_ms: BTreeMap::from([(LOOP.to_owned(), LOOP_COOLDOWN_MS)]),
+                ..AbilityList::default()
+            };
+            let mut driven = staff(vec![first, second]);
+            let pressed = driven.read(&[Q]);
+            let pressed_ms = driven.now_ms();
+            assert_eq!(pressed.cooldowns.len(), 1, "Smite's own");
+            driven.read(&[]);
+            assert!(
+                driven.runs(SMITE) && driven.runs(SMITE_CAST),
+                "the start and its follow-up"
+            );
+            let moved = driven.idle_until(pressed_ms + TRANSITION_MS + TICK_MS);
+            assert!(driven.runs(LOOP), "the loop runs in the second list");
+            let changes: Vec<(u32, u64)> = moved
+                .iter()
+                .flat_map(|(_, read)| &read.cooldowns)
+                .map(|(_, cooldown)| (cooldown.ability, cooldown.end_us - cooldown.start_us))
+                .collect();
+            assert_eq!(
+                changes,
+                [(lowercase_crc32(LOOP), LOOP_COOLDOWN_MS * US_PER_MS)]
+            );
+        }
+
+        /// The flail's chained abilities' shape: the Smite list with a second ability on R that
+        /// only a transition of the start's fragment starts (the flail's `CanAttack_Flail_*`
+        /// clips from 1.4 s of each other's fragment, buffered from 0.1 s); `buffer_start_ms` is
+        /// its buffered clip's start.
+        fn chained_list(buffer_start_ms: Option<u64>) -> AbilityList {
+            let mut chained = smite_list();
+            chained.fragments[0].transitions = vec![FragmentTransition {
+                to: TransitionTo::Action(CHAINED.to_owned()),
+                input: None,
+                condition: Some(pressed(CHAINED)),
+                start_ms: CHAIN_WINDOW_MS,
+                end_ms: Some(SMITE_FRAGMENT_MS),
+                buffer_start_ms,
+            }];
+            chained.actions.push(ListAction {
+                fragment: CHAINED.to_owned(),
+                ..action(
+                    CHAINED,
+                    AbilityUse {
+                        move_name: Some(CHAINED.to_owned()),
+                        starts_cooldowns: vec![CHAINED.to_owned()],
+                        ..AbilityUse::default()
+                    },
+                )
+            });
+            chained
+                .fragments
+                .push(fragment_row(CHAINED, SMITE_FRAGMENT_MS));
+            chained
+                .cooldowns_ms
+                .insert(CHAINED.to_owned(), CHAINED_COOLDOWN_MS);
+            chained
+        }
+
+        /// The chained ability of [`chained_list`].
+        const CHAINED: &str = "Ability_Flail_Slam";
+        /// `Cooldowns_Player` `Ability_Flail_Slam`.
+        const CHAINED_COOLDOWN_MS: u64 = 12_000;
+        /// The start of the chain's transition window in the start's fragment.
+        const CHAIN_WINDOW_MS: u64 = 500;
+        /// The key index of R, which holds [`CHAINED`].
+        const CHAINED_KEY: usize = 1;
+
+        /// The tap of Q, then the tap of R in the first record from `press_ms` into Smite's
+        /// fragment, and records up to just past the window's start: whether the chained
+        /// ability runs, and how many of its cooldowns its key got.
+        fn chained_run(list: AbilityList, press_ms: u64) -> (bool, usize) {
+            let mut driven = Driven::new(
+                Some(vec![list]),
+                &[Armed::of(LIFE_STAFF, &[SMITE, CHAINED])],
+            );
+            driven.read(&[Q]);
+            let fragment_ms = driven.now_ms();
+            let mut cooldowns = Vec::new();
+            let mut pressed = false;
+            let mut started = false;
+            while driven.now_ms() < fragment_ms + CHAIN_WINDOW_MS + TICK_MS {
+                let elapsed = driven.now_ms() + TICK_MS - fragment_ms;
+                let press = !pressed && elapsed >= press_ms;
+                pressed |= press;
+                let keys: &[ClientKey] = if press { &[R] } else { &[] };
+                cooldowns.extend(driven.read(keys).cooldowns);
+                started |= driven.runs(CHAINED);
+            }
+            let chained = cooldowns
+                .iter()
+                .filter(|(key, cooldown)| {
+                    *key == CHAINED_KEY && cooldown.ability == lowercase_crc32(CHAINED)
+                })
+                .count();
+            (started, chained)
+        }
+
+        #[test]
+        fn a_press_in_a_transition_window_starts_the_chained_ability_and_its_cooldown() {
+            const IN_WINDOW_MS: u64 = CHAIN_WINDOW_MS + 50;
+            assert_eq!(chained_run(chained_list(None), IN_WINDOW_MS), (true, 1));
+        }
+
+        #[test]
+        fn a_buffered_press_starts_the_chained_ability_when_its_window_opens() {
+            const BUFFER_START_MS: u64 = 100;
+            const PRESS_MS: u64 = 300;
+            assert_eq!(
+                chained_run(chained_list(Some(BUFFER_START_MS)), PRESS_MS),
+                (true, 1),
+                "kept by the buffer"
+            );
+            assert_eq!(
+                chained_run(chained_list(None), PRESS_MS),
+                (false, 0),
+                "without a buffer, a press before the window is lost"
+            );
+            assert_eq!(
+                chained_run(chained_list(Some(BUFFER_START_MS)), BUFFER_START_MS / 2),
+                (false, 0),
+                "before the buffer"
+            );
+        }
+
+        /// The tap of Q runs Smite once: its perform and cooldown at the press; at the marker
+        /// the follow-up's raycast places the spawn point and its plain cast casts the spell for
+        /// its mana, one cast per run; a second tap in the cooldown starts nothing, and a tap
+        /// after it starts Smite again. The raycast itself spawns no spell (client
+        /// `CastSpellRaycast` enter `FUN_142aa3040`: `SpellRaycastState` Pending and a ray, no
+        /// cast call), as Rain of Arrows' aim places and its shot casts.
+        #[test]
+        fn a_key_press_runs_the_ability_chain_once_with_its_cooldown_mana_and_cast() {
+            const SECOND_PRESS_MS: u64 = 2_000;
+            const THIRD_PRESS_MS: u64 = 5_000;
+            let mut list = smite_list();
+            let plain = AbilityCast {
+                kind: CastKind::Plain,
+                ..list.actions[1].casts[0].clone()
+            };
+            list.actions[1].casts.push(plain);
+            let mut driven = staff(vec![list]);
+            let smite = lowercase_crc32(SMITE);
+            assert!(driven.read(&[]).events.is_empty(), "no press");
+            let start = driven.read(&[Q]);
+            let pressed_ms = driven.now_ms();
+            assert_eq!(start.events, [AbilityEvent::Performed { ability: smite }]);
+            let [(key, cooldown)] = start.cooldowns[..] else {
+                panic!("one cooldown: {:?}", start.cooldowns);
+            };
+            assert_eq!((key, cooldown.ability), (0, smite));
+            assert_eq!(cooldown.end_us - cooldown.start_us, COOLDOWN_MS * US_PER_MS);
+            let before_marker = driven.idle_until(pressed_ms + CAST_MARKER_MS - TICK_MS);
+            assert!(
+                cast_spells(&events_of(&before_marker)).is_empty(),
+                "before the marker"
+            );
+            let at_marker = driven.idle_until(pressed_ms + CAST_MARKER_MS + TICK_MS);
+            assert!(
+                driven.run().spell_placed(),
+                "the raycast placed the spawn point"
+            );
+            assert_eq!(
+                cast_spells(&events_of(&at_marker)),
+                [(SMITE_COST_ROW.to_owned(), CastKind::Plain)]
+            );
+            let spent: f32 = std::iter::once(start.spent)
+                .chain(
+                    before_marker
+                        .iter()
+                        .chain(&at_marker)
+                        .map(|(_, read)| read.spent),
+                )
+                .sum();
+            assert!(
+                (spent - COST).abs() < MANA_TOLERANCE,
+                "spent {spent}, the spell's {COST}"
+            );
+            let rest = driven.idle_until(SECOND_PRESS_MS - TICK_MS);
+            assert!(
+                cast_spells(&events_of(&rest)).is_empty(),
+                "one cast per run"
+            );
+            assert_eq!(
+                performs(&events_of(&rest)),
+                [(false, smite)],
+                "the press's ability ended"
+            );
+            let second = driven.read(&[Q]);
+            assert!(
+                performs(&second.events).is_empty() && second.cooldowns.is_empty(),
+                "a press in the cooldown starts nothing: {second:?}"
+            );
+            driven.idle_until(THIRD_PRESS_MS - TICK_MS);
+            assert_eq!(
+                performs(&driven.read(&[Q]).events),
+                [(true, smite)],
+                "after the cooldown it runs again"
+            );
+        }
+
+        /// The start's test names the press only in its own record (`BackTicks` 0): a press
+        /// whose record cannot start the ability (no mana) starts nothing in the next record,
+        /// which holds the key. Live, before the runner: a press timed by its message fell
+        /// between two ticks and no ability started.
+        #[test]
+        fn a_press_starts_its_ability_in_its_own_record_only() {
+            let smite = lowercase_crc32(SMITE);
+            let mut driven = staff(vec![smite_list()]);
+            assert_eq!(
+                performs(&driven.read(&[Q]).events),
+                [(true, smite)],
+                "the press record starts it"
+            );
+            let mut late = staff(vec![smite_list()]);
+            late.set_mana(0.0);
+            assert!(late.read(&[Q]).events.is_empty(), "no mana");
+            late.set_mana(MANA_MAX);
+            assert!(
+                late.read(&[]).events.is_empty(),
+                "the press is one record old"
+            );
+        }
+
+        /// The client sends its newest records again in its next input messages: a record not
+        /// newer than the last one read is an old copy ([`SimWorld::move_from_input`]), so its
+        /// key presses once and the runner reads it once. The old test of the second
+        /// interpreter: `a_repeated_frame_is_one_press_and_an_empty_slot_none` (its empty slot:
+        /// `cage_runner::tests::a_press_of_an_empty_key_makes_no_move`).
+        #[test]
+        fn a_record_sent_again_presses_its_key_once() {
+            let smite = lowercase_crc32(SMITE);
+            let mut driven = staff(vec![smite_list()]);
+            let pressed = ClientControls::new(InputDevice::Keys).with_keys(&[Q]);
+            let record = driven.frame(&pressed, driven.frame_s);
+            let first = driven.send(record.clone());
+            assert_eq!(performs(&first.events), [(true, smite)], "the press");
+            let read_ms = driven.state().now_ms();
+            let again = driven.send(record);
+            assert!(performs(&again.events).is_empty(), "no second press");
+            assert_eq!(
+                driven.state().now_ms(),
+                read_ms,
+                "the runner did not read the copy"
+            );
+        }
+
+        /// The retail ability lists on the sim's own path: the installed tables of
+        /// `local-data/content` (`player-cage`, `player-slayer`, `fragment-states`, the
+        /// `player-abilities` input list), build 25810808.
+        #[cfg(feature = "local-data")]
+        mod retail {
+            use std::collections::{BTreeMap, BTreeSet};
+
+            use nw_content::player_abilities::PlayerAbilities;
+            use nw_content::player_attacks::{AttackHit, AttackKind};
+            use nw_messages::{ClientFacetMsg, FacetHeader};
+
+            use super::*;
+            use crate::combat::test_support::{
+                BLUNDERBUSS, BOW, FIRE_STAFF, FLAIL, HATCHET, ICE_GAUNTLET, LIFE_STAFF, MUSKET,
+                SWORD, VOID_GAUNTLET, WEAPONS,
+            };
+            use crate::world::tests::runner_world;
+
+            /// The installed lists ([`Driven::new`]).
+            const RETAIL: Option<Vec<AbilityList>> = None;
+            /// The third ability key, F.
+            const F: ClientKey = ClientKey::Ability3;
+            /// The left mouse button.
+            const CLICK: ClientKey = ClientKey::Attack;
+            /// The right mouse button (the block and aim key).
+            const RIGHT_BUTTON: ClientKey = ClientKey::Block;
+            /// The second weapon key, 2.
+            const WEAPON_2: ClientKey = ClientKey::Weapon2;
+
+            impl Driven {
+                /// [`Driven::new`] with a test mob at [`MOB_X`], [`STRIKE_MOB_DISTANCE_M`] west
+                /// of the player, who faces it.
+                fn facing_mob(lists: Option<Vec<AbilityList>>, loadout: &[Armed]) -> Self {
+                    Self::build(lists, loadout, true)
+                }
+
+                /// The records come from a game pad whose left stick stays at `stick`.
+                const fn tilt(&mut self, stick: [f32; 2]) {
+                    self.device = InputDevice::Pad;
+                    self.stick = Some(stick);
+                }
+
+                /// Sends one live record of `frame_ms` that holds the inputs `inputs` and no
+                /// other.
+                fn raw_step(&mut self, inputs: &[u32], frame_ms: u64) -> Read {
+                    let rest = ClientControls::new(self.device);
+                    let mut record = self.frame(&rest, frame_s_of(frame_ms));
+                    record.slots.values.fill(0);
+                    for input in inputs {
+                        let value = usize::try_from(input / u64::BITS).expect("value");
+                        *record.slots.values.get_mut(value).expect("slot") |=
+                            1 << (input % u64::BITS);
+                    }
+                    self.controls = rest;
+                    self.send(record)
+                }
+
+                /// The Mannequin tags the running actions hold.
+                fn tags(&self) -> &[String] {
+                    self.state().tags()
+                }
+
+                /// The Mannequin tag `tag` is on (any case).
+                fn tag_on(&self, tag: &str) -> bool {
+                    self.tags().iter().any(|own| own.eq_ignore_ascii_case(tag))
+                }
+
+                /// The running actions that play a fragment, each with its fragment
+                /// ([`CageRunner::running`]: `name:fragment[scopes]@start`).
+                fn playing(&self) -> Vec<(String, String)> {
+                    self.running()
+                        .into_iter()
+                        .filter_map(|running| {
+                            let (name, rest) = running.split_once(':')?;
+                            let (fragment, _) = rest.split_once('[')?;
+                            (!fragment.is_empty()).then(|| (name.to_owned(), fragment.to_owned()))
+                        })
+                        .collect()
+                }
+            }
+
+            const SACRED_GROUND: &str = "Ability_Lifestaff_SacredGround";
+            const SACRED_GROUND_SPELL: &str = "Spell_LifeStaff_SacredGround";
+            const SACRED_GROUND_UPGRADE: &str = "Upgrade_Lifestaff_SacredGround_Dmg";
+            const SACRED_GROUND_UPGRADE_SPELL: &str = "Spell_LifeStaff_SacredGround_Upgrade";
+            /// `Cooldowns_Player` `Ability_Lifestaff_SacredGround`: 20 s.
+            const SACRED_GROUND_COOLDOWN_MS: u64 = 20_000;
+            /// Longer than an ability's start fragment.
+            const RUN_MS: u64 = 3_000;
+
+            /// The runner of the sim's runner world ([`runner_world`]): the installed tables.
+            fn retail_runner() -> Arc<CageRunner> {
+                Arc::clone(&runner_world().cage_runner)
+            }
+
+            #[test]
+            fn the_table_numbers_the_ability_keys_as_retail() {
+                let table =
+                    PlayerAbilities::load(&nw_content::layout::repo_layout()).expect("abilities");
+                let names: Vec<&str> = nw_messages::ABILITY_KEYS
+                    .iter()
+                    .map(|number| table.inputs[*number as usize].as_str())
+                    .collect();
+                assert_eq!(names, ["ability1", "ability2", "ability3"]);
+                let holds: Vec<&str> = nw_messages::ABILITY_HOLD_KEYS
+                    .iter()
+                    .map(|number| table.inputs[*number as usize].as_str())
+                    .collect();
+                assert_eq!(holds, ["ability1_hold", "ability2_hold", "ability3_hold"]);
+            }
+
+            /// A player's steps for one ability, by record: the tap of Q, a click about 0.5 s
+            /// later (the spear's ready step throws on a click from 433 to 600 ms, and clears the
+            /// press on its start: `ClearActiveAbilityMoveInput`), a click that fires an aimed
+            /// ability about 0.8 s after Q, then Q again (a second press fires some aimed
+            /// abilities) about 1.2 s after the first.
+            const STEPS: [(u64, ClientKey); 4] = [(0, Q), (15, CLICK), (24, CLICK), (36, Q)];
+
+            /// What some steps of one ability did.
+            #[derive(Default)]
+            struct Stepped {
+                /// The events of every record, in order.
+                events: Vec<AbilityEvent>,
+                /// Whether the ledger aimed after each record ([`AbilityRun::aims`]).
+                aims: Vec<bool>,
+                /// The cooldowns started, with the key of their press.
+                cooldowns: Vec<(usize, AbilityCooldown)>,
+                /// The mana its casts and clips took: each record's drop, so the regen between
+                /// records is left out.
+                spent: f32,
+                /// Each run of an action after a record ([`Driven::running`]:
+                /// `name:fragment[scopes]@start`), once, in the order they came.
+                ran: Vec<String>,
+            }
+
+            impl Stepped {
+                /// The cooldown of `ability` started.
+                fn cooldown(&self, ability: &str) -> bool {
+                    let crc = lowercase_crc32(ability);
+                    self.cooldowns
+                        .iter()
+                        .any(|(_, cooldown)| cooldown.ability == crc)
+                }
+            }
+
+            /// The keys `steps` tap in record `record`.
+            fn step_keys(steps: &[(u64, ClientKey)], record: u64) -> Vec<ClientKey> {
+                steps
+                    .iter()
+                    .filter(|(at, _)| *at == record)
+                    .map(|(_, key)| *key)
+                    .collect()
+            }
+
+            /// The `steps` of the player `armed` over [`RUN_MS`].
+            fn stepped(armed: Armed, steps: &[(u64, ClientKey)]) -> Stepped {
+                let mut driven = Driven::new(RETAIL, &[armed]);
+                let mut done = Stepped::default();
+                for record in 0..=RUN_MS / TICK_MS {
+                    let read = driven.read(&step_keys(steps, record));
+                    done.spent += read.spent;
+                    done.cooldowns.extend(read.cooldowns);
+                    done.events.extend(read.events);
+                    done.aims.push(driven.run().aims());
+                    for running in driven.running() {
+                        if !done.ran.contains(&running) {
+                            done.ran.push(running);
                         }
-                        InputRecord {
-                            u16_after_mask: counter.parse().expect("counter"),
-                            slots: nw_messages::InputSlots {
-                                values,
-                                ..nw_messages::InputSlots::default()
-                            },
-                            ..InputRecord::default()
+                    }
+                }
+                done
+            }
+
+            /// The [`STEPS`] of ability `ability` on Q of a player of `weapon` who holds the
+            /// ability (it spent the mastery point).
+            fn weapon_steps(weapon: Weapon, ability: &str) -> Stepped {
+                stepped(Armed::of(weapon, &[ability]), &STEPS)
+            }
+
+            /// The player of `weapon` who holds `ability` in
+            /// [`every_weapon_ability_starts_from_its_key`]: the sword's player holds a kite
+            /// shield too, as a sword and shield player does. The sword's shield abilities need a
+            /// shield in the off hand: `Sword_ShieldBash`, `Sword_ShieldRush` and
+            /// `Sword_LastStand` test `ItemInSlot ACTIVE_OFF_HAND_WEAPON`
+            /// (`playeractions_ability_sword.actionlist`, build 25810808).
+            fn armed_with_ability(weapon: Weapon, ability: &str) -> Armed {
+                let armed = Armed::of(weapon, &[ability]);
+                if weapon.item_class == SWORD.item_class {
+                    armed.with_shield(KITE_SHIELD_CLASS)
+                } else {
+                    armed
+                }
+            }
+
+            /// The abilities whose fire step the [`STEPS`] do not make: the ice pylon starts its
+            /// cooldown when its placed pylon's ownership message comes
+            /// (`IfOwnershipMessageReceived`; the server places no pylon).
+            const HELD_AIM_OR_PLACED: [&str; 1] = ["IceMagic_IcePylon"];
+
+            /// Every active ability of every weapon (an ability with a `Cooldowns_Player` row
+            /// that a key action of the weapon's lists moves) but the [`HELD_AIM_OR_PLACED`]
+            /// ones starts its cooldown from the [`STEPS`] of a player with full mana and no
+            /// cooldown running ([`armed_with_ability`]).
+            #[test]
+            fn every_weapon_ability_starts_from_its_key() {
+                let runner = retail_runner();
+                let mut refused = Vec::new();
+                let mut started = 0;
+                for weapon in WEAPONS {
+                    let classes = weapon.classes();
+                    // The abilities a key of this weapon starts: the shared musket and
+                    // blunderbuss list names Stopping Power's cooldown, whose key action is in
+                    // the musket's own list.
+                    let keyed: BTreeSet<&String> = runner
+                        .lists_on(&classes)
+                        .flat_map(|list| &list.actions)
+                        .filter_map(|action| action.ability.as_ref()?.move_name.as_ref())
+                        .collect();
+                    let abilities: BTreeSet<&String> = runner
+                        .lists_on(&classes)
+                        .flat_map(|list| list.cooldowns_ms.keys())
+                        .filter(|ability| keyed.contains(ability))
+                        .collect();
+                    assert!(!abilities.is_empty(), "{} has abilities", weapon.tree());
+                    for ability in abilities {
+                        let done = stepped(armed_with_ability(weapon, ability), &STEPS);
+                        if done.cooldown(ability) {
+                            started += 1;
+                        } else if !HELD_AIM_OR_PLACED.contains(&ability.as_str()) {
+                            refused.push(format!(
+                                "{} {ability}: ran {:?}",
+                                weapon.tree(),
+                                done.ran
+                            ));
                         }
+                    }
+                }
+                assert!(
+                    refused.is_empty(),
+                    "{started} started; refused: {refused:#?}"
+                );
+            }
+
+            /// The bow's ability shots fire from their key and a click, as the client data says
+            /// (`player_bow.adb` and `playeractions_ability_bow.actionlist`, build 25810808):
+            /// Penetrating Shot readies (`Bow+PenetratingAim` entry), aims and shoots its
+            /// `PenetratingShot` arrow of `Bow_Penetrating_Attack`; Splinter Shot shoots the
+            /// `Spell_Ability_Bow_Explosive_Base` arrow of `Bow_ExplosionShot_Projectile` from
+            /// its `Bow+LongBow` entry; Rain of Arrows readies (`Bow+HeavyAim`), aims, on the
+            /// click places its spawn point where the aim ray meets the ground (the aim's
+            /// `CastSpellRaycast`), and its shot (`Bow_RainOfArrows_Shoot`, which starts only on
+            /// `SpellSpawnLocationState RaycastPassed`) casts `Spell_Bow_Spell_RainOfArrows` there
+            /// once; Poison Shot readies (`Bow+SmokeAim`), aims and shoots
+            /// `Spell_Ability_Bow_PoisonShot_Projectile`. Each starts its cooldown. Live
+            /// 2026-11-19, before: Penetrating Shot and Rain of Arrows started no cooldown, and
+            /// Splinter Shot fired no shot.
+            #[test]
+            fn the_bow_ability_shots_fire_from_their_key_and_click() {
+                let penetrating = weapon_steps(BOW, "Ability_Bow_PenetratingShot");
+                assert!(penetrating.cooldown("Ability_Bow_PenetratingShot"));
+                assert_eq!(struck_rows(&penetrating.events), ["Bow_Penetrating_Attack"]);
+                let splinter = weapon_steps(BOW, "Ability_Bow_SplinterShot");
+                assert!(splinter.cooldown("Ability_Bow_SplinterShot"));
+                assert_eq!(
+                    struck_rows(&splinter.events),
+                    ["Bow_ExplosionShot_Projectile"]
+                );
+                let rain = weapon_steps(BOW, "Ability_Bow_RainofArrows");
+                assert!(rain.cooldown("Ability_Bow_RainofArrows"));
+                assert_eq!(
+                    cast_spells(&rain.events),
+                    [("Spell_Bow_Spell_RainOfArrows".to_owned(), CastKind::Plain)]
+                );
+                let poison = weapon_steps(BOW, "Ability_Bow_PoisonShot");
+                assert!(poison.cooldown("Ability_Bow_PoisonShot"));
+                assert_eq!(
+                    cast_spells(&poison.events),
+                    [(
+                        "Spell_Ability_Bow_PoisonShot_Projectile".to_owned(),
+                        CastKind::Plain
+                    )]
+                );
+            }
+
+            /// Penetrating Shot and Rain of Arrows show the ability's aim view
+            /// ([`AbilityRun::aims`]), Splinter Shot does not (client trace of the live run of
+            /// 2026-11-19: the boom moved in for the first two only).
+            #[test]
+            fn the_bow_ability_aims_show_the_aim_view() {
+                let aims = |ability| weapon_steps(BOW, ability).aims.contains(&true);
+                assert!(aims("Ability_Bow_PenetratingShot"));
+                assert!(aims("Ability_Bow_RainofArrows"));
+                assert!(!aims("Ability_Bow_SplinterShot"));
+            }
+
+            /// The spells `events` cast.
+            fn spells(events: &[AbilityEvent]) -> Vec<String> {
+                cast_spells(events)
+                    .into_iter()
+                    .map(|(spell, _)| spell)
+                    .collect()
+            }
+
+            /// The spells that the actions of chain `chain` cast in `events`: the actions whose
+            /// names start with it (`Ability_Fire_Staff_Incinerate` for its `_Intro` and `_Loop`).
+            fn chain_spells(events: &[AbilityEvent], chain: &str) -> Vec<String> {
+                events
+                    .iter()
+                    .filter_map(|event| match event {
+                        AbilityEvent::Cast { action, spell, .. } if action.starts_with(chain) => {
+                            Some(spell.id.clone())
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            }
+
+            /// Whether `spent` is `expected` within the regen of one record.
+            fn about(spent: f32, expected: f32) -> bool {
+                (spent - expected).abs() < MANA_TOLERANCE
+            }
+
+            /// The fire staff's abilities do what their fragments' clips say
+            /// (`player_magicstaff_fire.adb`, build 25810808): Incinerate casts
+            /// `Spell_Ability_FireStaff_Incinerate` from its loop's `CAGE-CastSpell` clip for its
+            /// 22 mana (`FireStaff_Incinerate`; a click of the steps starts the staff's basic
+            /// attack `Fire_Staff_Cast_Primary` after the chain, whose `Elemental_Fire_Projectile`
+            /// costs no mana); Burn Out pays `FireStaff_Speed_Intro` (30) in
+            /// its loop; Flame Thrower channels `FireStaff_FlameThrower` and pays 2.5 every 0.5 s
+            /// from 0.667 s while it runs (the steps let the key go, so it pays at least once).
+            /// Each starts its cooldown. Live 2026-12-01, before: each started its cooldown and
+            /// cast nothing, and the mana stayed at 100.
+            #[test]
+            fn the_fire_staff_abilities_cast_their_clips_and_pay_their_mana() {
+                /// `ManaCosts_Player`: `FireStaff_Incinerate` 22, `FireStaff_Speed_Intro` 30,
+                /// `FireStaff_FlameThrower` 2.5.
+                const INCINERATE_MANA: f32 = 22.0;
+                const BURN_OUT_MANA: f32 = 30.0;
+                const FLAME_PAY_MANA: f32 = 2.5;
+                const INCINERATE: &str = "Ability_Firestaff_Incinerate";
+                /// Incinerate's chain (`playeractions_ability_firemagic.actionlist`).
+                const INCINERATE_CHAIN: &str = "Ability_Fire_Staff_Incinerate";
+                const BURN_OUT: &str = "Ability_Firestaff_BurnOut";
+                const FLAME_THROWER: &str = "Ability_Firestaff_FlameThrower";
+                let incinerate = weapon_steps(FIRE_STAFF, INCINERATE);
+                assert!(incinerate.cooldown(INCINERATE));
+                assert_eq!(
+                    chain_spells(&incinerate.events, INCINERATE_CHAIN),
+                    ["Spell_Ability_FireStaff_Incinerate"],
+                    "ran {:?}",
+                    incinerate.ran
+                );
+                assert!(
+                    about(incinerate.spent, INCINERATE_MANA),
+                    "Incinerate spent {}",
+                    incinerate.spent
+                );
+                let burn_out = weapon_steps(FIRE_STAFF, BURN_OUT);
+                assert!(burn_out.cooldown(BURN_OUT));
+                assert!(
+                    about(burn_out.spent, BURN_OUT_MANA),
+                    "Burn Out spent {}",
+                    burn_out.spent
+                );
+                let flame = weapon_steps(FIRE_STAFF, FLAME_THROWER);
+                assert!(flame.cooldown(FLAME_THROWER));
+                assert_eq!(
+                    cast_spells(&flame.events),
+                    [("FireStaff_FlameThrower".to_owned(), CastKind::Channel)]
+                );
+                assert!(
+                    flame.spent >= FLAME_PAY_MANA && flame.spent % FLAME_PAY_MANA < MANA_TOLERANCE,
+                    "Flame Thrower spent {}",
+                    flame.spent
+                );
+            }
+
+            /// The ice gauntlet's abilities (`player_magicgauntlet_ice.adb`, build 25810808): Ice
+            /// Shower casts its five segment spells from its fragment's clips for one spell's 25
+            /// mana; Wind Chill pays `IceMagic_WindChill` (20) in its aim. Each starts its
+            /// cooldown.
+            #[test]
+            fn the_ice_gauntlet_abilities_cast_their_clips_and_pay_their_mana() {
+                /// `ManaCosts_Player`: the Ice Shower segments' cost, `IceMagic_WindChill`.
+                const SHOWER_MANA: f32 = 25.0;
+                const WIND_CHILL_MANA: f32 = 20.0;
+                const SHOWER_SEGMENTS: usize = 5;
+                const ICE_SHOWER: &str = "IceMagic_IceShower";
+                const WIND_CHILL: &str = "IceMagic_WindChill";
+                let shower = weapon_steps(ICE_GAUNTLET, ICE_SHOWER);
+                assert!(shower.cooldown(ICE_SHOWER));
+                let segments = spells(&shower.events);
+                assert_eq!(segments.len(), SHOWER_SEGMENTS, "{segments:?}");
+                assert!(
+                    about(shower.spent, SHOWER_MANA),
+                    "Ice Shower spent {}",
+                    shower.spent
+                );
+                let wind_chill = weapon_steps(ICE_GAUNTLET, WIND_CHILL);
+                assert!(wind_chill.cooldown(WIND_CHILL));
+                assert!(
+                    about(wind_chill.spent, WIND_CHILL_MANA),
+                    "Wind Chill spent {}",
+                    wind_chill.spent
+                );
+            }
+
+            /// What taps of Q (ability `ability` of `weapon`) struck in a world: the player stands
+            /// [`STRIKE_MOB_DISTANCE_M`] east of a mob and faces it; Q goes down in the record of
+            /// each time of `presses_ms` (record n holds the time n x [`TICK_MS`] to the next).
+            /// Before each record the swings due land, as each tick lands them first; the
+            /// record goes through the runner and the ledger, and the tick starts and cuts the
+            /// strikes, over `run_ms` ([`Struck`]).
+            fn struck(weapon: Weapon, ability: &str, presses_ms: &[u64], run_ms: u64) -> Struck {
+                let mut driven = Driven::facing_mob(RETAIL, &[Armed::of(weapon, &[ability])]);
+                let mob = mob_entity(0);
+                let mut struck = Struck::default();
+                let mut record = 0;
+                while driven.now_ms() < run_ms {
+                    let at = driven.now_ms() + TICK_MS;
+                    // The test rows hold no ability damage row: the world refuses a landed hit
+                    // as no weapon's after the sweep touched the mob, the only target.
+                    for result in driven.world.player_swings_due(NOW + at) {
+                        let touched = matches!(
+                            result,
+                            Ok(AttackOutcome::Hit { target, .. }) if target == mob
+                        ) || matches!(result, Err(AttackRefusal::NotWeaponAttack));
+                        if touched {
+                            struck.hits.push(at);
+                        } else {
+                            struck.others.push((at, result));
+                        }
+                    }
+                    let pressed = presses_ms.iter().any(|press| press / TICK_MS == record);
+                    let keys: &[ClientKey] = if pressed { &[Q] } else { &[] };
+                    for event in driven.read(keys).events {
+                        if matches!(event, AbilityEvent::StrikeCut(_)) {
+                            struck.cuts.push(at);
+                        }
+                    }
+                    record += 1;
+                }
+                struck
+            }
+
+            /// What [`struck`] gave, each time ms after the first record.
+            #[derive(Debug, Default)]
+            struct Struck {
+                /// The times of the hits on the mob.
+                hits: Vec<u64>,
+                /// The times of the strike's cuts.
+                cuts: Vec<u64>,
+                /// Every other landing of a swing, with its time.
+                others: Vec<(u64, Result<AttackOutcome, AttackRefusal>)>,
+            }
+
+            /// Whether every gap between two neighbouring `hits` is `step_ms` within one record.
+            fn every(hits: &[u64], step_ms: u64) -> bool {
+                hits.windows(2)
+                    .all(|pair| (pair[1] - pair[0]).abs_diff(step_ms) <= TICK_MS)
+            }
+
+            /// Flame Thrower hits each 0.5 s while it channels and not after it ends. Observed
+            /// (capture `20261003-132318-223`, press at 254.015 s): direct hits every 0.5 s from
+            /// 0.667 s, seven from 254.7 to 257.7 s, none after the channel. The data: 49 damage
+            /// clips of the weapon's attach database every 0.5 s from 0.667 s, one key each
+            /// (`atk1` to `atk49`). Here a second press at 3.5 s ends the channel (the fragment's
+            /// outro transition on the ability's key): its strike is cut at once, while its clips
+            /// go on to 24.8 s.
+            #[test]
+            fn flame_thrower_hits_each_half_second_while_it_channels_and_not_after() {
+                const FLAME_THROWER: &str = "Ability_Firestaff_FlameThrower";
+                /// The second press that ends the channel; a run long past it.
+                const STOP_MS: u64 = 3_500;
+                const BURN_RUN_MS: u64 = 8_000;
+                /// `CAGE-Damage` clips: the first at 0.667 s, then every 0.5 s.
+                const FIRST_HIT_MS: u64 = 667;
+                const HIT_STEP_MS: u64 = 500;
+                let Struck { hits, cuts, others } =
+                    struck(FIRE_STAFF, FLAME_THROWER, &[0, STOP_MS], BURN_RUN_MS);
+                let [cut_ms] = cuts[..] else {
+                    panic!("one cut: {cuts:?}");
+                };
+                assert!(
+                    (STOP_MS..STOP_MS + HIT_STEP_MS).contains(&cut_ms),
+                    "the second press ends it: cut at {cut_ms}"
+                );
+                let expected = (cut_ms - FIRST_HIT_MS) / HIT_STEP_MS + 1;
+                assert_eq!(
+                    u64::try_from(hits.len()).expect("count"),
+                    expected,
+                    "hits at {hits:?}; other landings {others:?}"
+                );
+                assert!(
+                    hits[0].abs_diff(FIRST_HIT_MS) <= 2 * TICK_MS,
+                    "first hit {hits:?}"
+                );
+                assert!(every(&hits, HIT_STEP_MS), "each 0.5 s: {hits:?}");
+                assert!(
+                    hits.iter().all(|hit| *hit <= cut_ms),
+                    "none after the cut at {cut_ms}: {hits:?}"
+                );
+            }
+
+            /// Wind Chill hits eleven times 0.2 s apart and not after its aim ends. Observed
+            /// (capture `20261010-110909-222`, presses at 214.6 s and 485.7 s): eleven hits 0.2 s
+            /// apart, flags `0x0001`. The data: the aim fragment's damage clips at 0.067 s, then
+            /// every 0.2 s to 2.0 s, a 4 m and a far capsule of one key each step (`Atk1` to
+            /// `Atk11`, the last at `[2000, 2000]` ms); the aim moves on to its outro at 2.0 s,
+            /// which cuts the strike (`playeractions_ability_icemagic.actionlist`, build
+            /// 25810808). The strike's windows count from the aim fragment's start
+            /// ([`hit_start_ms`]), so `Atk11` opens in the record whose frame ends the outro's
+            /// 2.0 s; the cut of that record stops the sweep at its own time, after `Atk11` opened
+            /// (`SimWorld::cut_ability_strike`).
+            #[test]
+            fn wind_chill_hits_eleven_times_two_tenths_apart_and_not_after() {
+                const WIND_CHILL: &str = "IceMagic_WindChill";
+                const CHILL_RUN_MS: u64 = 5_000;
+                const HITS: usize = 11;
+                const HIT_STEP_MS: u64 = 200;
+                let Struck { hits, cuts, others } =
+                    struck(ICE_GAUNTLET, WIND_CHILL, &[0], CHILL_RUN_MS);
+                let [cut_ms] = cuts[..] else {
+                    panic!("one cut: {cuts:?}");
+                };
+                assert_eq!(
+                    hits.len(),
+                    HITS,
+                    "hits at {hits:?}, cut at {cut_ms}; other landings {others:?}"
+                );
+                // The first step opens 67 ms into the aim, the second at 200 ms.
+                assert!(every(&hits[1..], HIT_STEP_MS), "each 0.2 s: {hits:?}");
+                assert!(
+                    hits.iter().all(|hit| *hit <= cut_ms),
+                    "none after the cut at {cut_ms}: {hits:?}"
+                );
+            }
+
+            /// The ice gauntlet's Ice Storm: the key aims, and the aim's targeting cast spawns
+            /// nothing; the key again places the storm (`CastSpellRaycast`), and
+            /// `IceMagic_IceStorm_Cast` starts the cooldown and casts it once for its 25 mana.
+            /// Live 2026-12-01, before: each aim spawned the storm and took its mana, no cooldown
+            /// started, and the second press was refused.
+            #[test]
+            fn ice_storm_aims_then_places_once_with_its_cooldown() {
+                const STORM: &str = "IceMagic_Spell_IceStorm";
+                /// `ManaCosts_Player` `IceMagic_IceStorm`.
+                const STORM_MANA: f32 = 25.0;
+                const ICE_STORM: &str = "IceMagic_IceStorm";
+                let storm = weapon_steps(ICE_GAUNTLET, ICE_STORM);
+                assert_eq!(spells(&storm.events), [STORM], "events {:?}", storm.events);
+                assert!(storm.cooldown(ICE_STORM));
+                assert!(
+                    about(storm.spent, STORM_MANA),
+                    "Ice Storm spent {}",
+                    storm.spent
+                );
+            }
+
+            /// The void gauntlet's Null Chamber casts `VoidGauntlet_NullChamber_AoE` from its
+            /// fragment's clip (`player_magicgauntlet_void.adb`, build 25810808), and Scream pays
+            /// `VoidGauntlet_Scream` (25) in its fragment.
+            #[test]
+            fn the_void_gauntlet_abilities_cast_their_clips_and_pay_their_mana() {
+                const SCREAM_MANA: f32 = 25.0;
+                const NULL_CHAMBER: &str = "Ability_VoidGauntlet_NullChamber";
+                const SCREAM: &str = "Ability_VoidGauntlet_Scream";
+                let chamber = weapon_steps(VOID_GAUNTLET, NULL_CHAMBER);
+                assert!(chamber.cooldown(NULL_CHAMBER));
+                let cast = spells(&chamber.events);
+                assert!(
+                    cast.contains(&"VoidGauntlet_NullChamber_AoE".to_owned()),
+                    "{cast:?}"
+                );
+                let scream = weapon_steps(VOID_GAUNTLET, SCREAM);
+                assert!(scream.cooldown(SCREAM));
+                assert!(
+                    about(scream.spent, SCREAM_MANA),
+                    "Scream spent {}",
+                    scream.spent
+                );
+            }
+
+            /// The flail's abilities strike their fragments' hits (`player_flail.adb`: the
+            /// `CAGE-Damage` clips of `Ability_Flail_Trip`, `Ability_Flail_Blast`,
+            /// `Ability_Flail_Burst` and its follow-up, `Ability_Flail_DefensiveStrike`, and
+            /// `Ability_Flail_Slam`, whose fragment holds its standard sphere while Slam is
+            /// active).
+            #[test]
+            fn the_flail_abilities_strike_their_damage_rows() {
+                let struck = |ability: &str| {
+                    let mut driven = Driven::new(RETAIL, &[Armed::of(FLAIL, &[ability])]);
+                    let mut rows = struck_rows(&driven.read(&[Q]).events);
+                    for (_, read) in driven.idle_until(RUN_MS) {
+                        rows.extend(struck_rows(&read.events));
+                    }
+                    rows
+                };
+                assert_eq!(struck("Ability_Flail_Trip"), ["1h_Flail_Ability_Trip"]);
+                assert_eq!(struck("Ability_Flail_Blast"), ["1H_Flail_Ability_Blast"]);
+                // Burst goes on to its follow-up by a transition clip that needs no second
+                // press.
+                assert_eq!(
+                    struck("Ability_Flail_Burst"),
+                    ["1h_Flail_Ability_Burst", "1H_Flail_Ability_Burst_FollowUp"]
+                );
+                assert_eq!(
+                    struck("Ability_Flail_DefensiveStrike"),
+                    ["1H_Flail_Ability_DefensiveStrike"]
+                );
+                assert_eq!(struck("Ability_Flail_Slam"), ["1H_Flail_Ability_Slam"]);
+            }
+
+            /// A loaded musket player with `ability` on Q.
+            fn musket(ability: &str) -> Driven {
+                Driven::new(RETAIL, &[Armed::of(MUSKET, &[ability])])
+            }
+
+            /// Shooter's Stance's tap of Q, then a click 0.7 s later, in its aim (which starts
+            /// at 333 ms).
+            const STANCE: &str = "Ability_Musket_ShootersStance";
+            const STANCE_STEPS: [(u64, ClientKey); 2] = [(0, Q), (21, CLICK)];
+
+            /// `playeractions_ability_musket.actionlist`: Shooter's Stance readies, aims, and a
+            /// click in the aim shoots and starts its cooldown; then the musket reloads, and the
+            /// reload's end takes off `ReloadRequired`.
+            #[test]
+            fn shooters_stance_aims_and_a_click_shoots_and_starts_its_cooldown() {
+                /// `Cooldowns_Player` `Ability_Musket_ShootersStance`: 18 s.
+                const STANCE_COOLDOWN_MS: u64 = 18_000;
+                const RELOAD_TAG: &str = "ReloadRequired";
+                let mut driven = musket(STANCE);
+                let mut actions: Vec<String> = Vec::new();
+                let mut cooldowns = Vec::new();
+                for record in 0..=RUN_MS / TICK_MS {
+                    cooldowns.extend(driven.read(&step_keys(&STANCE_STEPS, record)).cooldowns);
+                    for (name, _) in driven.playing() {
+                        if !actions.contains(&name) {
+                            actions.push(name);
+                        }
+                    }
+                }
+                for action in [
+                    "Musket_ShootersStance_Ready",
+                    "Musket_ShootersStance_Aim_SubState",
+                    "Musket_ShootersStance_Shoot",
+                    "Firearm_Reload_SubState",
+                ] {
+                    assert!(
+                        actions.iter().any(|own| own == action),
+                        "{action} in {actions:?}"
+                    );
+                }
+                let [(key, cooldown)] = cooldowns[..] else {
+                    panic!("one cooldown: {cooldowns:?}");
+                };
+                assert_eq!((key, cooldown.ability), (0, lowercase_crc32(STANCE)));
+                assert_eq!(
+                    cooldown.end_us - cooldown.start_us,
+                    STANCE_COOLDOWN_MS * US_PER_MS
+                );
+                assert!(
+                    !driven.tag_on(RELOAD_TAG),
+                    "the reload's end takes off {RELOAD_TAG}: {:?}",
+                    driven.tags()
+                );
+            }
+
+            /// `live-20261205g` `c=1910..1911`: Musket Powder Burn plays
+            /// `Ability_Musket_LoadChargeShot_UB`, 167 ms long (`OffhandTransition` scope; the
+            /// table mined its length as 0 before 2026-12-06): it does not end in the record after
+            /// the press, and its load arms `GenericTagC`.
+            #[test]
+            fn musket_powder_burn_upperbody_holds_load_window_instead_of_ending_on_tick_one() {
+                const POWDER_BURN: &str = "Ability_Musket_PowderBurn";
+                const ARMED_TAG: &str = "GenericTagC";
+                let mut driven = musket(POWDER_BURN);
+                let crc = lowercase_crc32(POWDER_BURN);
+                let pressed = driven.read(&[Q]);
+                assert!(
+                    performs(&pressed.events).contains(&(true, crc)),
+                    "Powder Burn starts on its press: {:?}",
+                    pressed.events
+                );
+                let next = driven.read(&[]);
+                assert!(
+                    !performs(&next.events).contains(&(false, crc)),
+                    "Powder Burn does not end in the record after its press: {:?}",
+                    driven.running()
+                );
+                let mut armed = false;
+                for _ in 0..=RUN_MS / TICK_MS {
+                    driven.read(&[]);
+                    armed |= driven.tag_on(ARMED_TAG);
+                }
+                assert!(armed, "Powder Burn arms {ARMED_TAG}");
+            }
+
+            /// `playeractions_ability_voidgauntlet.actionlist`: the void blade's start installs
+            /// `VoidGauntlet_Blade_Active`, which sets `TEMP_WeaponMaster` while the blade is out
+            /// (the client plays the `..._TEMP_WeaponMaster` moves then). Live 2026-12-03
+            /// 18:45:53 UTC: the client played them and ours sent the plain moves, and the client
+            /// took them over. A swap to the flail of the second weapon key takes the tag off with
+            /// the blade (the key draws the flail after the record's lists ran: the record after
+            /// it runs the flail's).
+            #[test]
+            fn the_void_blade_sets_its_weapon_master_tag_while_it_is_out() {
+                const BLADE: &str = "Ability_VoidGauntlet_VoidBlade";
+                const BLADE_ACTIVE: &str = "VoidGauntlet_Blade_Active";
+                const BLADE_TAG: &str = "TEMP_WeaponMaster";
+                /// A second after the press: the blade is out.
+                const OUT_MS: u64 = 1_000;
+                let mut driven = Driven::new(
+                    RETAIL,
+                    &[Armed::of(VOID_GAUNTLET, &[BLADE]), Armed::of(FLAIL, &[])],
+                );
+                driven.read(&[Q]);
+                let mut active = false;
+                while driven.now_ms() < OUT_MS {
+                    driven.read(&[]);
+                    active |= driven.runs(BLADE_ACTIVE);
+                }
+                assert!(active, "{:?}", driven.running());
+                assert!(driven.tag_on(BLADE_TAG), "{:?}", driven.tags());
+                driven.read(&[WEAPON_2]);
+                driven.read(&[]);
+                assert!(
+                    !driven.tag_on(BLADE_TAG),
+                    "the tag goes with the blade: {:?} with {:?}",
+                    driven.tags(),
+                    driven.running()
+                );
+            }
+
+            /// Flame Thrower's loop sets `ForceStrafeNav` from its start
+            /// (`playeractions_ability_firemagic` `Ability_Fire_Staff_FlameThrower`): while it
+            /// runs, its player moves in the strafe.
+            #[test]
+            fn flame_thrower_holds_the_moves_in_the_strafe_while_it_burns() {
+                const FLAME_THROWER: &str = "Ability_Firestaff_FlameThrower";
+                /// A second after the press: the loop burns.
+                const BURN_MS: u64 = 1_000;
+                let mut driven = Driven::new(RETAIL, &[Armed::of(FIRE_STAFF, &[FLAME_THROWER])]);
+                driven.read(&[]);
+                assert!(!driven.run().strafes(), "no strafe before the press");
+                driven.read(&[Q]);
+                driven.idle_until(BURN_MS);
+                assert!(driven.run().strafes(), "the burning loop holds the strafe");
+            }
+
+            /// The first hit that `events` strike.
+            fn first_strike(events: Vec<AbilityEvent>) -> Option<BasicAttack> {
+                events.into_iter().find_map(|event| match event {
+                    AbilityEvent::Strike { attack, .. } => Some(*attack),
+                    _ => None,
+                })
+            }
+
+            /// `player_axe.adb`: Rending Throw throws the hatchet by its fragment's
+            /// `CAGE-RangedAttack` clip (`QuickThrow`, `Hatchet_Damage_RendingThrow`, 0.2 s), a
+            /// projectile of the weapon's `BaseHatchetAmmo`. Live 2026-12-03 18:47:57 UTC: ours
+            /// started the cooldown and threw nothing (the build found no ammo for `AmmoType`
+            /// `Thrown`).
+            #[test]
+            fn rending_throw_throws_the_hatchet_as_a_projectile() {
+                const THROW: &str = "Ability_Hatchet_RendingThrow";
+                const THROW_ROW: &str = "Hatchet_Damage_RendingThrow";
+                const THROW_RUN_MS: u64 = 660;
+                let mut driven = Driven::new(RETAIL, &[Armed::of(HATCHET, &[THROW])]);
+                let mut events = driven.read(&[Q]).events;
+                for (_, read) in driven.idle_until(THROW_RUN_MS) {
+                    events.extend(read.events);
+                }
+                let thrown = first_strike(events).expect("a strike");
+                assert_eq!(thrown.damage_row, THROW_ROW);
+                assert!(
+                    matches!(thrown.hit, AttackHit::Projectile { .. }),
+                    "{:?}",
+                    thrown.hit
+                );
+            }
+
+            /// The hatchet's aimed throw (`playeractions_ability_hatchet.actionlist`): the right
+            /// button held starts `Hatchet_AimThrow_SubState` (`Throw_ReadyWeapon_UpperBody`) when
+            /// the player holds `Passive_Hatchet_ThrowingAxe_AimedThrow`; a click from 467 ms into
+            /// the ready moves it on to `Hatchet_AimThrow_FullBody` (`player_axe.adb`:
+            /// `Throw_Primary_Upperbody`'s `CAGE-RangedAttack`, `Hatchet_Damage_AimedThrow`), a
+            /// projectile of the weapon's `BaseHatchetAmmo`. Without the point the button starts
+            /// no aim and the click throws nothing (the client blocks).
+            #[test]
+            fn the_aimed_throw_throws_the_hatchet_with_its_point_and_not_without() {
+                const AIMED_THROW: &str = "Passive_Hatchet_ThrowingAxe_AimedThrow";
+                const THROW_ROW: &str = "Hatchet_Damage_AimedThrow";
+                const AIM_RECORDS: u64 = 60;
+                let throws = |held: &[&str]| {
+                    let mut driven = Driven::new(RETAIL, &[Armed::of(HATCHET, &[]).holding(held)]);
+                    driven.hold(RIGHT_BUTTON);
+                    let mut events = Vec::new();
+                    for record in 0..=AIM_RECORDS {
+                        let keys: &[ClientKey] = if record == CLICK_RECORD {
+                            &[CLICK]
+                        } else {
+                            &[]
+                        };
+                        events.extend(driven.read(keys).events);
+                    }
+                    first_strike(events)
+                };
+                let thrown = throws(&[AIMED_THROW]).expect("the aimed throw");
+                assert_eq!(thrown.damage_row, THROW_ROW);
+                assert!(
+                    matches!(thrown.hit, AttackHit::Projectile { .. }),
+                    "{:?}",
+                    thrown.hit
+                );
+                assert!(throws(&[]).is_none(), "no point, no throw");
+            }
+
+            /// The record of the click after an aimed ability's key or the start of an aim: about
+            /// 0.6 s later (retail `general-other-01`: Sacred Ground's key at 78.857 s, the click
+            /// at 79.458 s, the spell at 79.792 s; the hatchet's aimed throw takes a click from
+            /// 467 ms into its ready).
+            const CLICK_RECORD: u64 = 18;
+            /// The tap of Q of an aimed ability, then the click that casts it [`CLICK_RECORD`]
+            /// records later.
+            const PRESS_THEN_CLICK: [(u64, ClientKey); 2] = [(0, Q), (CLICK_RECORD, CLICK)];
+
+            /// Sacred Ground's key and click ([`PRESS_THEN_CLICK`]) for a life staff player who
+            /// holds the points `held` too.
+            fn sacred_ground(held: &[&str]) -> Stepped {
+                let armed = Armed::of(LIFE_STAFF, &[SACRED_GROUND]).holding(held);
+                stepped(armed, &PRESS_THEN_CLICK)
+            }
+
+            /// Live 2026-11-10: a player with the upgrade got two areas for one press, the plain
+            /// spell of the aim and the upgrade of the raycast.
+            #[test]
+            fn a_sacred_ground_press_with_the_upgrade_casts_the_upgrade_only() {
+                let upgraded = sacred_ground(&[SACRED_GROUND_UPGRADE]);
+                assert_eq!(spells(&upgraded.events), [SACRED_GROUND_UPGRADE_SPELL]);
+            }
+
+            /// Live 2026-11-14: a swap to the flail in the middle of Sacred Ground's aim left the
+            /// staff's actions running with their `Aim` tag; the flail's Trip did not start.
+            /// Retail swaps through the actions of `playeractions_sheathe.actionlist` (build
+            /// 25810808): the second weapon key sends `Use_MainHandSlot_2` (with
+            /// `quickslot-weapon2`), which starts `Unsheathe_MainHand_2_UB` (grid alias `Sheathe`;
+            /// its input reads 20 back ticks). Sacred Ground's `Ability_Life_Staff_HealingWave`
+            /// has the grid alias `Aim`, and the player grid's cell from `Aim` to `Sheathe` is
+            /// `OnCondition` `Aggressive` while `CanTransition_UpperBody` or `CanCancel_UpperBody`
+            /// holds (buffer `CanBuffer_UpperBody`): the swap action takes the upper body from
+            /// 433 ms of the aim's fragment (`CanCancel_UpperBody`) and stops the aim.
+            #[test]
+            fn a_weapon_swap_ends_the_old_weapons_actions_and_the_new_ones_start() {
+                const AIM_RECORDS: u64 = 10;
+                const TRIP_RECORDS: u64 = 4;
+                const TRIP: &str = "Ability_Flail_Trip";
+                const AIM_TAG: &str = "Aim";
+                /// The swap action of the second weapon key.
+                const SWAP_ACTION: &str = "Unsheathe_MainHand_2_UB";
+                /// The back ticks of the swap action's `Use_MainHandSlot_2` input: the records
+                /// in which the key press may start it.
+                const SWAP_INPUT_BACK_TICKS: u64 = 20;
+                let runner = retail_runner();
+                let mut driven = Driven::new(
+                    RETAIL,
+                    &[
+                        Armed::of(LIFE_STAFF, &[SACRED_GROUND]),
+                        Armed::of(FLAIL, &[TRIP]),
+                    ],
+                );
+                driven.read(&[Q]);
+                for _ in 1..AIM_RECORDS {
+                    driven.read(&[]);
+                }
+                let flail = FLAIL.classes();
+                let staff_classes = LIFE_STAFF.classes();
+                let staff_actions = |driven: &Driven| {
+                    runner
+                        .lists_on(&staff_classes)
+                        .filter(|list| {
+                            !list.weapon_classes.is_empty()
+                                && !list.weapon_classes.iter().any(|class| {
+                                    flail.iter().any(|own| own.eq_ignore_ascii_case(class))
+                                })
+                        })
+                        .flat_map(|list| &list.actions)
+                        .filter(|action| driven.runs(&action.name))
+                        .map(|action| action.name.clone())
+                        .collect::<Vec<_>>()
+                };
+                assert!(!staff_actions(&driven).is_empty(), "Sacred Ground aims");
+                // Each record after the key: the swap action runs, the staff's actions that
+                // run, and the main-hand option drawn.
+                let swap_record = |driven: &Driven| {
+                    (
+                        driven.runs(SWAP_ACTION),
+                        staff_actions(driven),
+                        driven.player().gear.as_ref().and_then(Gear::drawn),
+                    )
+                };
+                let mut swap = driven.read(&[WEAPON_2]).events;
+                let mut records = vec![swap_record(&driven)];
+                for _ in 1..SWAP_INPUT_BACK_TICKS {
+                    swap.extend(driven.read(&[]).events);
+                    records.push(swap_record(&driven));
+                }
+                assert!(
+                    records.iter().any(|(swapping, _, _)| *swapping),
+                    "the swap action starts: {records:#?}"
+                );
+                assert!(
+                    staff_actions(&driven).is_empty(),
+                    "the staff's actions end with the swap: {records:#?}"
+                );
+                assert!(!driven.tag_on(AIM_TAG), "{:?}", driven.tags());
+                // The aim performed nothing, so the swap ends no perform: in
+                // `playeractions_ability_lifemagic.actionlist` (build 25810808) the aim
+                // `Ability_Life_Staff_HealingWave` holds no `PerformActiveAbility`; only
+                // `Ability_Life_Staff_HealingWave_Loop` and
+                // `Ability_Life_Staff_HealingWave_SelfLoop` perform
+                // `Ability_Lifestaff_SacredGround`, after the click or the self cast.
+                assert!(performs(&swap).is_empty(), "{swap:?}");
+                let mut started = performs(&driven.read(&[Q]).events);
+                for _ in 1..TRIP_RECORDS {
+                    started.extend(performs(&driven.read(&[]).events));
+                }
+                assert!(
+                    started.contains(&(true, lowercase_crc32(TRIP))),
+                    "the Trip starts after the swap: {started:?}"
+                );
+            }
+
+            /// Live 2026-11-10: Sacred Ground cast once, then no press cast again (its aim action
+            /// ran on after the cast), and a click later than the 0.67 s of the ready fragment
+            /// cast nothing (the aim loop it goes on with was not in the table).
+            #[test]
+            fn sacred_ground_casts_after_a_long_aim_and_again_after_its_cooldown() {
+                /// The click of the first press: 2 s after the key, in the aim loop.
+                const LONG_AIM_RECORD: u64 = 60;
+                /// The second key, after the 20 s cooldown, and its click 0.6 s later.
+                const SECOND_KEY_RECORD: u64 = 700;
+                const SECOND_CLICK_RECORD: u64 = SECOND_KEY_RECORD + CLICK_RECORD;
+                const LAST_RECORD: u64 = SECOND_CLICK_RECORD + CLICK_RECORD;
+                let mut driven = Driven::new(RETAIL, &[Armed::of(LIFE_STAFF, &[SACRED_GROUND])]);
+                let mut cast_records = Vec::new();
+                for record in 0..=LAST_RECORD {
+                    let keys: &[ClientKey] = match record {
+                        0 | SECOND_KEY_RECORD => &[Q],
+                        LONG_AIM_RECORD | SECOND_CLICK_RECORD => &[CLICK],
+                        _ => &[],
+                    };
+                    for spell in spells(&driven.read(keys).events) {
+                        assert_eq!(spell, SACRED_GROUND_SPELL);
+                        cast_records.push(record);
+                    }
+                }
+                assert_eq!(
+                    cast_records.len(),
+                    2,
+                    "one cast per press: {cast_records:?}"
+                );
+                assert!(
+                    cast_records[0] >= LONG_AIM_RECORD,
+                    "the first at its late click"
+                );
+                assert!(
+                    cast_records[1] >= SECOND_CLICK_RECORD,
+                    "the second at its click"
+                );
+            }
+
+            /// Sacred Ground's key and click cast `Spell_LifeStaff_SacredGround` once, start its
+            /// 20 s cooldown on the key of the press and take its mana.
+            #[test]
+            fn a_sacred_ground_press_casts_its_spell_once_with_its_cooldown_and_mana() {
+                let ground = sacred_ground(&[]);
+                assert_eq!(
+                    spells(&ground.events),
+                    [SACRED_GROUND_SPELL],
+                    "one cast, no upgrade"
+                );
+                let [(key, cooldown)] = ground.cooldowns[..] else {
+                    panic!("one cooldown: {:?}", ground.cooldowns);
+                };
+                assert_eq!(key, 0);
+                assert_eq!(cooldown.ability, lowercase_crc32(SACRED_GROUND));
+                assert_eq!(
+                    cooldown.end_us - cooldown.start_us,
+                    SACRED_GROUND_COOLDOWN_MS * US_PER_MS
+                );
+                assert!(ground.spent > 0.0, "the cast spent mana");
+            }
+
+            /// The player's input messages of the live bow test (VM, 2026-11-19), in sections,
+            /// with rebuilt input names ([`Names::Rebuilt`]).
+            const LIVE_BOW_KEYS: &str = include_str!("testdata/bow-live-keys-2026-11-19.txt");
+            /// The player's input messages of the live bow test of 2026-11-21 (VM), in sections,
+            /// with rebuilt input names.
+            const LIVE_BOW_KEYS_NOV_21: &str =
+                include_str!("testdata/bow-live-keys-2026-11-21.txt");
+            /// The player's input records of the live bow test of 2026-12-01 (VM), every input
+            /// bit ([`Names::Every`]).
+            const LIVE_BOW_KEYS_DEC_01: &str =
+                include_str!("testdata/bow-live-keys-2026-12-01.txt");
+            /// The abilities on the keys Q, R and F in the live tests (their `ability keys` lines:
+            /// `mapped=[Some(3511089424), Some(1088631440), Some(813723660)]`).
+            const LIVE_MAPPED: [&str; 3] = [PENETRATING_SHOT, SPLINTER_SHOT, RAIN_OF_ARROWS];
+            const PENETRATING_SHOT: &str = "Ability_Bow_PenetratingShot";
+            const SPLINTER_SHOT: &str = "Ability_Bow_SplinterShot";
+            const RAIN_OF_ARROWS: &str = "Ability_Bow_RainofArrows";
+            const RAIN_SPELL: &str = "Spell_Bow_Spell_RainOfArrows";
+            const RAIN_SHOT_FRAGMENT: &str = "Bow_Shoot_RainOfArrows";
+            /// The marker of the rain's shot fragment in which `Bow_RainOfArrows_Shoot` casts the
+            /// rain (its `CastSpell` tests the marker and `HeavyAim`;
+            /// `playeractions_ability_bow.actionlist`, build 25810808).
+            const RAIN_CAST_MARKER: &str = "Bow_Spell_RainOfArrows";
+            const PENETRATING_ROW: &str = "Bow_Penetrating_Attack";
+            const SPLINTER_ROW: &str = "Bow_ExplosionShot_Projectile";
+            /// The passive the live player held: its action ran all the time and cast its spell
+            /// in each chain (live log: `ability spell cast ...
+            /// Passive_Bow_Skirmish_HasteWhenFoesNear` 13 ms after each press).
+            const HASTE_PASSIVE: &str = "Passive_Bow_Skirmish_HasteWhenFoesNear";
+            /// Records read after a section's last message, ms.
+            const TAIL_MS: u64 = 3_000;
+
+            /// How a live keys file names the inputs of a record.
+            #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+            enum Names {
+                /// Every input of the record.
+                Every,
+                /// The rebuilt names of the 2026-11-19 file's rules, each a phase of a key:
+                /// `ability1` to `ability3` the press of Q, R or F; `block_depressed` (with the
+                /// other block names) the right button held; `attack_shoot` the click's press and
+                /// `aim_shoot_release` its release.
+                Rebuilt,
+            }
+
+            /// The rebuilt name of each ability key's press ([`Names::Rebuilt`]): the key taps
+            /// as a live tap of it does (its press, its holds, its release), Inferred (the log
+            /// held the press only).
+            const REBUILT_PRESSES: [(&str, ClientKey); 3] =
+                [("ability1", Q), ("ability2", R), ("ability3", F)];
+            /// The rebuilt name of a record that holds the right button.
+            const REBUILT_BLOCK_HELD: &str = "block_depressed";
+            /// The rebuilt name of a click's press: the button is down from its record.
+            const REBUILT_CLICK_PRESS: &str = "attack_shoot";
+            /// The rebuilt name of a click's release: the button is up in its record.
+            const REBUILT_CLICK_RELEASE: &str = "aim_shoot_release";
+
+            /// What the live records of a section did, each with the time (ms after the
+            /// section's first message) of the record that gave it.
+            struct LiveRun {
+                /// The time of each record read.
+                times: Vec<u64>,
+                events: Vec<(u64, AbilityEvent)>,
+                /// The started cooldowns: when, and the ability's CRC-32.
+                cooldowns: Vec<(u64, u32)>,
+                /// The length of the rain's shot fragment ([`RAIN_SHOT_FRAGMENT`]), ms.
+                rain_shot_ms: u64,
+                /// When the shot casts the rain, ms after the shot starts: the start of its
+                /// fragment's [`RAIN_CAST_MARKER`].
+                rain_cast_ms: u64,
+                /// The time of each record in which a raycast placed the spawn point of the newest
+                /// ability use ([`AbilityRun::spell_placed`] came on).
+                places: Vec<u64>,
+                /// The running actions that play a fragment, with it, after each record that
+                /// changed them.
+                plays: Vec<(u64, Vec<(String, String)>)>,
+            }
+
+            impl LiveRun {
+                fn strikes_of(&self, row: &str) -> Vec<u64> {
+                    self.events
+                        .iter()
+                        .filter_map(|(at, event)| match event {
+                            AbilityEvent::Strike { attack, .. } if attack.damage_row == row => {
+                                Some(*at)
+                            }
+                            _ => None,
+                        })
+                        .collect()
+                }
+
+                fn casts_of(&self, spell: &str) -> Vec<(u64, CastKind)> {
+                    self.events
+                        .iter()
+                        .filter_map(|(at, event)| match event {
+                            AbilityEvent::Cast {
+                                spell: own, kind, ..
+                            } if own.id == spell => Some((*at, *kind)),
+                            _ => None,
+                        })
+                        .collect()
+                }
+
+                fn cooldowns_of(&self, ability: &str) -> Vec<u64> {
+                    let crc = lowercase_crc32(ability);
+                    self.cooldowns
+                        .iter()
+                        .filter(|(_, own)| *own == crc)
+                        .map(|(at, _)| *at)
+                        .collect()
+                }
+
+                /// The times `ability` was performed (`true`) or ended (`false`).
+                fn performs_of(&self, ability: &str, performed: bool) -> Vec<u64> {
+                    let wanted = (performed, lowercase_crc32(ability));
+                    self.events
+                        .iter()
+                        .filter(|(_, event)| performs(std::slice::from_ref(event)) == [wanted])
+                        .map(|(at, _)| *at)
+                        .collect()
+                }
+
+                /// The first time action `action` played.
+                fn started(&self, action: &str) -> u64 {
+                    self.plays
+                        .iter()
+                        .find(|(_, plays)| plays.iter().any(|(own, _)| own == action))
+                        .map(|(at, _)| *at)
+                        .unwrap_or_else(|| panic!("{action}: {:?}", self.plays))
+                }
+
+                /// The place of the first record read at or after `at_ms`.
+                fn record_from(&self, at_ms: u64) -> Option<usize> {
+                    self.times.iter().position(|time| *time >= at_ms)
+                }
+
+                /// The time of the first record in which a fragment that started in the record at
+                /// `start_ms` has played `fragment_ms`: its time counts from the start of its
+                /// start record's frame, the time of the record before ([`fragment_start_ms`]
+                /// for live frames of any length).
+                fn fragment_reaches(&self, start_ms: u64, fragment_ms: u64) -> Option<u64> {
+                    let start = self.record_from(start_ms)?;
+                    let frame_start_ms =
+                        start.checked_sub(1).map_or(0, |before| self.times[before]);
+                    self.record_from(frame_start_ms + fragment_ms)
+                        .map(|record| self.times[record])
+                }
+
+                /// The casts of the rain that the shots make: for each start of the rain's
+                /// cooldown (its shot starts it), one plain cast in the record that reaches the
+                /// shot's [`RAIN_CAST_MARKER`].
+                fn rain_casts_of_the_shots(&self) -> Vec<(u64, CastKind)> {
+                    self.cooldowns_of(RAIN_OF_ARROWS)
+                        .into_iter()
+                        .filter_map(|shot| self.fragment_reaches(shot, self.rain_cast_ms))
+                        .map(|at| (at, CastKind::Plain))
+                        .collect()
+                }
+            }
+
+            /// Reads the records of section `name` of the live keys file `keys`, whose records
+            /// name their inputs as `names` says, for the live player (a bow, the
+            /// [`LIVE_MAPPED`] abilities on its keys and the [`HASTE_PASSIVE`]), oldest first;
+            /// the records of one message share its time since the message before. Then empty
+            /// records for [`TAIL_MS`].
+            fn live_run(keys: &str, names: Names, name: &str) -> LiveRun {
+                let header = format!("@ {name} ");
+                let messages: Vec<(u64, Vec<Vec<&str>>)> = keys
+                    .lines()
+                    .skip_while(|line| !line.starts_with(&header))
+                    .skip(1)
+                    .take_while(|line| !line.starts_with('@'))
+                    .filter(|line| !line.starts_with('#'))
+                    .map(|line| {
+                        let mut fields = line.split(' ');
+                        let at_ms = fields.next().and_then(|ms| ms.parse().ok()).expect("time");
+                        let mut records: Vec<Vec<&str>> = fields
+                            .map(|record| {
+                                let (_, inputs) = record.split_once(':').expect("counter:inputs");
+                                inputs
+                                    .split(',')
+                                    .filter(|input| !input.is_empty())
+                                    .collect()
+                            })
+                            .collect();
+                        // The file lists a message's records newest first.
+                        records.reverse();
+                        (at_ms, records)
                     })
                     .collect();
-                (at_ms, records)
-            })
-            .collect();
-        assert!(!messages.is_empty(), "section {name}");
-        let crcs = LIVE_MAPPED.map(lowercase_crc32);
-        let mapped = |key: usize| crcs.get(key).copied();
-        let inputs_of = |record: &InputRecord| {
-            (0_u32..)
-                .zip(&table.inputs)
-                .filter(|(at, _)| record.input_on(*at))
-                .map(|(_, input)| input.clone())
-                .collect()
-        };
-        let mut holder = Armed {
-            tags: BOW_TAGS,
-            active: LIVE_MAPPED
-                .iter()
-                .chain(&[HASTE_PASSIVE])
-                .map(|ability| (*ability).to_owned())
-                .collect(),
-            effects: Vec::new(),
-        };
-        let mut run = AbilityRun::default();
-        let mut done = LiveRun {
-            events: Vec::new(),
-            cooldowns: Vec::new(),
-            rain_shot_ms: lists
-                .iter()
-                .find_map(|list| list.fragment(RAIN_SHOT_FRAGMENT))
-                .expect("the rain shot")
-                .length_ms,
-        };
-        let last_ms = messages.last().map_or(0, |(at_ms, _)| *at_ms) + TAIL_MS;
-        let mut next = messages.iter().peekable();
-        for now in (tick_phase_ms..=last_ms).step_by(usize::try_from(TICK_MS).expect("tick")) {
-            while let Some((_, records)) = next.next_if(|(at_ms, _)| *at_ms <= now) {
-                run.press(records, mapped, inputs_of);
-            }
-            for event in run.tick(&lists, &holder, now, SERVER_MS) {
-                if let AbilityEvent::Effects(effects) = &event {
-                    holder.effects.extend(effects.iter().cloned());
+                assert!(!messages.is_empty(), "section {name}");
+                let mut driven = Driven::new(
+                    RETAIL,
+                    &[Armed::of(BOW, &LIVE_MAPPED).holding(&[HASTE_PASSIVE])],
+                );
+                let numbers: HashMap<String, u32> = (0..)
+                    .zip(driven.world.combat.data.ability_inputs_on(|_| true))
+                    .map(|(number, input)| (input, number))
+                    .collect();
+                let (rain_shot_ms, rain_cast_ms) = {
+                    let classes = BOW.classes();
+                    let shot = driven
+                        .runner()
+                        .lists_on(&classes)
+                        .find_map(|list| list.fragment(RAIN_SHOT_FRAGMENT))
+                        .expect("the rain shot");
+                    let cast = shot
+                        .markers
+                        .iter()
+                        .find(|marker| marker.name == RAIN_CAST_MARKER)
+                        .expect("the rain's cast marker");
+                    (shot.length_ms, cast.start_ms)
+                };
+                let mut done = LiveRun {
+                    times: Vec::new(),
+                    events: Vec::new(),
+                    cooldowns: Vec::new(),
+                    rain_shot_ms,
+                    rain_cast_ms,
+                    places: Vec::new(),
+                    plays: Vec::new(),
+                };
+                let mut placed = false;
+                let mut take = |driven: &Driven, read: Read| {
+                    let at = driven.now_ms();
+                    done.times.push(at);
+                    let now_placed = driven.run().spell_placed();
+                    if now_placed && !placed {
+                        done.places.push(at);
+                    }
+                    placed = now_placed;
+                    done.events
+                        .extend(read.events.into_iter().map(|event| (at, event)));
+                    done.cooldowns.extend(
+                        read.cooldowns
+                            .into_iter()
+                            .map(|(_, cooldown)| (at, cooldown.ability)),
+                    );
+                    let plays = driven.playing();
+                    if done.plays.last().is_none_or(|(_, last)| *last != plays) {
+                        done.plays.push((at, plays));
+                    }
+                };
+                let mut before_ms = 0;
+                let mut click_down = false;
+                for (at_ms, records) in &messages {
+                    let gap_ms = at_ms - before_ms;
+                    let count = u64::try_from(records.len()).expect("records");
+                    for (place, inputs) in (0..).zip(records) {
+                        let frame_ms = gap_ms * (place + 1) / count - gap_ms * place / count;
+                        let read = match names {
+                            Names::Every => {
+                                let on: Vec<u32> = inputs
+                                    .iter()
+                                    .map(|input| {
+                                        *numbers
+                                            .get(*input)
+                                            .unwrap_or_else(|| panic!("no input {input}"))
+                                    })
+                                    .collect();
+                                driven.raw_step(&on, frame_ms)
+                            }
+                            Names::Rebuilt => {
+                                let taps: Vec<ClientKey> = REBUILT_PRESSES
+                                    .iter()
+                                    .filter(|(press, _)| inputs.contains(press))
+                                    .map(|(_, key)| *key)
+                                    .collect();
+                                click_down = (click_down || inputs.contains(&REBUILT_CLICK_PRESS))
+                                    && !inputs.contains(&REBUILT_CLICK_RELEASE);
+                                let held: Vec<ClientKey> = [
+                                    inputs.contains(&REBUILT_BLOCK_HELD).then_some(RIGHT_BUTTON),
+                                    click_down.then_some(CLICK),
+                                ]
+                                .into_iter()
+                                .flatten()
+                                .collect();
+                                driven.step(&taps, &held, frame_s_of(frame_ms))
+                            }
+                        };
+                        take(&driven, read);
+                    }
+                    before_ms = *at_ms;
                 }
-                done.events.push((now, event));
+                while driven.now_ms() < before_ms + TAIL_MS {
+                    let read = driven.read(&[]);
+                    take(&driven, read);
+                }
+                done
             }
-            done.cooldowns.extend(
-                run.take_cooldown_changes()
+
+            /// Live 2026-12-01 16:55:36 (VM, every input bit of the records, ms after
+            /// 16:55:36.022): F at 2,469 readies Rain of Arrows, its aim plays when the ready
+            /// fragment's own time reaches its transition, the click at 3,540 places the rain's
+            /// spawn point by the aim's raycast, the shot plays in the next record with the
+            /// cooldown and casts the rain at its [`RAIN_CAST_MARKER`], and the ability ends with
+            /// the shot's fragment.
+            #[test]
+            fn the_live_rain_of_arrows_of_december_plays_ready_aim_shot_and_end() {
+                const PRESS_MS: u64 = 2_469;
+                const CLICK_MS: u64 = 3_540;
+                /// The ready fragment's transition to the aim (`Bow_ReadyWeapon_UpperBody`
+                /// `[Bow, HeavyAim]`, 400 ms; `playeractions_ability_bow.actionlist`, build
+                /// 25810808). The fragment's time counts the ready record's own frame, so the aim
+                /// plays in the record that reaches 400 ms of it: at most 400 ms after the ready
+                /// record, not later. Retail, the own player of the `Reekwater_Invasion` ledger
+                /// (2026-09-17 19:00:26 to 19:14:26 UTC, 25 uses): the aim loop's own state
+                /// (`18=34`) came p10 280, p50 347, p90 376 ms after the start's (`18=1453`).
+                const AIM_AFTER_MS: u64 = 400;
+                /// Within this of a record's time: the live records are about 30 ms apart.
+                const RECORDS_MS: u64 = 2 * TICK_MS;
+                let live = live_run(LIVE_BOW_KEYS_DEC_01, Names::Every, "f-dec01");
+                let ready = live.started("Bow_RainOfArrows_Ready");
+                let aim = live.started("Bow_RainOfArrows_AimSubState");
+                let shot = live.started("Bow_RainOfArrows_Shoot");
+                assert!(
+                    (PRESS_MS..PRESS_MS + RECORDS_MS).contains(&ready),
+                    "{ready}"
+                );
+                assert!(
+                    (ready + AIM_AFTER_MS - RECORDS_MS..=ready + AIM_AFTER_MS).contains(&aim),
+                    "the aim at {aim}, the ready at {ready}"
+                );
+                let [placed_ms] = live.places[..] else {
+                    panic!("one place: {:?}", live.places);
+                };
+                assert!(
+                    (CLICK_MS..CLICK_MS + RECORDS_MS).contains(&placed_ms),
+                    "{placed_ms}"
+                );
+                let placed = live.record_from(placed_ms).expect("the place's record");
+                assert_eq!(
+                    shot,
+                    live.times[placed + 1],
+                    "the shot in the record after the place"
+                );
+                assert_eq!(live.cooldowns_of(RAIN_OF_ARROWS), [shot]);
+                assert_eq!(
+                    live.casts_of(RAIN_SPELL),
+                    live.rain_casts_of_the_shots(),
+                    "the shot casts the rain at its marker"
+                );
+                let shot_end = live.fragment_reaches(shot, live.rain_shot_ms);
+                assert_eq!(
+                    live.performs_of(RAIN_OF_ARROWS, false),
+                    Vec::from_iter(shot_end),
+                    "the ability ends with its shot, not before: {:?}",
+                    live.plays
+                );
+            }
+
+            /// Live 2026-11-19 20:35:01 to 20:35:15, the player's own messages (ms after
+            /// 20:35:01.004): Q at 1,100 readied Penetrating Shot, R at 3,270 shot Splinter Shot
+            /// from its aim; Q at 6,660 and the click at 7,200 must shoot Penetrating Shot with its
+            /// cooldown, and F at 9,810 must aim Rain of Arrows until the click at 10,640 places
+            /// it, its shot playing the ability to its end. Live, before: Splinter Shot left the
+            /// aim's `PenetratingAim` tag on (the aim's `ClearMannequinTagGroup Aiming` and the
+            /// tag group were not in the table), so every later Q was refused and the click shot
+            /// a plain `BowAttack1`; the passive's spell counted as Rain of Arrows' placed spell,
+            /// so its shot fired 400 ms after F with no click, and the shot's start ended the
+            /// ability.
+            #[test]
+            fn the_live_bow_keys_shoot_penetrating_shot_after_splinter_shot_and_place_the_rain() {
+                const SECOND_Q_MS: u64 = 6_660;
+                const Q_CLICK_MS: u64 = 7_200;
+                const F_CLICK_MS: u64 = 10_640;
+                /// A click is read in its own record, and a transition takes a record or two
+                /// more.
+                const CLICK_RECORDS_MS: u64 = 3 * TICK_MS;
+                let live = live_run(LIVE_BOW_KEYS, Names::Rebuilt, "q-r-q-f");
+                assert_eq!(live.strikes_of(SPLINTER_ROW).len(), 1, "{:?}", live.events);
+                assert_eq!(live.cooldowns_of(SPLINTER_SHOT).len(), 1);
+                let penetrating = live.strikes_of(PENETRATING_ROW);
+                assert_eq!(penetrating.len(), 1, "{:?}", live.events);
+                assert!(
+                    (Q_CLICK_MS..=Q_CLICK_MS + CLICK_RECORDS_MS).contains(&penetrating[0]),
+                    "shot at the click: {penetrating:?}"
+                );
+                let cooldowns = live.cooldowns_of(PENETRATING_SHOT);
+                assert_eq!(cooldowns, penetrating, "its cooldown starts with the shot");
+                assert!(cooldowns[0] > SECOND_Q_MS);
+                let [placed_ms] = live.places[..] else {
+                    panic!("one place: {:?}", live.places);
+                };
+                assert!(
+                    (F_CLICK_MS..=F_CLICK_MS + CLICK_RECORDS_MS).contains(&placed_ms),
+                    "placed at the click: {placed_ms}"
+                );
+                let rain_cooldowns = live.cooldowns_of(RAIN_OF_ARROWS);
+                assert_eq!(rain_cooldowns.len(), 1);
+                assert!(
+                    rain_cooldowns[0] > placed_ms,
+                    "the shot starts after the place"
+                );
+                assert_eq!(
+                    live.casts_of(RAIN_SPELL),
+                    live.rain_casts_of_the_shots(),
+                    "the shot casts the rain at its marker"
+                );
+                let ends = live.performs_of(RAIN_OF_ARROWS, false);
+                assert_eq!(ends.len(), 1, "{ends:?}");
+                let shot_end = live
+                    .fragment_reaches(rain_cooldowns[0], live.rain_shot_ms)
+                    .expect("the shot's end");
+                assert!(
+                    ends[0] >= shot_end,
+                    "the ability plays to the shot's end at {shot_end}: {ends:?}"
+                );
+            }
+
+            /// Live 2026-11-19 20:36:50 to 20:37:15 (ms after 20:36:50.044): F at 959 and again
+            /// at 1,229, then F at 22,690 and again at 23,190; each pair places one Rain of Arrows
+            /// by a raycast within 15 records of its second press, as the aim starts or in it
+            /// (`Bow_RainOfArrows_AimSubState`'s `CastSpellRaycast`: `HeavyAim` and the key again
+            /// within `BackTicks="15"`, or a click; live: 20:36:51.417, 143 ms after the second
+            /// press). Live, before: the second pair's shot fired at 23,137 from the passive's
+            /// spell, before the second press.
+            #[test]
+            fn each_live_rain_of_arrows_press_pair_places_one_rain_at_its_second_press() {
+                const SECOND_PRESSES_MS: [u64; 2] = [1_229, 23_190];
+                /// The aim's raycast test counts a press for 15 records (`BackTicks="15"`).
+                const PRESS_RECORDS: usize = 15;
+                let live = live_run(LIVE_BOW_KEYS, Names::Rebuilt, "f-twice");
+                assert_eq!(
+                    live.places.len(),
+                    SECOND_PRESSES_MS.len(),
+                    "{:?}",
+                    live.places
+                );
+                for (placed_ms, press_ms) in live.places.iter().zip(SECOND_PRESSES_MS) {
+                    let press = live.record_from(press_ms).expect("the press");
+                    let placed = live.record_from(*placed_ms).expect("the place");
+                    assert!(
+                        (press..=press + PRESS_RECORDS).contains(&placed),
+                        "placed at {placed_ms}, the press at {press_ms}"
+                    );
+                }
+                assert_eq!(
+                    live.cooldowns_of(RAIN_OF_ARROWS).len(),
+                    SECOND_PRESSES_MS.len()
+                );
+                assert_eq!(
+                    live.casts_of(RAIN_SPELL),
+                    live.rain_casts_of_the_shots(),
+                    "each shot casts its rain at its marker"
+                );
+            }
+
+            /// Live 2026-11-21 03:13:00.900 to 03:13:12 (ms after 03:13:00.900): F at 361 aimed
+            /// Rain of Arrows; the click at 4,401 (`attack_shoot`, on in the record of the press
+            /// only, from the left mouse button and from a pad's right trigger alike:
+            /// `defaultprofile.xml` binds the action to `mouse1` and `az_triggerr_btn`) places the
+            /// rain. Live, before: the next message came 29 ms after the click and before the next
+            /// tick, its inputs took the click's place, and the clicks at 4,401 and 7,400 placed
+            /// nothing; read record by record, the click's own record places it.
+            #[test]
+            fn a_click_in_the_rain_aim_places_the_rain_in_the_click_s_own_record() {
+                const FIRST_CLICK_MS: u64 = 4_401;
+                let live = live_run(LIVE_BOW_KEYS_NOV_21, Names::Rebuilt, "f-clicks");
+                let [placed_ms] = live.places[..] else {
+                    panic!("one place: {:?}", live.places);
+                };
+                assert!(
+                    (FIRST_CLICK_MS..=FIRST_CLICK_MS + TICK_MS).contains(&placed_ms),
+                    "placed at the first click's record: {placed_ms}"
+                );
+                assert_eq!(live.cooldowns_of(RAIN_OF_ARROWS).len(), 1, "one shot");
+                assert_eq!(
+                    live.casts_of(RAIN_SPELL),
+                    live.rain_casts_of_the_shots(),
+                    "the shot casts the rain at its marker"
+                );
+            }
+
+            /// The live Penetrating Shot of 2026-11-19 (section `q-r-q-f`: Q at 1,100 and 6,660,
+            /// the click at 7,200) performs its ability once, as its shot starts at the click,
+            /// and plays on past the shot: its end comes after the shot, not at it. The data:
+            /// `Bow_Penetrating_Shoot` holds the list's only `PerformActiveAbility` of
+            /// `Ability_Bow_PenetratingShot`, with its `SetCooldownTimer`
+            /// (`playeractions_ability_bow.actionlist`, build 25810808); the aim of the first Q
+            /// went to Splinter Shot with no shot. Live 2026-11-21 03:12:51.174, before: the shot
+            /// ended the ability and started it again in one tick, and the own state closed the
+            /// aim with no shot.
+            #[test]
+            fn the_live_penetrating_shot_fires_its_ability_at_the_click_and_plays_on() {
+                let live = live_run(LIVE_BOW_KEYS, Names::Rebuilt, "q-r-q-f");
+                let [shot_ms] = live.strikes_of(PENETRATING_ROW)[..] else {
+                    panic!("one shot: {:?}", live.events);
+                };
+                assert_eq!(
+                    live.performs_of(PENETRATING_SHOT, true),
+                    [shot_ms],
+                    "its shot performs it"
+                );
+                let ends = live.performs_of(PENETRATING_SHOT, false);
+                assert!(ends.iter().all(|at| *at != shot_ms), "{ends:?}");
+                assert!(ends.iter().any(|at| *at > shot_ms), "{ends:?}");
+            }
+
+            /// Live 2026-12-04 (`live-20261204e` 18:42:25 and 18:42:53 UTC): Hatchet R (Social
+            /// Distancing) uses `IfAnalogInput` to pick between `Hatchet_DistancingThrow`
+            /// (`FullBody` backflip) when standing still or moving back, and
+            /// `Hatchet_DistancingThrowUpperbody` (`UpperBody` throw, `ForceWalk` 0..733 ms) when
+            /// moving forward or sideways (a move key held, or a game pad's left stick).
+            #[test]
+            fn hatchet_social_distancing_plays_upper_body_when_moving_forward_or_sideways() {
+                const SOCIAL_DISTANCING: &str = "Ability_Hatchet_SocialDistancing";
+                const FULL_BODY_THROW: &str = "Hatchet_DistancingThrow";
+                const UPPER_BODY_THROW: &str = "Hatchet_DistancingThrowUpperbody";
+                const THROW_ROW: &str = "Hatchet_Damage_SocialDistancing";
+                const THROW_RECORDS: u64 = 12;
+                /// A stick pushed all the way along one axis (right, forward).
+                const STICK_BACK: [f32; 2] = [0.0, -1.0];
+                const STICK_FORWARD: [f32; 2] = [0.0, 1.0];
+                const STICK_LEFT: [f32; 2] = [-1.0, 0.0];
+                const STICK_RIGHT: [f32; 2] = [1.0, 0.0];
+                /// A case: its label, the move key held, the left stick's tilt, and whether the
+                /// upper-body throw plays.
+                type Case = (&'static str, Option<ClientKey>, Option<[f32; 2]>, bool);
+                let cases: [Case; 9] = [
+                    ("standing", None, None, false),
+                    ("back key", Some(ClientKey::Back), None, false),
+                    ("forward key", Some(ClientKey::Forward), None, true),
+                    ("left key", Some(ClientKey::Left), None, true),
+                    ("right key", Some(ClientKey::Right), None, true),
+                    ("stick back", None, Some(STICK_BACK), false),
+                    ("stick forward", None, Some(STICK_FORWARD), true),
+                    ("stick left", None, Some(STICK_LEFT), true),
+                    ("stick right", None, Some(STICK_RIGHT), true),
+                ];
+                for (label, move_key, stick, want_upper) in cases {
+                    let mut driven =
+                        Driven::new(RETAIL, &[Armed::of(HATCHET, &[SOCIAL_DISTANCING])]);
+                    if let Some(stick) = stick {
+                        driven.tilt(stick);
+                    }
+                    if let Some(key) = move_key {
+                        driven.hold(key);
+                    }
+                    driven.read(&[]);
+                    let mut thrown = Vec::new();
+                    let (mut upper, mut full, mut force_walk) = (false, false, false);
+                    for record in 0..=THROW_RECORDS {
+                        let keys: &[ClientKey] = if record == 0 { &[Q] } else { &[] };
+                        thrown.extend(struck_rows(&driven.read(keys).events));
+                        upper |= driven.runs(UPPER_BODY_THROW);
+                        full |= driven.runs(FULL_BODY_THROW);
+                        force_walk |= driven.run().force_walks();
+                    }
+                    assert_eq!(
+                        (upper, full),
+                        (want_upper, !want_upper),
+                        "{label}: {:?}",
+                        driven.running()
+                    );
+                    assert!(
+                        thrown.iter().any(|row| row == THROW_ROW),
+                        "{label}: throws the Social Distancing hatchet: {thrown:?}"
+                    );
+                    if want_upper {
+                        assert!(force_walk, "{label}: the upper-body throw sets ForceWalk");
+                    }
+                }
+            }
+
+            /// The time, after the first record, that the first running action or fragment named
+            /// `name` (any case) played, over the records of `keys_of`, `records` of them.
+            fn first_play(
+                driven: &mut Driven,
+                keys_of: impl Fn(u64) -> Vec<ClientKey>,
+                records: u64,
+                name: &str,
+            ) -> (Option<u64>, Vec<(u64, Read)>) {
+                let start_ms = driven.now_ms() + TICK_MS;
+                let mut first = None;
+                let mut reads = Vec::new();
+                for record in 0..records {
+                    let read = driven.read(&keys_of(record));
+                    let at = driven.now_ms() - start_ms;
+                    let plays = driven.playing().into_iter().any(|(action, fragment)| {
+                        action.eq_ignore_ascii_case(name) || fragment.eq_ignore_ascii_case(name)
+                    });
+                    if plays && first.is_none() {
+                        first = Some(at);
+                    }
+                    reads.push((at, read));
+                }
+                (first, reads)
+            }
+
+            /// Live 2026-12-04 (`live-20261204f` 19:34:30 and 19:35:15 UTC): the ice gauntlet's
+            /// Wind Chill goes on to `IceMagic_WindChill_AimSubState` at 333 ms (the client's frost
+            /// play) and to `IceMagic_WindChill_Outro` at 2,333 ms; the fire staff's Flame Thrower
+            /// goes on to `Ability_Fire_Staff_FlameThrower_Outro` at the second press (1,500 ms),
+            /// and the ability ends after it.
+            #[test]
+            fn wind_chill_aims_then_ends_in_its_outro_and_a_second_flame_thrower_press_ends_it() {
+                const WIND_CHILL: &str = "IceMagic_WindChill";
+                const FLAME_THROWER: &str = "Ability_Firestaff_FlameThrower";
+                const WIND_CHILL_RECORDS: u64 = 110;
+                const FLAME_RECORDS: u64 = 90;
+                const CANCEL_RECORD: u64 = 45;
+                const AIM_MS: [u64; 2] = [300, 450];
+                const OUTRO_MS: [u64; 2] = [2_200, 2_500];
+                const CANCEL_MS: [u64; 2] = [1_450, 1_650];
+                let pressed_at = |at: &[u64]| {
+                    let at = at.to_vec();
+                    move |record| {
+                        if at.contains(&record) {
+                            vec![Q]
+                        } else {
+                            Vec::new()
+                        }
+                    }
+                };
+                let wind_chill = || Driven::new(RETAIL, &[Armed::of(ICE_GAUNTLET, &[WIND_CHILL])]);
+                let (aim, _) = first_play(
+                    &mut wind_chill(),
+                    pressed_at(&[0]),
+                    WIND_CHILL_RECORDS,
+                    "IceMagic_WindChill_AimSubState",
+                );
+                assert!(
+                    aim.is_some_and(|ms| (AIM_MS[0]..=AIM_MS[1]).contains(&ms)),
+                    "Wind Chill aims at about 333 ms: {aim:?}"
+                );
+                let (outro, _) = first_play(
+                    &mut wind_chill(),
+                    pressed_at(&[0]),
+                    WIND_CHILL_RECORDS,
+                    "IceMagic_WindChill_Outro",
+                );
+                assert!(
+                    outro.is_some_and(|ms| (OUTRO_MS[0]..=OUTRO_MS[1]).contains(&ms)),
+                    "Wind Chill's outro at about 2,333 ms: {outro:?}"
+                );
+                let mut flame = Driven::new(RETAIL, &[Armed::of(FIRE_STAFF, &[FLAME_THROWER])]);
+                let (cancel, reads) = first_play(
+                    &mut flame,
+                    pressed_at(&[0, CANCEL_RECORD]),
+                    FLAME_RECORDS,
+                    "Ability_Fire_Staff_FlameThrower_Outro",
+                );
+                assert!(
+                    cancel.is_some_and(|ms| (CANCEL_MS[0]..=CANCEL_MS[1]).contains(&ms)),
+                    "Flame Thrower's outro at the second press: {cancel:?}"
+                );
+                let crc = lowercase_crc32(FLAME_THROWER);
+                let ended = reads
+                    .iter()
+                    .find(|(_, read)| performs(&read.events).contains(&(false, crc)))
+                    .map(|(at, _)| *at);
+                assert!(
+                    ended.is_some_and(|ms| cancel.is_some_and(|cancel| ms > cancel)),
+                    "Flame Thrower ends after its outro: outro {cancel:?}, end {ended:?}"
+                );
+            }
+
+            /// Live 2026-12-04 (`live-20261204f` 19:36:08 to 19:36:11 UTC): Shooter's Stance's
+            /// click in the aim plays `Musket_ShootersStance_Shoot`, and the stance ends some
+            /// 433 ms after it, as the musket moves on to its basic reload
+            /// (`Firearm_Reload_SubState`), while the right button stays held. No action performs
+            /// the ability here: the list's only `PerformActiveAbility` of it is in
+            /// `ApplyCooldownIfExitShootersStance`, under `IfNumUsedFreeCooldowns` above 0
+            /// (`playeractions_ability_musket.actionlist`, build 25810808).
+            #[test]
+            fn shooters_stance_shoots_at_the_click_and_ends_as_the_reload_starts() {
+                const STANCE_RECORDS: u64 = 100;
+                /// The reload starts this soon after the shot.
+                const RELOAD_AFTER_SHOT_MS: u64 = 600;
+                const SHOOT: &str = "Musket_ShootersStance_Shoot";
+                const RELOAD: &str = "Firearm_Reload_SubState";
+                let mut driven = musket(STANCE);
+                driven.hold(RIGHT_BUTTON);
+                let (mut shot, mut reload) = (None, None);
+                for record in 0..STANCE_RECORDS {
+                    driven.read(&step_keys(&STANCE_STEPS, record));
+                    let at = driven.now_ms();
+                    let plays = driven.playing();
+                    let plays_action = |name: &str| plays.iter().any(|(action, _)| action == name);
+                    if shot.is_none() && plays_action(SHOOT) {
+                        shot = Some(at);
+                    }
+                    if shot.is_some() && reload.is_none() && plays_action(RELOAD) {
+                        reload = Some(at);
+                    }
+                }
+                let shot = shot.expect("the click shoots");
+                assert!(
+                    reload
+                        .is_some_and(|start| start > shot && start <= shot + RELOAD_AFTER_SHOT_MS),
+                    "the reload follows the shot with the aim held: shot {shot}, reload {reload:?}"
+                );
+            }
+
+            /// The hold records of the shortest pull of a pad's attack trigger. Observed: the 33
+            /// pad attack presses of the live replays `runner1-a`, `runner1-b` and `rubber1` held
+            /// 2 to 145 records, 5 of them 2.
+            const PAD_TRIGGER_TAP_HOLDS: usize = 2;
+
+            /// The action of `weapon`'s basic shot in the world of `driven`: its aimed shot when
+            /// `aimed`, else its hip shot.
+            fn shot_action(driven: &Driven, weapon: Weapon, aimed: bool) -> String {
+                let stance = driven
+                    .world
+                    .combat
+                    .data
+                    .stance(weapon.stance())
+                    .expect("the weapon's stance");
+                let shot = if aimed {
+                    stance.aimed_attack(AttackKind::Light)
+                } else {
+                    stance.attack(AttackKind::Light)
+                };
+                shot.expect("the shot").action.clone()
+            }
+
+            /// The attacks that `reads` started, in order.
+            fn swings_of(reads: Vec<(u64, Read)>) -> Vec<(String, u64)> {
+                reads
                     .into_iter()
-                    .map(|(_, cooldown)| (now, cooldown.ability)),
-            );
+                    .flat_map(|(_, read)| read.swings)
+                    .collect()
+            }
+
+            /// Retail bow (rifle study 2026-11-20, 1,195 ledgers): 29 hip presses held 167 to
+            /// 1,000 ms each sent the hip shot `16=33 18=4720` at the press, and none a melee
+            /// start. Live 2026-11-20: ours read the hold as the charged attack and swung
+            /// `Bow_Gunbutt` 0.27 s after the press; no arrow flew, and the swing held off the
+            /// next hip shots. The shot starts with its fragment, at the start of the press
+            /// record's frame ([`fragment_start_ms`], [`hit_start_ms`]).
+            #[test]
+            fn a_bow_hip_press_held_past_the_charge_shoots_its_hip_shot_with_keyboard_and_controller()
+             {
+                /// A hold of 330 ms: past the stance's 167 ms charge.
+                const HOLD_RECORDS: usize = 10;
+                for device in [InputDevice::Keys, InputDevice::Pad] {
+                    let mut driven = Driven::new(RETAIL, &[Armed::of(BOW, &[])]);
+                    driven.device = device;
+                    driven.press(CLICK, Some(HOLD_RECORDS));
+                    let pressed_ms = driven.now_ms() + TICK_MS;
+                    let swings = swings_of(driven.idle_until(pressed_ms + RUN_MS));
+                    assert_eq!(
+                        swings,
+                        [(
+                            shot_action(&driven, BOW, false),
+                            fragment_start_ms(pressed_ms)
+                        )],
+                        "{device:?}: the hip shot at the press, no swing"
+                    );
+                }
+            }
+
+            /// Live 2026-12-01 (VM, 20:42:47 to 20:43:21 UTC): a bow that the inventory screen
+            /// gave back to the hand shot nothing, at the hip or aimed; the server started no
+            /// slayer state for 34 s of presses. The client sends the close again after the
+            /// first (retail newchar 2026-09-18: closes that follow a close). The shot starts
+            /// with its fragment, at the start of the click record's frame
+            /// ([`fragment_start_ms`]).
+            #[test]
+            fn a_bow_shoots_its_hip_shot_after_the_inventory_gave_it_back() {
+                /// How long the inventory screen stays open.
+                const OPEN_MS: u64 = 4_000;
+                /// How long after the close the click comes.
+                const AFTER_CLOSE_MS: u64 = 14_000;
+                let loadout = |driven: &mut Driven, looking: bool| {
+                    let message = ClientFacetMsg::LookingThroughLoadout {
+                        header: FacetHeader::of(nw_messages::facet::component::PLAYER, PLAYER),
+                        looking,
+                    };
+                    let at = NOW + driven.now_ms();
+                    driven
+                        .world
+                        .facet_message(&connection(PLAYER), message, at)
+                        .expect("the loadout message");
+                };
+                let mut driven = Driven::new(RETAIL, &[Armed::of(BOW, &[])]);
+                let mut swings = driven.read(&[]).swings;
+                loadout(&mut driven, true);
+                let opened_ms = driven.now_ms();
+                swings.extend(swings_of(driven.idle_until(opened_ms + OPEN_MS)));
+                loadout(&mut driven, false);
+                swings.extend(driven.read(&[]).swings);
+                loadout(&mut driven, false);
+                swings.extend(swings_of(
+                    driven.idle_until(opened_ms + OPEN_MS + AFTER_CLOSE_MS),
+                ));
+                let pressed_ms = driven.now_ms() + TICK_MS;
+                swings.extend(driven.read(&[CLICK]).swings);
+                swings.extend(swings_of(driven.idle_until(pressed_ms + RUN_MS)));
+                assert_eq!(
+                    swings,
+                    [(
+                        shot_action(&driven, BOW, false),
+                        fragment_start_ms(pressed_ms)
+                    )]
+                );
+            }
+
+            /// Retail musket (rifle study 2026-11-20): the first aimed shot goes out 267 ms after
+            /// the aim's start; presses in the shot's reload before its `18=1716` step fire
+            /// nothing; a later one waits for the next shot 1,734 ms after the shot before. Live
+            /// 2026-11-20: ours fired an aimed shot every 530 ms of fast presses (22 in 11 s)
+            /// while the client played one shot and its reload.
+            #[test]
+            fn a_musket_fires_one_aimed_shot_per_reload_however_fast_the_presses_come() {
+                /// Retail's time from an aimed shot to the next one a press waited for, ms (rifle
+                /// study 2026-11-20: a median 1,734 ms, p10 1,712, of 86 shots).
+                const AIMED_SHOT_GAP_MS: u64 = 1_734;
+                /// Retail's time from the aim's start to the first aimed shot, ms (rifle study
+                /// 2026-11-20: 267 ms, p10 252, of 71 aims).
+                const AIM_READY_MS: u64 = 267;
+                /// The first shot comes within this many records after the aim is up.
+                const READY_RECORDS: u64 = 3;
+                /// A press every 200 ms for 2.2 s.
+                const PRESS_EVERY: u64 = 6;
+                const RECORDS: u64 = 66;
+                /// The client's frame time, s: retail clients send 30 records a second (Observed:
+                /// the retail own rifle ledgers). The windows from a shot to the next (shot 267,
+                /// reload 633 and 633, ready 300 ms) pass 8, 18, 18 and 8 records after the record
+                /// that started each (findings 6.12 of `2026-12-03-cage-engine.md`;
+                /// `cage_runner::tests::a_window_passes_in_the_record_its_retail_time_passes_in`):
+                /// 52 records, 1,733 ms. Frames of 33 ms take 8, 19, 19 and 9 records: 1,815 ms.
+                const CLIENT_FRAME_S: f32 = 1.0 / 30.0;
+                for device in [InputDevice::Keys, InputDevice::Pad] {
+                    let mut driven = Driven::new(RETAIL, &[Armed::of(MUSKET, &[])]);
+                    driven.device = device;
+                    driven.frame_s = CLIENT_FRAME_S;
+                    let aimed = shot_action(&driven, MUSKET, true);
+                    // A key is down in the record of its press, a pad trigger for its shortest
+                    // pull.
+                    let tap_records = match device {
+                        InputDevice::Keys => 1,
+                        InputDevice::Pad => 1 + PAD_TRIGGER_TAP_HOLDS,
+                    };
+                    // The aim starts in the first record, the presses from the next on. The aim
+                    // and the shots count from their fragments' starts, the start of their
+                    // records' frames ([`hit_start_ms`]).
+                    driven.hold(RIGHT_BUTTON);
+                    let aim_ms = driven.now_ms();
+                    let mut swings = driven.read(&[]).swings;
+                    for record in 1..RECORDS {
+                        if record % PRESS_EVERY == 1 {
+                            driven.press(CLICK, Some(tap_records));
+                        }
+                        swings.extend(driven.read(&[]).swings);
+                    }
+                    let starts: Vec<u64> = swings
+                        .iter()
+                        .filter(|(action, _)| *action == aimed)
+                        .map(|(_, started_ms)| *started_ms)
+                        .collect();
+                    assert_eq!(starts.len(), 2, "{device:?}: two shots: {swings:?}");
+                    let ready = aim_ms + AIM_READY_MS;
+                    assert!(
+                        (ready..ready + READY_RECORDS * TICK_MS).contains(&starts[0]),
+                        "{device:?}: the first once the aim is up: {} ms after it",
+                        starts[0] - aim_ms
+                    );
+                    // The gap counts the input records' own time, to the nearest record.
+                    let gap = starts[1] - starts[0];
+                    assert!(
+                        (AIMED_SHOT_GAP_MS - TICK_MS..AIMED_SHOT_GAP_MS + TICK_MS).contains(&gap),
+                        "{device:?}: the waiting press shoots at the gap: {gap} ms"
+                    );
+                }
+            }
+
+            /// Retail musket (the own rifle ledgers of the 2026-11-18 ranged study, measured
+            /// 2026-12-07): a press while the aim loop plays (`Firearm_Aim_UpperBody`, the aim
+            /// fully up) fired the aimed shot, 322 of 322 presses, its state 26 to 55 ms after the
+            /// press (median 34 ms). Of 16 aims made while a player held Stopping Power off its
+            /// cooldown, 14 brought no Stopping Power cooldown; the 2 others were followed by it
+            /// within 1.5 s (one in the state of the aim's own Stopping Power shot,
+            /// `Firearm_Shoot_Primary_Upperbody_StoppingPower`). Ours fired nothing and started
+            /// Stopping Power's cooldown with each aim: the aim's
+            /// action sets that cooldown only while Stopping Power's shot plays
+            /// (`IfFragmentPlaying`), and the runner took it as a cooldown of the whole action,
+            /// so the aim was an ability step and its shot an ability strike.
+            #[test]
+            fn a_musket_press_in_the_full_aim_fires_its_aimed_shot() {
+                /// The aim is held this many records before the press: past its raise, into its
+                /// loop.
+                const AIM_UP_RECORDS: u64 = 30;
+                /// Retail's latest shot state after its press, ms (the measure above).
+                const SHOT_WITHIN_MS: u64 = 55;
+                /// The records read after the press: the measure's 500 ms window at 30 records
+                /// a second.
+                const AFTER_RECORDS: u64 = 15;
+                /// The client's frame time, s: retail clients send 30 records a second.
+                const CLIENT_FRAME_S: f32 = 1.0 / 30.0;
+                const AIM_LOOP: &str = "Firearm_AimShoot_SubState:Firearm_Aim_UpperBody";
+                const STOPPING_POWER: &str = "Ability_Musket_StoppingPower";
+                let stopping_power = lowercase_crc32(STOPPING_POWER);
+                for device in [InputDevice::Keys, InputDevice::Pad] {
+                    let mut driven = Driven::new(RETAIL, &[Armed::of(MUSKET, &[])]);
+                    driven.device = device;
+                    driven.frame_s = CLIENT_FRAME_S;
+                    let aimed = shot_action(&driven, MUSKET, true);
+                    driven.hold(RIGHT_BUTTON);
+                    let mut swings = Vec::new();
+                    let mut cooldowns = Vec::new();
+                    for _ in 0..AIM_UP_RECORDS {
+                        let read = driven.read(&[]);
+                        swings.extend(read.swings);
+                        cooldowns.extend(read.cooldowns);
+                    }
+                    assert!(
+                        swings.is_empty(),
+                        "{device:?}: no shot before the press: {swings:?}"
+                    );
+                    assert!(
+                        driven
+                            .running()
+                            .iter()
+                            .any(|running| running.starts_with(AIM_LOOP)),
+                        "{device:?}: the aim loop plays: {:?}",
+                        driven.running()
+                    );
+                    let before_press_ms = driven.now_ms();
+                    driven.press(CLICK, Some(tap_records(device)));
+                    for _ in 0..=AFTER_RECORDS {
+                        let read = driven.read(&[]);
+                        swings.extend(read.swings);
+                        cooldowns.extend(read.cooldowns);
+                    }
+                    let starts: Vec<u64> = swings
+                        .iter()
+                        .filter(|(action, _)| *action == aimed)
+                        .map(|(_, started_ms)| *started_ms)
+                        .collect();
+                    assert_eq!(starts.len(), 1, "{device:?}: one aimed shot: {swings:?}");
+                    assert!(
+                        (before_press_ms..=before_press_ms + SHOT_WITHIN_MS).contains(&starts[0]),
+                        "{device:?}: the shot starts with the press: {} ms after the record before",
+                        starts[0].saturating_sub(before_press_ms)
+                    );
+                    assert!(
+                        !cooldowns
+                            .iter()
+                            .any(|(_, cooldown)| cooldown.ability == stopping_power),
+                        "{device:?}: the aim starts no Stopping Power cooldown"
+                    );
+                }
+            }
+
+            /// The records a press of the attack key holds it down: a key one, a pad's trigger
+            /// its shortest pull ([`PAD_TRIGGER_TAP_HOLDS`]).
+            const fn tap_records(device: InputDevice) -> usize {
+                match device {
+                    InputDevice::Keys => 1,
+                    InputDevice::Pad => 1 + PAD_TRIGGER_TAP_HOLDS,
+                }
+            }
+
+            /// A staff's light and heavy casts at a mob land one hit each: the script runner
+            /// casts the action's spell and its flight hits; the attack key starts no shot of its
+            /// own ([`CageRunner::is_spell_shot`]). Retail (own casts, the hits on one target
+            /// within 150 ms of the cast's first, status effect ticks left out): one damaging hit
+            /// for 155 of 158 fire staff light casts (16 ledgers), 199 of 230 heavy casts (14)
+            /// and 1,850 of 1,927 life staff light casts (43); the life staff heavy is Unknown.
+            /// Ours landed the key's shot and the spell's; the pacing refused the second as too
+            /// fast and noted the player as an `AttackTooFast` suspect at every cast (a false
+            /// suspect).
+            #[test]
+            fn a_staff_cast_at_a_mob_lands_one_hit_with_keyboard_and_controller() {
+                /// The records of the heavy's hold: past the fire staff's 0.667 s charge.
+                const HEAVY_RECORDS: usize = 30;
+                /// Past the landing of the cast's flight.
+                const CAST_RUN_MS: u64 = 3_000;
+                for device in [InputDevice::Keys, InputDevice::Pad] {
+                    for weapon in [FIRE_STAFF, LIFE_STAFF] {
+                        for heavy in [false, true] {
+                            let mut driven = Driven::facing_mob(RETAIL, &[Armed::of(weapon, &[])]);
+                            driven.device = device;
+                            let mob = mob_entity(0);
+                            let records = if heavy {
+                                HEAVY_RECORDS
+                            } else {
+                                tap_records(device)
+                            };
+                            driven.press(CLICK, Some(records));
+                            let (mut landed, mut swings, mut casts) = (Vec::new(), Vec::new(), 0);
+                            while driven.now_ms() < CAST_RUN_MS {
+                                let at = driven.now_ms() + TICK_MS;
+                                landed.extend(driven.world.player_swings_due(NOW + at));
+                                let read = driven.read(&[]);
+                                swings.extend(read.swings);
+                                casts += read
+                                    .events
+                                    .iter()
+                                    .filter(|event| matches!(event, AbilityEvent::Cast { .. }))
+                                    .count();
+                            }
+                            let tags = weapon.tags;
+                            assert!(
+                                swings.is_empty(),
+                                "{device:?} {tags:?} heavy {heavy}: no shot of the key: {swings:?}"
+                            );
+                            assert_eq!(
+                                casts, 1,
+                                "{device:?} {tags:?} heavy {heavy}: the runner casts the spell"
+                            );
+                            assert!(
+                                matches!(
+                                    landed.as_slice(),
+                                    [Ok(AttackOutcome::Hit { target, .. })] if *target == mob
+                                ),
+                                "{device:?} {tags:?} heavy {heavy}: one hit: {landed:?}"
+                            );
+                        }
+                    }
+                }
+            }
+
+            /// The kit's weapons fire as the retail items of their item class: a kit weapon fires
+            /// spread shots ([`Weapon::spread_shot`]) when the weapon rows of the items of its
+            /// class do ([`WeaponRow::spread_shot`]: `RangedAttackProfile` `Blunderbuss`), and
+            /// holds the loads of one of those items ([`Weapon::shots`], [`Weapon::reload_ms`]:
+            /// `MaxLoadedAmmo`, `AutoReloadAmmoSeconds`). Observed (`WeaponItemDefinitions`,
+            /// build 25810808): `BlunderbussT1` to `BlunderbussT5` have the profile
+            /// `Blunderbuss`, and the items of the blunderbuss class 2 loads, reloaded in 0.6,
+            /// 1.46 or 2 s; `MusketT2` to `MusketT5` the profile `Musket`, and the items of the
+            /// musket class 1 load and no reload time (retail reloads a musket by its action
+            /// list's reload); the items of the hatchet class 1 load and no reload time. The
+            /// kit's blunderbuss had no flag: its key fired the runner's shots, which the key of
+            /// no retail blunderbuss does. The kit's musket was loaded again 1 s after its shot,
+            /// and the kit's hatchet had no load.
+            #[test]
+            fn the_kit_weapons_fire_as_the_retail_items_of_their_class() {
+                let bundle = nw_content::ContentBundle::load(&nw_content::layout::repo_layout())
+                    .expect("the content bundle");
+                let source = nw_content::combat::CombatSource::from_tables(&bundle.tables);
+                let rows: BTreeMap<String, &WeaponRow> = source
+                    .weapons
+                    .iter()
+                    .map(|(id, row)| (id.to_ascii_lowercase(), row))
+                    .collect();
+                let stats: BTreeMap<String, String> = source
+                    .item_stats
+                    .iter()
+                    .map(|(item, row)| (item.to_ascii_lowercase(), row.to_ascii_lowercase()))
+                    .collect();
+                let mut other_loads = Vec::new();
+                for weapon in WEAPONS {
+                    let retail: Vec<&WeaponRow> = source
+                        .item_classes
+                        .iter()
+                        .filter(|(_, class)| class.eq_ignore_ascii_case(weapon.item_class))
+                        .filter_map(|(item, _)| rows.get(stats.get(&item.to_ascii_lowercase())?))
+                        .copied()
+                        .collect();
+                    let spread: BTreeSet<bool> = retail.iter().map(|row| row.spread_shot).collect();
+                    assert_eq!(
+                        spread,
+                        BTreeSet::from([weapon.spread_shot]),
+                        "{}: the spread-shot flag of its retail items",
+                        weapon.tree()
+                    );
+                    let loads: BTreeSet<(u8, u64)> = retail
+                        .iter()
+                        .map(|row| (row.max_loaded_ammo, row.reload_ms))
+                        .collect();
+                    if !loads.contains(&(weapon.shots, weapon.reload_ms)) {
+                        other_loads.push((weapon.tree(), (weapon.shots, weapon.reload_ms), loads));
+                    }
+                }
+                assert_eq!(
+                    other_loads,
+                    [],
+                    "kit weapons whose (loads, reload ms) are those of none of their retail items"
+                );
+            }
+
+            /// A press of a bow or a gun whose key fires the script runner's shots
+            /// (`KeyFire::SeenShots`) plays the stance's shot of the fragment that fired
+            /// (`Stance::fired_shot`): the hip fire without the right button, the aimed fire with
+            /// it. The test gun is made for this test and is no retail weapon: the blunderbuss
+            /// stance on a row without spread shots, a `SeenShots` stance whose hip and aimed
+            /// shots share one damage row (`Blunderbuss_Primary_Attack`). Ours named a runner
+            /// shot aimed when its row was the aimed shot's, so each hip shot of such a stance
+            /// played the aimed fire (`Firearm_AimShoot_SubState`: its hit at 33 ms, 780 ms long,
+            /// no dodge cut before 600 ms). Retail (27 blunderbuss ledgers, the first own
+            /// upper-slot start within 300 ms of a press): 871 presses without the right button
+            /// started the hip fire (`33/97`, `Firearm_Shoot_HipFire_2H_Ranged_Blunderbuss`) and
+            /// none the aimed fire. The aimed fire is the musket's: a press as its aim starts
+            /// shoots once the aim is up (retail 267 ms after the aim's start, rifle study
+            /// 2026-11-20).
+            #[test]
+            fn a_runner_shot_plays_the_fragment_that_fired_with_keyboard_and_controller() {
+                /// The test gun: the blunderbuss stance, its key firing the runner's shots.
+                const SEEN_SHOT_GUN: Weapon = Weapon {
+                    spread_shot: false,
+                    ..BLUNDERBUSS
+                };
+                /// Past the draw of the join.
+                const SETTLED_MS: u64 = 1_000;
+                /// Past the shot of either press and either device's tap.
+                const SHOT_RECORDS: usize = 20;
+                let fire_time = |attack: &BasicAttack| match attack.hit {
+                    AttackHit::Projectile { fire_ms, .. } | AttackHit::HitScan { fire_ms, .. } => {
+                        Some(fire_ms)
+                    }
+                    AttackHit::Melee { .. } => None,
+                };
+                for device in [InputDevice::Keys, InputDevice::Pad] {
+                    for (weapon, aimed) in [(SEEN_SHOT_GUN, false), (MUSKET, true)] {
+                        let mut driven = Driven::new(RETAIL, &[Armed::of(weapon, &[])]);
+                        driven.device = device;
+                        driven.idle_until(driven.now_ms() + SETTLED_MS);
+                        let stance = driven
+                            .world
+                            .combat
+                            .data
+                            .stance(weapon.stance())
+                            .expect("the weapon's stance");
+                        let hip = stance.attack(AttackKind::Light).expect("the hip fire");
+                        let aim = stance
+                            .aimed_attack(AttackKind::Light)
+                            .expect("the aimed fire");
+                        if weapon == SEEN_SHOT_GUN {
+                            assert_eq!(hip.damage_row, aim.damage_row, "one row for both shots");
+                            assert_ne!(hip.action, aim.action, "two plays");
+                        }
+                        let shot = if aimed { aim } else { hip }.clone();
+                        if aimed {
+                            driven.hold(RIGHT_BUTTON);
+                            driven.read(&[]);
+                        }
+                        driven.press(CLICK, Some(tap_records(device)));
+                        let mut played = Vec::new();
+                        for _ in 0..SHOT_RECORDS {
+                            played.extend(driven.read(&[]).attacks);
+                        }
+                        let plays: Vec<_> = played
+                            .iter()
+                            .map(|attack| {
+                                (
+                                    attack.action.as_str(),
+                                    fire_time(attack),
+                                    attack.length_ms,
+                                    &attack.dodge_cancel_ms,
+                                )
+                            })
+                            .collect();
+                        let tags = weapon.tags;
+                        assert_eq!(
+                            plays,
+                            [(
+                                shot.action.as_str(),
+                                fire_time(&shot),
+                                shot.length_ms,
+                                &shot.dodge_cancel_ms
+                            )],
+                            "{device:?} {tags:?} aimed {aimed}: the shot's own fragment plays"
+                        );
+                    }
+                }
+            }
+
+            /// Retail presses with the weapon sheathed and no sheathe playing (own slot states,
+            /// 2026-12-07): the first own state after the press, 30 to 83 ms on, started the
+            /// weapon's hip shot with no unsheathe for 3 of 3 bow presses (`33/4720`), 1 of 1
+            /// musket press (`33/74`) and 6 of 6 blunderbuss presses (`33/97`, its spread shot
+            /// request 165 to 177 ms after the press). Ours draws the weapon in the press record
+            /// ([`SimWorld::move_from_input`]) and plays its hip shot there; the shot of a bow or
+            /// a musket starts at the start of the press record's frame ([`fragment_start_ms`]).
+            /// A blunderbuss fires spread shots (`KeyFire::SpreadShot`: retail
+            /// `RangedAttackProfile` `Blunderbuss`): its shot is the request the client sends
+            /// after the press, which this test does not send, so its key starts no swing.
+            #[test]
+            fn a_sheathed_bow_or_gun_draws_into_its_hip_shot_at_the_press_with_keyboard_and_controller()
+             {
+                /// Past the sheathe's end.
+                const SHEATHED_MS: u64 = 2_000;
+                /// The draw action of the main hand (`playeractions_sheathe.actionlist`).
+                const UNSHEATHE: &str = "Unsheathe_MainHand";
+                let drawn = |driven: &Driven| driven.player().gear.as_ref().and_then(Gear::drawn);
+                for device in [InputDevice::Keys, InputDevice::Pad] {
+                    for weapon in [BOW, MUSKET, BLUNDERBUSS] {
+                        let mut driven = Driven::new(RETAIL, &[Armed::of(weapon, &[])]);
+                        driven.device = device;
+                        driven.read(&[ClientKey::Sheathe]);
+                        driven.idle_until(driven.now_ms() + SHEATHED_MS);
+                        let tags = weapon.tags;
+                        assert_eq!(drawn(&driven), None, "{device:?} {tags:?}: sheathed");
+                        driven.press(CLICK, Some(tap_records(device)));
+                        let pressed_ms = driven.now_ms() + TICK_MS;
+                        let swings = driven.read(&[]).swings;
+                        assert_eq!(
+                            drawn(&driven),
+                            Some(slot::MAIN_HAND_OPTION_1),
+                            "{device:?} {tags:?}: drawn in the press record"
+                        );
+                        let hip = shot_action(&driven, weapon, false);
+                        let playing = driven.playing();
+                        assert!(
+                            playing.iter().any(|(action, _)| *action == hip),
+                            "{device:?} {tags:?}: its hip shot plays: {playing:?}"
+                        );
+                        assert!(
+                            !playing
+                                .iter()
+                                .any(|(action, _)| action.starts_with(UNSHEATHE)),
+                            "{device:?} {tags:?}: no unsheathe: {playing:?}"
+                        );
+                        let key_shots = if weapon == BLUNDERBUSS {
+                            Vec::new()
+                        } else {
+                            vec![(hip, fragment_start_ms(pressed_ms))]
+                        };
+                        assert_eq!(
+                            swings, key_shots,
+                            "{device:?} {tags:?}: the key's own shot at the press"
+                        );
+                    }
+                }
+            }
+
+            /// A drawn blunderbuss's right button is its aim, as a bow's and a musket's: its
+            /// camera moves to the aim's boom ([`SimWorld::move_from_input`]), no block starts
+            /// ([`SimWorld::stamina_input`]) and its aimed shot's action plays. Retail (27
+            /// ledgers): 1,046 of 1,118 downs of a drawn blunderbuss's aim key started its aim
+            /// within 1 s, 70 nothing and 2 a block (a swap to a staff); no block started with
+            /// it drawn. A still player's camera moved 4.76 m along the view (median, 19 aims)
+            /// in the 0.6 s after the key, as a bow's (4.83 m) and a musket's (4.70 m) did.
+            #[test]
+            fn a_drawn_blunderbuss_aims_at_the_right_button_with_keyboard_and_controller() {
+                use crate::world::Vitals;
+                /// The records the aim takes to play: its ready action first.
+                const AIM_RECORDS: usize = 12;
+                for device in [InputDevice::Keys, InputDevice::Pad] {
+                    let mut driven = Driven::new(RETAIL, &[Armed::of(BLUNDERBUSS, &[])]);
+                    driven.device = device;
+                    driven.hold(RIGHT_BUTTON);
+                    let mut played = BTreeSet::new();
+                    for _ in 0..AIM_RECORDS {
+                        driven.read(&[]);
+                        assert!(
+                            driven.player().aim_camera_until_ms.is_some(),
+                            "{device:?}: the camera on the aim's boom"
+                        );
+                        let blocks = driven
+                            .world
+                            .world
+                            .get::<Vitals>(driven.entity)
+                            .expect("vitals")
+                            .block_key;
+                        assert!(!blocks, "{device:?}: no block");
+                        played.extend(driven.playing().into_iter().map(|(action, _)| action));
+                    }
+                    let aimed = shot_action(&driven, BLUNDERBUSS, true);
+                    assert!(
+                        played.contains(&aimed),
+                        "{device:?}: the aimed shot's action plays: {played:?}"
+                    );
+                }
+            }
         }
-        done
-    }
-
-    /// Live 2026-11-19 20:35:01 to 20:35:15, the player's own messages (ms after 20:35:01.004):
-    /// Q at 1,100 readied Penetrating Shot, R at 3,270 shot Splinter Shot from its aim; Q at
-    /// 6,660 and the click at 7,200 must shoot Penetrating Shot with its 18 s cooldown, and F at
-    /// 9,810 must aim Rain of Arrows until the click at 10,640 places it, its shot playing the
-    /// ability to its end. Before: Splinter Shot left the aim's `PenetratingAim` tag on (the aim's
-    /// `ClearMannequinTagGroup Aiming` and the tag group were not in the table), so every later Q
-    /// was refused (`its activation does not hold`, `tags_on=["PenetratingAim"]`) and the click
-    /// shot a plain `BowAttack1`; the passive's spell counted as Rain of Arrows' placed spell, so
-    /// its shot fired 400 ms after F with no click (cooldown 20:35:11.246, area 11.516), and the
-    /// shot's start ended the ability.
-    #[test]
-    fn the_live_bow_keys_shoot_penetrating_shot_after_splinter_shot_and_place_the_rain() {
-        const SECOND_Q_MS: u64 = 6_660;
-        const Q_CLICK_MS: u64 = 7_200;
-        const F_CLICK_MS: u64 = 10_640;
-        /// A click is read in the tick after its message, and a transition takes one more.
-        const CLICK_TICKS_MS: u64 = 3 * TICK_MS;
-        let live = live_run(LIVE_BOW_KEYS, "q-r-q-f", 0);
-        let strikes = live.strikes();
-        let splinter: Vec<&(u64, String)> = strikes
-            .iter()
-            .filter(|(_, row)| row == "Bow_ExplosionShot_Projectile")
-            .collect();
-        assert_eq!(splinter.len(), 1, "{strikes:?}");
-        assert_eq!(live.cooldowns_of(SPLINTER_SHOT).len(), 1);
-        let penetrating: Vec<u64> = strikes
-            .iter()
-            .filter(|(_, row)| row == "Bow_Penetrating_Attack")
-            .map(|(at, _)| *at)
-            .collect();
-        assert_eq!(penetrating.len(), 1, "{strikes:?}");
-        assert!(
-            (Q_CLICK_MS..=Q_CLICK_MS + CLICK_TICKS_MS).contains(&penetrating[0]),
-            "shot at the click: {penetrating:?}"
-        );
-        let cooldowns = live.cooldowns_of(PENETRATING_SHOT);
-        assert_eq!(
-            cooldowns,
-            [penetrating[0]],
-            "its cooldown starts with the shot"
-        );
-        assert!(cooldowns[0] > SECOND_Q_MS);
-        let rain = live.casts_of(RAIN_SPELL);
-        assert_eq!(rain.len(), 1, "one rain: {rain:?}");
-        let (placed_ms, kind) = rain[0];
-        assert_eq!(
-            kind,
-            CastKind::Raycast,
-            "placed where the aim meets the ground"
-        );
-        assert!(
-            (F_CLICK_MS..=F_CLICK_MS + CLICK_TICKS_MS).contains(&placed_ms),
-            "placed at the click: {placed_ms}"
-        );
-        let rain_cooldowns = live.cooldowns_of(RAIN_OF_ARROWS);
-        assert_eq!(rain_cooldowns.len(), 1);
-        assert!(
-            rain_cooldowns[0] >= placed_ms,
-            "the shot starts after the place"
-        );
-        let ends = live.ends_of(RAIN_OF_ARROWS);
-        assert_eq!(ends.len(), 1, "{ends:?}");
-        assert!(
-            ends[0] + TICK_MS >= rain_cooldowns[0] + live.rain_shot_ms,
-            "the ability plays to the shot's end: {ends:?}"
-        );
-    }
-
-    /// Live 2026-11-19 20:36:50 to 20:37:15 (ms after 20:36:50.044): F at 959 and again at
-    /// 1,229, then F at 22,690 and again at 23,190; each pair places one Rain of Arrows by a
-    /// raycast within 15 frames of its second press, as the aim starts or in it
-    /// (`Bow_RainOfArrows_AimSubState`'s `CastSpellRaycast`: `HeavyAim` and the key again within
-    /// 15 frames, or a click; live: 20:36:51.417, 143 ms after the second press). Before, the
-    /// second pair's shot fired at 23,137 from the passive's spell, before the second press
-    /// (live cooldown 20:37:13.181, a plain cast).
-    #[test]
-    fn each_live_rain_of_arrows_press_pair_places_one_rain_at_its_second_press() {
-        const SECOND_PRESSES_MS: [u64; 2] = [1_229, 23_190];
-        /// The aim's raycast test counts a press for 15 client frames (`BackTicks="15"`); the aim
-        /// starts 400 ms after the first press, inside that.
-        const PRESS_COUNTS_MS: u64 = 15 * CLIENT_FRAME_MS;
-        let live = live_run(LIVE_BOW_KEYS, "f-twice", 0);
-        let rain = live.casts_of(RAIN_SPELL);
-        assert_eq!(rain.len(), SECOND_PRESSES_MS.len(), "{rain:?}");
-        for ((placed_ms, kind), press_ms) in rain.into_iter().zip(SECOND_PRESSES_MS) {
-            assert_eq!(kind, CastKind::Raycast);
-            assert!(
-                (press_ms..=press_ms + PRESS_COUNTS_MS).contains(&placed_ms),
-                "placed at {placed_ms}, the press at {press_ms}"
-            );
-        }
-        assert_eq!(
-            live.cooldowns_of(RAIN_OF_ARROWS).len(),
-            SECOND_PRESSES_MS.len()
-        );
-    }
-
-    /// Live 2026-11-21 03:13:00.900 to 03:13:12 (ms after 03:13:00.900): F at 361 aimed Rain of
-    /// Arrows; the click at 4,401 (`attack_shoot`, on in the frame of the press only, from the
-    /// left mouse button and from a pad's right trigger alike: `defaultprofile.xml` binds the
-    /// action to `mouse1` and `az_triggerr_btn`) must place the rain. Live, the ticks came just
-    /// before the messages (the cast at 03:13:09.009, one tick after the click at 08.976), the
-    /// next message came 29 ms after the click and before the next tick, and its inputs took the
-    /// click's place: the clicks at 4,401 and 7,400 placed nothing, the one at 8,070 did. The run
-    /// ticks so: 11 ms into each section of [`TICK_MS`], one tick at 4,400.
-    #[test]
-    fn a_click_in_the_rain_aim_places_the_rain_when_the_next_message_comes_before_the_tick() {
-        const FIRST_CLICK_MS: u64 = 4_401;
-        /// The live phase: a tick 1 ms before the click's message.
-        const LIVE_TICK_PHASE_MS: u64 = 11;
-        let live = live_run(LIVE_BOW_KEYS_NOV_21, "f-clicks", LIVE_TICK_PHASE_MS);
-        let rain = live.casts_of(RAIN_SPELL);
-        assert_eq!(rain.len(), 1, "one rain: {rain:?}");
-        let (placed_ms, kind) = rain[0];
-        assert_eq!(kind, CastKind::Raycast);
-        assert!(
-            (FIRST_CLICK_MS..=FIRST_CLICK_MS + TICK_MS).contains(&placed_ms),
-            "placed at the first click's tick: {placed_ms}"
-        );
-    }
-
-    /// The live Penetrating Shot of 2026-11-19 (section `q-r-q-f`: Q at 6,660, the click at
-    /// 7,200) fires its ability at the shot and plays it on: one start for each press, the fire
-    /// ([`AbilityEvent::Casting`]) at the shot, and the end after the shot, not at it. Before,
-    /// live 2026-11-21 03:12:51.174: the shot ended the ability and started it again in one tick,
-    /// and the own state closed the aim with no shot.
-    #[test]
-    fn the_live_penetrating_shot_fires_its_ability_at_the_click_and_plays_on() {
-        const PRESSES: usize = 2;
-        let live = live_run(LIVE_BOW_KEYS, "q-r-q-f", 0);
-        let crc = lowercase_crc32(PENETRATING_SHOT);
-        let shot_ms = live
-            .strikes()
-            .into_iter()
-            .find(|(_, row)| row == "Bow_Penetrating_Attack")
-            .map(|(at, _)| at)
-            .expect("the shot");
-        let of = |wanted: fn(&AbilityEvent) -> Option<u32>| -> Vec<u64> {
-            live.events
-                .iter()
-                .filter(|(_, event)| wanted(event) == Some(crc))
-                .map(|(at, _)| *at)
-                .collect()
-        };
-        let starts = of(|event| match event {
-            AbilityEvent::Started { ability, .. } => Some(*ability),
-            _ => None,
-        });
-        assert_eq!(starts.len(), PRESSES, "{starts:?}");
-        assert!(starts.iter().all(|at| *at < shot_ms), "{starts:?}");
-        let fires = of(|event| match event {
-            AbilityEvent::Casting { ability } => Some(*ability),
-            _ => None,
-        });
-        assert_eq!(fires, [shot_ms]);
-        let ends = live.ends_of(PENETRATING_SHOT);
-        assert!(ends.iter().all(|at| *at != shot_ms), "{ends:?}");
-        assert!(ends.iter().any(|at| *at > shot_ms), "{ends:?}");
     }
 }

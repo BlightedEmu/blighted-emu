@@ -59,6 +59,65 @@ pub(super) const PERMISSION_RULE: u8 = 1;
 const NO_ARMOR_SHARE: f64 = 0.0;
 /// Milliseconds per second of a flight.
 const MS_PER_S: f32 = 1_000.0;
+/// `slices/items/weapons/trap_bear_dmg.dynamicslice` asset id (retail `tempest_cardsurvey.txt`
+/// and `ability-instances.json`, `instance_type = 0`, max 2 per player).
+const TRAP_BEAR_DMG_ASSET: [u8; ASSET_ID_LEN] = [
+    0x59, 0xf0, 0x91, 0x5c, 0xb2, 0x2f, 0x52, 0x4e, 0x99, 0xeb, 0x01, 0x49, 0x9c, 0x1d, 0xab, 0x6c,
+];
+/// Component index of `Ownership` on `trap_bear_dmg.dynamicslice` (retail `3:3217`).
+const TRAP_OWNERSHIP_COMPONENT: u64 = 3;
+/// Component index of `PositionInTheWorld` on `trap_bear_dmg.dynamicslice` (retail `4:13`).
+const TRAP_POSITION_COMPONENT: u64 = 4;
+/// Static component states of `trap_bear_dmg.dynamicslice` from retail `tempest_cardsurvey.txt`:
+/// `2:1528` (`DamageReceiver`), `8:3139` (`0.1 s` arm), `10:3139` & `11:3139` (`30.0 s` life),
+/// `12:1647` & `13:1647` (`Timeline`).
+const TRAP_STATIC_MEMBERS: &[&[u8]] = &[
+    &[0x02, 0xb8, 0x17, 0x01, 0x03, 0x00, 0x00, 0x00, 0x00, 0x20],
+    &[0x08, 0x83, 0x31, 0x01, 0x03, 0x2e, 0x66, 0x00],
+    &[0x0a, 0x83, 0x31, 0x01, 0x03, 0x4f, 0x80, 0x00],
+    &[0x0b, 0x83, 0x31, 0x01, 0x03, 0x4f, 0x80, 0x00],
+    &[
+        0x0c, 0xaf, 0x19, 0x01, 0x03, 0x00, 0x01, 0x02, 0x01, 0x00, 0x00, 0x01, 0x02, 0x01, 0x00,
+        0x00, 0x00, 0x00,
+    ],
+    &[
+        0x0d, 0xaf, 0x19, 0x01, 0x03, 0x00, 0x01, 0x02, 0x01, 0x00, 0x00, 0x01, 0x02, 0x01, 0x00,
+        0x00, 0x00, 0x00,
+    ],
+];
+/// How long a landed Musket bear trap stays armed on the ground (retail `inv_cards.txt`: 30.5 s).
+const TRAP_LIFETIME_MS: u64 = 30_000;
+/// Brief arming delay after the trap hits the ground before it can snap on an enemy.
+const TRAP_ARM_MS: u64 = 300;
+/// Brief delay after snapping shut before despawning the trap entity (retail `inv_cards.txt`: 0.6 s).
+const TRAP_SNAP_DESPAWN_MS: u64 = 600;
+/// Horizontal trigger radius of a landed Musket bear trap, metres.
+const TRAP_TRIGGER_RADIUS_M: f32 = 1.2;
+
+/// A landed Musket bear trap armed on the ground ([`SimWorld::place_musket_trap`]).
+#[derive(Debug, Clone)]
+pub(super) struct PlacedTrap {
+    /// Its station slot key in `self.stations` and `self.spell_entities`.
+    number: u64,
+    /// Connection of the player who threw it.
+    attacker: ConnectionRef,
+    /// ECS entity of the caster.
+    caster: Entity,
+    /// Player number of the caster.
+    caster_number: u64,
+    /// World position where the trap landed.
+    at: Position,
+    /// Earliest tick at which an enemy can trigger it.
+    armed_ms: u64,
+    /// Expiration tick.
+    ends_ms: u64,
+    /// Already triggered by an enemy.
+    triggered: bool,
+    /// Damage row dealt on trigger.
+    damage_row: String,
+    /// Status effects applied on trigger (`Musket_Trap_Root`, `Musket_Trap_Rend`).
+    effects: Vec<String>,
+}
 
 /// A spawned spell entity.
 struct SpawnedEntity {
@@ -361,6 +420,7 @@ impl SimWorld {
             }
         }
         self.spell_areas = open;
+        results.extend(self.tick_placed_traps(now_ms));
         self.end_evicted_instances(&evicted, now_ms);
         let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.spell_entities)
             .into_iter()
@@ -390,6 +450,170 @@ impl SimWorld {
                 *until_ms = now_ms;
             }
         }
+        for trap in &mut self.placed_traps {
+            if evicted.contains(&trap.number) {
+                trap.ends_ms = trap.ends_ms.min(now_ms);
+            }
+        }
+    }
+
+    /// Places a landed Musket bear trap (`trap_bear_dmg.dynamicslice`) at `at` for `attacker`,
+    /// tracking it as ability instance type `0` (max 2 per player; a 3rd evicts the oldest).
+    pub(super) fn place_musket_trap(
+        &mut self,
+        attacker: &ConnectionRef,
+        at: Position,
+        now_ms: u64,
+    ) {
+        let Some(&entity) = self.by_connection.get(attacker) else {
+            return;
+        };
+        let Some((caster_number, owner, yaw)) = self.world.get::<Player>(entity).map(|player| {
+            (
+                player.number,
+                OwnerIdentification {
+                    first: player.character.to_string().into_bytes(),
+                    second: player.name.clone().into_bytes(),
+                    kind: NO_OWNER_KIND,
+                },
+                player.view.map_or(0.0, |view| view.yaw),
+            )
+        }) else {
+            return;
+        };
+        let Some(start) = WorldPosition::from_metres(at.x, at.y, at.z) else {
+            return;
+        };
+        let Ok(static_states) = TRAP_STATIC_MEMBERS
+            .iter()
+            .map(|bytes| BundleMember::read_from(bytes).map(|(member, _)| member))
+            .collect::<Result<Vec<_>, _>>()
+        else {
+            return;
+        };
+        let rotation = yaw_rotation(yaw);
+        let namespace = SPELL_ENTITY_NAMESPACE ^ self.me.generation;
+        let mut raw_id = [0; RAW_ID_LEN];
+        let number = self.stations.place_camp(|number| {
+            let gde_ref = dynamic_ref(namespace, number as usize);
+            raw_id = gde_ref;
+            let member = |component, state| BundleMember { component, state };
+            let mut ownership = unowned(PERMISSION_RULE, "");
+            ownership.owner = Some(owner.clone());
+            let mut members = vec![
+                member(
+                    CARD_COMPONENT,
+                    MemberState::GdeMetadata(GdeMetadataReplicatedState {
+                        asset: Some(AssetId {
+                            id: TRAP_BEAR_DMG_ASSET,
+                            sub_id: DYNAMIC_SLICE_SUB_ID,
+                        }),
+                        gde_ref: Some(gde_ref),
+                    }),
+                ),
+                member(TRAP_OWNERSHIP_COMPONENT, MemberState::Ownership(ownership)),
+                member(
+                    TRAP_POSITION_COMPONENT,
+                    MemberState::Position(PositionInTheWorldReplicatedState {
+                        position: Some(start),
+                        rotation: Some(rotation),
+                        scale: None,
+                    }),
+                ),
+            ];
+            members.extend(static_states);
+            Station {
+                gde_ref,
+                position: at,
+                station_type: String::new(),
+                name: Vec::new(),
+                members,
+            }
+        });
+        let ends_ms = now_ms.saturating_add(TRAP_LIFETIME_MS);
+        self.spell_entities.push((number, ends_ms));
+        let caster = AreaCaster::Player {
+            connection: attacker.clone(),
+            entity,
+        };
+        if let Some(evicted) =
+            self.track_ability_instance(&caster, &TRAP_BEAR_DMG_ASSET, (number, raw_id))
+        {
+            self.end_evicted_instances(&[evicted], now_ms);
+        }
+        let damage_row = if self.combat.data.attack("Musket_Trap_DMG").is_some() {
+            "Musket_Trap_DMG".to_owned()
+        } else {
+            "Musket_Trap_Toss".to_owned()
+        };
+        self.placed_traps.push(PlacedTrap {
+            number,
+            attacker: attacker.clone(),
+            caster: entity,
+            caster_number,
+            at,
+            armed_ms: now_ms.saturating_add(TRAP_ARM_MS),
+            ends_ms,
+            triggered: false,
+            damage_row,
+            effects: vec!["Musket_Trap_Root".to_owned(), "Musket_Trap_Rend".to_owned()],
+        });
+        tracing::debug!(
+            player = caster_number,
+            station = number,
+            ?at,
+            "placed musket bear trap"
+        );
+    }
+
+    /// Ticks armed Musket bear traps: when a living mob or PvP foe steps within
+    /// [`TRAP_TRIGGER_RADIUS_M`], deals trap damage, applies Root/Rend, and schedules despawn.
+    fn tick_placed_traps(&mut self, now_ms: u64) -> Vec<Result<AttackOutcome, AttackRefusal>> {
+        let mut results = Vec::new();
+        let mut kept = Vec::with_capacity(self.placed_traps.len());
+        let traps = std::mem::take(&mut self.placed_traps);
+        for mut trap in traps {
+            if now_ms >= trap.ends_ms {
+                continue;
+            }
+            if !trap.triggered && now_ms >= trap.armed_ms {
+                let target_mob = self
+                    .living_mobs_within(trap.at, TRAP_TRIGGER_RADIUS_M)
+                    .into_iter()
+                    .next();
+                if let Some(mob) = target_mob {
+                    trap.triggered = true;
+                    let despawn_ms = now_ms.saturating_add(TRAP_SNAP_DESPAWN_MS);
+                    trap.ends_ms = trap.ends_ms.min(despawn_ms);
+                    for (number, until_ms) in &mut self.spell_entities {
+                        if *number == trap.number {
+                            *until_ms = (*until_ms).min(despawn_ms);
+                        }
+                    }
+                    let damage_base = self.spell_damage_base(trap.caster);
+                    let result = self.hit_paced(
+                        &trap.attacker,
+                        mob,
+                        &trap.damage_row,
+                        None,
+                        Pace::of(false),
+                        now_ms,
+                    );
+                    if matches!(result, Ok(AttackOutcome::Hit { .. })) {
+                        self.spell_effects_on_mob(
+                            mob,
+                            &trap.effects,
+                            (trap.caster_number, damage_base),
+                            false,
+                        );
+                    }
+                    results.push(result);
+                }
+            }
+            kept.push(trap);
+        }
+        self.placed_traps = kept;
+        results
     }
 
     /// Tracks the spell entity `number` (raw id `raw_id`) of slice `asset` as an ability
@@ -554,7 +778,8 @@ impl SimWorld {
         let effects = area.spell.status_effects.clone();
         let mut results = Vec::new();
         if ENEMY_TARGETS.contains(&targets.as_str()) {
-            results.extend(self.foe_area_pass(area, (connection, caster), now_ms));
+            let damage_base = self.spell_damage_base(caster);
+            results.extend(self.foe_area_pass(area, (connection, caster), damage_base, now_ms));
             let inside = self.living_mobs_within(area.centre, radius);
             for mob in &inside {
                 let first = !area.hit.contains(mob);
@@ -581,12 +806,29 @@ impl SimWorld {
                     }
                 }
                 if area.mobs_in.contains(mob) {
-                    self.spell_effects_on_mob(*mob, &effects, area.source, !first);
+                    self.spell_effects_on_mob(*mob, &effects, (area.source, damage_base), !first);
                 }
             }
             if area.spell.clear_on_exit {
                 self.clear_area(area, &left(&area.mobs_in, &inside), &[]);
                 area.mobs_in.retain(|mob| inside.contains(mob));
+            }
+            // A start object that takes the players' hits (an explosive barrel) takes the
+            // damage row once, and holds no effect.
+            if let Some(row) = area.spell.damage_row.clone() {
+                for object in self.objects_within(area.centre, radius) {
+                    if !area.hit.contains(&object) {
+                        area.hit.push(object);
+                        results.push(self.hit_paced(
+                            connection,
+                            object,
+                            &row,
+                            None,
+                            Pace::of(false),
+                            now_ms,
+                        ));
+                    }
+                }
             }
         }
         if !effects.is_empty() && FRIEND_TARGETS.contains(&targets.as_str()) {
@@ -619,11 +861,12 @@ impl SimWorld {
 
     /// The part of a pass of the area of the player `caster` on its PvP foes inside it: each
     /// takes the damage row once, and holds the effects while it stands in the area, as a mob
-    /// does.
+    /// does, with the caster's damage base `damage_base` ([`SimWorld::spell_damage_base`]).
     fn foe_area_pass(
         &mut self,
         area: &mut SpellArea,
         (connection, caster): (&ConnectionRef, Entity),
+        damage_base: f64,
         now_ms: u64,
     ) -> Vec<Result<AttackOutcome, AttackRefusal>> {
         let radius = area.spell.radius_m.unwrap_or(POINT_RADIUS_M);
@@ -654,12 +897,7 @@ impl SimWorld {
                 }
             }
             if area.foes_in.contains(foe) {
-                self.spell_effects_on_player(
-                    *foe,
-                    &effects,
-                    (area.source, area.hit_amount),
-                    !first,
-                );
+                self.spell_effects_on_player(*foe, &effects, (area.source, damage_base), !first);
             }
         }
         if area.spell.clear_on_exit {
@@ -735,7 +973,7 @@ impl SimWorld {
                 if !held {
                     area.mobs_in.push(*mob);
                 }
-                self.spell_effects_on_mob(*mob, &effects, area.source, held);
+                self.spell_effects_on_mob(*mob, &effects, (area.source, area.hit_amount), held);
             }
             if area.spell.clear_on_exit {
                 self.clear_area(area, &left(&area.mobs_in, &inside), &[]);
@@ -763,7 +1001,7 @@ impl SimWorld {
 
     /// The living mobs within `radius` of `centre` (a damageable structure: its hit box,
     /// [`crate::mobs::Mobs::distance_from`]).
-    fn living_mobs_within(&self, centre: Position, radius: f32) -> Vec<u64> {
+    pub(super) fn living_mobs_within(&self, centre: Position, radius: f32) -> Vec<u64> {
         self.mob_states()
             .filter(|(mob, at, state)| {
                 state.health > 0 && self.mobs.distance_from(*mob, *at, centre) <= radius
@@ -875,5 +1113,22 @@ mod tests {
             let (centre, opens_ms) = mob_spell_place(MOB_AT, &cast(aim), &spell, true, NOW);
             assert_eq!((centre, opens_ms), (MOB_AT, NOW));
         }
+    }
+
+    #[test]
+    fn musket_trap_static_members_decode_retail_bytes() {
+        let decoded: Vec<BundleMember> = TRAP_STATIC_MEMBERS
+            .iter()
+            .map(|bytes| {
+                BundleMember::read_from(bytes)
+                    .expect("retail trap_bear_dmg static member decodes")
+                    .0
+            })
+            .collect();
+        assert_eq!(decoded.len(), 6);
+        assert_eq!(
+            decoded.iter().map(|m| m.component).collect::<Vec<_>>(),
+            vec![2, 8, 10, 11, 12, 13]
+        );
     }
 }

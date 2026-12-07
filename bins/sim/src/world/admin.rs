@@ -787,6 +787,19 @@ mod tests {
             }
         );
         let kits = kits_with(&[(LONGSWORD, "Weapon+EquippableMainHand+Sword+Melee")]);
+        // The long sword is a sword of the kit sword's row: both have the sword's attacks, so
+        // the top gear score of the kind wins.
+        let mut source = crate::combat::test_support::test_source();
+        let sword_row = source.weapons[0].0.clone();
+        source.item_stats.push((LONGSWORD.to_owned(), sword_row));
+        world.combat.data = Arc::new(crate::combat::test_support::with_runner_tables(
+            nw_content::combat::CombatData::build(
+                source,
+                &nw_content::combat::CombatRows::default(),
+            )
+            .expect("rows")
+            .with_player_attacks(crate::combat::test_support::test_player_attacks()),
+        ));
         world.content = Arc::new(PlayerContent {
             kits: kits.clone(),
             item_rolls: ItemRolls::build(

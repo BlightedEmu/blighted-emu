@@ -592,6 +592,10 @@ pub struct Mobs {
     /// The slice assets of the GM mobs shown with their own slice (an invasion's cow launcher
     /// grunt), by spawn index; the others show their vitals id's most seen look.
     gm_assets: BTreeMap<u32, [u8; ASSET_ID_LEN]>,
+    /// The capital places of the area spawn groups ([`Mobs::set_area_groups`]).
+    area_groups: Vec<Position>,
+    /// The vitals ids of the objects of the area spawn groups ([`Mobs::set_area_groups`]).
+    area_group_vitals: Vec<u32>,
     /// Mobs a tree spawned (`ExecuteSpawn`) by index; their indexes follow the spawn list too.
     summoned: FxHashMap<u32, Summoned>,
     /// The design overrides of each spawn of the spawn list (empty: none).
@@ -936,6 +940,8 @@ impl Mobs {
             gm: BTreeMap::new(),
             gm_ai: BTreeMap::new(),
             gm_assets: BTreeMap::new(),
+            area_groups: Vec::new(),
+            area_group_vitals: Vec::new(),
             summoned: FxHashMap::default(),
             overrides: Arc::from([]),
             next_personal,
@@ -1115,6 +1121,34 @@ impl Mobs {
         self.ai.archetype_for(spawn.vitals_id, asset)
     }
 
+    /// The attack of a thing of vitals id `vitals_id` at level `level` (a mob, or a start object
+    /// that hits: an explosive barrel), or `None` without its rows.
+    pub fn attack_of(&self, vitals_id: u32, level: u32) -> Option<MobAttack> {
+        let kind = self.data.mob_type(vitals_id)?;
+        let level = self.data.level(level)?;
+        Some(MobAttack {
+            base_damage: mob_base_hit(level.base_damage, kind.damage_mod, kind.category_damage_mod),
+            damage_mod: PLAIN_DAMAGE_MOD,
+            factor: ROW_CARRIES_ATTACK,
+        })
+    }
+
+    /// The attack of a gimmick/structure object (such as an explosive barrel) at `level`:
+    /// `Explosive_Barrel_10_12MB06` has `VitalsCategories = ["Prey"]` (`Critter`, tiny
+    /// `damage_mod` giving `amount=6` in live-20261206a), whereas `DamageTable_Structures`
+    /// (`Gimmick_Explosive_Barrel`) scales off the level's plain base damage (like `turrets.rs`).
+    pub fn gimmick_attack_of(&self, vitals_id: u32, level: u32) -> Option<MobAttack> {
+        let kind = self.data.mob_type(vitals_id)?;
+        let level = self.data.level(level)?;
+        let typed = mob_base_hit(level.base_damage, kind.damage_mod, kind.category_damage_mod);
+        let plain = mob_base_hit(level.base_damage, PLAIN_DAMAGE_MOD, PLAIN_DAMAGE_MOD);
+        Some(MobAttack {
+            base_damage: typed.max(plain),
+            damage_mod: PLAIN_DAMAGE_MOD,
+            factor: ROW_CARRIES_ATTACK,
+        })
+    }
+
     /// The mob of spawn `index` (`spawn`, shown with `asset`), or `None` without its rows.
     fn make(
         &self,
@@ -1159,15 +1193,7 @@ impl Mobs {
                 kind.health_mod,
                 kind.category_health_mod,
             )),
-            attack: MobAttack {
-                base_damage: mob_base_hit(
-                    level.base_damage,
-                    kind.damage_mod,
-                    kind.category_damage_mod,
-                ),
-                damage_mod: PLAIN_DAMAGE_MOD,
-                factor: ROW_CARRIES_ATTACK,
-            },
+            attack: self.attack_of(spawn.vitals_id, spawn.level)?,
             mind,
             dead_since_ms: None,
             awake: false,
@@ -1226,6 +1252,42 @@ impl Mobs {
     /// The design overrides of the spawn list, in spawn order; set before the first cells.
     pub fn set_ai(&mut self, overrides: Arc<[Option<SpawnAi>]>) {
         self.overrides = overrides;
+    }
+
+    /// The capitals of the area spawn groups whose objects the world keeps standing at the
+    /// groups' locations (`world::seasonal_spawns`): the level file lists such a group's vitals
+    /// spawns at its capital, where no retail object stands, so these spawns get no mob (the
+    /// ones that stand go).
+    ///
+    /// Observed (own capture of 2026-11-30): the explosive barrel group of the pirate shore camp
+    /// of Monarch's Bluffs has two level spawns at its capital (6855, 2286); retail showed its
+    /// barrels at 17 places, each one of the group's locations, and none at the capital.
+    ///
+    /// A level spawn of one of `object_vitals` (the vitals ids of the groups' objects) gets no
+    /// mob at any place: such a thing is a start object with a card of its own, and a mob of it
+    /// would go out with a creature's members. Observed (the same capture): the level lists two
+    /// barrel spawns of the boat landing encounter at 6766.87, 2175.18; retail showed barrels
+    /// 28 m from there (6739.57, 2164.22) and none there.
+    pub fn set_area_groups(&mut self, capitals: Vec<Position>, object_vitals: Vec<u32>) {
+        self.area_groups = capitals;
+        self.area_group_vitals = object_vitals;
+        let spawns = Arc::clone(&self.spawns);
+        for (index, spawn) in (0_u32..).zip(spawns.iter()) {
+            if self.in_area_group(spawn) && self.live.remove(&index).is_some() {
+                self.awake.remove(&index);
+                self.left.push(mob_entity(index));
+            }
+        }
+    }
+
+    /// Whether the level spawn `spawn` is one of an area spawn group's: at its capital, or of
+    /// the vitals id of its objects.
+    fn in_area_group(&self, spawn: &VitalsSpawn) -> bool {
+        self.area_group_vitals.contains(&spawn.vitals_id)
+            || self
+                .area_groups
+                .iter()
+                .any(|capital| capital.horizontal_distance(position_of(spawn)) <= SPAWN_GROUP_M)
     }
 
     /// Spawns a GM mob of `spawn` with the design overrides `ai` (a script mob's waypoints),
@@ -1489,18 +1551,49 @@ impl Mobs {
         metres: f32,
         ground: &dyn Ground,
     ) -> Option<Position> {
+        self.slide(entity, from, metres, ground)
+    }
+
+    /// Mob `entity` goes `metres` straight toward `to` over `ground`, as a knockback goes
+    /// ([`Self::knock_back`]). Where it lands; `None` for a mob that is not here or stands on
+    /// `to`.
+    pub fn pull(
+        &mut self,
+        entity: u64,
+        to: Position,
+        metres: f32,
+        ground: &dyn Ground,
+    ) -> Option<Position> {
+        self.slide(entity, to, -metres, ground)
+    }
+
+    /// Mob `entity` goes `metres` along the line from `from` through it (away from `from`; a
+    /// negative distance goes toward it) over `ground`, in steps of [`KNOCKBACK_STEP_M`] on the
+    /// floor; a wall or a step too high on the way stops it at the last step.
+    fn slide(
+        &mut self,
+        entity: u64,
+        from: Position,
+        metres: f32,
+        ground: &dyn Ground,
+    ) -> Option<Position> {
         let index = spawn_index(entity)?;
         let at = self.live.get(&index)?.position;
         let length = at.horizontal_distance(from);
-        if length <= f32::EPSILON || metres <= 0.0 {
+        if length <= f32::EPSILON || metres == 0.0 {
             return None;
         }
-        let (east, north) = ((at.x - from.x) / length, (at.y - from.y) / length);
-        // A knockback of a few metres.
+        let way = metres.signum();
+        let (east, north) = (
+            way * (at.x - from.x) / length,
+            way * (at.y - from.y) / length,
+        );
+        let metres = metres.abs();
+        // A slide of a few metres.
         #[allow(
             clippy::cast_possible_truncation,
             clippy::cast_sign_loss,
-            reason = "a knockback of a few metres"
+            reason = "a slide of a few metres"
         )]
         let steps = (metres / KNOCKBACK_STEP_M).ceil() as u32;
         let mut landed = None;
@@ -1666,6 +1759,9 @@ impl Mobs {
                 if !self.owned.insert(index) {
                     continue;
                 }
+                if self.in_area_group(spawn) {
+                    continue;
+                }
                 match self.make(index, spawn, None) {
                     Some(mob) => {
                         // A patrolling mob walks away from its spawn, where the wake scan looks:
@@ -1724,6 +1820,7 @@ impl Mobs {
                 self.left.push(mob_entity(index));
             } else if !live
                 && holds(spawn, false)
+                && !self.in_area_group(spawn)
                 && let Some(mob) = self.make(index, spawn, None)
             {
                 let at = position_of(spawn);
@@ -3127,6 +3224,22 @@ mod tests {
         );
         assert!(stopped.x > SPAWN_X, "it moved: {stopped:?}");
         assert_eq!(at(&walled, 0), stopped);
+    }
+
+    /// A pull (Reap's `GreatAxe_JudgementsReach_Pull`, `ImpactDistanceY` -2) moves the mob its
+    /// distance toward the puller, over the floor.
+    #[test]
+    fn a_pulled_mob_goes_toward_the_puller() {
+        const PULL_M: f32 = 2.0;
+        const PULLER_M: f32 = 5.0;
+        let mut mobs = mobs(vec![spawn_at(SPAWN_X, TEST_MOB, TEST_LEVEL)]);
+        mobs.set_cells(every);
+        let puller = player_at(SPAWN_X - PULLER_M).position;
+        let landed = mobs
+            .pull(mob_entity(0), puller, PULL_M, &Flat)
+            .expect("pulled");
+        assert!((landed.x - (SPAWN_X - PULL_M)).abs() < 1e-3, "{landed:?}");
+        assert_eq!(at(&mobs, 0), landed);
     }
 
     /// A mob that stands on a deck the ground does not hold keeps its height while it runs (the
@@ -4820,22 +4933,15 @@ mod retail_tests {
     }
 
     /// The mob of vitals id `vitals_id`, shown with slice asset `slice`, on the level spawn of
-    /// the open world at `place`, with the path and profile of that spawn; then what it plays
-    /// in `idle_ms` with no player near and in `near_ms` more with a player in its sight.
-    fn idle_at_its_spawn(
+    /// the open world at `place`, with the path and profile of that spawn, and that spawn.
+    fn mob_at_its_spawn(
         ground: &RealGround,
         vitals_id: &str,
         slice: &str,
         place: [f32; 2],
-        (idle_ms, near_ms): (u64, u64),
-    ) -> Vec<String> {
+        kind: MobType,
+    ) -> (Mobs, VitalsSpawn) {
         const SAME_PLACE_M: f32 = 1.0;
-        /// How far the player is: out of every sense of the mob.
-        const FAR_M: f32 = 40.0;
-        /// Where the player then is from the spawn: where a sleeping navigator of this server
-        /// saw a player (live 2026-11-30 19:28:09 UTC: the player at 6857.0, 2217.0, 41.84 and
-        /// the mob at 6861.80, 2208.43, 43.11).
-        const NEAR_OFFSET_M: [f32; 3] = [-4.80, 8.57, -1.27];
         let world = ground.ground().terrain();
         let id = lowercase_crc32(vitals_id);
         let index = world
@@ -4854,9 +4960,7 @@ mod retail_tests {
         };
         let looks: LookAssets = [(id, asset(slice))].into_iter().collect();
         let mut source = test_source();
-        source
-            .base_types
-            .push((vitals_id.to_owned(), MobType::PLAIN));
+        source.base_types.push((vitals_id.to_owned(), kind));
         let mut combat = test_combat();
         combat.data = Arc::new(CombatData::build(source, &CombatRows::default()).expect("rows"));
         combat.ai = Arc::new(MobAi::new(
@@ -4865,6 +4969,28 @@ mod retail_tests {
             looks,
         ));
         let overrides = crate::mob_ai::resolve_ai(world, &combat.ai);
+        let mut mobs = Mobs::new(vec![spawn.clone()].into(), &combat);
+        mobs.set_ai(vec![overrides[index].clone()].into());
+        mobs.set_cells(every);
+        (mobs, spawn)
+    }
+
+    /// The mob of [`mob_at_its_spawn`]: what it plays in `idle_ms` with no player near and in
+    /// `near_ms` more with a player in its sight.
+    fn idle_at_its_spawn(
+        ground: &RealGround,
+        vitals_id: &str,
+        slice: &str,
+        place: [f32; 2],
+        (idle_ms, near_ms): (u64, u64),
+    ) -> Vec<String> {
+        /// How far the player is: out of every sense of the mob.
+        const FAR_M: f32 = 40.0;
+        /// Where the player then is from the spawn: where a sleeping navigator of this server
+        /// saw a player (live 2026-11-30 19:28:09 UTC: the player at 6857.0, 2217.0, 41.84 and
+        /// the mob at 6861.80, 2208.43, 43.11).
+        const NEAR_OFFSET_M: [f32; 3] = [-4.80, 8.57, -1.27];
+        let (mut mobs, spawn) = mob_at_its_spawn(ground, vitals_id, slice, place, MobType::PLAIN);
         let far = Seen {
             entity: PLAYER,
             position: Position {
@@ -4873,9 +4999,6 @@ mod retail_tests {
                 z: spawn.position[2],
             },
         };
-        let mut mobs = Mobs::new(vec![spawn].into(), &combat);
-        mobs.set_ai(vec![overrides[index].clone()].into());
-        mobs.set_cells(every);
         let [east_m, north_m, up_m] = NEAR_OFFSET_M;
         let near = Seen {
             position: Position {
@@ -4961,7 +5084,290 @@ mod retail_tests {
                 Some(alert),
                 "the alert of its place comes first: {fragments:?}"
             );
+            // Live 2026-12-01 02:00:25 UTC: a teleport woke the camp and the sleeper saw the
+            // player in its first tick, before it played its task.
+            let seen_at_once = idle_at_its_spawn(&ground, NAVIGATOR, SLICE, place, (0, NEAR_MS));
+            let first_alert = seen_at_once
+                .iter()
+                .find(|fragment| fragment.starts_with("Alert"));
+            assert_eq!(
+                first_alert.map(String::as_str),
+                Some(alert),
+                "a mob seen at once is at its place task: {seen_at_once:?}"
+            );
         }
+    }
+
+    /// The captain of the pirate shore camp of Monarch's Bluffs (`Undead_Berserker_Named_07`,
+    /// `DifficultyTierOverride` 3) rages once and then fights.
+    /// - Retail (own capture of 2026-11-30, 3648221.97 s to 3648246.82 s): `Alert_Turn`,
+    ///   `Combat_Turn`, `Reaction_Breakout` (0.47 s), `Berserk_Rage_On` (1.50 s) once, then
+    ///   `Move_Combat`, `Berserk_Run_Sword_Attack`, sword swings, `Combat_Idle`,
+    ///   `Berserk_Sword_360`, and `Berserk_Hook_Swing_Right` with `Berserk_Sword_Straight_Close`
+    ///   0.87 s later (3648238.02 s and 3648244.15 s), to its death.
+    /// - Live 2026-12-01 13:10:44 UTC: this server's captain played `Berserk_Rage_On` again and
+    ///   again for 57 s ([`crate::mob_ai`] `HAS_ATTACK_TARGET_TEST`), and with that fixed it
+    ///   stood in `Combat_Idle` (`INNER_TICKET`).
+    #[test]
+    fn the_camp_captain_rages_once_and_then_fights() {
+        const CAPTAIN: &str = "Undead_Berserker_Named_07";
+        const SLICE: &str = "465680915d0c5efc985422702159aa2b";
+        const PLACE: [f32; 2] = [6771.84, 2284.26];
+        const HARD_TIER: u32 = 3;
+        const RAGE_ON: &str = "Berserk_Rage_On";
+        const ATTACK_PREFIX: &str = "Berserk_";
+        const HOOK: &str = "Berserk_Hook_Swing_Right";
+        const STAB: &str = "Berserk_Sword_Straight_Close";
+        /// How far east of the spawn the player stands.
+        const PLAYER_EAST_M: f32 = 3.0;
+        const FIGHT_MS: u64 = 30_000;
+        /// Retail played 12 attacks in the 20 s after its rage; half of that count.
+        const MIN_ATTACKS: usize = 6;
+        let ground = real_ground();
+        let kind = MobType {
+            difficulty_tier: Some(HARD_TIER),
+            ..MobType::PLAIN
+        };
+        let (mut mobs, spawn) = mob_at_its_spawn(&ground, CAPTAIN, SLICE, PLACE, kind);
+        let player = Seen {
+            entity: PLAYER,
+            position: Position {
+                x: spawn.position[0] + PLAYER_EAST_M,
+                y: spawn.position[1],
+                z: spawn.position[2],
+            },
+        };
+        let mut fragments = Vec::new();
+        let mut serial = None;
+        for now in (0..FIGHT_MS).step_by(TICK_MS as usize) {
+            mobs.tick(&[player], now, &ground, 1);
+            played(&mobs, mob_entity(0), &mut serial, &mut fragments);
+        }
+        let rages: Vec<usize> = fragments
+            .iter()
+            .enumerate()
+            .filter(|(_, fragment)| *fragment == RAGE_ON)
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(rages.len(), 1, "it rages once: {fragments:?}");
+        let after = &fragments[rages[0] + 1..];
+        let attacks = after
+            .iter()
+            .filter(|fragment| fragment.starts_with(ATTACK_PREFIX))
+            .count();
+        assert!(attacks >= MIN_ATTACKS, "it attacks: {fragments:?}");
+        assert!(
+            after
+                .windows(2)
+                .any(|pair| pair[0] == HOOK && pair[1] == STAB),
+            "the hook and stab combo: {fragments:?}"
+        );
+    }
+
+    /// The explosive barrel group of the pirate shore camp of Monarch's Bluffs, as the content
+    /// holds it, against retail (own capture of 2026-11-30, `world::seasonal_spawns` module
+    /// doc): every place a retail barrel stood at is a location of the group, height too; the
+    /// level has the group's spawn at the capital; the encounter objects table has the card of
+    /// each group's slice; and the combat rows hold the explosion's row and the barrel's.
+    #[test]
+    fn the_camp_s_barrel_group_is_retail_s() {
+        const BARREL: &str = "Explosive_Barrel_10_12MB06";
+        const BARREL_LEVEL: u32 = 10;
+        const CAPITAL: [f32; 2] = [6855.0, 2286.0];
+        const SAME_PLACE_M: f32 = 0.05;
+        /// How far a location's raw height may be from the one retail sent.
+        const RAW_HEIGHT_TOLERANCE: u16 = 1;
+        /// Where retail showed a barrel of the group: x, y and the raw height of its position
+        /// state.
+        const RETAIL_BARRELS: [(f32, f32, u16); 17] = [
+            (6852.7754, 2314.3828, 4445),
+            (6869.896, 2286.361, 4487),
+            (6878.2163, 2274.2053, 4568),
+            (6845.356, 2278.0994, 4437),
+            (6823.3184, 2232.8804, 4416),
+            (6809.145, 2314.8855, 4479),
+            (6850.0, 2243.0, 4421),
+            (6832.0728, 2239.5186, 4417),
+            (6860.478, 2201.0073, 4424),
+            (6885.8647, 2197.418, 4415),
+            (6867.216, 2220.2813, 4390),
+            (6794.191, 2215.7139, 4716),
+            (6828.302, 2161.706, 4424),
+            (6799.276, 2154.9097, 4424),
+            (6739.5728, 2164.2205, 4395),
+            (6879.4844, 2254.7954, 4627),
+            (6791.2866, 2140.671, 4452),
+        ];
+        let layout = nw_content::layout::repo_layout();
+        let table = nw_world::seasonal_spawns::SeasonalSpawns::load(&layout).expect("the file");
+        let group = table
+            .gimmicks
+            .iter()
+            .find(|group| {
+                (group.capital[0] - CAPITAL[0]).hypot(group.capital[1] - CAPITAL[1]) < SAME_PLACE_M
+            })
+            .expect("the camp's group");
+        assert_eq!(
+            (
+                group.spawns.locations.len(),
+                group.spawns.live_count,
+                group.spawns.respawn_s
+            ),
+            (21, 18, [8.0, 10.0])
+        );
+        let mut off: Vec<String> = Vec::new();
+        for (x, y, raw_height) in RETAIL_BARRELS {
+            let sent = group
+                .spawns
+                .locations
+                .iter()
+                .find(|location| {
+                    (location.position[0] - x).hypot(location.position[1] - y) < SAME_PLACE_M
+                })
+                .and_then(|location| {
+                    let [x, y, z] = location.position;
+                    nw_messages::position::WorldPosition::from_metres(x, y, z)
+                });
+            if sent.is_none_or(|sent| sent.z_raw.abs_diff(raw_height) > RAW_HEIGHT_TOLERANCE) {
+                off.push(format!("{sent:?} at {x}, {y}, retail {raw_height}"));
+            }
+        }
+        assert!(off.is_empty(), "{off:?}");
+        // The level lists the group's spawn at the capital.
+        let world = nw_world::WorldFile::load(&layout, OPEN_WORLD_LEVEL).expect("world file");
+        let id = lowercase_crc32(BARREL);
+        assert!(world.vitals.iter().any(|spawn| {
+            spawn.vitals_id == id
+                && spawn.level == BARREL_LEVEL
+                && (spawn.position[0] - CAPITAL[0]).hypot(spawn.position[1] - CAPITAL[1])
+                    <= SPAWN_GROUP_M
+        }));
+        // The slice of each gimmick group is a start object of the encounter objects table,
+        // with the group's asset: retail's own card (`world::encounter_roots`).
+        let objects =
+            nw_content::town_props::TownProps::load(&layout, nw_content::layout::ENCOUNTER_OBJECTS)
+                .expect("the encounter objects");
+        for gimmick in &table.gimmicks {
+            assert!(
+                objects.iter().any(|row| {
+                    row.asset == gimmick.asset
+                        && row.slice.as_deref() == Some(gimmick.spawns.slice.as_str())
+                }),
+                "{}",
+                gimmick.spawns.slice
+            );
+        }
+        // The explosion's row.
+        let explosion = group.explosion.as_ref().expect("an explosion");
+        let bundle = nw_content::ContentBundle::load(&layout).expect("the content bundle");
+        let data = CombatData::from_tables(&bundle.tables, &CombatRows::default()).expect("rows");
+        let row = data
+            .mob_attack(&explosion.table, &explosion.row)
+            .expect("the explosion's row");
+        assert!(row.coefficient > 0.0, "{row:?}");
+        assert!(data.mob_type(id).is_some() && data.level(BARREL_LEVEL).is_some());
+    }
+
+    /// The mobs of the pirate shore camp of Monarch's Bluffs against retail (own capture of
+    /// 2026-11-30, 3648073 s to 3648999 s; findings note of 2026-12-01 on this camp): retail
+    /// showed 147 mobs within 150 m of 6857, 2217. Each came at a level vitals spawn of its
+    /// vitals id (64 spawns, 5.1 m or less from the first place it was seen at, never two
+    /// living mobs of one spawn), so the camp has no mob of a spawn group or an encounter. Each
+    /// of these places is a level spawn that the open map keeps (no encounter spawn), with its
+    /// combat rows and a look.
+    #[test]
+    fn the_camp_s_retail_mobs_all_stand_at_level_spawns_the_sim_keeps() {
+        use crate::player_content::MobLooks;
+        use nw_content::mob_prefabs::MobPrefabs;
+        /// How far from its spawn retail first showed a mob, at most (whole metres of a mob
+        /// that may walk).
+        const NEAR_M: f32 = 6.0;
+        /// Where retail first showed a mob of each spawn: its vitals id CRC, x and y.
+        const RETAIL_MOBS: [(u32, f32, f32); 64] = [
+            (0x66b320b3, 6872.0, 2331.0),
+            (0xbabebd30, 6846.0, 2341.0),
+            (0xcfb3901e, 6849.0, 2315.0),
+            (0x7b2684bf, 6842.0, 2339.0),
+            (0xb2f7229c, 6863.0, 2280.0),
+            (0xb2f7229c, 6827.0, 2301.0),
+            (0x5162cee7, 6814.0, 2330.0),
+            (0xcfb3901e, 6882.0, 2256.0),
+            (0x7b2684bf, 6850.0, 2270.0),
+            (0x66b320b3, 6864.0, 2256.0),
+            (0x48483403, 6812.0, 2294.0),
+            (0x9599f0fc, 6813.0, 2260.0),
+            (0x7b2684bf, 6786.0, 2306.0),
+            (0xbabebd30, 6832.0, 2238.0),
+            (0xb2f7229c, 6779.0, 2302.0),
+            (0x0566c868, 6828.0, 2232.0),
+            (0x48483403, 6899.0, 2249.0),
+            (0xb2f7229c, 6879.0, 2232.0),
+            (0xb605bbbf, 6775.0, 2283.0),
+            (0x21e237aa, 6832.0, 2213.0),
+            (0x66b320b3, 6883.0, 2231.0),
+            (0xb2f7229c, 6862.0, 2208.0),
+            (0xb2f7229c, 6899.0, 2230.0),
+            (0xb2f7229c, 6757.0, 2297.0),
+            (0x7b2684bf, 6797.0, 2214.0),
+            (0x9599f0fc, 6773.0, 2232.0),
+            (0x48483403, 6861.0, 2259.0),
+            (0x7b2684bf, 6890.0, 2269.0),
+            (0x9599f0fc, 6856.0, 2228.0),
+            (0x21e237aa, 6894.0, 2212.0),
+            (0xb2f7229c, 6853.0, 2191.0),
+            (0x66b320b3, 6824.0, 2190.0),
+            (0x9599f0fc, 6844.0, 2188.0),
+            (0x66b320b3, 6795.0, 2202.0),
+            (0x92cdb74e, 6888.0, 2186.0),
+            (0x9599f0fc, 6791.0, 2258.0),
+            (0xbabebd30, 6795.0, 2199.0),
+            (0xb2f7229c, 6826.0, 2163.0),
+            (0xb2f7229c, 6780.0, 2192.0),
+            (0x66b320b3, 6800.0, 2175.0),
+            (0x21e237aa, 6790.0, 2144.0),
+            (0xb63da7c4, 6861.0, 2158.0),
+            (0x2a044dbf, 6884.0, 2172.0),
+            (0x83447f5c, 6895.0, 2175.0),
+            (0xcb17fa05, 6868.0, 2139.0),
+            (0x7b2684bf, 6799.0, 2131.0),
+            (0xb2f7229c, 6719.0, 2181.0),
+            (0x9599f0fc, 6748.0, 2131.0),
+            (0x5162cee7, 6798.0, 2112.0),
+            (0xcd62f29d, 6868.0, 2136.0),
+            (0xcd62f29d, 6880.0, 2142.0),
+            (0x2a044dbf, 6883.0, 2147.0),
+            (0x48483403, 6809.0, 2083.0),
+            (0x92cdb74e, 6912.0, 2121.0),
+            (0x608c1c20, 6882.0, 2121.0),
+            (0x5c3db5d9, 6898.0, 2138.0),
+            (0x2a044dbf, 6905.0, 2123.0),
+            (0x52148a70, 6890.0, 2082.0),
+            (0xcd62f29d, 6919.0, 2140.0),
+            (0xb63da7c4, 6911.0, 2147.0),
+            (0xcd62f29d, 6917.0, 2167.0),
+            (0x5c3db5d9, 6927.0, 2145.0),
+            (0xcd62f29d, 6931.0, 2117.0),
+            (0xcb17fa05, 6898.0, 2080.0),
+        ];
+        let layout = nw_content::layout::repo_layout();
+        let world = nw_world::WorldFile::load(&layout, OPEN_WORLD_LEVEL).expect("world file");
+        let bundle = nw_content::ContentBundle::load(&layout).expect("the content bundle");
+        let data = CombatData::from_tables(&bundle.tables, &CombatRows::default()).expect("rows");
+        let (looks, _) = MobLooks::of(&MobPrefabs::load(&layout).expect("the prefab table"));
+        let off: Vec<(u32, f32, f32)> = RETAIL_MOBS
+            .into_iter()
+            .filter(|(vitals_id, x, y)| {
+                !world.vitals.iter().any(|spawn| {
+                    spawn.vitals_id == *vitals_id
+                        && !spawn.is_encounter
+                        && (spawn.position[0] - x).hypot(spawn.position[1] - y) <= NEAR_M
+                        && data.mob_type(spawn.vitals_id).is_some()
+                        && data.level(spawn.level).is_some()
+                        && looks.look(spawn.vitals_id, None).is_some()
+                })
+            })
+            .collect();
+        assert!(off.is_empty(), "{off:?}");
     }
 
     #[test]
@@ -6099,6 +6505,16 @@ mod retail_tests {
     /// asset `asset`, on the live mobs' ground, with the design overrides of its spawn; and
     /// where it stands.
     fn mob_at_spawn(id: &str, asset: &str, spawn_xy: [f32; 2]) -> (Mobs, RealGround, Position) {
+        let (position, design_ai) = open_world_spawn(id, spawn_xy);
+        let (mut mobs, ground) = mob_on_real_ground(id, asset, position);
+        mobs.set_ai(design_ai);
+        let home = at(&mobs, 0);
+        (mobs, ground, home)
+    }
+
+    /// The level spawn of the open world's mob of vitals id `id` whose spawn is at `spawn_xy`:
+    /// its position, and the design AI of that spawn alone (index 0).
+    fn open_world_spawn(id: &str, spawn_xy: [f32; 2]) -> ([f32; 3], Arc<[Option<SpawnAi>]>) {
         const SPAWN_MATCH_M: f32 = 1.0;
         let mut world =
             nw_world::WorldFile::load(&nw_content::layout::repo_layout(), OPEN_WORLD_LEVEL)
@@ -6114,11 +6530,30 @@ mod retail_tests {
             .expect("its spawn");
         let position = world.vitals[spawn].position;
         world.vitals_ai = vec![world.vitals_ai[spawn].clone()];
-        let (mut mobs, ground) = mob_on_real_ground(id, asset, position);
         let ai = MobAi::new(retail_data(), AiRates::default(), LookAssets::default());
-        mobs.set_ai(crate::mob_ai::resolve_ai(&world, &ai));
-        let home = at(&mobs, 0);
-        (mobs, ground, home)
+        (position, crate::mob_ai::resolve_ai(&world, &ai))
+    }
+
+    /// Makes a mob of vitals kind `name`, shown with slice asset `hex`, at `position` among
+    /// `mobs` with the design AI `design_ai` of a level spawn (its profile, its path), as that
+    /// spawn makes it: its entity; `None` without its rows.
+    fn spawn_with_design_ai(
+        mobs: &mut Mobs,
+        name: &str,
+        hex: &str,
+        position: [f32; 3],
+        design_ai: Option<SpawnAi>,
+    ) -> Option<u64> {
+        mobs.spawn_gm(
+            VitalsSpawn {
+                vitals_id: lowercase_crc32(name),
+                level: TEST_LEVEL,
+                position,
+                ..VitalsSpawn::default()
+            },
+            design_ai,
+            Some(asset(hex)),
+        )
     }
 
     /// The Quartermaster fights a player beside it on every side, in its room, as retail (VM
@@ -6639,8 +7074,10 @@ mod retail_tests {
         };
         /// The slice's `m_maxSlope` (`ancientguardian_javelineer`).
         const MAX_SLOPE_DEG: f32 = 70.0;
+        // The map once, over the level's own ground (`real_ground` may hold the map already).
+        let level = real_ground();
         let with_map = nw_sim_core::walk_map::WalkMapGround::new(
-            real_ground(),
+            level.ground(),
             nw_sim_core::walk_map::MOB_BODY,
             true,
         );
@@ -6671,8 +7108,10 @@ mod retail_tests {
         const FIGHT_MS: u64 = 25_000;
         /// The longest crossing of closed places out of a pocket, ms (a walk of 2 m).
         const CROSSING_MS: u64 = 1_000;
+        // The map once, over the level's own ground (`real_ground` may hold the map already).
+        let level = real_ground();
         let ground = nw_sim_core::walk_map::WalkMapGround::new(
-            real_ground(),
+            level.ground(),
             nw_sim_core::walk_map::MOB_BODY,
             true,
         );
@@ -6761,7 +7200,15 @@ mod retail_tests {
         );
         assert!(ground.closed_by_walk_map(STOOD), "the map closes the place");
         // The map gives the whole way home, on places it keeps open.
-        let home = crate::mob_path::find_path(&ground, STOOD, HOME, None, false).expect("a way");
+        let home = crate::mob_path::find_path(
+            &ground,
+            STOOD,
+            HOME,
+            None,
+            nw_sim_core::walk_map::MOB_BODY.radius_m,
+            false,
+        )
+        .expect("a way");
         let last = home.points.last().copied().expect("its end");
         assert!(
             home.complete && !home.off_map && last.horizontal_distance(HOME) <= HOME_M,
@@ -6799,8 +7246,15 @@ mod retail_tests {
             nw_sim_core::walk_map::MOB_BODY,
             true,
         );
-        let plan =
-            crate::mob_path::find_path(&ground, STOOD, PLAYER_AT, None, false).expect("a way");
+        let plan = crate::mob_path::find_path(
+            &ground,
+            STOOD,
+            PLAYER_AT,
+            None,
+            nw_sim_core::walk_map::MOB_BODY.radius_m,
+            false,
+        )
+        .expect("a way");
         let end = plan.points.last().copied().expect("its end");
         assert!(
             end.horizontal_distance(PLAYER_AT) + NEARER_M < STOOD.horizontal_distance(PLAYER_AT),
@@ -6854,7 +7308,14 @@ mod retail_tests {
         // A way found without the map is walked without it (`mob_ai`'s moves).
         let plain = nw_sim_core::walk_map::OffMap(&ground);
         for player in PLAYER_AT {
-            let Some(plan) = crate::mob_path::find_path(&ground, STOOD, player, None, false) else {
+            let Some(plan) = crate::mob_path::find_path(
+                &ground,
+                STOOD,
+                player,
+                None,
+                nw_sim_core::walk_map::MOB_BODY.radius_m,
+                false,
+            ) else {
                 continue;
             };
             let walked: &dyn Ground = if plan.off_map { &plain } else { &ground };
@@ -6872,7 +7333,7 @@ mod retail_tests {
                         z: at.z,
                     };
                     match crate::mob_ai::floor_move(walked, at, step, None) {
-                        Some(stepped) => at = stepped,
+                        Some((stepped, _)) => at = stepped,
                         None => break 'way,
                     }
                 }
@@ -6937,8 +7398,17 @@ mod retail_tests {
 
     /// The walk map plan's gate 3, the part that needs no running stack: patrol mobs of the open
     /// world walk their spawner paths as well with the walk map as without it. Run with
-    /// `cargo test -p sim --lib --features local-data patrol_mobs_walk -- --ignored --nocapture`
-    /// and without `NW_TEST_WALK_MAP`. It prints the counts of both modes.
+    /// `cargo test -p sim --lib --features local-data patrol_mobs_walk -- --ignored --nocapture`.
+    /// It prints the counts of both modes and each mob it lost. It puts the map once over the
+    /// level's own ground, so `NW_TEST_WALK_MAP` does not change it (2026-12-07: over
+    /// [`real_ground`], which holds the map when that variable is set, the run without the map
+    /// had the map's closed places with no `closed_by_walk_map` answer, and 181 mobs walked
+    /// every point instead of 184).
+    ///
+    /// A point counts as reached at the point or where the mob goes for it: the place of the map
+    /// nearest a point that the map closes for the mob's body ([`crate::mob_ai::on_map_near`]).
+    /// Observed 2026-12-07: with the kinds' wider bodies (`walk_map_kinds.tsv`), a ghost's point
+    /// on a ledge moved 0.5 m, and the ghost walked to the moved place, 1.06 m from the point.
     #[test]
     #[ignore = "minutes: hundreds of real patrol mobs, twice"]
     #[allow(clippy::print_stdout)]
@@ -6992,10 +7462,18 @@ mod retail_tests {
             .collect();
         let ai = MobAi::new(retail_data(), AiRates::default(), LookAssets::default());
         let overrides = crate::mob_ai::resolve_ai(&world, &ai);
+        /// One patrol mob's walk: its level spawn, the points of its path it never reached and
+        /// where it stands at the end.
+        struct Walk {
+            index: usize,
+            missed: Vec<usize>,
+            end: Option<Position>,
+        }
         let mut walked = Vec::new();
+        let level = real_ground();
         for with_map in [false, true] {
             let ground = nw_sim_core::walk_map::WalkMapGround::new(
-                real_ground(),
+                level.ground(),
                 nw_sim_core::walk_map::MOB_BODY,
                 with_map,
             );
@@ -7005,22 +7483,35 @@ mod retail_tests {
             for (number, &index) in chosen.iter().enumerate() {
                 let spawn = &world.vitals[index];
                 let (name, hex) = &kind_of[&spawn.vitals_id];
-                let Some(entity) = mobs.spawn_gm(
-                    VitalsSpawn {
-                        vitals_id: lowercase_crc32(name),
-                        level: TEST_LEVEL,
-                        position: spawn.position,
-                        ..VitalsSpawn::default()
-                    },
+                let Some(entity) = spawn_with_design_ai(
+                    &mut mobs,
+                    name,
+                    hex,
+                    spawn.position,
                     overrides[index].clone(),
-                    Some(asset(hex)),
                 ) else {
                     continue;
                 };
-                let points = world.paths[world.vitals_ai[index].path.as_ref().expect("a path")]
-                    .points
-                    .clone();
-                entities.push((entity, points));
+                let radius_m = mobs
+                    .tree(entity)
+                    .map_or(nw_sim_core::walk_map::MOB_BODY.radius_m, |tree| {
+                        mobs.ai.body_radius_m(tree.archetype())
+                    });
+                let sized = nw_sim_core::walk_map::SizedGround::new(&ground, radius_m);
+                let points: Vec<[Position; 2]> = world.paths
+                    [world.vitals_ai[index].path.as_ref().expect("a path")]
+                .points
+                .iter()
+                .map(|point| {
+                    let point = Position {
+                        x: point[0],
+                        y: point[1],
+                        z: point[2],
+                    };
+                    [point, crate::mob_ai::on_map_near(&sized, point)]
+                })
+                .collect();
+                entities.push((index, entity, points));
                 players.push(Seen {
                     entity: FIRST_PLAYER + number as u64,
                     position: Position {
@@ -7032,27 +7523,33 @@ mod retail_tests {
             }
             let mut visited: Vec<Vec<bool>> = entities
                 .iter()
-                .map(|(_, points)| vec![false; points.len()])
+                .map(|(_, _, points)| vec![false; points.len()])
                 .collect();
             for now in (0..WALK_MS).step_by(TICK_MS as usize) {
                 mobs.tick(&players, now, &ground, 1);
-                for ((entity, points), seen) in entities.iter().zip(&mut visited) {
+                for ((_, entity, points), seen) in entities.iter().zip(&mut visited) {
                     let Some(mob) = mobs.get(*entity) else {
                         continue;
                     };
-                    for (point, seen) in points.iter().zip(seen.iter_mut()) {
-                        *seen |= (point[0] - mob.position.x).hypot(point[1] - mob.position.y)
-                            < AT_POINT_M;
+                    for (places, seen) in points.iter().zip(seen.iter_mut()) {
+                        *seen |= places
+                            .iter()
+                            .any(|place| place.horizontal_distance(mob.position) < AT_POINT_M);
                     }
                 }
             }
-            let whole: Vec<bool> = visited
+            let walks: Vec<Walk> = entities
                 .iter()
-                .map(|seen| seen.iter().all(|seen| *seen))
+                .zip(&visited)
+                .map(|((index, entity, _), seen)| Walk {
+                    index: *index,
+                    missed: (0..seen.len()).filter(|&point| !seen[point]).collect(),
+                    end: mobs.get(*entity).map(|mob| mob.position),
+                })
                 .collect();
             let off_the_map = entities
                 .iter()
-                .filter(|(entity, _)| {
+                .filter(|(_, entity, _)| {
                     mobs.get(*entity)
                         .is_some_and(|mob| ground.closed_by_walk_map(mob.position))
                 })
@@ -7060,18 +7557,39 @@ mod retail_tests {
             println!(
                 "walk map {with_map}: {} mobs, {} walked every point of their path, {} stand off the map at the end",
                 entities.len(),
-                whole.iter().filter(|whole| **whole).count(),
+                walks.iter().filter(|walk| walk.missed.is_empty()).count(),
                 off_the_map
             );
-            walked.push(whole);
+            walked.push(walks);
         }
-        let lost = walked[0]
+        let lost: Vec<String> = walked[0]
             .iter()
             .zip(&walked[1])
-            .filter(|(without, with)| **without && !**with)
-            .count();
-        println!("walked their path without the map and not with it: {lost}");
-        assert!(lost <= MAY_LOSE, "{lost} of {MOBS}");
+            .filter(|(without, with)| without.missed.is_empty() && !with.missed.is_empty())
+            .map(|(_, with)| {
+                let spawn = &world.vitals[with.index];
+                format!(
+                    "{} from {:?}: missed points {:?} of {:?}, stands at {:?}",
+                    kind_of[&spawn.vitals_id].0,
+                    spawn.position,
+                    with.missed,
+                    world.paths[world.vitals_ai[with.index].path.as_ref().expect("a path")].points,
+                    with.end
+                )
+            })
+            .collect();
+        println!(
+            "walked their path without the map and not with it: {}",
+            lost.len()
+        );
+        for walk in &lost {
+            println!("  {walk}");
+        }
+        assert!(
+            lost.len() <= MAY_LOSE,
+            "{} of {MOBS} lost (listed above)",
+            lost.len()
+        );
     }
 
     /// Mobs whose behavior trees Server.pak lacked (spiders, plague rats, werebeasts, Upyr,
@@ -7263,12 +7781,12 @@ mod retail_tests {
         const BEETLE_ID: &str = "Withered_Beetle";
         const BEETLE: &str = "513a1940e64c55d08f707dd04ffd9773";
         const SPAWN_XY: [f32; 2] = [7657.143, 2977.5625];
-        /// Where the live beetle stood at the wall.
-        const AT_THE_WALL: Position = Position {
-            x: 7659.498,
-            y: 2986.242,
-            z: 86.078,
-        };
+        /// Where the live beetle stood at the wall, on the terrain: its height comes from the
+        /// level, because the live height was our terrain before the client's cookie rule
+        /// (86.08 m; now 86.61 m). Retail mobs stand on the terrain of the cookie rule there
+        /// (`mobsnear`, 1,223 ledgers: within 3 m of this place 90 samples of 3 ledgers, all 90
+        /// within 0.3 m of it and none of the terrain before).
+        const AT_THE_WALL_XY: [f32; 2] = [7659.498, 2986.242];
         const BEETLE_RADIUS_M: f32 = 0.5;
         const WANDER_MS: u64 = 600_000;
         /// The longest crossing of closed places, ms (a walk of 1 m).
@@ -7289,12 +7807,20 @@ mod retail_tests {
             true,
         );
         let beetle_ground = nw_sim_core::walk_map::SizedGround::new(&ground, BEETLE_RADIUS_M);
+        let [wall_x, wall_y] = AT_THE_WALL_XY;
+        let at_the_wall = Position {
+            x: wall_x,
+            y: wall_y,
+            z: level
+                .height_at(wall_x, wall_y)
+                .expect("terrain at the wall"),
+        };
         assert!(
-            !ground.closed_by_walk_map(AT_THE_WALL),
+            !ground.closed_by_walk_map(at_the_wall),
             "a body of 0.25 m fits there"
         );
         assert!(
-            beetle_ground.closed_by_walk_map(AT_THE_WALL),
+            beetle_ground.closed_by_walk_map(at_the_wall),
             "the beetle's body does not"
         );
         let watcher_y = home.y - WATCHER_SOUTH_M;
@@ -7326,5 +7852,117 @@ mod retail_tests {
             moved > WANDERS_M,
             "it wanders: {moved} m from its spawn at the most"
         );
+    }
+
+    /// With the walk map on, a patrol mob goes on from each point of its path within one think:
+    /// from the point, or from the reachable place nearest a point that no way reaches. Retail
+    /// (2026-12-07, the turns of the ledgers' patrol mobs): the lynx of the five point spawner at
+    /// (8347.27, 3777.97) turned 1.62 to 1.89 m north of its p4 after 0 to 0.37 s in 4
+    /// ledgers, and the rat of the four point spawner at (8838.90, 1034.53) turned 1.39 to
+    /// 1.93 m from its p0 with no still sample. Ours stood for good, 1.94 and 0.73 m from those
+    /// points (patrol test 2026-12-07), and the rat walked in place 0.75 to 0.85 m from its p1,
+    /// a ledge of the walk map.
+    #[test]
+    fn with_the_walk_map_a_patrol_mob_goes_on_from_each_point_of_its_path() {
+        /// A patrol mob: its kind, its asset and its spawn.
+        struct Patrol {
+            id: &'static str,
+            asset: &'static str,
+            spawn_xy: [f32; 2],
+        }
+        const PATROLS: [Patrol; 2] = [
+            Patrol {
+                id: "Lynx_16",
+                asset: "2763ed71d0155f359a7bf867a16fc308",
+                spawn_xy: [8347.268, 3777.972],
+            },
+            Patrol {
+                id: "FL_Rat_HercyneRat_09FL03",
+                asset: "432e6ad28d5354c8b92123e6264c30bc",
+                spawn_xy: [8838.899, 1034.529],
+            },
+        ];
+        const WALK_MS: u64 = 120_000;
+        /// A mob this near a point comes to it, and a stand this near it is a turn there (retail
+        /// 1.39 to 1.93 m, ours 0.73 to 1.94 m).
+        const TURN_NEAR_M: f32 = 2.5;
+        /// A mob that moves less than this in a tick stands.
+        const STILL_M: f32 = 0.001;
+        /// One think of a mob that stands without a target, the tick that takes its arrival
+        /// and the tick of its first step.
+        const GOES_ON_MS: u64 = crate::mob_ai::RETAIL_AI_RATES.idle_interval_ms + 2 * TICK_MS;
+        /// A player this far south keeps the mob awake and out of its sight.
+        const WATCHER_SOUTH_M: f32 = 40.0;
+        let level = real_ground();
+        // The map once, over the level's own ground (`real_ground` may hold the map already).
+        let ground = nw_sim_core::walk_map::WalkMapGround::new(
+            level.ground(),
+            nw_sim_core::walk_map::MOB_BODY,
+            true,
+        );
+        for patrol in PATROLS {
+            let (position, design_ai) = open_world_spawn(patrol.id, patrol.spawn_xy);
+            let points = design_ai[0]
+                .as_ref()
+                .and_then(|ai| ai.route.as_ref())
+                .map(|route| route.points.clone())
+                .expect("its path");
+            let mut mobs = retail_mobs(Vec::new(), &[(patrol.id, asset(patrol.asset))]);
+            let entity = spawn_with_design_ai(
+                &mut mobs,
+                patrol.id,
+                patrol.asset,
+                position,
+                design_ai[0].clone(),
+            )
+            .expect("the patrol mob");
+            let stands_at = |mobs: &Mobs| mobs.get(entity).expect("the patrol mob").position;
+            let home = stands_at(&mobs);
+            let watcher_y = home.y - WATCHER_SOUTH_M;
+            let watcher = Seen {
+                entity: PLAYER,
+                position: Position {
+                    x: home.x,
+                    y: watcher_y,
+                    z: level.height_at(home.x, watcher_y).unwrap_or(home.z),
+                },
+            };
+            // Each stand: its place, its first tick and its last.
+            let mut stands: Vec<(Position, u64, u64)> = Vec::new();
+            let mut came = vec![false; points.len()];
+            let mut last = home;
+            for now in (0..WALK_MS).step_by(TICK_MS as usize) {
+                mobs.tick(&[watcher], now, &ground, 1);
+                let here = stands_at(&mobs);
+                for (point, came) in points.iter().zip(&mut came) {
+                    *came |= here.horizontal_distance(*point) <= TURN_NEAR_M;
+                }
+                if here.horizontal_distance(last) < STILL_M {
+                    match stands.last_mut() {
+                        Some((_, _, until)) if *until + TICK_MS == now => *until = now,
+                        _ => stands.push((here, now, now)),
+                    }
+                }
+                last = here;
+            }
+            for (number, point) in points.iter().enumerate() {
+                assert!(
+                    came[number],
+                    "{}: it comes to its p{number} {point:?}; it stood at {stands:?}",
+                    patrol.id
+                );
+                for (place, from, until) in stands
+                    .iter()
+                    .filter(|(place, ..)| place.horizontal_distance(*point) <= TURN_NEAR_M)
+                {
+                    assert!(
+                        until - from <= GOES_ON_MS,
+                        "{}: it stood {from} to {until} ms at {place:?}, {} m from its p{number}",
+                        patrol.id,
+                        place.horizontal_distance(*point)
+                    );
+                }
+            }
+        }
     }
 }

@@ -13,7 +13,8 @@
 //!
 //! A goal it cannot reach gives the way to the place nearest the goal that it can reach (a
 //! partial way): the mob goes there and stands, and its tree decides when to give up (the
-//! trees' `Time_Since_Target_Reachable` against their `TargetUnreachableResetTime`).
+//! trees' `Time_Since_Target_Reachable` against their `TargetUnreachableResetTime`). A move to a
+//! point of the mob's route arrives there ([`PathPlan::walked_to_nearest`]).
 //!
 //! The live sim runs the searches off the tick ([`PathPool`]): a mob asks, stands, and walks the
 //! way from the tick its answer comes in.
@@ -24,7 +25,7 @@ use std::sync::atomic::{self, AtomicU64};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use nw_sim_core::walk_map::{OffMap, SizedGround};
+use nw_sim_core::walk_map::{MOB_BODY, OffMap, SizedGround};
 use nw_sim_core::{Ground, Position};
 
 use crate::mob_ai::floor_line;
@@ -99,11 +100,36 @@ pub struct PathPlan {
     pub next: usize,
     /// It ends at the goal (`false`: at the place nearest to it).
     pub complete: bool,
+    /// A partial way that the search's radius ([`SearchOptions::radius_m`]) may hold short: a
+    /// place past the radius could be nearer the goal than its end. The end of a partial way
+    /// that the radius does not hold is the search's reachable place nearest the goal.
+    pub held_by_radius: bool,
     /// It was found without the walk map ([`find_path`]): the mob walks it without the map.
     pub off_map: bool,
+    /// It was found on the walk map of the plain body ([`MOB_BODY`]), as the mob's own wider
+    /// body found no whole way ([`find_path`]): the mob walks it on that map.
+    pub narrow: bool,
 }
 
 impl PathPlan {
+    /// The way of no step of a mob at `from` whose search to `goal` ([`find_path`]) found no
+    /// step nearer the goal: it stands at the reachable place nearest the goal, a partial way
+    /// that is walked. The search's nearest place is no further from the goal than `from`, so
+    /// the radius of a mob's search ([`MOB_SEARCH`]) holds it only when twice the distance from
+    /// `from` to the goal passes the radius ([`Self::held_by_radius`]).
+    pub fn standing(from: Position, goal: Position) -> Self {
+        let from_goal_m = from.horizontal_distance(goal);
+        Self {
+            goal,
+            points: Vec::new(),
+            next: 0,
+            complete: false,
+            held_by_radius: from_goal_m + from_goal_m > MOB_SEARCH.radius_m,
+            off_map: false,
+            narrow: false,
+        }
+    }
+
     /// The next place to walk to; `None` once the way is walked.
     pub fn next_point(&self) -> Option<Position> {
         self.points.get(self.next).copied()
@@ -117,6 +143,13 @@ impl PathPlan {
     /// The way is walked.
     pub fn walked(&self) -> bool {
         self.next >= self.points.len()
+    }
+
+    /// The way is walked to the reachable place nearest its goal: a partial way over the walk
+    /// map that the search's radius does not hold ([`Self::held_by_radius`]). A way off the map
+    /// ends where the mob is back on the map, not there.
+    pub fn walked_to_nearest(&self) -> bool {
+        self.walked() && !self.complete && !self.held_by_radius && !self.off_map
     }
 }
 
@@ -153,9 +186,10 @@ impl PartialOrd for Queued {
 }
 
 /// The way over the floors of `ground` from `from` to `to` for a mob of the slope limit
-/// `max_slope_deg`; a partial way to the reachable place nearest `to` when `to` cannot be
-/// reached. `None` when no step from `from` gets nearer to `to`. With `off_map` the walk map
-/// closes no place ([`OffMap`]: the way home of a mob that the map gives none).
+/// `max_slope_deg` on the walk map of its body radius `radius_m` ([`SizedGround`]); a partial
+/// way to the reachable place nearest `to` when `to` cannot be reached. `None` when no step from
+/// `from` gets nearer to `to`. With `off_map` the walk map closes no place ([`OffMap`]: the way
+/// home of a mob that the map gives none).
 ///
 /// A mob in a pocket of the walk map (the search over the map reaches at most
 /// [`POCKET_PLACES`] places and not the goal) gets the way without the map: the map let it in
@@ -163,14 +197,31 @@ impl PartialOrd for Queued {
 /// 2026-11-26 01:57:16 to 01:58:09: a sailor of a cave stood on a thin mesh inside a crate's
 /// box, 1.2 m from its spawn, with a player 6.5 m away, and its run failed 1,002 times, 19 a
 /// second, with no step.
+///
+/// A mob wider than [`MOB_BODY`] whose search found no whole way where the walk map closed a
+/// step gets the whole way of the plain body when there is one ([`PathPlan::narrow`]): a kind's
+/// radius is a fit of 99 % of its moving retail places, not a wall (findings
+/// `2026-11-24-walk-map-phase0.md`, sections 14 and 15: about 40 of the 7,086 moving retail
+/// places of the `Ghost_Plagued` kind are on the map of 0.25 m and off the map of its 0.75 m).
+/// Patrol test 2026-12-07: a plagued ghost of the open world stood still for good, 114 s, where
+/// one leg of its patrol path is closed for its 0.75 m body.
 pub fn find_path(
     ground: &dyn Ground,
     from: Position,
     to: Position,
     max_slope_deg: Option<f32>,
+    radius_m: f32,
     off_map: bool,
 ) -> Option<PathPlan> {
-    find_path_with(ground, from, to, max_slope_deg, off_map, MOB_SEARCH)
+    find_path_with(
+        ground,
+        from,
+        to,
+        max_slope_deg,
+        radius_m,
+        off_map,
+        MOB_SEARCH,
+    )
 }
 
 /// [`find_path`] with `options` in place of a mob's [`MOB_SEARCH`].
@@ -179,30 +230,60 @@ pub fn find_path_with(
     from: Position,
     to: Position,
     max_slope_deg: Option<f32>,
+    radius_m: f32,
     off_map: bool,
     options: SearchOptions,
 ) -> Option<PathPlan> {
+    let own_body = SizedGround::new(ground, radius_m);
+    let (way, map_closed_a_step) = map_way(&own_body, from, to, max_slope_deg, off_map, options);
+    let whole = way.as_ref().is_some_and(|way| way.complete);
+    if whole || off_map || !map_closed_a_step || radius_m <= MOB_BODY.radius_m {
+        return way;
+    }
+    let plain_body = SizedGround::new(ground, MOB_BODY.radius_m);
+    map_way(&plain_body, from, to, max_slope_deg, false, options)
+        .0
+        .filter(|narrow| narrow.complete)
+        .map(|narrow| PathPlan {
+            narrow: true,
+            ..narrow
+        })
+        .or(way)
+}
+
+/// The way of [`find_path_with`] over the walk map of `ground` as it is (the pocket rule), and
+/// whether the map closed a step of its search ([`Searched::map_closed_a_step`]).
+fn map_way(
+    ground: &dyn Ground,
+    from: Position,
+    to: Position,
+    max_slope_deg: Option<f32>,
+    off_map: bool,
+    options: SearchOptions,
+) -> (Option<PathPlan>, bool) {
     let plain = OffMap(ground);
     let without_map = || {
         search(&plain, from, to, max_slope_deg, options)
-            .0
+            .way
             .map(|plan| PathPlan {
                 off_map: true,
                 ..plan
             })
     };
     if off_map {
-        return without_map();
+        return (without_map(), false);
     }
-    let (plan, places) = search(ground, from, to, max_slope_deg, options);
-    let pocket = places <= POCKET_PLACES && !plan.as_ref().is_some_and(|plan| plan.complete);
-    if pocket {
+    let found = search(ground, from, to, max_slope_deg, options);
+    let pocket =
+        found.places <= POCKET_PLACES && !found.way.as_ref().is_some_and(|plan| plan.complete);
+    let way = if pocket {
         without_map()
             .map(|way| out_of_the_pocket(ground, way))
-            .or(plan)
+            .or(found.way)
     } else {
-        plan
-    }
+        found.way
+    };
+    (way, found.map_closed_a_step)
 }
 
 /// The way `way` found without the walk map, cut at its first place on the map past a place the
@@ -227,15 +308,25 @@ fn out_of_the_pocket(ground: &dyn Ground, way: PathPlan) -> PathPlan {
     }
 }
 
-/// The way of [`find_path_with`] over `ground` as it is, with `options`, and the number of
-/// places the search reached.
+/// What one [`search`] found.
+struct Searched {
+    /// Its way: whole, partial or none.
+    way: Option<PathPlan>,
+    /// The number of places it reached.
+    places: usize,
+    /// A step it tried ended in a place that only the walk map closes: a smaller body's map may
+    /// hold a way where this one holds none.
+    map_closed_a_step: bool,
+}
+
+/// The way of [`find_path_with`] over `ground` as it is, with `options`.
 fn search(
     ground: &dyn Ground,
     from: Position,
     to: Position,
     max_slope_deg: Option<f32>,
     options: SearchOptions,
-) -> (Option<PathPlan>, usize) {
+) -> Searched {
     // Cells of a search of tens of metres.
     #[allow(
         clippy::cast_possible_truncation,
@@ -272,6 +363,7 @@ fn search(
     }]);
     let mut nearest = 0;
     let mut expanded = 0;
+    let mut map_closed_a_step = false;
     while let Some(Queued { node, .. }) = queue.pop() {
         if expanded >= options.max_expanded {
             break;
@@ -289,7 +381,11 @@ fn search(
             && (here.at.z - to.z).abs() <= GOAL_HEIGHT_M;
         if near_goal && goal_closed_by_map {
             let way = plan(ground, &nodes, node, to, true, max_slope_deg, options);
-            return (Some(way), nodes.len());
+            return Searched {
+                way: Some(way),
+                places: nodes.len(),
+                map_closed_a_step,
+            };
         }
         if near_goal && let Some(end) = floor_line(ground, here.at, to, max_slope_deg) {
             nodes.push(Node {
@@ -306,7 +402,11 @@ fn search(
                 max_slope_deg,
                 options,
             );
-            return (Some(way), nodes.len());
+            return Searched {
+                way: Some(way),
+                places: nodes.len(),
+                map_closed_a_step,
+            };
         }
         let (column, row, _) = key_of(here.at);
         for (step_column, step_row) in NEIGHBOURS {
@@ -315,6 +415,7 @@ fn search(
                 continue;
             }
             let Some(end) = floor_line(ground, here.at, cell, max_slope_deg) else {
+                map_closed_a_step = map_closed_a_step || ground.closed_by_walk_map(cell);
                 continue;
             };
             let cost = here.cost + here.at.horizontal_distance(end) + (end.z - here.at.z).abs();
@@ -338,9 +439,18 @@ fn search(
             });
         }
     }
-    let way = (estimate(nodes[nearest].at) + CELL_M < estimate(from))
-        .then(|| plan(ground, &nodes, nearest, to, false, max_slope_deg, options));
-    (way, nodes.len())
+    // A place past the radius is more than `radius - (from to goal)` from the goal: the radius
+    // holds the way only when its end is further from the goal than that.
+    let nearest_m = estimate(nodes[nearest].at);
+    let way = (nearest_m + CELL_M < estimate(from)).then(|| PathPlan {
+        held_by_radius: nearest_m + estimate(from) > options.radius_m,
+        ..plan(ground, &nodes, nearest, to, false, max_slope_deg, options)
+    });
+    Searched {
+        way,
+        places: nodes.len(),
+        map_closed_a_step,
+    }
 }
 
 /// The way to node `last`, pulled straight where a floor line allows it (one that ends on the
@@ -380,7 +490,9 @@ fn plan(
         points,
         next: 0,
         complete,
+        held_by_radius: false,
         off_map: false,
+        narrow: false,
     }
 }
 
@@ -519,9 +631,21 @@ impl PathPool {
 
     /// The answers that came in since the last call.
     pub fn answers(&self) -> Vec<PathAnswer> {
+        self.answers_within(Duration::ZERO)
+    }
+
+    /// The answers that came in since the last call, waiting up to `wait` for the first when
+    /// none came yet.
+    pub fn answers_within(&self, wait: Duration) -> Vec<PathAnswer> {
         self.answers
             .lock()
-            .map(|answers| answers.try_iter().collect())
+            .map(|answers| {
+                answers
+                    .recv_timeout(wait)
+                    .into_iter()
+                    .chain(answers.try_iter())
+                    .collect()
+            })
             .unwrap_or_default()
     }
 }
@@ -549,10 +673,11 @@ fn search_jobs(
         }
         let started = Instant::now();
         let plan = find_path_with(
-            &SizedGround::new(ground, job.radius_m),
+            ground,
             job.from,
             job.to,
             job.max_slope_deg,
+            job.radius_m,
             job.off_map,
             options,
         );
@@ -577,8 +702,6 @@ fn search_jobs(
 
 #[cfg(test)]
 mod tests {
-    use nw_sim_core::walk_map::MOB_BODY;
-
     use super::*;
 
     const GROUND_Z: f32 = 10.0;
@@ -647,12 +770,93 @@ mod tests {
 
     #[test]
     fn a_search_from_a_pocket_of_the_walk_map_gives_the_way_without_the_map() {
-        let plan = find_path(&MapRing, at(0.0, 0.0), at(10.0, 0.0), None, false).expect("a way");
+        let plan = find_path(
+            &MapRing,
+            at(0.0, 0.0),
+            at(10.0, 0.0),
+            None,
+            MOB_BODY.radius_m,
+            false,
+        )
+        .expect("a way");
         assert!(plan.complete && plan.off_map, "{plan:?}");
         // A wall of solids is no pocket of the map: the search stays on the map.
-        let around = find_path(&two_walls(), at(0.0, 0.0), at(14.0, 0.0), None, false)
-            .expect("a way around");
+        let around = find_path(
+            &two_walls(),
+            at(0.0, 0.0),
+            at(14.0, 0.0),
+            None,
+            MOB_BODY.radius_m,
+            false,
+        )
+        .expect("a way around");
         assert!(!around.off_map);
+    }
+
+    /// A body of the plain radius passes the gap of [`Gap`]; a body of this radius does not.
+    const WIDE_RADIUS_M: f32 = 0.75;
+
+    /// Flat ground with a wall of solids across the way (x within [`Gap::WALL_X_M`]) that has a
+    /// gap of y within [`Gap::HALF_GAP_M`] of 0; the walk map of a body closes the places within
+    /// its radius of the wall.
+    struct Gap;
+
+    impl Gap {
+        const WALL_X_M: [f32; 2] = [4.0, 5.0];
+        const HALF_GAP_M: f32 = 0.4;
+
+        /// How far `feet` is from the wall, m (0 inside it).
+        fn from_wall_m(feet: Position) -> f32 {
+            let off_x = (Self::WALL_X_M[0] - feet.x)
+                .max(feet.x - Self::WALL_X_M[1])
+                .max(0.0);
+            let off_y = (Self::HALF_GAP_M - feet.y.abs()).max(0.0);
+            off_x.hypot(off_y)
+        }
+    }
+
+    impl Ground for Gap {
+        fn height_at(&self, _: f32, _: f32) -> Option<f32> {
+            Some(GROUND_Z)
+        }
+
+        fn no_stand(&self, feet: Position) -> bool {
+            self.no_stand_sized(feet, MOB_BODY.radius_m)
+        }
+
+        fn closed_by_walk_map(&self, feet: Position) -> bool {
+            self.closed_by_walk_map_sized(feet, MOB_BODY.radius_m)
+        }
+
+        fn no_stand_sized(&self, feet: Position, radius_m: f32) -> bool {
+            Self::from_wall_m(feet) <= radius_m
+        }
+
+        fn closed_by_walk_map_sized(&self, feet: Position, radius_m: f32) -> bool {
+            let from_wall_m = Self::from_wall_m(feet);
+            from_wall_m > 0.0 && from_wall_m <= radius_m
+        }
+    }
+
+    #[test]
+    fn a_wide_body_with_no_whole_way_walks_the_plain_body_s_way() {
+        let (from, to) = (at(0.0, 0.0), at(10.0, 0.0));
+        let narrow = find_path(&Gap, from, to, None, WIDE_RADIUS_M, false).expect("a way");
+        assert!(
+            narrow.complete && narrow.narrow && !narrow.off_map,
+            "{narrow:?}"
+        );
+        assert!(walk_is_free(
+            &SizedGround::new(&Gap, MOB_BODY.radius_m),
+            from,
+            &narrow
+        ));
+        assert!(
+            !walk_is_free(&SizedGround::new(&Gap, WIDE_RADIUS_M), from, &narrow),
+            "the wide body's own map closes the gap"
+        );
+        let plain = find_path(&Gap, from, to, None, MOB_BODY.radius_m, false).expect("a way");
+        assert!(plain.complete && !plain.narrow, "{plain:?}");
     }
 
     fn walk_is_free(ground: &dyn Ground, from: Position, plan: &PathPlan) -> bool {
@@ -672,7 +876,7 @@ mod tests {
             floor_line(&ground, from, to, None).is_none(),
             "the straight way is closed"
         );
-        let plan = find_path(&ground, from, to, None, false).expect("a way");
+        let plan = find_path(&ground, from, to, None, MOB_BODY.radius_m, false).expect("a way");
         assert!(plan.complete);
         let end = *plan.points.last().expect("points");
         assert!(end.horizontal_distance(to) < 0.1, "{end:?}");
@@ -694,7 +898,8 @@ mod tests {
             ([18.0, 26.0], [-6.0, -5.0]),
         ]);
         let (from, to) = (at(0.0, 0.0), at(22.0, 0.0));
-        let plan = find_path(&ground, from, to, None, false).expect("a partial way");
+        let plan =
+            find_path(&ground, from, to, None, MOB_BODY.radius_m, false).expect("a partial way");
         assert!(!plan.complete);
         let end = *plan.points.last().expect("points");
         assert!(end.x < 18.0 && end.x > 15.5, "stands at the wall: {end:?}");
@@ -702,12 +907,85 @@ mod tests {
     }
 
     #[test]
+    fn a_partial_way_ends_at_the_nearest_place_unless_the_search_radius_holds_it() {
+        /// A goal this far past the search's radius, m.
+        const PAST_RADIUS_M: f32 = 12.0;
+        let walked = |mut plan: PathPlan| {
+            while plan.next_point().is_some() {
+                plan.advance();
+            }
+            plan
+        };
+        // A box of walls around the goal: the way ends at the place nearest it.
+        let boxed = Walls(vec![
+            ([18.0, 19.0], [-6.0, 6.0]),
+            ([25.0, 26.0], [-6.0, 6.0]),
+            ([18.0, 26.0], [5.0, 6.0]),
+            ([18.0, 26.0], [-6.0, -5.0]),
+        ]);
+        let plan = find_path(
+            &boxed,
+            at(0.0, 0.0),
+            at(22.0, 0.0),
+            None,
+            MOB_BODY.radius_m,
+            false,
+        )
+        .expect("a partial way");
+        assert!(!plan.complete && !plan.held_by_radius);
+        assert!(!plan.walked_to_nearest(), "not walked yet");
+        assert!(walked(plan).walked_to_nearest());
+        // A goal past the radius on open ground: the radius holds the way short of it.
+        let far = find_path(
+            &Walls(Vec::new()),
+            at(0.0, 0.0),
+            at(SEARCH_RADIUS_M + PAST_RADIUS_M, 0.0),
+            None,
+            MOB_BODY.radius_m,
+            false,
+        )
+        .expect("a partial way");
+        assert!(!far.complete && far.held_by_radius);
+        assert!(!walked(far).walked_to_nearest());
+        // A whole way ends at its goal, not short of it.
+        let whole = find_path(
+            &two_walls(),
+            at(0.0, 0.0),
+            at(14.0, 0.0),
+            None,
+            MOB_BODY.radius_m,
+            false,
+        )
+        .expect("a way");
+        assert!(whole.complete && !whole.held_by_radius);
+        assert!(!walked(whole).walked_to_nearest());
+    }
+
+    #[test]
     fn no_step_nearer_gives_no_way_and_a_walked_way_ends() {
         let ground = Walls(vec![([-2.0, 2.0], [-2.0, 2.0])]);
         // The mob stands in a closed place it may walk out of: the goal is behind it.
         let shut = Walls(vec![([0.5, 100.0], [-100.0, 100.0])]);
-        assert!(find_path(&shut, at(0.0, 0.0), at(10.0, 0.0), None, false).is_none());
-        let mut plan = find_path(&ground, at(-6.0, 0.0), at(6.0, 0.0), None, false).expect("a way");
+        assert!(
+            find_path(
+                &shut,
+                at(0.0, 0.0),
+                at(10.0, 0.0),
+                None,
+                MOB_BODY.radius_m,
+                false
+            )
+            .is_none()
+        );
+        let mut plan = find_path(
+            &ground,
+            at(-6.0, 0.0),
+            at(6.0, 0.0),
+            None,
+            MOB_BODY.radius_m,
+            false,
+        )
+        .expect("a way");
         while plan.next_point().is_some() {
             plan.advance();
         }
@@ -745,7 +1023,10 @@ mod tests {
         assert_eq!(answers.len(), asks.len(), "every ask is answered");
         for ((answer, id), (from, to)) in answers.iter().zip(ids).zip(asks) {
             assert_eq!((answer.mob, answer.id), (MOB, id));
-            assert_eq!(answer.plan, find_path(&two_walls(), from, to, None, false));
+            assert_eq!(
+                answer.plan,
+                find_path(&two_walls(), from, to, None, MOB_BODY.radius_m, false)
+            );
         }
     }
 
@@ -790,7 +1071,8 @@ mod tests {
             ..at(1.0, 1.0)
         };
         let to = at(3.0, 3.0);
-        let plan = find_path_with(&Deck, from, to, None, false, SAME_FLOOR).expect("a way");
+        let plan = find_path_with(&Deck, from, to, None, MOB_BODY.radius_m, false, SAME_FLOOR)
+            .expect("a way");
         assert!(plan.complete, "{plan:?}");
         let mut last = from;
         for point in &plan.points {
@@ -818,7 +1100,7 @@ mod tests {
         assert_eq!(answers[0].id, id);
         assert_eq!(
             answers[0].plan,
-            find_path_with(&Deck, from, to, None, false, SAME_FLOOR)
+            find_path_with(&Deck, from, to, None, MOB_BODY.radius_m, false, SAME_FLOOR)
         );
     }
 

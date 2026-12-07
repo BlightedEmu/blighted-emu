@@ -50,6 +50,17 @@ instance_request_timeout_ms = 65000
 # Whether the mobs walk on the walk map: a mob then takes no step onto a place where its body
 # does not stand (beside a wall, on a pile of bricks). Left out, it is on.
 # mob_walk_map = false
+# Whether the client's camera moves and lifts a player's body. Keep it off (the default): the
+# server moves the body by the keys, the actions' motion and the level's floors alone; the camera
+# gives only the view direction and the aim, and the server's own place pulls a client that
+# stands elsewhere (each pull is a "player pull" line in the log, at most one a second for each
+# player). `true` is the old camera body, which trusts the client's camera for the body's place.
+# The environment variable NW_SIM_PLAYER_BODY_FROM_CAMERA does the same as this key.
+player_body_from_camera = false
+# How far the numbers of a player's own states run ahead of its client's input counter, in
+# records. Keep it 0 (the default while the camera does not move the body): the client then
+# corrects its own player to the server's place and animation, as on retail.
+own_state_lead = 0
 # The beach a new character goes to after the tutorial: "monarchs_bluffs" or "windsward". A
 # tutorial sim reads it. Left out (or "random"), each new character gets one of the two with
 # the same chance.

@@ -66,6 +66,11 @@ use super::outpost_rush::OutpostRushMatch;
 use super::queue::team_spot;
 use super::{MESSAGE_CHANNEL, Outgoing, Placement, Player, SimWorld, unix_ns};
 
+/// The game mode names of the matches of an instance sim (`IfInGameMode GameModeName` of the
+/// action lists: `Arena3v3`, `OutpostRush`; the capture the flag queue entry `CaptureTheFlag`).
+const ARENA_GAME_MODE: &str = "Arena3v3";
+const OUTPOST_RUSH_GAME_MODE: &str = "OutpostRush";
+const CAPTURE_THE_FLAG_GAME_MODE: &str = "CaptureTheFlag";
 /// The script states (Observed).
 const PREGAME: u8 = 0;
 const BETWEEN_ROUNDS: u8 = 1;
@@ -295,6 +300,35 @@ impl ArenaMatches {
                     .as_ref()
                     .and_then(|running| running.raid_seat_of(number))
             })
+    }
+}
+
+impl ArenaMatches {
+    /// The game mode name of the match that seats player `number` on this sim (`Arena3v3`,
+    /// `OutpostRush`, `CaptureTheFlag`: the `GameModeName` values of the action lists and the
+    /// queue entry names); `None` for a player in none.
+    pub(super) fn game_mode_of(&self, number: u64) -> Option<&'static str> {
+        if self
+            .running
+            .as_ref()
+            .is_some_and(|running| running.of(number).is_some())
+        {
+            Some(ARENA_GAME_MODE)
+        } else if self
+            .outpost_rush
+            .as_ref()
+            .is_some_and(|running| running.raid_seat_of(number).is_some())
+        {
+            Some(OUTPOST_RUSH_GAME_MODE)
+        } else if self
+            .capture_the_flag
+            .as_ref()
+            .is_some_and(|running| running.raid_seat_of(number).is_some())
+        {
+            Some(CAPTURE_THE_FLAG_GAME_MODE)
+        } else {
+            None
+        }
     }
 }
 

@@ -14,14 +14,16 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use nw_messages::{BodyCodec, ClientInputMsg, RECEIVE_INPUT_FROM_CLIENT_TYPE_INDEX, WorldPosition};
+use nw_messages::{
+    BodyCodec, ClientInputMsg, InputDevice, RECEIVE_INPUT_FROM_CLIENT_TYPE_INDEX, WorldPosition,
+};
 use nw_reflect::{LoginToken, REGISTRATION_STATUS_AUTHORIZED};
 use nw_sim_core::{Ground, Position};
 use reqwest::Client;
 use thiserror::Error;
 
 use crate::play::{say_in_area, send_time_sync};
-use crate::record_walk::{InputDevice, RecordWalker};
+use crate::record_walk::RecordWalker;
 use crate::rep::{RepClient, RepError};
 use crate::route::Route;
 use crate::udp::{Hold, RepOutcome, RunError, run_rep_with};

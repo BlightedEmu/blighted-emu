@@ -1,15 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! `player-abilities`: builds the player ability table (`combat/player-abilities.json`, read by
-//! `nw_content::player_abilities`) from the game paks and the content bundle (abilities design
-//! note, 2026-10-31).
+//! `nw_content::player_abilities`) from the game paks: the client's input action names in
+//! input-number order.
 //!
-//! Each ability list of the player grid with `WeaponRequirements` goes with the first weapon
-//! stance (by `MannequinTag` cell) whose items have one of those item classes. The table keeps
-//! every action of the list, each entry of each fragment they play that the weapon's tag states
-//! can pick ([`possible_tags`]; its tags, length, `CAGE-Named` markers, transitions and hit, as a
-//! basic attack's, [`crate::player_attacks`]), the
-//! `Cooldowns_Player` times and `ManaCosts_Player` costs the actions name, and the `SpellData`
-//! row of each cast.
+//! It also holds the list builder of the player grid ([`list_of`], used by
+//! [`crate::player_cage`]): a list with `WeaponRequirements` goes with the first weapon stance
+//! (by `MannequinTag` cell) whose items have one of those item classes. A built list keeps every
+//! action, each entry of each fragment they play that the weapon's tag states can pick
+//! ([`possible_tags`]; its tags, length, `CAGE-Named` markers, transitions and hit, as a basic
+//! attack's, [`crate::player_attacks`]), the `Cooldowns_Player` times and `ManaCosts_Player`
+//! costs that its actions and fragment entries name ([`table_ids`]), and the `SpellData` row of
+//! each cast (abilities design note, 2026-10-31).
 
 #[cfg(test)]
 use std::collections::BTreeSet;
@@ -17,19 +18,20 @@ use std::collections::{BTreeMap, HashMap};
 
 use nw_content::generated::{SpellData, Tables};
 use nw_content::player_abilities::{
-    AbilityCast, AbilityList, FragmentMarker, FragmentRow, FragmentTransition, HEARTGEM_CLASS,
-    ListAction, PlayerAbilities, SpellProjectile, SpellRow, TransitionTo,
+    AbilityCast, AbilityList, FragmentCast, FragmentMarker, FragmentRow, FragmentTransition,
+    ListAction, ManaPay, PlayerAbilities, SpellProjectile, SpellRow, TransitionTo,
 };
 use nw_content::player_attacks::stance_tags;
 use nw_formats::input_profile::input_actions;
 use nw_formats::mannequin::{
     ActionList, Condition, Fragment, GridList, ProcClip, TagChange, TagDefinition, TagGroup,
+    shared_condition,
 };
 
 use crate::melee_shapes::{WeaponBody, ends_in_loop, ms};
 use crate::player_attacks::{
-    AnimationSources, BundleRows, NAMED_CLIP, NAMED_CLIP_NAME, WeaponStance, fragment_attack,
-    weapon_body,
+    AnimationSources, BundleRows, CAST_CLIP, ClipPlay, NAMED_CLIP, NAMED_CLIP_NAME, SPELL_NAME,
+    WeaponStance, fragment_attack, weapon_body,
 };
 
 /// Milliseconds per second.
@@ -37,7 +39,7 @@ const MS_PER_S: u64 = 1_000;
 /// The client's input profile: the actions of every input number.
 const INPUT_PROFILE: &str = "libs/config/defaultprofile.xml";
 /// The clip that moves a running action on to another, and its parameters.
-const TRANSITION_CLIP: &str = "CAGE-TransitionInstant";
+pub(crate) const TRANSITION_CLIP: &str = "CAGE-TransitionInstant";
 /// The clip that keeps a press for the instant clip after it on its layer.
 const BUFFERED_TRANSITION_CLIP: &str = "CAGE-TransitionBuffered";
 const TRANSITION_ACTION: &str = "NewAction";
@@ -46,16 +48,13 @@ const TRANSITION_INPUT: &str = "Input";
 const TRANSITION_CONDITION: &str = "Condition";
 /// The input profile's input that is always on: a transition that names it needs no input.
 const ALWAYS_ON_INPUT: &str = "Test_AlwaysTrue";
-/// The player grid's heart rune ability list (`playerdata/cage/`).
-const RUNE_LIST_FILE: &str = "playeractions_ability_runes.actionlist";
+/// The clip that makes the player pay a mana cost, and its cost id.
+const PAY_MANA_CLIP: &str = "CAGE-PayManaCost";
+const PAY_MANA_COST_ID: &str = "CostID";
 
 /// What the build made and left out.
 #[derive(Debug, Default)]
 pub struct PlayerAbilitiesReport {
-    /// Ability lists written.
-    pub lists: usize,
-    /// Actions written.
-    pub actions: usize,
     /// Input action names written.
     pub inputs: usize,
     /// Each list or part left out, and why.
@@ -63,7 +62,7 @@ pub struct PlayerAbilitiesReport {
 }
 
 /// The rows of the data tables an ability list reads.
-struct AbilityRows<'a> {
+pub(crate) struct AbilityRows<'a> {
     /// `Cooldowns_Player` time, ms, by lowercase ability id.
     cooldowns: HashMap<String, (String, u64)>,
     /// `ManaCosts_Player` cost by lowercase cost id.
@@ -73,7 +72,7 @@ struct AbilityRows<'a> {
 }
 
 impl<'a> AbilityRows<'a> {
-    fn of(tables: &'a Tables) -> Self {
+    pub(crate) fn of(tables: &'a Tables) -> Self {
         Self {
             cooldowns: tables
                 .cooldown_data
@@ -169,40 +168,65 @@ fn spell_projectile(
     name: &str,
     row: &SpellData,
 ) -> Option<SpellProjectile> {
-    let (range_m, radius_m, hit_scan) =
-        *sources.ranged.get(&(profile.to_owned(), name.to_owned()))?;
-    let flight = if hit_scan {
+    let shot = *sources.ranged.get(&(profile.to_owned(), name.to_owned()))?;
+    let flight = if shot.hit_scan {
         None
     } else {
         let prefab = row.spell_prefab_path.as_deref()?.to_lowercase();
         Some(*sources.flights.get(&prefab)?)
     };
     Some(SpellProjectile {
-        range_m,
-        radius_m,
+        range_m: shot.range_m,
+        radius_m: shot.radius_m,
         flight,
     })
 }
 
-/// The weapon stance of the item classes `classes` (any case): the first whose `MannequinTag`
-/// cell names one of them (`1H_Melee,Sword` for `Sword`), else the first whose items have one
-/// (`2HAxe` items are `2H_Melee,GreatAxe`). The tag comes first because tools carry weapon
-/// classes too (the fleshing knife items are of class `Sword`, Observed in the bundle).
-fn stance_of<'a>(rows: &'a BundleRows, classes: &[String]) -> Option<&'a String> {
-    let wanted = |class: &str| {
-        classes
+/// The weapon stance of each item class of `classes` (any case), in their order, each once: the
+/// first whose `MannequinTag` cell names the class (`1H_Melee,Sword` for `Sword`), else the first
+/// whose items have it (`2HAxe` items are `2H_Melee,GreatAxe`). The tag comes first because tools
+/// carry weapon classes too (the fleshing knife items are of class `Sword`, Observed in the
+/// bundle). A list of several classes has the stance of each: the firearms list
+/// (`playeractions_firearms.actionlist`, `Musket` and `Blunderbuss`) plays the musket's shots
+/// and the blunderbuss's.
+fn stances_of<'a>(rows: &'a BundleRows, classes: &[String]) -> Vec<&'a String> {
+    let mut stances: Vec<&String> = Vec::new();
+    for class in classes {
+        let named = |own: &str| own.eq_ignore_ascii_case(class);
+        let stance = rows
+            .weapon_classes
+            .keys()
+            .find(|cell| stance_tags(cell).iter().any(|tag| named(tag)))
+            .or_else(|| {
+                rows.weapon_classes
+                    .iter()
+                    .find(|(_, own)| own.iter().any(|own| named(own)))
+                    .map(|(cell, _)| cell)
+            });
+        if let Some(stance) = stance
+            && !stances.contains(&stance)
+        {
+            stances.push(stance);
+        }
+    }
+    stances
+}
+
+/// A weapon stance of an action list ([`stances_of`]): its `MannequinTag` cell, its rows and its
+/// body.
+struct ListStance<'a> {
+    cell: &'a str,
+    weapon: &'a WeaponStance,
+    body: Result<Option<WeaponBody<'a>>, String>,
+}
+
+impl ListStance<'_> {
+    /// The entry of tags `entry` holds every tag of this stance's cell.
+    fn held_by(&self, entry: &[&str]) -> bool {
+        stance_tags(self.cell)
             .iter()
-            .any(|wanted| wanted.eq_ignore_ascii_case(class))
-    };
-    rows.weapon_classes
-        .keys()
-        .find(|cell| stance_tags(cell).iter().any(|tag| wanted(tag)))
-        .or_else(|| {
-            rows.weapon_classes
-                .iter()
-                .find(|(_, own)| own.iter().any(|class| wanted(class)))
-                .map(|(cell, _)| cell)
-        })
+            .all(|tag| entry.iter().any(|own| own.eq_ignore_ascii_case(tag)))
+    }
 }
 
 /// The `CAGE-Named` markers of `fragments`, by start; a marker that is the last clip of its
@@ -223,19 +247,25 @@ fn markers_of(fragments: &[&Fragment]) -> Vec<FragmentMarker> {
     markers
 }
 
-/// The `CAGE-TransitionInstant` clips of `fragments`, by start: each leads to an action of `list`
-/// (`NewAction`, else the action that plays its `NewFragment`: the ice gauntlet's Ice Storm intro
-/// goes on to `Ability_IceMagic_IceStorm_Aim`, the fragment of `IceMagic_IceStorm_AimSubState`),
-/// or to a `NewFragment` that no action plays ([`TransitionTo::Fragment`]); a
-/// clip that is the last of its layer has no end ([`FragmentTransition::end_ms`]). A clip's named condition is the one of `list`, else of
-/// another of the action lists `all` (the bow's aim fragment tests the archery list's); a name
-/// that none has stays a test that never holds. The buffer of a clip is the
+/// The `CAGE-TransitionInstant` clips of `fragments`, by start: each leads to its `NewAction`, else
+/// the running action goes on with its `NewFragment` ([`TransitionTo::Fragment`]), also when an
+/// action of the list plays that fragment. Observed (`player_magicgauntlet_ice.adb`, build
+/// 25810808): the Ice Storm intro goes on with `NewFragment="Ability_IceMagic_IceStorm_Aim"` and
+/// no `NewAction`; the intro action's `CastSpellRaycast` casts (the press that places the storm)
+/// test the aim fragment's `Magic_IsReady_Icestorm` marker, so the intro runs on through the aim.
+/// Before, live 2026-12-01: the clip started `IceMagic_IceStorm_AimSubState` (the action that
+/// plays the aim, activation `Not True`), the intro stopped, and no storm or cooldown followed the
+/// second press. A clip that is the last of its layer has no end
+/// ([`FragmentTransition::end_ms`]). A clip's named condition is the one of `list`, else the
+/// one of the character's one table `shared` ([`shared_condition`]: the bow's aim fragment tests
+/// the archery list's, the weapon lists' `CanAttack_*` read `Exhausted` of the global list); a
+/// name that none has stays a test that never holds. The buffer of a clip is the
 /// `CAGE-TransitionBuffered` clip of its layer that starts last before it with the same
 /// `NewAction` and `NewFragment`.
 fn transitions_of(
     fragments: &[&Fragment],
     list: &ActionList,
-    all: &[ActionList],
+    shared: &[(String, Condition)],
 ) -> Vec<FragmentTransition> {
     let mut transitions: Vec<FragmentTransition> = fragments
         .iter()
@@ -249,16 +279,8 @@ fn transitions_of(
             let to = named(TRANSITION_ACTION)
                 .map(|action| TransitionTo::Action(action.to_owned()))
                 .or_else(|| {
-                    let fragment = named(TRANSITION_FRAGMENT)?;
-                    Some(
-                        list.actions
-                            .iter()
-                            .find(|action| action.fragment.eq_ignore_ascii_case(fragment))
-                            .map_or_else(
-                                || TransitionTo::Fragment(fragment.to_owned()),
-                                |action| TransitionTo::Action(action.name.clone()),
-                            ),
-                    )
+                    named(TRANSITION_FRAGMENT)
+                        .map(|fragment| TransitionTo::Fragment(fragment.to_owned()))
                 })?;
             Some(FragmentTransition {
                 to,
@@ -268,7 +290,7 @@ fn transitions_of(
                     .map(str::to_owned),
                 condition: named(TRANSITION_CONDITION).map(|name| {
                     list.resolved_condition(name)
-                        .or_else(|| all.iter().find_map(|other| other.resolved_condition(name)))
+                        .or_else(|| shared_condition(shared, name))
                         .unwrap_or_else(|| Condition::External(name.to_owned()))
                 }),
                 start_ms: ms(clip.start_s),
@@ -279,6 +301,68 @@ fn transitions_of(
         .collect();
     transitions.sort_by_key(|transition| transition.start_ms);
     transitions
+}
+
+/// The `CAGE-CastSpell` clips of `fragments` that play for `tags` and whose spell does not fly
+/// (a flying one is the fragment's hit, [`fragment_attack`]), by start; a clip whose spell has
+/// no row goes into `skipped`.
+fn casts_of(
+    (sources, data): (&AnimationSources, &AbilityRows<'_>),
+    fragments: &[&Fragment],
+    tags: &[&str],
+    skipped: &mut Vec<(String, String)>,
+) -> Vec<FragmentCast> {
+    let mut casts = Vec::new();
+    for clip in fragments
+        .iter()
+        .flat_map(|fragment| fragment.clips_of(CAST_CLIP))
+    {
+        let condition = match sources.clip_play(clip, tags) {
+            ClipPlay::Always => None,
+            ClipPlay::When(condition) => Some(condition),
+            ClipPlay::Never => continue,
+        };
+        let name = clip.param(SPELL_NAME).unwrap_or_default();
+        let Some(spell) = data.spell(name, sources, skipped, true) else {
+            skipped.push((name.to_owned(), "cast clip spell: no row".to_owned()));
+            continue;
+        };
+        if spell.projectile.is_none() {
+            casts.push(FragmentCast {
+                spell,
+                start_ms: ms(clip.start_s),
+                condition,
+            });
+        }
+    }
+    casts.sort_by_key(|cast| cast.start_ms);
+    casts
+}
+
+/// The `CAGE-PayManaCost` clips of `fragments`, by start, with the mana of their cost ids; a
+/// cost id without a `ManaCosts_Player` row goes into `skipped`.
+fn mana_pays_of(
+    data: &AbilityRows<'_>,
+    fragments: &[&Fragment],
+    skipped: &mut Vec<(String, String)>,
+) -> Vec<ManaPay> {
+    let mut pays: Vec<ManaPay> = fragments
+        .iter()
+        .flat_map(|fragment| fragment.clips_of(PAY_MANA_CLIP))
+        .filter_map(|clip| {
+            let id = clip.param(PAY_MANA_COST_ID).unwrap_or_default();
+            let cost = data.mana_of(id);
+            if cost.is_none() {
+                skipped.push((id.to_owned(), "mana pay clip: no cost row".to_owned()));
+            }
+            Some(ManaPay {
+                cost: cost?,
+                start_ms: ms(clip.start_s),
+            })
+        })
+        .collect();
+    pays.sort_by_key(|pay| pay.start_ms);
+    pays
 }
 
 /// The start (ms) of the `CAGE-TransitionBuffered` clip of `fragment` that keeps a press for the
@@ -306,7 +390,7 @@ fn buffer_start_of(fragment: &Fragment, instant: &ProcClip) -> Option<u64> {
 /// The Mannequin tags that an action of `list` sets: as it starts, as it stops or in a branch
 /// (an `OnEnter` or `OnExit` of `Set`, in its default or a named case). A fragment entry that
 /// needs a tag no stance and no action of the weapon's lists gives never plays for the weapon.
-fn tags_set_in(list: &ActionList) -> Vec<String> {
+pub(crate) fn tags_set_in(list: &ActionList) -> Vec<String> {
     let mut tags: Vec<String> = list
         .actions
         .iter()
@@ -360,7 +444,11 @@ fn entry_tags_of(sources: &AnimationSources, name: &str, possible: &[String]) ->
 /// player bows `BowT1` to `BowT5` and `Bow` to the tutorial and mob bows), and the tags that an
 /// action of a grid list on for one of those classes sets ([`tags_set_in`]: the lists of a weapon
 /// run as one).
-fn possible_tags(sources: &AnimationSources, rows: &BundleRows, list: &GridList) -> Vec<String> {
+pub(crate) fn possible_tags(
+    sources: &AnimationSources,
+    rows: &BundleRows,
+    list: &GridList,
+) -> Vec<String> {
     let names = |class: &String| {
         list.weapon_classes
             .iter()
@@ -398,29 +486,180 @@ fn tested_ids(condition: &Condition, cooldowns: &mut Vec<String>, costs: &mut Ve
             }
         }
         Condition::Not(part) => tested_ids(part, cooldowns, costs),
-        Condition::Cooldown(id) => cooldowns.push(id.clone()),
+        Condition::Cooldown(test) => cooldowns.push(test.ability.clone()),
         Condition::ManaCost { cost, .. } => costs.push(cost.clone()),
         _ => {}
     }
 }
 
+/// The cooldown ids and the mana cost ids of the rows that the list of `actions` and `fragments`
+/// holds, in order: those that each condition the runner tests in it names ([`tested_ids`]),
+/// and those of the actions' ability parts. The runner looks a row up by its id in the lists
+/// (`CageRunner::mana_cost`, `CageRunner::cooldown_ms`), and a cost that no list holds holds for
+/// no mana. The conditions are those of an action (activation, deactivation, casts, tag and
+/// state activities with their cases, tag group clears, fragment cases, the heart rune charge)
+/// and of a fragment entry (transitions, casts). A fragment's hit reads its conditions with the
+/// player's own facts, which answer no cost or cooldown test. Before, the fragment entries'
+/// conditions were not read: no list held `FireStaff_Heavy`, which only the transition of the
+/// fire staff's charge to its heavy cast tests, and the charge never went on to the heavy cast
+/// (client trace 2026-12-06: the client played the heavy cast 19 records after the charge
+/// started, and the clip starts at 0.667 s; the runner held the charge to its end).
+fn table_ids(actions: &[ListAction], fragments: &[FragmentRow]) -> (Vec<String>, Vec<String>) {
+    let mut cooldowns = Vec::new();
+    let mut costs = Vec::new();
+    for action in actions {
+        let tag_branches = action
+            .tag_activities
+            .iter()
+            .flat_map(|activity| activity_conditions(&activity.condition, &activity.cases));
+        let state_branches = action
+            .state_activities
+            .iter()
+            .flat_map(|activity| activity_conditions(&activity.condition, &activity.cases));
+        let conditions = action
+            .activation
+            .iter()
+            .chain(&action.deactivation)
+            .chain(action.casts.iter().map(|cast| &cast.condition))
+            .chain(tag_branches)
+            .chain(state_branches)
+            .chain(action.group_clears.iter().map(|clear| &clear.condition))
+            .chain(action.fragment_cases.iter().map(|case| &case.condition))
+            .chain(action.charge_take.iter().map(|take| &take.condition));
+        for condition in conditions {
+            tested_ids(condition, &mut cooldowns, &mut costs);
+        }
+        if let Some(ability) = &action.ability {
+            cooldowns.extend(ability.starts_cooldowns.iter().cloned());
+            cooldowns.extend(
+                ability
+                    .fragment_cooldowns
+                    .iter()
+                    .map(|cooldown| cooldown.ability.clone()),
+            );
+            cooldowns.extend(ability.needs_ready.iter().cloned());
+            costs.extend(ability.mana_cost.iter().cloned());
+        }
+    }
+    let fragment_conditions = fragments.iter().flat_map(|fragment| {
+        let casts = fragment
+            .casts
+            .iter()
+            .filter_map(|cast| cast.condition.as_ref());
+        fragment
+            .transitions
+            .iter()
+            .filter_map(|transition| transition.condition.as_ref())
+            .chain(casts)
+    });
+    for condition in fragment_conditions {
+        tested_ids(condition, &mut cooldowns, &mut costs);
+    }
+    (cooldowns, costs)
+}
+
+/// The condition of the branches an activity is in, `branch`, and those of its `<Conditional>`
+/// cases `cases`.
+fn activity_conditions<'a, Case>(
+    branch: &'a Condition,
+    cases: &'a [(Condition, Case)],
+) -> impl Iterator<Item = &'a Condition> {
+    std::iter::once(branch).chain(cases.iter().map(|(condition, _)| condition))
+}
+
+/// What the fragment rows of one action list are read from: the animation sources, the bundle
+/// rows, the ability rows, and the list with the character's named conditions it reads.
+type FragmentSources<'a> = (
+    &'a AnimationSources,
+    &'a BundleRows,
+    &'a AbilityRows<'a>,
+    (&'a ActionList, &'a [(String, Condition)]),
+);
+
+/// The player database entry of fragment `fragment_name` for the tag state `entry`, as its root
+/// scope among `scopes` looks it up: with that scope's own tags added
+/// ([`nw_formats::mannequin::ControllerDef::scope_tags`]). The root scope is the one first in
+/// `<ScopeDefs>` (Inferred: Mannequin runs an action's fragment on the lowest scope of its
+/// scope mask). Observed (`playermalecontrollerdefs.xml` and `player_rifle.adb`, build
+/// 25810808): `Ability_Musket_LoadChargeShot_UB` plays on `OffhandTransition` alone, whose tag
+/// is `Offhand`; its `Offhand+2H_Ranged+Rifle` entry holds the clip, and its `2H_Ranged+Rifle`
+/// entry holds procedural clips only.
+fn root_scope_entry<'a>(
+    sources: &'a AnimationSources,
+    fragment_name: &str,
+    entry: &[&str],
+    scopes: &[String],
+) -> Option<&'a Fragment> {
+    let controller = &sources.controller;
+    let root = scopes
+        .iter()
+        .filter_map(|scope| {
+            Some((
+                controller.scopes.iter().position(|own| own == scope)?,
+                scope,
+            ))
+        })
+        .min()
+        .map(|(_, scope)| scope);
+    let scoped: Vec<&str> = entry
+        .iter()
+        .copied()
+        .chain(
+            root.into_iter()
+                .flat_map(|scope| controller.scope_tags(scope))
+                .map(String::as_str),
+        )
+        .collect();
+    sources.player_fragment_any_case(fragment_name, &scoped)
+}
+
 /// The row of the entry of fragment `fragment_name` for the tag state `entry` (the entry's own
-/// tags), which action `action_name` of `action_list` plays with the weapon stance `weapon` and
-/// its `body`: its player and attach database entries for those tags, length, scopes, markers,
-/// transitions and hit. `None` when neither database has an entry for them.
+/// tags), which action `action_name` of `action_list` (whose transitions read the character's
+/// named conditions `shared`) plays with one of the list's weapon stances `stances`: the stance
+/// whose cell tags the entry holds, else the first with a hit for the entry, else the first. Its
+/// player database entry on its root scope ([`root_scope_entry`]) and that stance's attach
+/// database entry for those tags, length, scopes, markers, transitions, hit, area casts and mana
+/// pays (what the build leaves out goes into `skipped`). `None` when neither database has an
+/// entry for them. Observed (build 25810808): the firearms list's `Firearm_Shoot_Primary_UpperBody`
+/// entry `2H_Ranged+Aim` holds no stance's cell and hits `MusketAttack1` with the musket
+/// stance, the entry `2H_Ranged+Blunderbuss+Aim+TEMP_WeaponMaster` hits
+/// `Blunderbuss_ZeroDamage_Mortar` with the blunderbuss stance.
 fn fragment_row(
-    (sources, rows, action_list): (&AnimationSources, &BundleRows, &ActionList),
-    (weapon, body): (
-        Option<&WeaponStance>,
-        Option<&Result<Option<WeaponBody<'_>>, String>>,
-    ),
+    (sources, rows, data, (action_list, shared)): FragmentSources<'_>,
+    stances: &[ListStance<'_>],
     action_name: &str,
     fragment_name: &str,
     entry: &[&str],
+    skipped: &mut Vec<(String, String)>,
 ) -> Option<FragmentRow> {
-    let player = sources.player_fragment_any_case(fragment_name, entry);
-    let attach = weapon
-        .and_then(|weapon| weapon.attach.as_ref())
+    let scopes = sources.controller.scopes_of(fragment_name, entry);
+    let player = root_scope_entry(sources, fragment_name, entry, scopes);
+    let mine = |stance: &ListStance<'_>| {
+        fragment_attack(
+            sources,
+            rows,
+            stance.weapon,
+            stance.body.as_ref(),
+            entry,
+            action_name,
+            fragment_name,
+        )
+    };
+    let candidates: Vec<&ListStance<'_>> = match stances.iter().find(|stance| stance.held_by(entry))
+    {
+        Some(holder) => vec![holder],
+        None => stances.iter().collect(),
+    };
+    let mut mined = candidates.into_iter().map(|stance| (stance, mine(stance)));
+    let chosen = match mined.next() {
+        Some((first, Err(why))) => mined
+            .find(|(_, hit)| hit.is_ok())
+            .or(Some((first, Err(why)))),
+        first => first,
+    };
+    let attach = chosen
+        .as_ref()
+        .and_then(|(stance, _)| stance.weapon.attach.as_ref())
         .and_then(|path| sources.attach.get(path))
         .and_then(|adb| {
             let found = adb
@@ -433,19 +672,10 @@ fn fragment_row(
     if found.is_empty() {
         return None;
     }
-    let hit = match (weapon, body) {
-        (Some(weapon), Some(body)) => fragment_attack(
-            sources,
-            rows,
-            weapon,
-            body.as_ref(),
-            entry,
-            action_name,
-            fragment_name,
-        )
-        .ok(),
-        _ => None,
-    };
+    let hit = chosen.and_then(|(_, hit)| {
+        hit.map_err(|why| skipped.push((format!("{action_name} hit"), why)))
+            .ok()
+    });
     let length_ms = hit.as_ref().map_or_else(
         || {
             player
@@ -457,38 +687,64 @@ fn fragment_row(
     Some(FragmentRow {
         name: fragment_name.to_owned(),
         tags: entry.iter().map(|tag| (*tag).to_owned()).collect(),
-        scopes: sources.controller.scopes_of(fragment_name, entry).to_vec(),
+        scopes: scopes.to_vec(),
         length_ms,
         loops: found.iter().any(|fragment| ends_in_loop(fragment)),
         markers: markers_of(&found),
-        transitions: transitions_of(&found, action_list, &sources.actions),
+        transitions: transitions_of(&found, action_list, shared),
         hit,
+        casts: casts_of((sources, data), &found, entry, skipped),
+        mana_pays: mana_pays_of(data, &found, skipped),
     })
 }
 
-/// The ability list of the grid list `list`, whose action list is `action_list`.
-fn list_of(
+/// The ability list of the grid list `list`, whose action list is `action_list` and whose
+/// transitions read the character's named conditions `shared` ([`shared_conditions`]), in the
+/// tag states of the tags `possible`, with the rows of the fragments its actions play in place
+/// of their own (`in_place`: the action and the fragment).
+///
+/// [`shared_conditions`]: nw_formats::mannequin::shared_conditions
+pub(crate) fn list_of(
     (sources, rows, data): (&AnimationSources, &BundleRows, &AbilityRows<'_>),
     list: &GridList,
-    action_list: &ActionList,
-    possible: &[String],
+    (action_list, shared): (&ActionList, &[(String, Condition)]),
+    (possible, in_place): (&[String], &[(String, String)]),
     skipped: &mut Vec<(String, String)>,
 ) -> AbilityList {
     let actions = &action_list.actions;
     let label = list.weapon_classes.join("+");
-    let cell = stance_of(rows, &list.weapon_classes);
-    if cell.is_none() {
+    let cells = stances_of(rows, &list.weapon_classes);
+    if cells.is_empty() {
         skipped.push((label, "no weapon stance has these item classes".to_owned()));
     }
-    let weapon = cell.and_then(|cell| rows.weapons.get(cell));
-    let body = weapon.map(|weapon| weapon_body(&sources.bodies, weapon));
+    let stances: Vec<ListStance<'_>> = cells
+        .into_iter()
+        .filter_map(|cell| {
+            let weapon = rows.weapons.get(cell)?;
+            Some(ListStance {
+                cell,
+                weapon,
+                body: weapon_body(&sources.bodies, weapon),
+            })
+        })
+        .collect();
     let mut fragments: Vec<FragmentRow> = Vec::new();
-    // Each fragment an action plays, then each one a transition switches a running action to,
-    // with the action it belongs to.
+    // Each fragment an action plays (its own and the fragment of each of its fragment cases,
+    // `ChangeActionFragment`), then each one a transition switches a running action to, with
+    // the action it belongs to. The runner plays a case's fragment with that fragment's row
+    // (`nw_sim_core::cage_runner`): without the row it has no transition, no marker and no
+    // length (live 2026-12-07: the Wind Chill `Ability_IceMagic_WindChill_Aim_Long` of the
+    // `WindChillEnduringChill` perk held the upper body for 15 s, where the client played the
+    // outro after 1.5 s).
     let mut wanted: Vec<(String, String)> = actions
         .iter()
-        .filter(|action| !action.fragment.is_empty())
-        .map(|action| (action.name.clone(), action.fragment.clone()))
+        .flat_map(|action| {
+            std::iter::once(&action.fragment)
+                .chain(action.fragment_cases.iter().map(|case| &case.fragment))
+                .filter(|fragment| !fragment.is_empty())
+                .map(|fragment| (action.name.clone(), fragment.clone()))
+        })
+        .chain(in_place.iter().cloned())
         .collect();
     let mut next = 0;
     while let Some((action_name, fragment_name)) = wanted.get(next).cloned() {
@@ -502,11 +758,12 @@ fn list_of(
         for entry_tags in entry_tags_of(sources, &fragment_name, possible) {
             let entry: Vec<&str> = entry_tags.iter().map(String::as_str).collect();
             let row = fragment_row(
-                (sources, rows, action_list),
-                (weapon, body.as_ref()),
+                (sources, rows, data, (action_list, shared)),
+                &stances,
                 &action_name,
                 &fragment_name,
                 &entry,
+                skipped,
             );
             let Some(row) = row else {
                 continue;
@@ -524,53 +781,39 @@ fn list_of(
             fragments.push(row);
         }
     }
-    let mut cooldown_ids = Vec::new();
-    let mut cost_ids = Vec::new();
     let list_actions: Vec<ListAction> = actions
         .iter()
-        .map(|action| {
-            for condition in action.activation.iter().chain(&action.deactivation) {
-                tested_ids(condition, &mut cooldown_ids, &mut cost_ids);
-            }
-            for cast in &action.casts {
-                tested_ids(&cast.condition, &mut cooldown_ids, &mut cost_ids);
-            }
-            if let Some(ability) = &action.ability {
-                cooldown_ids.extend(ability.starts_cooldowns.iter().cloned());
-                cooldown_ids.extend(ability.needs_ready.iter().cloned());
-                cost_ids.extend(ability.mana_cost.iter().cloned());
-            }
-            ListAction {
-                name: action.name.clone(),
-                fragment: action.fragment.clone(),
-                activation: action.activation.clone(),
-                deactivation: action.deactivation.clone(),
-                tag_activities: action.tag_activities.clone(),
-                ability: action.ability.clone(),
-                charge_take: action.charge_take.clone(),
-                move_clears: action.move_clears.clone(),
-                group_clears: action.group_clears.clone(),
-                casts: action
-                    .casts
-                    .iter()
-                    .filter_map(|cast| {
-                        let spell = data.spell(&cast.spell, sources, skipped, true);
-                        if spell.is_none() {
-                            skipped.push((
-                                action.name.clone(),
-                                format!("spell {}: no row", cast.spell),
-                            ));
-                        }
-                        Some(AbilityCast {
-                            condition: cast.condition.clone(),
-                            kind: cast.kind,
-                            spell: spell?,
-                        })
+        .map(|action| ListAction {
+            name: action.name.clone(),
+            fragment: action.fragment.clone(),
+            activation: action.activation.clone(),
+            deactivation: action.deactivation.clone(),
+            tag_activities: action.tag_activities.clone(),
+            ability: action.ability.clone(),
+            charge_take: action.charge_take.clone(),
+            move_clears: action.move_clears.clone(),
+            group_clears: action.group_clears.clone(),
+            fragment_cases: action.fragment_cases.clone(),
+            state_activities: action.state_activities.clone(),
+            casts: action
+                .casts
+                .iter()
+                .filter_map(|cast| {
+                    let spell = data.spell(&cast.spell, sources, skipped, true);
+                    if spell.is_none() {
+                        skipped
+                            .push((action.name.clone(), format!("spell {}: no row", cast.spell)));
+                    }
+                    Some(AbilityCast {
+                        condition: cast.condition.clone(),
+                        kind: cast.kind,
+                        spell: spell?,
                     })
-                    .collect(),
-            }
+                })
+                .collect(),
         })
         .collect();
+    let (cooldown_ids, cost_ids) = table_ids(&list_actions, &fragments);
     let cooldowns_ms: BTreeMap<String, u64> = cooldown_ids
         .iter()
         .filter_map(|id| data.cooldowns.get(&id.to_lowercase()).cloned())
@@ -629,56 +872,14 @@ fn groups_of(tags: &TagDefinition, actions: &[ListAction]) -> Vec<TagGroup> {
         .collect()
 }
 
-/// The ability table of `sources` and the data `tables`, with what it left out.
-pub fn build_abilities(
-    sources: &AnimationSources,
-    rows: &BundleRows,
-    tables: &Tables,
-) -> (PlayerAbilities, PlayerAbilitiesReport) {
-    let data = AbilityRows::of(tables);
+/// The ability table of `sources`, with what it left out.
+pub fn build_abilities(sources: &AnimationSources) -> (PlayerAbilities, PlayerAbilitiesReport) {
     let mut report = PlayerAbilitiesReport::default();
-    let lists: Vec<AbilityList> = sources
-        .grid
-        .iter()
-        .filter_map(rune_or_weapon_list)
-        .filter_map(|list| {
-            let list = &list;
-            let path = list.pak_path();
-            let Some(index) = sources.action_paths.iter().position(|own| *own == path) else {
-                report
-                    .skipped
-                    .push((path, "the action list is not in the paks".to_owned()));
-                return None;
-            };
-            Some(list_of(
-                (sources, rows, &data),
-                list,
-                &sources.actions[index],
-                &possible_tags(sources, rows, list),
-                &mut report.skipped,
-            ))
-        })
-        .collect();
-    report.lists = lists.len();
-    report.actions = lists.iter().map(|list| list.actions.len()).sum();
     let inputs = input_names(sources, &mut report.skipped);
     report.inputs = inputs.len();
     report.skipped.sort();
     report.skipped.dedup();
-    (PlayerAbilities { lists, inputs }, report)
-}
-
-/// The grid's ability list `list` as the engine runs it: a list with `WeaponRequirements` as it
-/// is, the heart rune list ([`RUNE_LIST_FILE`]) on the heart rune item class, any other list
-/// (the character's own actions) not at all.
-fn rune_or_weapon_list(list: &GridList) -> Option<GridList> {
-    if !list.weapon_classes.is_empty() {
-        return Some(list.clone());
-    }
-    list.pak_path().ends_with(RUNE_LIST_FILE).then(|| GridList {
-        weapon_classes: vec![HEARTGEM_CLASS.to_owned()],
-        ..list.clone()
-    })
+    (PlayerAbilities { inputs }, report)
 }
 
 /// The client's input action names in input-number order, from the input profile of
@@ -707,6 +908,9 @@ mod tests {
     const PREFAB: &str = "Items/Weapons/FireSiege_Projectile_Scorched_Earth";
     const RANGE_M: f32 = 30.0;
     const RADIUS_M: f32 = 0.3;
+    /// The test shots' flat indexes in the ranged attack database.
+    const SIEGE_SHOT: u64 = 0;
+    const BEAM_SHOT: u64 = 1;
     const FLIGHT: Flight = Flight {
         base_speed_mps: 25.0,
         extra_speed_mps: 0.0,
@@ -722,6 +926,8 @@ mod tests {
             actions: Vec::new(),
             action_paths: Vec::new(),
             grid: Vec::new(),
+            grid_aliases: Vec::new(),
+            grid_rules: Vec::new(),
             controller: nw_formats::mannequin::ControllerDef::default(),
             tags: nw_formats::mannequin::TagDefinition::default(),
             sheathe: None,
@@ -729,13 +935,27 @@ mod tests {
             ranged: HashMap::from([
                 (
                     (PROFILE.to_owned(), SIEGE.to_owned()),
-                    (RANGE_M, RADIUS_M, false),
+                    crate::player_attacks::RangedShot {
+                        index: SIEGE_SHOT,
+                        range_m: RANGE_M,
+                        radius_m: RADIUS_M,
+                        hit_scan: false,
+                    },
                 ),
-                ((PROFILE.to_owned(), BEAM.to_owned()), (RANGE_M, 0.0, true)),
+                (
+                    (PROFILE.to_owned(), BEAM.to_owned()),
+                    crate::player_attacks::RangedShot {
+                        index: BEAM_SHOT,
+                        range_m: RANGE_M,
+                        radius_m: 0.0,
+                        hit_scan: true,
+                    },
+                ),
             ]),
             flights: HashMap::from([(PREFAB.to_lowercase(), FLIGHT)]),
             input_files: HashMap::new(),
             bodies: crate::melee_shapes::test_support::bodies(),
+            player_settings: Vec::new(),
         }
     }
 
@@ -750,15 +970,17 @@ mod tests {
     }
 
     #[test]
-    fn a_transition_leads_to_the_action_of_its_fragment_or_switches_the_fragment() {
+    fn a_transition_leads_to_its_action_or_switches_the_fragment() {
         use nw_formats::mannequin::AnimDatabase;
 
         /// The life staff's ready fragment, cut (`player_magicstaff_heal.adb`, build 25810808):
-        /// it goes on with the aim loop, which no action plays, and a cast action plays `Cast`.
+        /// it goes on with the aim loop, and with `Cast`, which an action of the list plays,
+        /// and by `NewAction` to `CastAction`.
         const ADB: &str = r#"<AnimDB><FragmentList>
  <Ready><Fragment Tags="MagicStaff"><ProcLayer>
   <Blend ExitTime="0.4"/><Procedural type="CAGE-TransitionInstant"><ProceduralParams><Input value="Test_AlwaysTrue"/><NewFragment value="Aim"/><NewAction value=""/></ProceduralParams></Procedural>
   <Blend ExitTime="0"/><Procedural type="CAGE-TransitionInstant"><ProceduralParams><Input value="attack_shoot"/><NewFragment value="Cast"/><NewAction value=""/></ProceduralParams></Procedural>
+  <Blend ExitTime="0"/><Procedural type="CAGE-TransitionInstant"><ProceduralParams><Input value="attack_shoot"/><NewFragment value=""/><NewAction value="CastAction"/></ProceduralParams></Procedural>
  </ProcLayer></Fragment></Ready>
 </FragmentList></AnimDB>"#;
         const ACTIONS: &str = r#"<ActionList><Actions>
@@ -777,6 +999,10 @@ mod tests {
             leads,
             [
                 (&TransitionTo::Fragment("Aim".to_owned()), None),
+                (
+                    &TransitionTo::Fragment("Cast".to_owned()),
+                    Some("attack_shoot")
+                ),
                 (
                     &TransitionTo::Action("CastAction".to_owned()),
                     Some("attack_shoot")
@@ -837,6 +1063,65 @@ mod tests {
         );
     }
 
+    /// The fire staff's Incinerate loop, cut (`player_magicstaff_fire.adb`, build 25810808): it
+    /// casts `Spell_Ability_FireStaff_Incinerate` by a `CAGE-CastSpell` clip and pays mana by a
+    /// `CAGE-PayManaCost` clip. A flying spell's clip is the hit, not an area cast, and a clip
+    /// whose condition no list names never plays. Before, the table kept neither clip, and
+    /// Incinerate cast nothing and cost nothing (live 2026-12-01).
+    #[test]
+    fn a_fragment_keeps_its_area_cast_clips_and_mana_pays() {
+        use nw_formats::mannequin::AnimDatabase;
+
+        const INCINERATE: &str = "Spell_Ability_FireStaff_Incinerate";
+        const COST: &str = "FireStaff_Incinerate";
+        const COST_MANA: f32 = 22.0;
+        const CAST_MS: u64 = 100;
+        const ADB: &str = r#"<AnimDB><FragmentList>
+ <Incinerate_Loop><Fragment Tags="MagicStaff+Fire">
+  <ProcLayer><Blend ExitTime="0"/><Procedural type="CAGE-PayManaCost"><ProceduralParams><CostID value="FireStaff_Incinerate"/></ProceduralParams></Procedural></ProcLayer>
+  <ProcLayer><Blend ExitTime="0.1"/><Procedural type="CAGE-CastSpell"><ProceduralParams><SpellName value="Spell_Ability_FireStaff_Incinerate"/><Condition value=""/></ProceduralParams></Procedural></ProcLayer>
+  <ProcLayer><Blend ExitTime="0.2"/><Procedural type="CAGE-CastSpell"><ProceduralParams><SpellName value="Spell_Ability_Firestaff_Fireball"/></ProceduralParams></Procedural></ProcLayer>
+  <ProcLayer><Blend ExitTime="0.3"/><Procedural type="CAGE-CastSpell"><ProceduralParams><SpellName value="Spell_Ability_FireStaff_Incinerate"/><Condition value="Unknown_Condition"/></ProceduralParams></Procedural></ProcLayer>
+ </Fragment></Incinerate_Loop>
+</FragmentList></AnimDB>"#;
+        let adb = AnimDatabase::parse(ADB).expect("adb");
+        let tags = ["MagicStaff", "Fire"];
+        let fragment = adb.best("Incinerate_Loop", &tags).expect("fragment");
+        let area: SpellData =
+            serde_json::from_value(serde_json::json!({ "spell_id": INCINERATE })).expect("row");
+        let flying = row(SIEGE, PREFAB);
+        let data = AbilityRows {
+            cooldowns: HashMap::new(),
+            mana: HashMap::from([(COST.to_lowercase(), (COST.to_owned(), COST_MANA))]),
+            spells: HashMap::from([
+                (INCINERATE.to_lowercase(), &area),
+                (flying.spell_id.to_lowercase(), &flying),
+            ]),
+        };
+        let sources = sources();
+        let mut skipped = Vec::new();
+        let casts = casts_of((&sources, &data), &[fragment], &tags, &mut skipped);
+        let cast: Vec<(&str, u64, bool)> = casts
+            .iter()
+            .map(|cast| {
+                (
+                    cast.spell.id.as_str(),
+                    cast.start_ms,
+                    cast.condition.is_some(),
+                )
+            })
+            .collect();
+        assert_eq!(cast, [(INCINERATE, CAST_MS, false)]);
+        assert_eq!(
+            mana_pays_of(&data, &[fragment], &mut skipped),
+            [ManaPay {
+                cost: COST_MANA,
+                start_ms: 0,
+            }]
+        );
+        assert!(skipped.is_empty(), "{skipped:?}");
+    }
+
     /// The fire staff's Burn Out loop, cut (`player_magicstaff_fire.adb`, build 25810808): its
     /// clip loops from 0 s, `BlockDisabled` is the last clip of its layer, and the transition
     /// to `Ability_Fire_Staff_Speed_Stop` from 0.867 s too; a marker with a clip after it ends
@@ -893,6 +1178,78 @@ mod tests {
             (transitions[0].start_ms, transitions[0].end_ms),
             (STOP_START_MS, None)
         );
+    }
+
+    /// The axe's walk stop, cut (`player_axe.adb`, build 25810808): its body clip plays once on
+    /// the first layer and its pose loops on the second, and retail ends it as a stop with no
+    /// loop ([`ends_in_loop`]); a loop on the first layer still loops whatever the later
+    /// layers play.
+    #[test]
+    fn only_a_loop_on_the_first_animation_layer_makes_a_fragment_loop() {
+        use nw_formats::mannequin::AnimDatabase;
+
+        const ADB: &str = r#"<AnimDB><FragmentList>
+ <Nav_Stop><Fragment BlendOutDuration="0.2" Tags="1H_Melee+Axe+Stand+Run">
+  <AnimLayer><Blend ExitTime="0" StartTime="0" Duration="0.2"/><Animation name="cmbt_walk_stop_1h_f"/></AnimLayer>
+  <AnimLayer><Blend ExitTime="0" StartTime="0" Duration="0.2"/><Animation name="raxe_pose_add" flags="Loop"/></AnimLayer>
+ </Fragment></Nav_Stop>
+ <Speed_Loop><Fragment Tags="MagicStaff+Fire">
+  <AnimLayer><Blend ExitTime="0"/><Animation name="elm_fire_stf_dash_loop" flags="Loop"/></AnimLayer>
+  <AnimLayer><Blend ExitTime="0"/><Animation name="elm_fire_stf_dash_end"/></AnimLayer>
+ </Fragment></Speed_Loop>
+</FragmentList></AnimDB>"#;
+        let adb = AnimDatabase::parse(ADB).expect("adb");
+        let stop = adb
+            .best("Nav_Stop", &["1H_Melee", "Axe", "Stand", "Run"])
+            .expect("stop");
+        assert!(!ends_in_loop(stop), "a looping pose on a later layer");
+        let looped = adb
+            .best("Speed_Loop", &["MagicStaff", "Fire"])
+            .expect("loop");
+        assert!(ends_in_loop(looped), "a loop on the first layer");
+    }
+
+    /// The musket's Powder Burn load, cut (`player_rifle.adb` and `playermalecontrollerdefs.xml`,
+    /// build 25810808): the fragment plays on `OffhandTransition` alone, whose own tag is
+    /// `Offhand`, so its root scope takes the `Offhand` entry, whose clip its empty clip ends at
+    /// 0.167 s, and not the entry with procedural clips only. Before, the row had the length 0
+    /// and the action ended in the record after the press (live `live-20261205g`,
+    /// `c=1910..1911`).
+    #[test]
+    fn a_fragment_takes_the_entry_of_its_root_scope_tags() {
+        use nw_formats::mannequin::{AnimDatabase, ControllerDef};
+
+        const LOAD: &str = "Ability_Musket_LoadChargeShot_UB";
+        const LOAD_MS: u64 = 167;
+        const ADB: &str = r#"<AnimDB><FragmentList>
+ <Ability_Musket_LoadChargeShot_UB>
+  <Fragment BlendOutDuration="0.2" Tags="Offhand+2H_Ranged+Rifle">
+   <AnimLayer><Blend ExitTime="0" StartTime="0" Duration="0"/><Animation name="rifle_spc_charge_ub" weight="0"/><Blend ExitTime="0.16666667" StartTime="0" Duration="0"/><Animation name=""/></AnimLayer>
+   <ProcLayer><Blend ExitTime="0"/><Procedural type="ParticleEffect"><ProceduralParams><EffectName value="wFX_Musket_Sharpshooter.Power_Ready_2b"/></ProceduralParams></Procedural></ProcLayer>
+  </Fragment>
+  <Fragment BlendOutDuration="0.2" Tags="2H_Ranged+Rifle">
+   <ProcLayer><Blend ExitTime="0"/><Procedural type="ParticleEffect"><ProceduralParams><EffectName value="wFX_Musket_Sharpshooter.Power_Ready_2b"/></ProceduralParams></Procedural><Blend ExitTime="1.3333334"/><Procedural type="ParticleEffect"><ProceduralParams><EffectName value="wFX_Musket_Sharpshooter.Power_Swipe_1"/></ProceduralParams></Procedural></ProcLayer>
+  </Fragment>
+ </Ability_Musket_LoadChargeShot_UB>
+</FragmentList></AnimDB>"#;
+        const CONTROLLER: &str = r#"<ControllerDef>
+ <Tags filename="Animations/Mannequin/ADB/Player/PlayerMaleTags.xml"/>
+ <FragmentDefs><Ability_Musket_LoadChargeShot_UB scopes="OffhandTransition"/></FragmentDefs>
+ <ScopeDefs>
+  <FullBody layer="0" numLayers="4" context="Char3P"/>
+  <OffhandTransition layer="9" numLayers="1" context="Char3P" Tags="Offhand"/>
+ </ScopeDefs>
+</ControllerDef>"#;
+        let mut sources = sources();
+        sources.player = vec![AnimDatabase::parse(ADB).expect("adb")];
+        sources.controller = ControllerDef::parse(CONTROLLER).expect("controller");
+        let tags = ["2H_Ranged", "Rifle"];
+        let scopes = sources.controller.scopes_of(LOAD, &tags);
+        assert_eq!(scopes, ["OffhandTransition"]);
+        let load = root_scope_entry(&sources, LOAD, &tags, scopes).expect("entry");
+        assert_eq!(load.tags, ["Offhand", "2H_Ranged", "Rifle"]);
+        let length_s = sources.bodies.fragment_length_s(load).expect("length");
+        assert_eq!(ms(length_s), LOAD_MS);
     }
 
     /// The musket's Shooter's Stance ready action, cut (`playeractions_ability_musket.actionlist`,
@@ -960,6 +1317,8 @@ mod tests {
                 charge_take: None,
                 move_clears: Vec::new(),
                 group_clears: action.group_clears.clone(),
+                fragment_cases: Vec::new(),
+                state_activities: Vec::new(),
             })
             .collect();
         let tags = TagDefinition::parse(TAGS).expect("tags");
@@ -1126,7 +1485,12 @@ mod tests {
                 classes(&["2HAxe", "Weapon"]),
             ),
         ]));
-        let of = |class: &str| stance_of(&rows, &[class.to_owned()]).cloned();
+        let of = |class: &str| {
+            stances_of(&rows, &[class.to_owned()])
+                .first()
+                .copied()
+                .cloned()
+        };
         assert_eq!(of("Sword").as_deref(), Some("1H_Melee,Sword"));
         assert_eq!(
             of("2HAxe").as_deref(),
@@ -1134,5 +1498,185 @@ mod tests {
             "by item class"
         );
         assert_eq!(of("Dagger"), None);
+    }
+
+    /// Observed (build 25810808): the firearms list (`playeractions_firearms.actionlist`) is of
+    /// the item classes `Musket` and `Blunderbuss`. The musket's cell `2H_Ranged,Rifle` names no
+    /// class (its items are of class `Musket`), the blunderbuss's cell names `Blunderbuss`. The
+    /// list has both stances, the musket's first, and an entry plays the stance whose cell tags
+    /// it holds.
+    #[test]
+    fn a_list_of_two_classes_has_the_stance_of_each_and_an_entry_plays_the_one_it_holds() {
+        const MUSKET_CELL: &str = "2H_Ranged,Rifle";
+        const BLUNDERBUSS_CELL: &str = "2H_Ranged,Blunderbuss";
+        let classes = |list: &[&str]| -> BTreeSet<String> {
+            list.iter().map(|class| (*class).to_owned()).collect()
+        };
+        let rows = BundleRows::with_weapon_classes(BTreeMap::from([
+            (
+                BLUNDERBUSS_CELL.to_owned(),
+                classes(&["Blunderbuss", "Weapon"]),
+            ),
+            (MUSKET_CELL.to_owned(), classes(&["Musket", "Weapon"])),
+        ]));
+        let cells = stances_of(&rows, &["Musket".to_owned(), "Blunderbuss".to_owned()]);
+        assert_eq!(cells, [MUSKET_CELL, BLUNDERBUSS_CELL]);
+        let weapon = WeaponStance::default();
+        let stance = |cell| ListStance {
+            cell,
+            weapon: &weapon,
+            body: Ok(None),
+        };
+        assert!(stance(MUSKET_CELL).held_by(&["2H_Ranged", "Rifle", "Aim", "GenericTagA"]));
+        assert!(!stance(MUSKET_CELL).held_by(&["2H_Ranged", "Aim"]));
+        assert!(!stance(BLUNDERBUSS_CELL).held_by(&["2H_Ranged", "Aim"]));
+        assert!(stance(BLUNDERBUSS_CELL).held_by(&[
+            "2H_Ranged",
+            "Blunderbuss",
+            "Aim",
+            "TEMP_WeaponMaster"
+        ]));
+    }
+
+    /// The fire staff's charge, cut (`player_magicstaff_fire.adb` and
+    /// `playeractions_ability_firemagic.actionlist`, build 25810808): the charge goes on to the
+    /// heavy cast from 0.667 s on `CanAttack_Heavy_FireStaff` (`IfManaCost FireStaff_Heavy`) and
+    /// to Pillar of Fire from 0.4 s while its cooldown does not run; a branch of the charge's
+    /// tag activities tests Burn Out's cooldown. No activation, deactivation or cast of the list
+    /// tests one of them. The list holds the rows of all three. Before, it held none: the heavy
+    /// cost held for no mana, and the runner never started the heavy cast (client trace
+    /// 2026-12-06).
+    #[test]
+    fn a_list_holds_the_rows_its_fragment_transitions_and_activities_test() {
+        use nw_formats::mannequin::AnimDatabase;
+
+        const HEAVY_COST: &str = "FireStaff_Heavy";
+        const HEAVY_MANA: f32 = 0.0;
+        const PILLAR: &str = "Ability_Firestaff_PillarofFire";
+        const PILLAR_MS: u64 = 12_000;
+        const BURN_OUT: &str = "Ability_Firestaff_BurnOut";
+        const BURN_OUT_MS: u64 = 8_000;
+        const ADB: &str = r#"<AnimDB><FragmentList>
+ <Charge><Fragment Tags="MagicStaff+Fire"><ProcLayer>
+  <Blend ExitTime="0.4"/><Procedural type="CAGE-TransitionInstant"><ProceduralParams><Condition value="CanAttack_Pillar"/><NewFragment value=""/><NewAction value="Pillar"/></ProceduralParams></Procedural>
+  <Blend ExitTime="0.66666669"/><Procedural type="CAGE-TransitionInstant"><ProceduralParams><Condition value="CanAttack_Heavy_FireStaff"/><NewFragment value=""/><NewAction value="Cast_Heavy"/></ProceduralParams></Procedural>
+ </ProcLayer></Fragment></Charge>
+</FragmentList></AnimDB>"#;
+        const ACTIONS: &str = r#"<ActionList><Actions>
+ <Action Name="Charge" FragmentName="Charge"><Activities>
+  <IfThenElse><IfCondition><IfCooldownTimer AbilityID="Ability_Firestaff_BurnOut"/></IfCondition><ThenActivity><Group>
+   <SetMannequinTag><Default TagName="Fire" OnEnter="Set" OnExit="Unset"/></SetMannequinTag>
+  </Group></ThenActivity></IfThenElse>
+ </Activities></Action>
+</Actions>
+<Conditions>
+ <And Name="CanAttack_Heavy_FireStaff"><IfManaCost ComparisonType="GreaterThanOrEqual" CostID="FireStaff_Heavy"/></And>
+ <And Name="CanAttack_Pillar"><Not><IfCooldownTimer AbilityID="Ability_Firestaff_PillarofFire"/></Not></And>
+</Conditions></ActionList>"#;
+        let mut sources = sources();
+        sources.player = vec![AnimDatabase::parse(ADB).expect("adb")];
+        let list = ActionList::parse(ACTIONS).expect("actions");
+        let row = |id: &str, time_ms| (id.to_lowercase(), (id.to_owned(), time_ms));
+        let data = AbilityRows {
+            cooldowns: HashMap::from([row(PILLAR, PILLAR_MS), row(BURN_OUT, BURN_OUT_MS)]),
+            mana: HashMap::from([(
+                HEAVY_COST.to_lowercase(),
+                (HEAVY_COST.to_owned(), HEAVY_MANA),
+            )]),
+            spells: HashMap::new(),
+        };
+        let grid = GridList {
+            path: String::new(),
+            aliased: Vec::new(),
+            weapon_classes: Vec::new(),
+        };
+        let possible = ["MagicStaff", "Fire"].map(str::to_owned);
+        let mut skipped = Vec::new();
+        let built = list_of(
+            (
+                &sources,
+                &BundleRows::with_weapon_classes(BTreeMap::new()),
+                &data,
+            ),
+            &grid,
+            (&list, &[]),
+            (&possible, &[]),
+            &mut skipped,
+        );
+        assert_eq!(
+            built.mana_costs,
+            BTreeMap::from([(HEAVY_COST.to_owned(), HEAVY_MANA)])
+        );
+        assert_eq!(
+            built.cooldowns_ms,
+            BTreeMap::from([
+                (BURN_OUT.to_owned(), BURN_OUT_MS),
+                (PILLAR.to_owned(), PILLAR_MS)
+            ])
+        );
+    }
+
+    #[test]
+    fn a_list_holds_a_row_for_the_fragment_of_each_fragment_case() {
+        use nw_formats::mannequin::AnimDatabase;
+
+        const AIM: &str = "Ability_IceMagic_WindChill_Aim";
+        const AIM_LONG: &str = "Ability_IceMagic_WindChill_Aim_Long";
+        // `IceMagic_WindChill_AimSubState` of the ice gauntlet's action list, trimmed: the
+        // perk plays the long aim in place of the aim.
+        const ADB: &str = r#"<AnimDB><FragmentList>
+ <Ability_IceMagic_WindChill_Aim><Fragment Tags="MagicGauntlet+Ice"><ProcLayer><Blend ExitTime="0"/></ProcLayer></Fragment></Ability_IceMagic_WindChill_Aim>
+ <Ability_IceMagic_WindChill_Aim_Long><Fragment Tags="MagicGauntlet+Ice"><ProcLayer><Blend ExitTime="0"/></ProcLayer></Fragment></Ability_IceMagic_WindChill_Aim_Long>
+</FragmentList></AnimDB>"#;
+        const ACTIONS: &str = r#"<ActionList><Actions>
+ <Action Name="IceMagic_WindChill_AimSubState" FragmentName="Ability_IceMagic_WindChill_Aim"><Activities>
+  <ChangeActionFragment>
+   <Default UseDefaultFragment="true" FragmentName=""/>
+   <Conditional Name="EnduringChill" UseDefaultFragment="false" FragmentName="Ability_IceMagic_WindChill_Aim_Long"/>
+  </ChangeActionFragment>
+ </Activities></Action>
+</Actions>
+<Conditions>
+ <And Name="EnduringChill"><IfAbilityActive AbilityName="WindChillEnduringChill"/></And>
+</Conditions></ActionList>"#;
+        let mut sources = sources();
+        sources.player = vec![AnimDatabase::parse(ADB).expect("adb")];
+        let list = ActionList::parse(ACTIONS).expect("actions");
+        assert_eq!(
+            list.actions[0]
+                .fragment_cases
+                .iter()
+                .map(|case| case.fragment.as_str())
+                .collect::<Vec<_>>(),
+            [AIM_LONG],
+            "the action plays the long aim in a case"
+        );
+        let grid = GridList {
+            path: String::new(),
+            aliased: Vec::new(),
+            weapon_classes: Vec::new(),
+        };
+        let possible = ["MagicGauntlet", "Ice"].map(str::to_owned);
+        let built = list_of(
+            (
+                &sources,
+                &BundleRows::with_weapon_classes(BTreeMap::new()),
+                &AbilityRows {
+                    cooldowns: HashMap::new(),
+                    mana: HashMap::new(),
+                    spells: HashMap::new(),
+                },
+            ),
+            &grid,
+            (&list, &[]),
+            (&possible, &[]),
+            &mut Vec::new(),
+        );
+        let names: BTreeSet<&str> = built
+            .fragments
+            .iter()
+            .map(|fragment| fragment.name.as_str())
+            .collect();
+        assert_eq!(names, BTreeSet::from([AIM, AIM_LONG]));
     }
 }

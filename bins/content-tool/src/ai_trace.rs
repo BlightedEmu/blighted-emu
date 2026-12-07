@@ -48,6 +48,12 @@
 //! - Player hits (Observed, swing note in `nw_messages::combat`): every `OnDamage` (type 3601)
 //!   names the attacker's facet entity and where the attacker stood; the attacker is the mob whose
 //!   card `GdeRef` has that facet entity.
+//! - Gatherable (Inferred from the retail gatherable groups: card, gatherable controller and
+//!   variation members, no vitals): a group whose spawn card has no vitals id in the same group
+//!   and that has a `GatherableControllerReplicatedState` member. Its lifetime is one slot, ended
+//!   as a mob's is; a later group of the slot with another card ends it too. Each change of its
+//!   `gatherableState` is kept with its time. A level gatherable's card names it by its level
+//!   GDE id (the capital's tag 3, a spawned slice's tag 7, a distribution row's tag 1).
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -62,7 +68,7 @@ use nw_messages::{
     GdeMetadataReplicatedState, InputPosition, LEVEL_INFO_CHANGED_MSG_TYPE_INDEX,
     LOCAL_PLAYER_INTEREST, MemberState, ON_DAMAGE_TYPE_INDEX, OnDamageMsg, PLAYER_SLICE_ASSET,
     POS_REL_CHILD, REPLICATED_STATE_BUNDLE_TYPE_INDEX, Reader, RemoteFlags, ReplicatedStateBundle,
-    ScopeEntry, Writer,
+    ScopeEntry, Writer, facet_of_raw_id,
 };
 use nw_reflect::decode_type_id;
 use serde::Serialize;
@@ -139,6 +145,8 @@ pub struct AiTrace {
     pub player_hits: Vec<PlayerHit>,
     /// The own player's mount states, in time order.
     pub player_mount: Vec<MountSample>,
+    /// One entry per gatherable lifetime, in order of the first card.
+    pub gatherables: Vec<GatherableTrace>,
     /// Counts of the walk.
     pub stats: TraceStats,
 }
@@ -169,6 +177,48 @@ pub struct MobTrace {
     pub depleted_ms: Option<u64>,
     /// Its ALC states, in time order.
     pub samples: Vec<MobSample>,
+}
+
+/// One gatherable lifetime in the interest of a connection.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct GatherableTrace {
+    /// The connection context of the ledger records.
+    pub context: u64,
+    /// The interest id (entity slot) of its groups.
+    pub interest: u16,
+    /// The facet entity of its card's `GdeRef` (a level object's GDE id).
+    pub entity: u64,
+    /// Time of its card, in ms from the first ledger record.
+    pub first_ms: u64,
+    /// Time its slot ended, in ms from the first ledger record (`None`: at the ledger's end).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end_ms: Option<u64>,
+    /// Each change of its `gatherableState`, in time order.
+    pub states: Vec<GatherableSample>,
+}
+
+/// One `gatherableState` of a gatherable from a time on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct GatherableSample {
+    /// Ms from the first ledger record.
+    pub time_ms: u64,
+    /// The `gatherableState` ([`nw_messages::HEALTHY_GATHERABLE`], [`DEPLETED_GATHERABLE`], ...).
+    pub state: u8,
+}
+
+impl GatherableTrace {
+    /// Its `gatherableState` at `time_ms`: `None` when the time is outside its lifetime or before
+    /// its first state.
+    pub fn state_at(&self, time_ms: u64) -> Option<u8> {
+        if time_ms < self.first_ms || self.end_ms.is_some_and(|end_ms| time_ms >= end_ms) {
+            return None;
+        }
+        self.states
+            .iter()
+            .take_while(|sample| sample.time_ms <= time_ms)
+            .last()
+            .map(|sample| sample.state)
+    }
 }
 
 /// One ALC state of a mob.
@@ -542,10 +592,19 @@ struct LiveMob {
     alc: AlcTrack,
 }
 
+/// A gatherable in view.
+#[derive(Debug)]
+struct LiveGatherable {
+    /// Index in the trace.
+    index: usize,
+    gde_ref: [u8; GDE_REF_LEN],
+}
+
 /// The walk of one ledger.
 struct Tracer<'a> {
     creatures: HashMap<String, &'a CreatureRow>,
     live: HashMap<(u64, u16), LiveMob>,
+    gatherables: HashMap<(u64, u16), LiveGatherable>,
     /// The own player's ALC values, by connection context.
     own: HashMap<u64, AlcTrack>,
     /// Mob index by facet entity, the newest lifetime.
@@ -563,6 +622,7 @@ impl<'a> Tracer<'a> {
                 .map(|row| (row.asset.clone(), row))
                 .collect(),
             live: HashMap::new(),
+            gatherables: HashMap::new(),
             own: HashMap::new(),
             facets: HashMap::new(),
             own_mount_interest: None,
@@ -579,6 +639,7 @@ impl<'a> Tracer<'a> {
             let stops = usize::try_from(block.stop_count).unwrap_or(usize::MAX);
             for interest in block.indexes.iter().take(stops) {
                 self.live.remove(&(context, *interest));
+                self.end_gatherable((context, *interest), time_ms);
             }
         }
         for group in payload_groups(&bundle.payload, &mut self.trace.stats) {
@@ -607,6 +668,7 @@ impl<'a> Tracer<'a> {
             self.card(slot, time_ms, card, vitals_id);
         }
         let Some(mob) = self.live.get_mut(&slot) else {
+            self.gatherable(slot, time_ms, group, vitals_id.is_some());
             return;
         };
         let entry = &mut self.trace.mobs[mob.index];
@@ -663,6 +725,7 @@ impl<'a> Tracer<'a> {
             return;
         }
         self.live.remove(&slot);
+        self.end_gatherable(slot, time_ms);
         let asset_hex = hex::encode(asset.id);
         let creature = self.creatures.get(&asset_hex).copied();
         if asset == PLAYER_SLICE_ASSET {
@@ -691,6 +754,77 @@ impl<'a> Tracer<'a> {
                 alc: AlcTrack::default(),
             },
         );
+    }
+
+    /// Takes `group` of a slot that holds no mob for a gatherable: its card (with no vitals id,
+    /// `has_vitals`) and gatherable controller start a lifetime; a later card of another
+    /// `GdeRef` ends it.
+    fn gatherable(&mut self, slot: (u64, u16), time_ms: u64, group: &ReadGroup, has_vitals: bool) {
+        let (mut gde_ref, mut controller, mut state) = (None, false, None);
+        for member in &group.members {
+            match &member.state {
+                MemberState::GdeMetadata(card) => gde_ref = card.gde_ref,
+                MemberState::GatherableController(controller_state) => {
+                    controller = true;
+                    state = controller_state.gatherable_state;
+                }
+                _ => {}
+            }
+        }
+        let same = self
+            .gatherables
+            .get(&slot)
+            .is_some_and(|live| gde_ref.is_none_or(|card| card == live.gde_ref));
+        if !same {
+            self.end_gatherable(slot, time_ms);
+            let Some(card) = gde_ref.filter(|_| controller && !has_vitals) else {
+                return;
+            };
+            self.gatherables.insert(
+                slot,
+                LiveGatherable {
+                    index: self.trace.gatherables.len(),
+                    gde_ref: card,
+                },
+            );
+            self.trace.gatherables.push(GatherableTrace {
+                context: slot.0,
+                interest: slot.1,
+                entity: facet_of_raw_id(&card),
+                first_ms: time_ms,
+                end_ms: None,
+                states: Vec::new(),
+            });
+        }
+        let Some(live) = self.gatherables.get(&slot) else {
+            return;
+        };
+        let entry = &mut self.trace.gatherables[live.index];
+        if let Some(state) = state
+            && entry.states.last().is_none_or(|last| last.state != state)
+        {
+            entry.states.push(GatherableSample { time_ms, state });
+        }
+    }
+
+    /// Ends the gatherable lifetime of `slot`, if any, at `time_ms`.
+    fn end_gatherable(&mut self, slot: (u64, u16), time_ms: u64) {
+        if let Some(live) = self.gatherables.remove(&slot) {
+            self.trace.gatherables[live.index].end_ms = Some(time_ms);
+        }
+    }
+
+    /// Ends at `time_ms` every gatherable lifetime of a connection context that `ends` takes.
+    fn end_gatherables(&mut self, time_ms: u64, ends: impl Fn(u64) -> bool) {
+        let ended: Vec<(u64, u16)> = self
+            .gatherables
+            .keys()
+            .filter(|(context, _)| ends(*context))
+            .copied()
+            .collect();
+        for slot in ended {
+            self.end_gatherable(slot, time_ms);
+        }
     }
 
     /// The own player's mount states in `group`: the ride (`m_isMounted`) and the dash of what
@@ -882,6 +1016,7 @@ pub fn trace_ledger(bytes: &[u8], creatures: &[CreatureRow]) -> AiTrace {
             tracer
                 .live
                 .retain(|(context, _), _| *context != record.context);
+            tracer.end_gatherables(time_ms, |context| context == record.context);
             tracer.own.remove(&record.context);
         }
         for delivered in &output.envelopes {
@@ -898,6 +1033,7 @@ pub fn trace_ledger(bytes: &[u8], creatures: &[CreatureRow]) -> AiTrace {
                 }
                 LEVEL_INFO_CHANGED_MSG_TYPE_INDEX => {
                     tracer.live.clear();
+                    tracer.end_gatherables(time_ms, |_| true);
                     tracer.own.clear();
                 }
                 ON_DAMAGE_TYPE_INDEX => tracer.damage(time_ms, body),
@@ -945,9 +1081,11 @@ mod tests {
 
     use nw_capture::test_support::{envelope, record_at, server_datagram_at};
     use nw_messages::alc::rotation_bytes;
+    use nw_messages::raw_id_of_entity;
     use nw_messages::{
-        AlcStamp, AssetId, BundleGroup, FRAG_TAGS_LEN, GDE_METADATA_COMPONENT, MeleeDamage,
-        MobAnimation, MobStep, OWN_SPEED, StepPlace, StepScope, VitalsState,
+        AlcStamp, AssetId, BundleGroup, FRAG_TAGS_LEN, GDE_METADATA_COMPONENT,
+        GatherableControllerState, HEALTHY_GATHERABLE, MeleeDamage, MobAnimation, MobStep,
+        OWN_SPEED, StepPlace, StepScope, VitalsState,
     };
     use nw_reflect::{TypeId, encode_type_id};
 
@@ -956,6 +1094,10 @@ mod tests {
     const CLIENT_CONTEXT: u8 = 2;
     const MOB_INTEREST: u16 = 6;
     const LONE_CARD_INTEREST: u16 = 7;
+    const GATHERABLE_INTEREST: u16 = 8;
+    const GATHERABLE_COMPONENT: u64 = 14;
+    const GATHERABLE_NUMBER: u64 = 0x2122_2324_2526_2728;
+    const NEXT_GATHERABLE_NUMBER: u64 = 0x3132_3334_3536_3738;
     const ALC_COMPONENT: u64 = 5;
     const VITALS_COMPONENT: u64 = 9;
     const EXTRA_COMPONENT: u64 = 12;
@@ -1086,6 +1228,15 @@ mod tests {
                 },
                 number,
             )),
+        }
+    }
+
+    fn gatherable_state(state: u8) -> BundleMember {
+        BundleMember {
+            component: GATHERABLE_COMPONENT,
+            state: MemberState::GatherableController(GatherableControllerState {
+                gatherable_state: Some(state),
+            }),
         }
     }
 
@@ -1282,6 +1433,69 @@ mod tests {
         );
         assert_eq!(trace.stats.unknown_attackers, 0);
         assert!(trace.stats.resyncs > 0);
+    }
+
+    #[test]
+    fn a_gatherable_lifetime_keeps_its_id_and_each_state_change() {
+        let mut ledger = Ledger {
+            bytes: Vec::new(),
+            sequence: 1,
+        };
+        ledger.bundle(START_MS, Vec::new(), Vec::new());
+        let first = vec![
+            card(GATHERABLE_NUMBER),
+            gatherable_state(HEALTHY_GATHERABLE),
+        ];
+        ledger.bundle(CARD_MS, Vec::new(), encoded(first, GATHERABLE_INTEREST));
+        for (time_ms, state) in [
+            (MOVE_MS, DEPLETED_GATHERABLE),
+            (RESYNC_MS, DEPLETED_GATHERABLE),
+            (ATTACK_MS, HEALTHY_GATHERABLE),
+        ] {
+            let group = encoded(vec![gatherable_state(state)], GATHERABLE_INTEREST);
+            ledger.bundle(time_ms, Vec::new(), group);
+        }
+        ledger.bundle(STOP_MS, vec![GATHERABLE_INTEREST], Vec::new());
+        let next = vec![
+            card(NEXT_GATHERABLE_NUMBER),
+            gatherable_state(HEALTHY_GATHERABLE),
+        ];
+        ledger.bundle(
+            AFTER_STOP_MS,
+            Vec::new(),
+            encoded(next, GATHERABLE_INTEREST),
+        );
+        let trace = trace_ledger(&ledger.bytes, &creatures());
+        assert!(trace.mobs.is_empty(), "no mob: {:?}", trace.mobs);
+        let [stopped, next] = trace.gatherables.as_slice() else {
+            panic!("two gatherables: {:?}", trace.gatherables);
+        };
+        assert_eq!(
+            (stopped.interest, stopped.first_ms, stopped.end_ms),
+            (GATHERABLE_INTEREST, CARD_MS, Some(STOP_MS))
+        );
+        assert_eq!(
+            stopped.entity,
+            facet_of_raw_id(&raw_id_of_entity(GATHERABLE_NUMBER))
+        );
+        let states: Vec<(u64, u8)> = stopped
+            .states
+            .iter()
+            .map(|sample| (sample.time_ms, sample.state))
+            .collect();
+        assert_eq!(
+            states,
+            vec![
+                (CARD_MS, HEALTHY_GATHERABLE),
+                (MOVE_MS, DEPLETED_GATHERABLE),
+                (ATTACK_MS, HEALTHY_GATHERABLE)
+            ]
+        );
+        assert_eq!(stopped.state_at(START_MS), None);
+        assert_eq!(stopped.state_at(RESYNC_MS), Some(DEPLETED_GATHERABLE));
+        assert_eq!(stopped.state_at(SAME_MS), Some(HEALTHY_GATHERABLE));
+        assert_eq!(stopped.state_at(STOP_MS), None);
+        assert_eq!((next.first_ms, next.end_ms), (AFTER_STOP_MS, None));
     }
 
     #[test]

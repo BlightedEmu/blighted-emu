@@ -129,12 +129,25 @@ pub(super) struct MobCard {
     /// its own spawn group's turn (z 0.99994 for the one turned 179 degrees), where a prefab
     /// holds the turn of the one veil it was recorded from.
     pub(super) rotation: Option<[f32; 4]>,
+    /// The copy of its newest state that goes with this tick, when it has no new state
+    /// ([`super::mob_copies`]).
+    pub(super) step_copy: Option<MobStep>,
 }
 
 impl MobCard {
     /// Whether player `player` sees this mob.
     pub(super) fn seen_by(&self, player: u64) -> bool {
         self.owner.is_none_or(|owner| owner == player)
+    }
+
+    /// The new state of this tick, with a changed guard (Observed: retail sent child 44 in the
+    /// states after each blocked hit and each regen step).
+    pub(super) fn new_step(&self) -> Option<MobStep> {
+        let step = self.alc.as_ref()?.step?;
+        Some(MobStep {
+            stamina_segments: self.guard_segments.filter(|_| self.guard_segments_changed),
+            ..step
+        })
     }
 }
 
@@ -172,6 +185,7 @@ pub(super) const fn card_of(
         server_ms: 0,
         look_target: None,
         look_target_changed: false,
+        step_copy: None,
     }
 }
 
@@ -483,16 +497,8 @@ pub(super) fn mob_group(
                         None => card_alc,
                     })
                 } else {
-                    // A changed guard goes with the mob's next state (Observed: retail sent child 44
-                    // in the states after each blocked hit and each regen step).
-                    frame
-                        .step
-                        .map(|step| MobStep {
-                            stamina_segments: card
-                                .guard_segments
-                                .filter(|_| card.guard_segments_changed),
-                            ..step
-                        })
+                    card.new_step()
+                        .or(card.step_copy)
                         .as_ref()
                         .map(AlcState::mob_step)
                         .transpose()?
@@ -756,7 +762,7 @@ fn members_hex(group: &BundleGroup) -> String {
 /// Milliseconds per own state number of a client that does not number its input records (the
 /// test client, the load-test bots): one per 33 ms, retail's pace (live capture 117010 to 117112
 /// ms).
-const OWN_STATE_MS: u64 = 33;
+pub(super) const OWN_STATE_MS: u64 = 33;
 
 /// A move of the client's own player by the server (retail moves the player into the water so):
 /// the number and time of the state and the new teleport number.
@@ -784,19 +790,40 @@ const NO_CLOCK_STAMP: AlcStamp = AlcStamp {
     offset_ms: SPAWN_STATE_MS,
 };
 
-/// How far the own state numbers run ahead of the client's input counter, records (our choice:
-/// the middle of the 110 to 148 records our clock-numbered states ran ahead in run 12). Retail
-/// numbers each own state with the client's newest record, and its client corrects its own
-/// player to an own place so numbered and runs its newer records again from there: every gap
-/// between the server's movement and the client's own shows as a jump. Numbered with the
-/// counter (`f7c2ad6`), ours rubber banded (live 2026-09-24 and 26); numbered ahead, before
-/// `f7c2ad6` (live 2026-09-18) and with this lead (live 2026-09-26), the client moved freely. The
-/// slayer starts take the same numbers.
-pub(super) const OWN_STATE_LEAD: u16 = 128;
+/// How far the own state numbers run ahead of the client's input counter while the client's
+/// camera moves the body, records (our choice: the middle of the 110 to 148 records our
+/// clock-numbered states ran ahead in run 12). Retail numbers each own state with the client's
+/// newest record, and its client corrects its own player to an own place so numbered and runs
+/// its newer records again from there: every gap between the server's movement and the client's
+/// own shows as a jump. Numbered with the counter (`f7c2ad6`), ours rubber banded (live
+/// 2026-09-24 and 26, when the camera gave the body); numbered ahead, before `f7c2ad6` (live
+/// 2026-09-18) and with this lead (live 2026-09-26), the client moved freely: a client so
+/// numbered never takes the server's place. The slayer starts take the same numbers.
+pub const OWN_STATE_LEAD_FREE: u16 = 128;
+/// The lead of retail: none. The client then corrects its own player to the server's place
+/// (the rollback of a server that alone places the body). Live 2026-12-01 12:10 to 12:25 UTC
+/// with [`OWN_STATE_LEAD_FREE`] and the body not from the camera: the client stood up to 11 m
+/// from the server's body, and its swings missed the mobs it stood at.
+pub const OWN_STATE_LEAD_RETAIL: u16 = 0;
 
-/// The own state number of the client's input record `counter` ([`OWN_STATE_LEAD`]).
-pub(super) const fn own_state_counter(counter: u16) -> u16 {
-    counter.wrapping_add(OWN_STATE_LEAD)
+/// The lead this process numbers its own states with: one for all its worlds, set once at the
+/// start of the sim ([`set_own_state_lead`]).
+static OWN_STATE_LEAD: std::sync::atomic::AtomicU16 =
+    std::sync::atomic::AtomicU16::new(OWN_STATE_LEAD_FREE);
+
+/// Sets how far the own state numbers run ahead of the client's input counter, records.
+pub fn set_own_state_lead(records: u16) {
+    OWN_STATE_LEAD.store(records, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// How far the own state numbers run ahead of the client's input counter, records.
+pub(super) fn own_state_lead() -> u16 {
+    OWN_STATE_LEAD.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The own state number of the client's input record `counter` ([`own_state_lead`]).
+pub(super) fn own_state_counter(counter: u16) -> u16 {
+    counter.wrapping_add(own_state_lead())
 }
 
 /// The number of a player's ALC states while its client numbers its input records: the counter
@@ -1040,6 +1067,7 @@ pub(super) fn own_group(
                 tick.slayer.time,
             )?
             .with_upper_slots(tick.slayer.slots.unwrap_or_default())?
+            .with_upper_times(tick.slayer.upper_times)?
             .with_footing(ground_distance, water_depth),
         );
     }
@@ -1349,6 +1377,7 @@ mod tests {
             state: None,
             time: None,
             slots: None,
+            upper_times: nw_messages::UpperSequenceTimes([None; nw_messages::UPPER_SLOTS]),
         },
         view: None,
         footing: (None, None),

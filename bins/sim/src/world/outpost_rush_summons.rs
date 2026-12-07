@@ -807,7 +807,7 @@ impl SimWorld {
         let still = self
             .world
             .get::<Player>(gather.entity)
-            .is_some_and(|player| player.interacting);
+            .is_some_and(|player| player.interaction.is_some());
         let done = now_ms >= gather.ends_ms;
         if !still || done {
             if let Some(mut player) = self.world.get_mut::<Player>(gather.entity) {
@@ -1097,7 +1097,7 @@ mod tests {
         assert!(world.outpost_rush_portal_gather(first, FIRST, gather, ready));
         assert_eq!(answer(&mut world, FIRST), Some(USE_ACCEPTED));
         if let Some(mut player) = world.world.get_mut::<Player>(first) {
-            player.interacting = true;
+            player.interaction = Some(GATHER_KIND);
         }
         let second = world.player_by_number(SECOND).expect("player");
         assert!(world.outpost_rush_portal_gather(second, SECOND, gather, ready));
@@ -1146,7 +1146,7 @@ mod tests {
         };
         assert!(world.outpost_rush_portal_gather(first, FIRST, gather, ready));
         if let Some(mut player) = world.world.get_mut::<Player>(first) {
-            player.interacting = false;
+            player.interaction = None;
         }
         world.tick_outpost_rush_summons(ready + 1);
         assert!(matches!(

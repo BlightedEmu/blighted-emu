@@ -76,9 +76,13 @@ pub struct Gatherable {
     /// `GameEventID`: the game event of a gather of it (`MSQ_CorruptedNodule_1_interact` for a
     /// quest nodule, which a quest's `TaskGameEvent` counts).
     pub game_event: Option<String>,
-    /// The gatherer's animation: its `GatheringFragment`, else its `GatheringAction`
-    /// (`PlayerSequences::gather`).
-    pub animation: Option<String>,
+    /// `GatheringAction`: it names the Mannequin tag the gather gives the player's tag state
+    /// ([`crate::player_cage::PlayerCage::gather_tag`]).
+    pub action: Option<String>,
+    /// `GatheringFragment`: the fragment the gatherer plays in place of the gather's own
+    /// (`FUN_14440e3e0` reads the column; the runner's `start_fragment` holds the retail
+    /// starts that show it).
+    pub fragment: Option<String>,
 }
 
 /// The gatherables by the CRC-32 of their lowercase id.
@@ -160,11 +164,11 @@ impl Gatherables {
                     .as_deref()
                     .is_none_or(|kind| kind == BY_HAND),
                 game_event: row.game_event_id.clone().filter(|event| !event.is_empty()),
-                animation: row
+                action: row.gathering_action.clone(),
+                fragment: row
                     .gathering_fragment
                     .clone()
-                    .filter(|fragment| !fragment.is_empty())
-                    .or_else(|| row.gathering_action.clone()),
+                    .filter(|fragment| !fragment.is_empty()),
             }
         }))
         .with_kept_progress(
@@ -886,7 +890,8 @@ mod tests {
             tool_required: false,
             by_hand: true,
             game_event: None,
-            animation: None,
+            action: None,
+            fragment: None,
         }
     }
 
@@ -957,7 +962,8 @@ mod tests {
             tool_required: false,
             by_hand: true,
             game_event: None,
-            animation: None,
+            action: None,
+            fragment: None,
         }]);
         // Retail flint request: crc `a417137f`.
         let flint = gatherables.get(0xa417_137f).cloned().expect("flint");

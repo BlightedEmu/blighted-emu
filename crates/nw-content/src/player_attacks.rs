@@ -222,6 +222,14 @@ pub struct BasicAttack {
     /// in an attack was matched to it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub block_disabled_ms: Vec<[u64; 2]>,
+    /// The windows of its fragment's `CAGE-Named` `ForceWalk` clips, ms: while one holds,
+    /// `playeractions_nav.actionlist` selects `Stand_Walk` (1.65 m/s) and `Nav_Stop` selects the
+    /// `Walk` stop (`Nav_Stop_MagicStaff_Stand_Walk_Fire`, `Nav_Stop_MagicGauntlet_Stand_Walk_Ice`).
+    /// Observed (`player_magicstaff_fire.adb`, `player_magicgauntlet_ice.adb`, client trace
+    /// 2026-12-04): fire staff and ice gauntlet casts hold `ForceWalk` for the whole fragment and
+    /// walk at 1.65 m/s; their charge fragments do not and run at 3.25 m/s.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub force_walk_ms: Vec<[u64; 2]>,
     /// How it moves the player; `None`: its action leaves the motion to the movement keys.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub motion: Option<AttackMotion>,
@@ -231,28 +239,41 @@ pub struct BasicAttack {
     /// holds one to 433 ms on `GRIT_On_Basic_Attacks` (`player_greatsword.adb`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub grit: Vec<GritWindow>,
-    /// The cast clips of its fragment when one has a named `Condition` that holds only at run
-    /// time, in file order: it hits as the first whose condition holds as it starts, and not at
-    /// all when none holds ([`BasicAttack::pick_case`]); its own row and hit are the first
-    /// case's. Empty: it always hits as its row and hit say. Observed (`player_bow.adb`, build
-    /// 25810808): `Ability_Bow_ExplosiveArrow` casts `Spell_Ability_Bow_Explosive_Base` on
+    /// The ranged clips, else the cast clips, of its fragment when one has a named `Condition`
+    /// that reads the character's state, in file order (a clip without one is a `True` case): it
+    /// hits as the first whose condition holds as it starts, and not at all when none holds
+    /// ([`BasicAttack::pick_case`]); its own row, hit and shot are the first case's. Empty: it
+    /// always hits as its row and hit say. Observed (`player_bow.adb`, build 25810808):
+    /// `Ability_Bow_ExplosiveArrow` casts `Spell_Ability_Bow_Explosive_Base` on
     /// `Bow_ExplosiveArrow_NoUpgrade` (`Ability_Bow_SplinterShot` active, not
     /// `Upgrade_Bow_SplinterShot_FiveA`) and `Spell_Ability_Bow_Explosive_Upgrade` on
     /// `Bow_ExplosiveArrow_Upgraded`; read with tags alone neither held, and Splinter Shot fired
-    /// no shot (live 2026-11-19).
+    /// no shot (live 2026-11-19). The blunderbuss's Azoth Shrapnel Blast fires
+    /// `BlunderbussASB_Spreadshot` (12 m) on `NoMods` and `BlunderbussASB_Spreadshot_mod1` and
+    /// `_mod2v2` (16 m) on its upgrades (`player_blunderbuss.adb`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hit_cases: Vec<HitCase>,
+    /// The shot of its ranged or cast clip, its case's when it has cases
+    /// ([`BasicAttack::pick_case`]): the shot's flat index in the ranged attack database (the
+    /// clip's `RangedAttackName`, or the ranged attack of its spell; the projectile state's
+    /// `rangedAttackIndex`), which the answer to a spread shot names as its config. `None`: a
+    /// melee hit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ranged_attack: Option<u64>,
 }
 
-/// One cast clip of an attack's fragment with a run-time condition ([`BasicAttack::hit_cases`]).
+/// One ranged or cast clip of an attack's fragment ([`BasicAttack::hit_cases`]).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HitCase {
     /// The clip's named `Condition`, resolved; `True` for a clip without one.
     pub condition: Condition,
-    /// The `DamageData` row of its spell.
+    /// The `DamageData` row of its clip or its spell.
     pub damage_row: String,
-    /// When and how its spell hits.
+    /// When and how its shot or its spell hits.
     pub hit: AttackHit,
+    /// Its shot's flat index in the ranged attack database ([`BasicAttack::ranged_attack`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ranged_attack: Option<u64>,
 }
 
 /// One `ActivateGrit` clip of an attack's fragment (`OptionOnEnter` `Activate`, `OptionOnExit`
@@ -348,8 +369,9 @@ impl BasicAttack {
             .retain(|grit| grit.condition.as_ref().is_none_or(&holds));
     }
 
-    /// Takes the hit of its first case whose condition `holds` ([`BasicAttack::hit_cases`]);
-    /// gives whether it hits: always for an attack without cases, never when no case holds.
+    /// Takes the row, the hit and the shot of its first case whose condition `holds`
+    /// ([`BasicAttack::hit_cases`]); gives whether it hits: always for an attack without cases,
+    /// never when no case holds.
     pub fn pick_case(&mut self, holds: impl Fn(&Condition) -> bool) -> bool {
         if self.hit_cases.is_empty() {
             return true;
@@ -359,6 +381,7 @@ impl BasicAttack {
         };
         self.damage_row = case.damage_row.clone();
         self.hit = case.hit.clone();
+        self.ranged_attack = case.ranged_attack;
         true
     }
 
@@ -430,9 +453,29 @@ pub struct MeleeShape {
     /// ability or upgrade, the equipment); the shape hits only while it holds. `None`: always.
     #[serde(default)]
     pub condition: Option<Condition>,
+    /// The clip's `DamageKey`: the shapes of one key are one hit, and a target takes one hit
+    /// per key of an attack ([`MeleeShape::same_hit`]). Empty in an older table: all its shapes
+    /// are then one hit.
+    #[serde(default)]
+    pub damage_key: String,
 }
 
 impl MeleeShape {
+    /// Whether this shape and `other` are the same hit: their `DamageKey`s match, in any case
+    /// (Inferred: the databases write `atk1` and `Atk1` for the same kind of key).
+    ///
+    /// Observed (build 25810808, retail hits per own attack start in 1,223 ledgers): the
+    /// rapier's second light attack, two clips `atk1` and `atk2` 233 ms apart, hit one target
+    /// twice in 108 of 171 starts (sequence 483, `Playthrough_Part_07` from 96 s), 210 to 230 ms
+    /// apart with equal amounts; the flail's light attacks, two overlapping clips both `atk1`,
+    /// and the sword's three-clip ender (`atk1` each) hit once. The ice gauntlet's Wind Chill
+    /// aim has a 4 m and a far capsule of the same key at each 0.2 s step
+    /// (`player_magicgauntlet_ice.adb`, `Atk1` to `Atk11`): retail gave one hit per step and
+    /// target in 89 presses of four ledgers.
+    pub fn same_hit(&self, other: &str) -> bool {
+        self.damage_key.eq_ignore_ascii_case(other)
+    }
+
     /// The shape's pose `since_start_ms` after the attack starts, between the two poses around
     /// it; the first pose before the window, the last after it; `None` without poses.
     pub fn pose_at(&self, since_start_ms: u64) -> Option<Rigid> {
@@ -584,6 +627,13 @@ pub struct Stance {
     pub charged_at_ms: Option<u64>,
     /// ...starts then.
     pub charged: Option<BasicAttack>,
+    /// The light attack of each of its combo steps comes as soon as an input record holds
+    /// neither the key's `attack_primary` nor its `attack_primary_hold` input: the step's charge
+    /// fragment takes its light on a "not held" test (`Attack_Heavy_NotHeld`,
+    /// `CanAttack_Light_LifeStaff`), not at the key's release (`Attack_Primary_Released`, the
+    /// sword's first step).
+    #[serde(default)]
+    pub light_when_not_held: bool,
     /// The `Invulnerability` window of its dodge roll, ms after the roll starts.
     pub dodge_invulnerable_ms: Option<[u64; 2]>,
     /// When its sheathe action puts the weapon away, ms after the action starts: the marker of
@@ -625,7 +675,8 @@ pub struct HitReaction {
     pub power_level: Option<u32>,
     /// The fragment it plays (`r_R2_F`).
     pub fragment: String,
-    /// Its tests of the hit's facts (`IfExternalCondition` `blocked`, `damaged_front`, ...).
+    /// Its tests of the hit, each named condition of the table put in its place (`blocked`:
+    /// `IfDamaged RequireDamageWasBlocked`; `damaged_front`: `IfDamagedByAngle`).
     pub condition: Condition,
     /// The stance's entry of the fragment; `None`: no player database has one for the stance,
     /// so the row plays nothing.
@@ -827,6 +878,21 @@ impl Stance {
         }
     }
 
+    /// The shot of this stance that the fragment which fired `fired` plays: its aimed shot
+    /// ([`Stance::aimed`]), its drawn charge's aimed shot ([`Stance::aimed_charged`]) or its hip
+    /// shot ([`Stance::light`]) whose fragment is `fired`'s (`2H_Ranged,Rifle`:
+    /// `Firearm_Shoot_Primary_UpperBody` and `Firearm_Shoot_HipFire`); `None` for a fragment that
+    /// plays none of them. A fired hit names the list action that plays its fragment
+    /// (`Firearm_ReadyWeapon`), not the aim state that names the stance's shot
+    /// (`Firearm_AimShoot_SubState`), and the hip and aimed shots of a blunderbuss share one
+    /// damage row: only the fragment tells the shots apart.
+    pub fn fired_shot(&self, fired: &BasicAttack) -> Option<&BasicAttack> {
+        [&self.aimed, &self.aimed_charged, &self.light]
+            .into_iter()
+            .flatten()
+            .find(|shot| shot.fragment.eq_ignore_ascii_case(&fired.fragment))
+    }
+
     /// The attack that an attack of `kind` in combo step `step` plays: with the right-click held
     /// (`aiming`) the aimed shot of a stance that aims ([`Stance::aimed_attack`]), else the
     /// step's attack of `kind`.
@@ -979,15 +1045,17 @@ mod tests {
             can_transition_ms: None,
             dodge_cancel_ms: None,
             block_disabled_ms: Vec::new(),
+            force_walk_ms: Vec::new(),
             motion: None,
             grit: Vec::new(),
             hit_cases: Vec::new(),
+            ranged_attack: None,
         }
     }
 
     /// Splinter Shot's two cast clips (`Ability_Bow_ExplosiveArrow`): a holder without the
-    /// upgrade shoots the base spell, one with it the upgrade's, one without the ability
-    /// nothing; an attack without cases always hits.
+    /// upgrade shoots the base spell (its row and its shot), one with it the upgrade's, one
+    /// without the ability nothing; an attack without cases always hits.
     #[test]
     fn an_attack_hits_as_its_first_case_that_holds() {
         const ABILITY: &str = "Ability_Bow_SplinterShot";
@@ -996,11 +1064,15 @@ mod tests {
             fire_ms: 467,
             range_m: 100.0,
         };
+        /// The test spells' shots: their flat indexes in the ranged attack database.
+        const BASE_SHOT: u64 = 1;
+        const UPGRADE_SHOT: u64 = 2;
         let active = |ability: &str| Condition::AbilityActive(ability.to_owned());
-        let case = |condition, row: &str| HitCase {
+        let case = |condition, row: &str, shot: u64| HitCase {
             condition,
             damage_row: row.to_owned(),
             hit: SHOT,
+            ranged_attack: Some(shot),
         };
         let mut attack = melee("Bow_SpreadShot");
         assert!(attack.clone().pick_case(|_| false), "no cases: it hits");
@@ -1011,10 +1083,12 @@ mod tests {
                     Condition::Not(Box::new(active(UPGRADE))),
                 ]),
                 "Base",
+                BASE_SHOT,
             ),
             case(
                 Condition::All(vec![active(ABILITY), active(UPGRADE)]),
                 "Upgrade",
+                UPGRADE_SHOT,
             ),
         ];
         assert!(attack.has_run_time_conditions());
@@ -1029,10 +1103,16 @@ mod tests {
         let picked = |on: &'static [&'static str]| {
             let mut own = attack.clone();
             own.pick_case(|condition| holds(condition, on))
-                .then_some(own.damage_row)
+                .then_some((own.damage_row, own.ranged_attack))
         };
-        assert_eq!(picked(&[ABILITY]).as_deref(), Some("Base"));
-        assert_eq!(picked(&[ABILITY, UPGRADE]).as_deref(), Some("Upgrade"));
+        assert_eq!(
+            picked(&[ABILITY]),
+            Some(("Base".to_owned(), Some(BASE_SHOT)))
+        );
+        assert_eq!(
+            picked(&[ABILITY, UPGRADE]),
+            Some(("Upgrade".to_owned(), Some(UPGRADE_SHOT)))
+        );
         assert_eq!(picked(&[]), None, "without the ability, no shot");
         assert_eq!(attack.hit, melee("x").hit, "picking works on a copy");
     }
@@ -1071,6 +1151,7 @@ mod tests {
             heavy: Some(melee("Attack_Heavy")),
             charged_at_ms: Some(667),
             charged: Some(melee("Attack_Heavy_Charged")),
+            light_when_not_held: false,
             dodge_invulnerable_ms: Some([0, 500]),
             sheathe_ms: Some(833),
             uses: vec![ItemUse {
@@ -1170,6 +1251,46 @@ mod tests {
         assert_eq!(
             (link.from_ms, link.starts_at_ms, link.step),
             (433, Some(700), 0)
+        );
+    }
+
+    /// A fired shot plays the stance's shot of its fragment, whatever its list action and its
+    /// damage row: the blunderbuss's hip and aimed shots share `Blunderbuss_Primary_Attack`, and
+    /// the cage row of its aimed fragment names the aim's ready action.
+    #[test]
+    fn a_fired_shot_plays_the_stance_shot_of_its_fragment() {
+        const ROW: &str = "Blunderbuss_Primary_Attack";
+        const HIP_FRAGMENT: &str = "Firearm_Shoot_HipFire";
+        const AIMED_FRAGMENT: &str = "Firearm_Shoot_Primary_UpperBody";
+        let shot = |action: &str, fragment: &str| BasicAttack {
+            fragment: fragment.to_owned(),
+            damage_row: ROW.to_owned(),
+            ..melee(action)
+        };
+        let hip = shot("Firearm_Shoot_HipFire_FullBody", HIP_FRAGMENT);
+        let aimed = shot("Firearm_AimShoot_SubState", AIMED_FRAGMENT);
+        let gun = Stance {
+            light: Some(hip.clone()),
+            aimed: Some(aimed.clone()),
+            ..greatsword()
+        };
+        assert_eq!(
+            gun.fired_shot(&shot("Firearm_ReadyWeapon", AIMED_FRAGMENT)),
+            Some(&aimed),
+            "the aimed fragment"
+        );
+        assert_eq!(
+            gun.fired_shot(&shot(
+                "Firearm_Shoot_HipFire_FullBody",
+                &HIP_FRAGMENT.to_ascii_lowercase()
+            )),
+            Some(&hip),
+            "the hip fragment, in any case"
+        );
+        assert_eq!(
+            gun.fired_shot(&shot("Firearm_Gunbutt", "Firearm_Gunbutt")),
+            None,
+            "a fragment of no shot of the stance"
         );
     }
 
@@ -1282,6 +1403,7 @@ mod tests {
             ],
             damage_row: None,
             condition: None,
+            damage_key: "atk1".to_owned(),
         };
         let at = |ms| shape.pose_at(ms).expect("pose").translation[0];
         assert!((at(425) - 0.5).abs() < 1e-5);
@@ -1293,6 +1415,22 @@ mod tests {
             ..shape
         };
         assert_eq!(empty.pose_at(450), None);
+    }
+
+    /// Shapes of one `DamageKey` are one hit whatever the key's case; another key is another hit.
+    #[test]
+    fn shapes_of_one_damage_key_are_one_hit_in_any_case() {
+        let shape = MeleeShape {
+            window_ms: [100, 233],
+            shape: ShapeKind::Sphere { radius_m: 1.0 },
+            step_ms: 0.0,
+            poses: Vec::new(),
+            damage_row: None,
+            condition: None,
+            damage_key: "Atk1".to_owned(),
+        };
+        assert!(shape.same_hit("atk1"));
+        assert!(!shape.same_hit("atk2"));
     }
 
     #[test]

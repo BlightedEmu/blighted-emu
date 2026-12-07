@@ -52,11 +52,12 @@ const MAX_KEPT_CELLS: usize = 4_000_000;
 
 /// The walk map's body radius of each mob kind that retail shows wider than [`MOB_BODY`]'s
 /// (`walk_map_kinds.tsv`: the kind's creature slice asset, its moving retail places, the share
-/// of them on the map per radius, its radius). Measured 2026-11-29 by `mapcheck` over 1,220 retail
-/// ledgers (findings `2026-11-24-walk-map-phase0.md`, section 14): 379 kinds with 300 or more
-/// moving places, 177 of them wider (113 at 0.5 m, 36 at 0.75 m, 28 at 1 m). Live 2026-11-29
-/// 21:44:13: a `Withered_Beetle` stood 0.4 m from the Preiddeu Farms gate wall, seen half in
-/// it; retail beetles of its kind keep 0.5 m (99.51 % of 4,283 moving places on the map of 0.5 m).
+/// of them on the map per radius, its radius). Measured 2026-12-07 by `mapcheck` over 1,223 retail
+/// ledgers on the terrain of the client's cookie rule (findings `2026-11-24-walk-map-phase0.md`,
+/// section 16): 381 kinds with 300 or more moving places, 182 of them wider (117 at 0.5 m, 38 at
+/// 0.75 m, 27 at 1 m). Live 2026-11-29 21:44:13: a `Withered_Beetle` stood 0.4 m from the
+/// Preiddeu Farms gate wall, seen half in it; retail beetles of its kind keep 0.5 m (99.53 % of
+/// 4,460 moving places on the map of 0.5 m).
 const KIND_TABLE: &str = include_str!("walk_map_kinds.tsv");
 /// The columns of a [`KIND_TABLE`] line: the asset and the radius.
 const KIND_ASSET_COLUMN: usize = 0;
@@ -685,7 +686,7 @@ mod tests {
     #[test]
     fn the_kind_table_reads_and_a_kind_without_a_measure_takes_the_default_radius() {
         /// The kinds of the table file (its lines but the comments).
-        const KINDS: usize = 177;
+        const KINDS: usize = 182;
         /// The withered beetle's slice and its measured radius.
         const BEETLE: &str = "513a1940e64c55d08f707dd04ffd9773";
         const BEETLE_M: f32 = 0.5;

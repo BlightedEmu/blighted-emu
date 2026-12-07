@@ -38,7 +38,7 @@ use nw_content::town_props::TownProps;
 use nw_content::town_stations::TownStations;
 use nw_content::war_forts::WarForts;
 use nw_dtls::DtlsClientConfig;
-use nw_messages::WorldPosition;
+use nw_messages::{InputDevice, WorldPosition};
 use nw_reflect::REGISTRATION_STATUS_AUTHORIZED;
 use nw_testclient::activity::{
     Activity, ActivityData, ActivityKind, CourseRoutes, INVASION_FIGHT_TERRITORY, mount_reward_box,
@@ -56,9 +56,10 @@ use nw_testclient::group::{
     GroupBoard, GroupSeat, LEADER, expedition_steps, floor_lines, quest_group_steps,
 };
 use nw_testclient::hunt::run_hunt;
+use nw_testclient::own_state_check::OwnStateContent;
 use nw_testclient::pair::{Check, LATE_STATE_GAP, PairReport, PairSettings, RecordWalk, run_pair};
 use nw_testclient::play::{PlayData, PlayReport, PlaySettings, Verdict, Walking, run_play};
-use nw_testclient::record_walk::{InputDevice, LevelGrounds, WalkGround};
+use nw_testclient::record_walk::{LevelGrounds, WalkGround};
 use nw_testclient::rep::{LedgerSlot, RepClient};
 use nw_testclient::retail_compare::RetailCards;
 use nw_testclient::swarm::run_swarm;
@@ -131,7 +132,7 @@ enum Command {
     Pair {
         /// Walk with this device's input records, as the game client does, over the `[swarm]`
         /// level's ground.
-        #[arg(long, value_enum, default_value = "keys")]
+        #[arg(long, value_parser = input_device, default_value = KEYS_INPUT)]
         input: InputDevice,
     },
     /// Many bots across a sim border (`[swarm]`). The bot password comes from
@@ -978,7 +979,9 @@ async fn play(
         println!("{}: {:?}", play.quest, play.verdict);
     }
     println!("report in {}", report_path.display());
-    Ok(report.quests.len() == settings.quests.len() && report.activities.len() == kinds.len())
+    Ok(report.quests.len() == settings.quests.len()
+        && report.activities.len() == kinds.len()
+        && report.own_state.passed())
 }
 
 /// The sim's own gather nodes of a level's gather `points`, in its order (with the cyclic
@@ -1060,6 +1063,9 @@ struct PlayContent {
     /// Retail's spawn group members of the slices of the retail tables (town props, encounter
     /// roots and objects; a table that does not load adds none).
     retail_cards: Arc<RetailCards>,
+    /// The tables of the bots' own state check, or why they did not load (the check then
+    /// fails each bot's report).
+    own_state: Result<Arc<OwnStateContent>, String>,
 }
 
 /// Retail's spawn group members of the slices of the content's retail tables of `layout`.
@@ -1087,6 +1093,9 @@ impl PlayContent {
         let trial_nodes = Arc::new(trial_nodes(&layout, &tables, &config.swarm.level));
         let trial_levels = Arc::new(trial_levels(&tables, &config.swarm.level));
         let world = WorldFile::load(&layout, &config.swarm.level)?;
+        let own_state = OwnStateContent::load(&layout, &tables, &world.stations)
+            .map(Arc::new)
+            .map_err(|error| error.to_string());
         Ok(Self {
             trial_nodes,
             trial_levels,
@@ -1104,6 +1113,7 @@ impl PlayContent {
                 &world.capitals,
             ),
             retail_cards: Arc::new(retail_cards(&layout)),
+            own_state,
             layout,
             world,
         })
@@ -1151,6 +1161,7 @@ impl PlayContent {
                 level: self.level.clone(),
             },
             retail_cards: Arc::clone(&self.retail_cards),
+            own_state: self.own_state.clone(),
         }
     }
 }
@@ -1447,10 +1458,11 @@ async fn systems(
         match report {
             Ok(report) => {
                 markdown.push_str(&report.markdown());
-                passed &= report
-                    .activities
-                    .iter()
-                    .all(|play| play.verdict == Verdict::Completed);
+                passed &= report.own_state.passed()
+                    && report
+                        .activities
+                        .iter()
+                        .all(|play| play.verdict == Verdict::Completed);
             }
             Err(error) => {
                 let _ = writeln!(markdown, "The bot failed: {error}");
@@ -1462,6 +1474,22 @@ async fn systems(
     println!("{markdown}");
     println!("report in {}", report_path.display());
     Ok(passed)
+}
+
+/// The `--input` name of the keyboard.
+const KEYS_INPUT: &str = "keys";
+/// The `--input` name of the game pad.
+const PAD_INPUT: &str = "pad";
+
+/// The device of the `--input` name `name`.
+fn input_device(name: &str) -> Result<InputDevice, String> {
+    match name {
+        KEYS_INPUT => Ok(InputDevice::Keys),
+        PAD_INPUT => Ok(InputDevice::Pad),
+        other => Err(format!(
+            "no input device {other}: {KEYS_INPUT} or {PAD_INPUT}"
+        )),
+    }
 }
 
 /// The device a group bot walks with: the keyboard on even seats, a game pad on odd ones, so a
@@ -1492,7 +1520,7 @@ fn expedition_section(
             return false;
         }
     };
-    let mut passed = !report.activities.is_empty();
+    let mut passed = !report.activities.is_empty() && report.own_state.passed();
     for play in &report.activities {
         let _ = writeln!(markdown, "- verdict: {:?}", play.verdict);
         passed &= play.verdict == Verdict::Completed;

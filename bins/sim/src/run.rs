@@ -16,6 +16,7 @@ use nw_content::combat::{CombatData, CombatDataError};
 use nw_content::container::ContainerError;
 use nw_content::creature_animations::CreatureAnimations;
 use nw_content::datatable_overrides::{self, DatatableOverrideError};
+use nw_content::fragment_states::FragmentStates;
 use nw_content::ftue_entities::FtueLevel;
 use nw_content::gameplay_config::GameplayConfig;
 use nw_content::layout::{ContentLayout, LayoutError};
@@ -23,7 +24,9 @@ use nw_content::mob_prefabs::MobPrefabs;
 use nw_content::music_charts::MusicCharts;
 use nw_content::player_abilities::PlayerAbilities;
 use nw_content::player_attacks::PlayerAttacks;
+use nw_content::player_cage::PlayerCage;
 use nw_content::player_sequences::PlayerSequences;
+use nw_content::player_slayer::PlayerSlayer;
 use nw_content::store::store_table;
 use nw_db::{DbError, GLOBAL_MIGRATOR, WORLD_MIGRATOR, check_schema};
 use nw_formats::objectstream::lowercase_crc32;
@@ -93,9 +96,12 @@ pub enum RunError {
     /// Logging could not start.
     #[error(transparent)]
     Logging(#[from] LoggingError),
-    /// The quest walk report cannot be written.
-    #[error("quest walk report: {0}")]
+    /// The quest walk or live replay report cannot be written.
+    #[error("report: {0}")]
     Report(#[source] std::io::Error),
+    /// A live replay's input file cannot be read or is not valid.
+    #[error("live replay input {0}: {1}")]
+    ReplayInput(std::path::PathBuf, String),
     /// The quest walk's bus id is not valid.
     #[error("quest walk id: {0}")]
     WalkId(#[source] nw_bus::BusIdError),
@@ -120,6 +126,10 @@ pub enum RunError {
     /// The Prometheus listener could not start.
     #[error("metrics listener failed: {0}")]
     Metrics(String),
+    /// A table of the player script runner cannot be read: the sim runs every player's input
+    /// through the runner, so it does not start without them.
+    #[error("player script runner table: {0}")]
+    RunnerTable(String),
 }
 
 /// Runs `sim` until Ctrl-C.
@@ -257,39 +267,38 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
             PlayerAttacks::default()
         }
     };
-    let player_abilities = match PlayerAbilities::load(&layout) {
-        Ok(table) => {
-            tracing::info!(lists = table.lists.len(), "player ability table");
-            table
-        }
-        Err(error) => {
-            tracing::warn!(%error, "no player ability table: players cannot use abilities");
-            PlayerAbilities::default()
-        }
-    };
+    let runner_table = |error: &dyn std::error::Error| RunError::RunnerTable(error.to_string());
+    let player_abilities = PlayerAbilities::load(&layout).map_err(|error| runner_table(&error))?;
+    tracing::info!(inputs = player_abilities.inputs.len(), "player input names");
+    let player_cage = PlayerCage::load(&layout).map_err(|error| runner_table(&error))?;
+    let fragment_states = FragmentStates::load(&layout).map_err(|error| runner_table(&error))?;
+    tracing::info!(
+        lists = player_cage.lists.len(),
+        "player script runner: the action lists give the players' slayer layers"
+    );
     let player_sequences = match PlayerSequences::load(&layout) {
         Ok(table) => {
-            tracing::info!(
-                stances = table.len(),
-                abilities = table.abilities_len(),
-                "player sequence table"
-            );
+            tracing::info!(stances = table.len(), "player sequence table");
             table
         }
         Err(error) => {
             tracing::warn!(
                 %error,
-                "no player sequence table: the server starts no attack, ability, block, aim, dodge \
-                 or jump"
+                "no player sequence table: a bow or gun key starts attacks, not the shots of its \
+                 script, and no retail follow-up names a chained charge"
             );
             PlayerSequences::default()
         }
     };
+    let player_sequences = player_sequences.with_slayer(Arc::new(
+        PlayerSlayer::load(&layout).map_err(|error| runner_table(&error))?,
+    ));
     // Only the combat rows and the player content stay; the rest of the bundle is dropped here.
     let combat = Arc::new(
         CombatData::from_tables(&bundle.tables, &config.combat.rows())?
             .with_player_attacks(player_attacks)
             .with_player_abilities(player_abilities)
+            .with_player_cage(Arc::new(player_cage), Arc::new(fragment_states))
             .with_player_sequences(player_sequences),
     );
     let creature_animations = match CreatureAnimations::load(&layout) {
@@ -906,6 +915,13 @@ pub fn world_parts(config: &SimConfig, level: &LoadedLevel) -> Result<WorldParts
         spawns = spawns.len(),
         left_out = level_spawns.len() - spawns.len(),
         "mob spawns; the encounter spawns the open map does not run are left out"
+    );
+    let own_state_lead = config.own_state_lead_records();
+    crate::world::set_own_state_lead(own_state_lead);
+    tracing::info!(
+        own_state_lead,
+        body_from_camera = config.player_body_from_camera,
+        "own state numbers"
     );
     let world = config.world_settings(
         level_bounds(&world_file.level),

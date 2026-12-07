@@ -4,6 +4,9 @@
 
 pub mod among;
 pub mod brain;
+pub mod cage_body;
+pub mod cage_runner;
+pub mod cage_sources;
 pub mod camera_check;
 pub mod cells;
 pub mod character;
@@ -16,6 +19,7 @@ pub mod level_ground;
 pub mod movement;
 pub mod new_player;
 pub mod steering;
+pub mod take_over;
 #[cfg(any(test, feature = "test-util"))]
 pub mod test_support;
 pub mod tick;
@@ -48,4 +52,4 @@ pub use new_player::{
 };
 pub use steering::{Mover, Steering, turn_toward, yaw_gap, yaw_toward};
 pub use tick::{DueTicks, TICKS_PER_SECOND, TickClock};
-pub use tracking::{TrackInput, Tracked, TrackedBody};
+pub use tracking::{PullGap, PullLog, TrackInput, Tracked, TrackedBody, pull_gap};

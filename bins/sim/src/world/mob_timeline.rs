@@ -1258,8 +1258,17 @@ impl MobTimeline {
             } else {
                 pose.fighting() || matches!(fragment, Fragment::Attack | Fragment::Play(_))
             };
-            // The look pose starts with the alert and plays on while the mob lives.
-            if self.alert && self.look_pose_start.is_none() {
+            // The look pose starts with the alert and plays on while the mob fights. It does
+            // not start on the spawn fragment (Observed, own retail capture of 2026-11-30: none
+            // of 397 look pose states near a camp holds the spawn fragment; a fresh mob sends
+            // the spawn fragment alone), and it ends when the mob has no target any more (Own
+            // rule: retail's states of a mob that resets are Unknown; a card of a mob at its
+            // place task then holds that task alone, as a fresh one does). Live 2026-11-30 and
+            // 2026-12-01: game clients closed at a camp whose sleeper sent the look pose with
+            // its spawn fragment, or kept it with its sleep pose after a reset.
+            if !self.alert {
+                self.look_pose_start = None;
+            } else if fragment != Fragment::Spawn && self.look_pose_start.is_none() {
                 self.look_pose_start = Some((self.id, now_ms));
             }
             // The alert says how far it still has to turn; the next fragment says 0.
@@ -1895,6 +1904,49 @@ mod tests {
             panic!("the look pose time goes with each state: {ticking:?}");
         };
         assert!(seconds > LOOK_POSE_START_S + 1.0);
+    }
+
+    #[test]
+    fn the_look_pose_does_not_start_at_the_spawn_and_ends_with_the_fight() {
+        const ALERT: TreeEntry = TreeEntry {
+            fragment: 2,
+            action: 2,
+            serial: 1,
+        };
+        const SLEEP: TreeEntry = TreeEntry {
+            fragment: 48,
+            action: 58,
+            serial: 2,
+        };
+        let legion = legionnaire();
+        let plain = tags(&[]);
+        let mut timelines = MobTimelines::default();
+        // A mob of a tree that has a target in its first tick: its spawn fragment is alone.
+        let fighting = tree_pose(Some(ALERT), plain, None);
+        timelines.advance(MOB, START, &fighting, Some(&legion));
+        let spawn = timelines
+            .advance(MOB, START + FIRST_STATE_DELAY_MS, &fighting, Some(&legion))
+            .step
+            .expect("the first state");
+        let animation = animation_of(&spawn).expect("changed");
+        assert_eq!(animation.entry.fragment, legion.spawn.fragment);
+        assert_eq!(animation.look_pose, None);
+        let alert = timelines
+            .advance(MOB, START + SPAWN_MS, &fighting, Some(&legion))
+            .step
+            .expect("the alert");
+        assert!(animation_of(&alert).expect("changed").look_pose.is_some());
+        // It lost its target and plays its place task: that state, and so the card of a new
+        // viewer, has no look pose.
+        let at_task = MobPose {
+            fighting: false,
+            ..tree_pose(Some(SLEEP), plain, None)
+        };
+        let reset = timelines
+            .advance(MOB, START + SPAWN_MS + ALERT_MS, &at_task, Some(&legion))
+            .step
+            .expect("the place task");
+        assert_eq!(animation_of(&reset).expect("changed").look_pose, None);
     }
 
     #[test]

@@ -91,12 +91,23 @@
 //! with the attack's motion ([`TrackedBody::start_attack`]). An ability's fragment with an
 //! animation-driven motion moves the body so too, from the record after the message that
 //! pressed its key ([`TrackedBody::start_motion`]).
+//!
+//! The camera is the client's own data, and its boom is a guess: a client that moves its camera
+//! moves a body that follows it (up to [`FOLLOW_STEP_M`] a record, 10.8 m/s at 30 records a
+//! second, twice the sprint), and a wrong boom puts the body where the client is not (live
+//! 2026-11-30, after a camera zoom). So the follow is a switch
+//! ([`TrackedBody::set_body_from_camera`]). Off, the keys, the actions' root motion and the
+//! level's floors alone move and lift the body; the camera gives the view's direction, the aim,
+//! and, as evidence only, where its client most likely stands ([`Tracked::camera_body`]): the
+//! server's own place then pulls the client back, and each such pull shows a gap of the key
+//! physics ([`pull_gap`], [`PullLog`]).
 
 use std::collections::VecDeque;
 use std::sync::Arc;
 
 use nw_content::player_attacks::AttackMotion;
 
+use crate::among::CharacterBody;
 use crate::camera_check::{CameraBody, CameraCheck, CameraView, MAX_BOOM_M, MOUNTED_CAMERA_LAG_S};
 use crate::character::{
     Character, CharacterInput, Intent, MountPaces, Posture, SPRINT_SPEED_MPS, swim_floor_at,
@@ -104,6 +115,7 @@ use crate::character::{
 };
 use crate::equip_load::EquipLoad;
 use crate::movement::{Ground, Position};
+use crate::take_over::CorrectionLimits;
 use nw_world::collision_index::MAX_WALKABLE_SLOPE_DEG;
 
 /// How far the server's body may be from the camera's body and stay, m: the own place's step on
@@ -254,6 +266,50 @@ fn walking_descent_mps() -> f32 {
     SPRINT_SPEED_MPS * MAX_WALKABLE_SLOPE_DEG.to_radians().sin()
 }
 
+/// How far from the edge of its target's capsule an attack's `Homing` clip leaves the middle of
+/// the body, m. Observed, attack motion study 2026-12-01 (`attackmotion` over 284 retail ledgers,
+/// attacks retail's own slayer state confirms, no movement key, the nearest mob within 30
+/// degrees of the view): from a gap of 1.5 to 4.25 m to the mob's capsule, retail's own place
+/// went in until a median 0.59 to 0.76 m was left (0.69 or 0.70 m in five of the seven 0.5 m
+/// bins, great sword and spear alike), farther than the animation's root motion goes (2.97 m
+/// from 3.5 to 4 m, where the root motion is 1.77 m) and less far than it from a short gap
+/// (0.56 m from 1 to 1.5 m); from under 0.5 m it did not move (median 0.00 m, n 60).
+pub const HOMING_STOP_GAP_M: f32 = 0.7;
+/// When after the attack's start its homing begins to move the body, and when the body is
+/// there, ms. Own rule, fitted to the same study: of the way retail went in, a median 7 to 18 %
+/// was done 100 ms after the start, 29 to 44 % at 250 ms and 95 to 100 % at 500 ms (five
+/// attacks of three weapons, n 182). The clip's own times are Unknown (not in the content
+/// table).
+const HOMING_FROM_MS: f32 = 70.0;
+const HOMING_UNTIL_MS: f32 = 500.0;
+
+/// The share of its homing's way that an attack has gone `since_start_ms` after its start
+/// ([`HOMING_FROM_MS`], [`HOMING_UNTIL_MS`]).
+fn homing_share(since_start_ms: f32) -> f32 {
+    ((since_start_ms - HOMING_FROM_MS) / (HOMING_UNTIL_MS - HOMING_FROM_MS)).clamp(0.0, 1.0)
+}
+
+/// What a body that starts a charge keeps of its velocity, m/s, and how fast that falls, m/s²
+/// (`playeractions_attack.actionlist`, `Attack_Start_Charge`, `AnimationDrivenMotion` row
+/// `InheritForwardVelocity`: `InheritVelocityMaxSpeed` 6, `Decel` 15).
+const CHARGE_KEPT_MAX_MPS: f32 = 6.0;
+const CHARGE_KEPT_DECEL_MPS2: f32 = 15.0;
+/// The widest angle between a body's facing and its velocity at which its charge keeps the
+/// velocity, as a cosine (the row's condition `IfFacingVelocityAngleDiff` at most 45 degrees).
+const CHARGE_KEPT_MIN_COS: f32 = std::f32::consts::FRAC_1_SQRT_2;
+
+/// The motion of a charge: it stands, and keeps the velocity of a body that ran forward
+/// ([`TrackedBody::start_charge`]).
+fn charge_motion() -> AttackMotion {
+    AttackMotion {
+        step_ms: MS_PER_SECOND,
+        offsets: vec![[0.0; 2]; 2],
+        inherit_velocity: true,
+        inherit_max_mps: Some(CHARGE_KEPT_MAX_MPS),
+        decel_mps2: [CHARGE_KEPT_DECEL_MPS2; 2],
+    }
+}
+
 /// One input record for a tracked body.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TrackInput {
@@ -279,7 +335,10 @@ pub struct Tracked {
     pub consistent: bool,
     /// The body stands on a floor: not in a jump or a fall.
     pub on_floor: bool,
-    /// Where the camera check put the body in this record, when the camera looked at it.
+    /// Where the camera check put the body in this record, when the camera looked at it. With
+    /// the body not from the camera ([`TrackedBody::set_body_from_camera`]) also where a camera
+    /// that no longer fits the body puts it at its last boom: where the client most likely
+    /// stands.
     pub camera_body: Option<Position>,
 }
 
@@ -301,6 +360,17 @@ struct AttackPlay {
     /// The windows a dodge ends it in, ms since its start (`CanDodgeCancel`); `None`: a dodge
     /// ends it at any time.
     dodge_windows_ms: Option<Vec<[f32; 2]>>,
+    /// The body its `Homing` clip takes it to ([`TrackedBody::start_attack`]).
+    target: Option<CharacterBody>,
+    /// How far its homing takes it along its forward, m, once it started toward its target:
+    /// this way moves it in place of its animation's root motion.
+    homing_m: Option<f32>,
+    /// A charge ([`TrackedBody::start_charge`]): it has no end of its own and no movement key
+    /// ends it.
+    charge: bool,
+    /// Ms since start during which `ApplyRotation` / `ApplyCameraRelativeRotation` steers
+    /// `forward` toward the camera yaw (0 for unsteered actions).
+    steer_until_ms: f32,
 }
 
 impl AttackPlay {
@@ -315,6 +385,10 @@ impl AttackPlay {
             kept_mps: [0.0; 2],
             held,
             dodge_windows_ms: None,
+            target: None,
+            homing_m: None,
+            charge: false,
+            steer_until_ms: 0.0,
         }
     }
 
@@ -336,6 +410,8 @@ struct TakenRecord {
     before: Position,
     input: CharacterInput,
     velocity: [f32; 2],
+    /// The record held the attack key or started an action ([`TrackInput::action_started`]).
+    acting: bool,
 }
 
 /// A player's body.
@@ -364,8 +440,15 @@ pub struct TrackedBody {
     last_camera: Option<Position>,
     /// The record before held the dodge key.
     dodge_key: bool,
+    /// The record before held the block/aim key.
+    block_key: bool,
     /// Ms since the dodge press that waits for the attack's cancel window, while one waits.
     dodge_wait_ms: Option<f32>,
+    /// The camera's place moves and lifts it ([`Self::set_body_from_camera`]).
+    body_from_camera: bool,
+    /// A dodge or a block ended its charge while the attack key still plays it: that charge
+    /// holds it no more ([`Self::start_charge`], [`Self::end_charge`]).
+    charge_broken: bool,
 }
 
 impl TrackedBody {
@@ -384,8 +467,24 @@ impl TrackedBody {
             unfit_records: 0,
             last_camera: None,
             dodge_key: false,
+            block_key: false,
             dodge_wait_ms: None,
+            body_from_camera: true,
+            charge_broken: false,
         }
+    }
+
+    /// Whether the camera's place moves and lifts it (the default), or the keys, the actions'
+    /// motion and the level's floors alone do (`false`): then no record follows the camera's
+    /// body, goes back to it, takes a floor from its height or holds its boom, and the camera
+    /// check only says where the client most likely stands ([`Tracked::camera_body`]).
+    pub const fn set_body_from_camera(&mut self, body_from_camera: bool) {
+        self.body_from_camera = body_from_camera;
+    }
+
+    /// Whether the camera's place moves and lifts it ([`Self::set_body_from_camera`]).
+    pub const fn body_from_camera(&self) -> bool {
+        self.body_from_camera
     }
 
     /// Where it is.
@@ -412,7 +511,11 @@ impl TrackedBody {
     /// The server started an attack of motion `motion` `since_ms` ago (below 0: it starts that
     /// much later), whose movement keys may end it from `keys_from_ms` after its start and a
     /// dodge in `dodge_windows_ms` (ms since its start, `CanDodgeCancel`; `None`: at any time):
-    /// its animation moves the body from then on. A dodge pressed outside the windows waits for
+    /// its animation moves the body from then on, or, with the target `target` of its `Homing`
+    /// clip, the clip does: it takes the body straight toward the target until
+    /// [`HOMING_STOP_GAP_M`] is left to the target's capsule, and not at all from nearer (a
+    /// body from the camera keeps the root motion: its camera carries it). A dodge pressed
+    /// outside the windows waits for
     /// the next one while its key is held, and up to [`DODGE_BUFFER_MS`] after the press once
     /// it is let go; then the body rolls. The records the body took since its start are taken
     /// again with its motion, over `ground` with the sea at `sea_level_m`. Gives where it
@@ -421,6 +524,101 @@ impl TrackedBody {
         &mut self,
         motion: Arc<AttackMotion>,
         (keys_from_ms, dodge_windows_ms): (f32, Option<Vec<[f32; 2]>>),
+        target: Option<CharacterBody>,
+        since_ms: f32,
+        ground: &(impl Ground + ?Sized),
+        sea_level_m: f32,
+    ) -> Position {
+        let target = target.filter(|_| !self.body_from_camera);
+        self.charge_broken = false;
+        self.start_play(
+            |at_ms| AttackPlay {
+                dodge_windows_ms,
+                target,
+                ..AttackPlay::new(motion, keys_from_ms, at_ms, false)
+            },
+            since_ms,
+            ground,
+            sea_level_m,
+        )
+    }
+
+    /// The charge of a combo step started `since_ms` ago: the attack key went down and its
+    /// charge plays until the key's attack starts ([`Self::start_attack`]) or the charge ends
+    /// with none ([`Self::end_charge`]). The movement keys move the body no more: the client's
+    /// charge is a full-body action whose animation alone moves the body
+    /// (`playeractions_attack.actionlist`, `Attack_Start_Charge` and its combo steps:
+    /// `AnimationDrivenMotion`, no movement activity; the attacks of a magic weapon play on the
+    /// upper body and are no such action, external condition `UseUpperBodyAttacks`). A body
+    /// that ran along its facing keeps its velocity, which falls
+    /// ([`CHARGE_KEPT_MAX_MPS`], [`CHARGE_KEPT_DECEL_MPS2`], [`CHARGE_KEPT_MIN_COS`]); a dodge or
+    /// a block ends the charge (`DeactivationCondition`: `IfInput` `block`). It ends the motion
+    /// of the attack before it: the charge's action takes that attack's place. The records the
+    /// body took since the charge's start are taken again, as an attack's. With the body from
+    /// the camera nothing changes: its camera carries it.
+    ///
+    /// Observed, retail newchar 2026-09-18, the tutorial sword from 85.57 s: back and right keys
+    /// held through the charge of the charged attack that started at 86.01 s; retail's own place
+    /// did not move in those 0.4 s, and the keys alone took the body 2.2 m. Attack speed study
+    /// 2026-12-01 (`navspeed` over 284 retail ledgers): with the forward key held through three
+    /// or more attack presses retail's speed was a median 0.0 m/s for 1.5 s (1,238 cases), and
+    /// from a sprint it fell 3.4, 1.6, 0.8, 0.4, 0.0 m/s in steps of 100 ms (120 cases).
+    /// Own rule: the charge's own root motion is 0 (the content table has no motion of the
+    /// charge fragments; retail went about 0.45 m in one 0.4 s charge).
+    pub fn start_charge(
+        &mut self,
+        since_ms: f32,
+        ground: &(impl Ground + ?Sized),
+        sea_level_m: f32,
+    ) {
+        if self.body_from_camera || self.is_charging() || self.charge_broken {
+            return;
+        }
+        let motion = Arc::new(charge_motion());
+        self.start_play(
+            |at_ms| AttackPlay {
+                charge: true,
+                ..AttackPlay::new(motion, f32::INFINITY, at_ms, false)
+            },
+            since_ms,
+            ground,
+            sea_level_m,
+        );
+    }
+
+    /// The charge ended with no attack (a release that starts none, a weapon change): the keys
+    /// move the body again.
+    pub fn end_charge(&mut self) {
+        self.charge_broken = false;
+        if self.is_charging() {
+            self.attack = None;
+        }
+    }
+
+    /// Whether a charge holds it ([`Self::start_charge`]).
+    pub fn is_charging(&self) -> bool {
+        self.attack.as_ref().is_some_and(|play| play.charge)
+    }
+
+    /// The yaw (the convention of [`yaw_axes`]) of the attack, charge or ability whose
+    /// animation moves the body now: the way the body faces while it lunges. `None` before its
+    /// motion starts, for a hit reaction (its motion is a push, not a turn) and with no such
+    /// action.
+    pub fn attack_yaw(&self) -> Option<f32> {
+        self.attack
+            .as_ref()
+            .filter(|play| !play.held)
+            .and_then(|play| play.forward)
+            .map(|[x, y]| (-x).atan2(y))
+    }
+
+    /// Starts the action `play` makes from the time since its start (ms; below 0: it starts
+    /// that much later), `since_ms` ago: the records the body took since then are taken again
+    /// with it. Gives where it started: where the body stood before the first record taken
+    /// again, else where it stands.
+    fn start_play(
+        &mut self,
+        play: impl FnOnce(f32) -> AttackPlay,
         since_ms: f32,
         ground: &(impl Ground + ?Sized),
         sea_level_m: f32,
@@ -435,10 +633,7 @@ impl TrackedBody {
             rewind += 1;
         }
         let again: Vec<TakenRecord> = self.taken.drain(self.taken.len() - rewind..).collect();
-        self.attack = Some(AttackPlay {
-            dodge_windows_ms,
-            ..AttackPlay::new(motion, keys_from_ms, since_ms - rewound_ms, false)
-        });
+        self.attack = Some(play(since_ms - rewound_ms));
         self.dodge_wait_ms = None;
         let Some(first) = again.first() else {
             return self.character.position();
@@ -446,9 +641,10 @@ impl TrackedBody {
         let started = first.before;
         self.character.land_at(started);
         self.dodge_key = first.input.intent.dodge;
+        self.block_key = first.input.intent.block;
         for record in again {
-            let (driven, input) = self.attack_motion(record.input, record.velocity);
-            self.remember(record.input);
+            let (driven, input) = self.attack_motion(record.input, record.velocity, record.acting);
+            self.remember(record.input, record.acting);
             match driven {
                 Some(driven) => {
                     self.character
@@ -481,7 +677,22 @@ impl TrackedBody {
     /// off) within 1.0 s of the press and stopped, where the fragment's root motion goes 6.1 m
     /// in 1.1 s; the keys alone left the body standing.
     pub fn start_motion(&mut self, motion: Arc<AttackMotion>, keys_from_ms: f32) {
-        self.attack = Some(AttackPlay::new(motion, keys_from_ms, 0.0, false));
+        self.start_steered_motion(motion, keys_from_ms, 0.0);
+    }
+
+    /// Like [`Self::start_motion`], with `steer_until_ms` specifying how long (ms since start)
+    /// the fragment's `ApplyRotation` / `ApplyCameraRelativeRotation` markers steer the lunge
+    /// along the camera yaw (live 2026-12-05 `live-20261205b` c=1929..1953: `Ability_Flail_Slam`
+    /// steers for `0..533 ms` and locks facing thereafter).
+    pub fn start_steered_motion(
+        &mut self,
+        motion: Arc<AttackMotion>,
+        keys_from_ms: f32,
+        steer_until_ms: f32,
+    ) {
+        let mut play = AttackPlay::new(motion, keys_from_ms, 0.0, false);
+        play.steer_until_ms = steer_until_ms.max(0.0);
+        self.attack = Some(play);
     }
 
     /// A dodge breaks the hit reaction out (`playeractions_dodge.actionlist`,
@@ -493,8 +704,9 @@ impl TrackedBody {
         }
     }
 
-    /// Keeps `input` among the records it took, with where it stands and its velocity now.
-    fn remember(&mut self, input: CharacterInput) {
+    /// Keeps `input` among the records it took, with where it stands and its velocity now;
+    /// `acting` for a record that held the attack key or started an action.
+    fn remember(&mut self, input: CharacterInput, acting: bool) {
         if self.taken.len() == ATTACK_REWIND_RECORDS {
             self.taken.pop_front();
         }
@@ -502,6 +714,7 @@ impl TrackedBody {
             before: self.character.position(),
             input,
             velocity: self.character.velocity(),
+            acting,
         });
     }
 
@@ -509,14 +722,21 @@ impl TrackedBody {
     /// when its animation moves the body, and the record's input for the character: with a
     /// dodge press when a waiting one goes now; a body of velocity `velocity` that starts it
     /// keeps what its motion keeps of that. `None` when no attack moves it (a dodge in its
-    /// window, a block, a movement key past its marker or the motion's end ends it).
+    /// window, a block, a movement key past its marker or the motion's end ends it). In a record
+    /// that holds the attack key or starts an action (`acting`) a movement key does not end an
+    /// attack: the key's next charge or attack comes before the keys' motion (Own rule; the
+    /// client starts `Attack_Start_Charge` from the held `attack_primary_virtual` input).
     fn attack_motion(
         &mut self,
         input: CharacterInput,
         velocity: [f32; 2],
+        acting: bool,
     ) -> (Option<[f32; 2]>, CharacterInput) {
         let pressed = input.intent.dodge && !self.dodge_key;
         self.dodge_key = input.intent.dodge;
+        let block_pressed = input.intent.block && !self.block_key;
+        self.block_key = input.intent.block;
+        let at = self.character.position();
         let Some(play) = self.attack.as_mut() else {
             self.dodge_wait_ms = None;
             return (None, input);
@@ -533,17 +753,28 @@ impl TrackedBody {
                 .filter(|waited| intent.dodge || *waited <= buffer_ms)
         };
         let free = play.at_ms >= play.keys_from_ms;
-        let over = play.at_ms >= play.motion.length_ms() || (free && intent.moves());
+        // A homing goes on to its end past a shorter animation.
+        let length_ms = play.motion.length_ms();
+        let length_ms = play
+            .target
+            .map_or(length_ms, |_| length_ms.max(HOMING_UNTIL_MS));
+        let by_keys = free && intent.moves() && (play.held || !acting);
+        let over = !play.charge && (play.at_ms >= length_ms || by_keys);
         let dodges = if play.held {
             intent.dodge && free
         } else {
             self.dodge_wait_ms.is_some() && play.dodge_free()
         };
-        let blocks = intent.block && (free || !play.held);
+        // Holding right-click before an ability starts (for example Hatchet aim -> Raging Torrent,
+        // live 2026-12-05 `live-20261205a` c=1504/5562) must not cancel the new attack or ability
+        // root motion on frame 1; only a fresh block press cancels a non-charge motion (while a
+        // held right-click still ends an active charge).
+        let blocks = (play.charge && intent.block) || (block_pressed && (free || !play.held));
         if dodges || blocks || over {
             // A hit reaction's dodge goes by its own rule (the sim's breakout:
             // [`TrackedBody::break_reaction`]); an attack's waiting dodge goes now.
             let held = play.held;
+            self.charge_broken = play.charge;
             self.attack = None;
             if held {
                 self.dodge_wait_ms = None;
@@ -556,24 +787,75 @@ impl TrackedBody {
             play.at_ms = to_ms;
             return (None, input);
         }
-        let forward = *play.forward.get_or_insert_with(|| {
-            let forward = yaw_axes(yaw).0;
-            let right = [forward[1], -forward[0]];
-            let along = |axis: [f32; 2]| velocity[0] * axis[0] + velocity[1] * axis[1];
-            let kept = [along(right), along(forward)];
-            let speed = kept[0].hypot(kept[1]);
-            let limit = play.motion.inherit_max_mps.unwrap_or(f32::INFINITY);
-            let share = if play.motion.inherit_velocity && speed > f32::EPSILON {
-                (limit / speed).min(1.0)
-            } else {
-                0.0
-            };
-            play.kept_mps = [kept[0] * share, kept[1] * share];
-            forward
+        let toward_target = play.target.and_then(|target| {
+            let to = [target.x - at.x, target.y - at.y];
+            let distance = to[0].hypot(to[1]);
+            (distance > f32::EPSILON).then(|| {
+                let way = (distance - target.radius_m - HOMING_STOP_GAP_M).max(0.0);
+                ([to[0] / distance, to[1] / distance], way)
+            })
         });
+        let forward = match (play.forward, toward_target) {
+            (Some(prev), _)
+                if play.homing_m.is_none()
+                    && play.steer_until_ms > 0.0
+                    && play.at_ms < play.steer_until_ms =>
+            {
+                // Steer lunge facing toward camera yaw while `ApplyRotation` /
+                // `ApplyCameraRelativeRotation` holds (`ApplyRotationFast` snaps in the final
+                // ~67 ms of the window, live 2026-12-05 `live-20261205b` c=1936..1945).
+                let cur_yaw = (-prev[0]).atan2(prev[1]);
+                let mut diff = yaw - cur_yaw;
+                while diff > std::f32::consts::PI {
+                    diff -= std::f32::consts::TAU;
+                }
+                while diff < -std::f32::consts::PI {
+                    diff += std::f32::consts::TAU;
+                }
+                let fast = play.steer_until_ms - play.at_ms <= 75.0;
+                let next_yaw = if fast {
+                    yaw
+                } else {
+                    let alpha = 1.0 - (1.0 - 0.33_f32).powf(dt_s * 30.0);
+                    cur_yaw + diff * alpha
+                };
+                yaw_axes(next_yaw).0
+            }
+            (Some(forward), _) => forward,
+            (None, Some((forward, way))) => {
+                play.homing_m = Some(way);
+                forward
+            }
+            (None, None) => {
+                let forward = yaw_axes(yaw).0;
+                let right = [forward[1], -forward[0]];
+                let along = |axis: [f32; 2]| velocity[0] * axis[0] + velocity[1] * axis[1];
+                let kept = [along(right), along(forward)];
+                let speed = kept[0].hypot(kept[1]);
+                // In CryEngine `AnimationDrivenMotion`, omitting `InheritVelocityMaxSpeed`
+                // defaults to `0.0` (live 2026-12-05 `live-20261205b` c=1929..1936:
+                // `Ability_Flail_Slam` has `inherit_velocity: true, inherit_max_mps: None` and
+                // moves by its exact root motion with 0 inherited velocity).
+                let limit = play.motion.inherit_max_mps.unwrap_or(0.0);
+                // A charge keeps the velocity of a body that ran along its facing only.
+                let kept_here = !play.charge || kept[1] >= speed * CHARGE_KEPT_MIN_COS;
+                let share = if play.motion.inherit_velocity && kept_here && speed > f32::EPSILON {
+                    (limit / speed).min(1.0)
+                } else {
+                    0.0
+                };
+                play.kept_mps = [kept[0] * share, kept[1] * share];
+                forward
+            }
+        };
+        play.forward = Some(forward);
         let right = [forward[1], -forward[0]];
         let from_ms = play.at_ms.max(0.0);
-        let (from, to) = (play.motion.offset_at(from_ms), play.motion.offset_at(to_ms));
+        let offset_at = |since_start_ms: f32| match play.homing_m {
+            Some(way) => [0.0, way * homing_share(since_start_ms)],
+            None => play.motion.offset_at(since_start_ms),
+        };
+        let (from, to) = (offset_at(from_ms), offset_at(to_ms));
         let run_s = (to_ms - from_ms) / MS_PER_SECOND;
         let mut local = [0.0; 2];
         for axis in 0..2 {
@@ -616,6 +898,17 @@ impl TrackedBody {
         self.character.set_equip_load(load);
     }
 
+    /// Whether it faces the camera and strafes ([`Character::set_faces_camera`]).
+    pub const fn set_faces_camera(&mut self, faces_camera: bool) {
+        self.character.set_faces_camera(faces_camera);
+    }
+
+    /// Right-click on the current drawn weapon is a block rather than an aim
+    /// ([`Character::set_blocks_not_aims`]).
+    pub const fn set_blocks_not_aims(&mut self, blocks_not_aims: bool) {
+        self.character.set_blocks_not_aims(blocks_not_aims);
+    }
+
     /// Its equip load category.
     pub const fn equip_load(&self) -> EquipLoad {
         self.character.equip_load()
@@ -624,6 +917,11 @@ impl TrackedBody {
     /// A held `NoSprint` effect keeps it from sprinting ([`Character::set_no_sprint`]).
     pub const fn set_no_sprint(&mut self, no_sprint: bool) {
         self.character.set_no_sprint(no_sprint);
+    }
+
+    /// A fragment's `ForceWalk` marker holds the body at walk speed ([`Character::set_force_walk`]).
+    pub const fn set_force_walk(&mut self, force_walk: bool) {
+        self.character.set_force_walk(force_walk);
     }
 
     /// Whether the road boost speeds up its sprint.
@@ -701,6 +999,11 @@ impl TrackedBody {
         self.camera.boom_m()
     }
 
+    /// Moves it to `at` keeping all of its motion and its attack ([`Character::shift_to`]).
+    pub const fn shift_to(&mut self, at: Position) {
+        self.character.shift_to(at);
+    }
+
     /// The server puts it at `at` (a spawn, a teleport, a push): it stands there, and the camera
     /// that follows it starts again.
     pub fn stand_at(&mut self, at: Position) {
@@ -739,9 +1042,11 @@ impl TrackedBody {
             self.character.enter_combat();
         }
         let before = self.character.position();
+        // A body from the camera keeps the rule its camera was measured with.
+        let acting_key = input.action_started && !self.body_from_camera;
         let (driven, character_input) =
-            self.attack_motion(input.character, self.character.velocity());
-        self.remember(input.character);
+            self.attack_motion(input.character, self.character.velocity(), acting_key);
+        self.remember(input.character, acting_key);
         let moved = match driven {
             Some(driven) => {
                 self.character
@@ -801,6 +1106,21 @@ impl TrackedBody {
         });
         if self.character.is_jumping() && !input.boom_key {
             self.camera.keep_learning(learned);
+        }
+        if !self.body_from_camera {
+            // The physics leads: the camera's body is evidence of the client's place only. A
+            // camera that does not fit the body any more (the two parted by more than the
+            // check's fit) still shows the client at its last boom.
+            let evidence =
+                seen.or_else(|| view.and_then(|view| self.camera.body_at_last_boom(view)));
+            self.dropping &= !self.character.is_grounded();
+            return Tracked {
+                position,
+                resynced: false,
+                consistent: seen.is_some(),
+                on_floor: self.character.is_grounded(),
+                camera_body: evidence.map(|evidence| evidence.at),
+            };
         }
         // A camera that has not looked at the body for [`RECOVER_AFTER_RECORDS`] shows where
         // the client is: the body goes there. In an action with no movement key or stick, the
@@ -1029,6 +1349,66 @@ impl TrackedBody {
     }
 }
 
+/// How far the server's body may stand from its client's before the server logs a pull of the
+/// client, m: the patched client's correction threshold ([`CorrectionLimits::PATCHED`]). It is
+/// the server's own log limit; the client's own rule is [`crate::take_over::pull_in`] (retail:
+/// [`CorrectionLimits::RETAIL`]).
+pub const PULL_FROM_M: f32 = CorrectionLimits::PATCHED.threshold_m;
+/// The least time between two pull lines of one player, ms (our choice: one line a second shows
+/// each pull and its length without a line for each of its 30 records).
+pub const PULL_LOG_EVERY_MS: u64 = 1_000;
+
+/// How far a server's body stands from where its client most likely stands.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PullGap {
+    /// On the ground plane, m.
+    pub horizontal_m: f32,
+    /// In height, m (above 0: the server's body is higher).
+    pub height_m: f32,
+}
+
+impl PullGap {
+    /// The distance, m.
+    pub fn distance_m(&self) -> f32 {
+        self.horizontal_m.hypot(self.height_m)
+    }
+}
+
+/// The gap from the server's body at `server` to its client's at `client`, when the server's
+/// own place pulls the client: the two stand more than [`PULL_FROM_M`] apart.
+pub fn pull_gap(server: Position, client: Position) -> Option<PullGap> {
+    let gap = PullGap {
+        horizontal_m: server.horizontal_distance(client),
+        height_m: server.z - client.z,
+    };
+    (gap.distance_m() > PULL_FROM_M).then_some(gap)
+}
+
+/// When one player's pulls are written down: at most one line each [`PULL_LOG_EVERY_MS`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PullLog {
+    /// When the last line was written, ms.
+    last_ms: Option<u64>,
+    /// Pulling records since that line.
+    since_last: u32,
+}
+
+impl PullLog {
+    /// A record at `now_ms` pulls the client. Gives the pulling records left out since the last
+    /// line when this one is to be written; `None` when it comes too soon after that line.
+    pub fn pulled(&mut self, now_ms: u64) -> Option<u32> {
+        let due = self
+            .last_ms
+            .is_none_or(|last| now_ms.saturating_sub(last) >= PULL_LOG_EVERY_MS);
+        if !due {
+            self.since_last = self.since_last.saturating_add(1);
+            return None;
+        }
+        self.last_ms = Some(now_ms);
+        Some(std::mem::take(&mut self.since_last))
+    }
+}
+
 /// The camera's body `seen` of `view` again, at the shortest longer boom that stands it on a
 /// floor of `ground` (the sea at `sea_level_m`), for a body moving at `velocity`: `None` when
 /// `seen` stands at most [`BOOM_SHORT_GAP_M`] above the floor under it, or no boom up to
@@ -1222,6 +1602,151 @@ mod tests {
         }
     }
 
+    /// A record of `forward` under `view`, by a key or by a pad's stick.
+    fn key_or_stick(forward: i8, view: CameraView, pad: bool) -> TrackInput {
+        let mut record = input(forward, view);
+        if pad {
+            let (stick, yaw) = Intent::default()
+                .with_stick(Some([0.0, f32::from(forward)]))
+                .toward_stick(0.0);
+            record.character.intent = stick;
+            record.character.yaw = yaw;
+        }
+        record
+    }
+
+    /// The camera is the client's data: a client that moves its camera sideways while it holds
+    /// forward carried the body with it (up to [`FOLLOW_STEP_M`] a record). With the body not
+    /// from the camera, the body goes where the keys alone take it.
+    #[test]
+    fn a_body_not_from_the_camera_goes_by_its_keys_alone_with_keyboard_and_controller() {
+        /// The camera's sideways step a record, m: 9 m/s, under the follow's 10.8 m/s.
+        const CAMERA_STEP_M: f32 = 0.3;
+        const RECORDS: u8 = 60;
+        for pad in [false, true] {
+            let mut followed = TrackedBody::new(start());
+            let mut led = TrackedBody::new(start());
+            led.set_body_from_camera(false);
+            let mut keys_only = TrackedBody::new(start());
+            let mut client = start();
+            for record in 0..RECORDS {
+                // The first records teach the check its boom; then the camera leaves sideways.
+                if record >= 10 {
+                    client.x += CAMERA_STEP_M;
+                }
+                client.y = keys_only.position().y;
+                let view = view_of(client, BOOM, [0.0; 2]);
+                followed.record(key_or_stick(1, view, pad), &Flat, SEA);
+                let tracked = led.record(key_or_stick(1, view, pad), &Flat, SEA);
+                assert!(!tracked.resynced, "pad {pad}, record {record}");
+                let mut no_camera = key_or_stick(1, view, pad);
+                no_camera.view = None;
+                keys_only.record(no_camera, &Flat, SEA);
+            }
+            assert_eq!(led.position(), keys_only.position(), "pad {pad}");
+            assert!(
+                (led.position().x - start().x).abs() < CLOSE,
+                "pad {pad}: {:?}",
+                led.position()
+            );
+            assert!(
+                followed.position().x - start().x > 1.0,
+                "pad {pad}: the check sees the fault, {:?}",
+                followed.position()
+            );
+        }
+    }
+
+    /// A body its camera lost goes back to the camera when its client acts
+    /// ([`RECOVER_AFTER_RECORDS`]); a body not from the camera stays, and the record says where
+    /// its client most likely stands, so the pull can be written down.
+    #[test]
+    fn a_body_not_from_the_camera_never_goes_back_to_it_and_shows_its_client_s_place() {
+        const GAP_M: f32 = 7.0;
+        let (mut body, client, away) = lost_by(GAP_M);
+        body.set_body_from_camera(false);
+        assert!(!body.body_from_camera());
+        let attack = TrackInput {
+            action_started: true,
+            ..input(0, away)
+        };
+        let mut tracked = body.record(attack, &Flat, SEA);
+        for _ in 0..RECOVER_AFTER_RECORDS {
+            tracked = body.record(input(0, away), &Flat, SEA);
+        }
+        assert_eq!(tracked.position, start());
+        assert!(!tracked.resynced, "{tracked:?}");
+        let seen = tracked.camera_body.expect("the camera's body");
+        assert!(seen.horizontal_distance(client) < 0.1, "{seen:?}");
+        let gap = pull_gap(tracked.position, seen).expect("a pull");
+        assert!((gap.horizontal_m - GAP_M).abs() < 0.1, "{gap:?}");
+    }
+
+    /// A camera high above the floor stood a walking body on a floor the level lacks
+    /// ([`CAMERA_FLOOR_SPREAD_M`]); a body not from the camera keeps the level's floor.
+    #[test]
+    fn a_body_not_from_the_camera_takes_no_height_from_it() {
+        /// How high over the ground the camera shows its body, m.
+        const CAMERA_UP_M: f32 = 3.0;
+        const RECORDS: u8 = 40;
+        let walk = |from_camera: bool| {
+            let mut body = TrackedBody::new(start());
+            body.set_body_from_camera(from_camera);
+            for _ in 0..RECORDS {
+                let at = body.position();
+                let shown = Position {
+                    z: GROUND_Z + CAMERA_UP_M,
+                    ..at
+                };
+                body.record(input(1, view_of(shown, BOOM, body.velocity())), &Flat, SEA);
+            }
+            body.position()
+        };
+        assert!(
+            walk(true).z > GROUND_Z + 1.0,
+            "the check sees the fault: {:?}",
+            walk(true)
+        );
+        let led = walk(false);
+        assert!((led.z - GROUND_Z).abs() < CLOSE, "{led:?}");
+        assert!(led.y > start().y + 1.0, "it walked: {led:?}");
+    }
+
+    #[test]
+    fn a_pull_is_a_gap_past_the_correction_distance() {
+        let server = start();
+        let near = Position {
+            x: server.x + 0.3,
+            z: server.z + 0.3,
+            ..server
+        };
+        assert_eq!(pull_gap(server, near), None, "0.42 m");
+        let far = Position {
+            x: server.x + 0.4,
+            z: server.z + 0.4,
+            ..server
+        };
+        let gap = pull_gap(server, far).expect("0.57 m");
+        assert!((gap.horizontal_m - 0.4).abs() < CLOSE && (gap.height_m + 0.4).abs() < CLOSE);
+        assert!(gap.distance_m() > PULL_FROM_M);
+    }
+
+    #[test]
+    fn the_pull_log_writes_one_line_each_second_and_counts_the_rest() {
+        const RECORD_MS: u64 = 33;
+        let mut log = PullLog::default();
+        assert_eq!(log.pulled(10_000), Some(0), "the first pull");
+        let mut left_out = 0;
+        let mut now_ms = 10_000;
+        while now_ms + RECORD_MS < 10_000 + PULL_LOG_EVERY_MS {
+            now_ms += RECORD_MS;
+            assert_eq!(log.pulled(now_ms), None, "{now_ms}");
+            left_out += 1;
+        }
+        assert_eq!(log.pulled(10_000 + PULL_LOG_EVERY_MS), Some(left_out));
+        assert_eq!(log.pulled(10_000 + PULL_LOG_EVERY_MS + RECORD_MS), None);
+    }
+
     /// An attack whose animation moves its player 1 m forward over 300 ms.
     fn lunge() -> Arc<AttackMotion> {
         Arc::new(AttackMotion {
@@ -1264,7 +1789,7 @@ mod tests {
         // A quarter turn: the camera looks along -x.
         let yaw = std::f32::consts::FRAC_PI_2;
         let mut body = TrackedBody::new(start());
-        body.start_attack(lunge(), (NO_KEYS_MS, None), 0.0, &Flat, SEA);
+        body.start_attack(lunge(), (NO_KEYS_MS, None), None, 0.0, &Flat, SEA);
         for _ in 0..LUNGE_RECORDS {
             body.record(keys(0, yaw), &Flat, SEA);
         }
@@ -1286,7 +1811,7 @@ mod tests {
     #[test]
     fn an_attack_goes_along_the_record_s_yaw_whatever_the_keys() {
         let mut back = TrackedBody::new(start());
-        back.start_attack(lunge(), (NO_KEYS_MS, None), 0.0, &Flat, SEA);
+        back.start_attack(lunge(), (NO_KEYS_MS, None), None, 0.0, &Flat, SEA);
         for _ in 0..LUNGE_RECORDS {
             back.record(keys(-1, 0.0), &Flat, SEA);
         }
@@ -1301,7 +1826,7 @@ mod tests {
             .with_stick(Some([1.0, 0.0]))
             .toward_stick(0.0);
         let mut pad = TrackedBody::new(start());
-        pad.start_attack(lunge(), (NO_KEYS_MS, None), 0.0, &Flat, SEA);
+        pad.start_attack(lunge(), (NO_KEYS_MS, None), None, 0.0, &Flat, SEA);
         for _ in 0..LUNGE_RECORDS {
             let mut record = keys(0, yaw);
             record.character.intent = stick;
@@ -1340,6 +1865,120 @@ mod tests {
             (at.x - (pressed_at.x - 1.0)).abs() < CLOSE && (at.y - pressed_at.y).abs() < CLOSE,
             "{at:?}"
         );
+    }
+
+    #[test]
+    fn already_held_block_does_not_cancel_new_ability_root_motion_on_frame_one() {
+        // Live 2026-12-05 (`live-20261205a` c=1504/5562): starting Raging Torrent while already
+        // holding right-click aim must not cancel the 1.90 m forward lunge on frame 1; a fresh
+        // right-click press after release still cancels it.
+        let yaw = std::f32::consts::FRAC_PI_2;
+        let mut body = TrackedBody::new(start());
+        let mut holding_aim = keys(0, yaw);
+        holding_aim.character.intent.block = true;
+        body.record(holding_aim, &Flat, SEA);
+        let started_at = body.position();
+        body.start_motion(lunge(), NO_KEYS_MS);
+        for _ in 0..LUNGE_RECORDS {
+            body.record(holding_aim, &Flat, SEA);
+        }
+        let at = body.position();
+        assert!(
+            (at.x - (started_at.x - 1.0)).abs() < CLOSE && (at.y - started_at.y).abs() < CLOSE,
+            "already-held right-click must not cancel ability lunge: {at:?} vs {started_at:?}"
+        );
+
+        // Releasing and pressing block freshly still cancels an active lunge.
+        for _ in 0..10 {
+            body.record(keys(0, yaw), &Flat, SEA);
+        }
+        let second_start = body.position();
+        body.start_motion(lunge(), NO_KEYS_MS);
+        body.record(holding_aim, &Flat, SEA);
+        assert!(
+            (body.position().x - second_start.x).abs() < CLOSE,
+            "fresh block press cancels lunge: {:?}",
+            body.position()
+        );
+    }
+
+    #[test]
+    fn steered_ability_motion_turns_with_camera_and_zero_inherits_when_max_none() {
+        // Live 2026-12-05 (`live-20261205b` c=1929..1953, `Ability_Flail_Slam`):
+        // (1) `inherit_velocity: true` with `inherit_max_mps: None` inherits 0 velocity (CryEngine
+        // default `InheritVelocityMaxSpeed = 0`), not +5.5 m/s sprint speed.
+        // (2) `steer_until_ms = 533` steers the lunge toward camera yaw during 0..533 ms and locks
+        // facing afterward.
+        let mut motion = (*lunge()).clone();
+        motion.inherit_velocity = true;
+        motion.inherit_max_mps = None;
+        let motion = Arc::new(motion);
+
+        let mut body = TrackedBody::new(start());
+        // Sprint along +y (yaw = 0) before starting the ability.
+        for _ in 0..15 {
+            body.record(keys(1, 0.0), &Flat, SEA);
+        }
+        let started_at = body.position();
+        body.start_steered_motion(motion, NO_KEYS_MS, 200.0);
+        // Rotate camera to +x (-PI/2) halfway through the lunge.
+        for i in 0..LUNGE_RECORDS {
+            let yaw = if i < 2 {
+                0.0
+            } else {
+                -std::f32::consts::FRAC_PI_2
+            };
+            body.record(keys(0, yaw), &Flat, SEA);
+        }
+        let end = body.position();
+        let moved_m = (end.x - started_at.x).hypot(end.y - started_at.y);
+        assert!(
+            moved_m < 1.15,
+            "inherit_max_mps=None must not add 5.5 m/s sprint velocity on top of 1 m lunge: moved {moved_m} m"
+        );
+        assert!(
+            end.x - started_at.x > 0.35,
+            "steered lunge must curve toward +x camera yaw: dx={}",
+            end.x - started_at.x
+        );
+    }
+
+    /// Others see a player face the way its attack lunges ([`TrackedBody::attack_yaw`]):
+    /// the camera's forward for a still stick or keys, the stick's way for a tilted stick; a hit
+    /// reaction pushes the body and turns nothing.
+    #[test]
+    fn an_attack_gives_the_yaw_it_lunges_along_and_a_reaction_none() {
+        const CAMERA_YAW: f32 = std::f32::consts::FRAC_PI_2;
+        let mut keyboard = TrackedBody::new(start());
+        keyboard.start_attack(lunge(), (NO_KEYS_MS, None), None, 0.0, &Flat, SEA);
+        assert_eq!(keyboard.attack_yaw(), None, "before its motion starts");
+        keyboard.record(keys(-1, CAMERA_YAW), &Flat, SEA);
+        let yaw = keyboard.attack_yaw().expect("lunging");
+        assert!(
+            (yaw - CAMERA_YAW).abs() < CLOSE,
+            "a back key: the camera, {yaw}"
+        );
+        let (stick, stick_yaw) = Intent::default()
+            .with_stick(Some([1.0, 0.0]))
+            .toward_stick(CAMERA_YAW);
+        let mut pad = TrackedBody::new(start());
+        pad.start_attack(lunge(), (NO_KEYS_MS, None), None, 0.0, &Flat, SEA);
+        let mut record = keys(0, stick_yaw);
+        record.character.intent = stick;
+        pad.record(record, &Flat, SEA);
+        let yaw = pad.attack_yaw().expect("lunging");
+        assert!(
+            (yaw - stick_yaw).abs() < CLOSE,
+            "a tilted stick: its way, {yaw}"
+        );
+        for _ in 0..=LUNGE_RECORDS {
+            pad.record(keys(0, stick_yaw), &Flat, SEA);
+        }
+        assert_eq!(pad.attack_yaw(), None, "after its motion");
+        let mut hit = TrackedBody::new(start());
+        hit.start_reaction(lunge(), NO_KEYS_MS);
+        hit.record(keys(0, CAMERA_YAW), &Flat, SEA);
+        assert_eq!(hit.attack_yaw(), None, "a hit reaction");
     }
 
     #[test]
@@ -1405,6 +2044,7 @@ mod tests {
             body.start_attack(
                 lunge(),
                 (NO_KEYS_MS, Some(WINDOWS_MS.to_vec())),
+                None,
                 0.0,
                 &Flat,
                 SEA,
@@ -1423,7 +2063,7 @@ mod tests {
                 "the roll at the window, back along the keys: {ys:?}"
             );
             let mut free = TrackedBody::new(start());
-            free.start_attack(lunge(), (NO_KEYS_MS, None), 0.0, &Flat, SEA);
+            free.start_attack(lunge(), (NO_KEYS_MS, None), None, 0.0, &Flat, SEA);
             for record in 0..=PRESS_RECORD {
                 free.record(back(stick, record == PRESS_RECORD), &Flat, SEA);
             }
@@ -1446,7 +2086,7 @@ mod tests {
             "no reaction motion after the breakout"
         );
         let mut attacking = TrackedBody::new(start());
-        attacking.start_attack(lunge(), (NO_KEYS_MS, None), 0.0, &Flat, SEA);
+        attacking.start_attack(lunge(), (NO_KEYS_MS, None), None, 0.0, &Flat, SEA);
         attacking.break_reaction();
         attacking.record(keys(0, 0.0), &Flat, SEA);
         assert_ne!(attacking.position(), start(), "the attack's motion goes on");
@@ -1456,8 +2096,8 @@ mod tests {
     fn a_movement_key_takes_the_body_back_from_the_attack_s_marker_on() {
         let mut keyed = TrackedBody::new(start());
         let mut still = TrackedBody::new(start());
-        keyed.start_attack(lunge(), (100.0, None), 0.0, &Flat, SEA);
-        still.start_attack(lunge(), (100.0, None), 0.0, &Flat, SEA);
+        keyed.start_attack(lunge(), (100.0, None), None, 0.0, &Flat, SEA);
+        still.start_attack(lunge(), (100.0, None), None, 0.0, &Flat, SEA);
         for _ in 0..FIRST_STEP_RECORDS {
             keyed.record(keys(1, 0.0), &Flat, SEA);
             still.record(keys(0, 0.0), &Flat, SEA);
@@ -1478,6 +2118,271 @@ mod tests {
         );
     }
 
+    /// With the body not from the camera an ability's motion alone moves it: it starts with
+    /// the next record, goes its root motion along the view whatever the keys or the stick
+    /// hold, and ends where the motion ends; then the keys move the body again.
+    #[test]
+    fn an_ability_moves_a_body_not_from_the_camera_by_its_motion_with_keyboard_and_controller() {
+        for pad in [false, true] {
+            let mut body = led_body();
+            body.start_motion(lunge(), NO_KEYS_MS);
+            assert_eq!(
+                body.position(),
+                start(),
+                "pad {pad}: it starts with the next record"
+            );
+            let mut held = forward_key_or_stick(pad);
+            held.character.intent.forward = -held.character.intent.forward;
+            held.character.intent.stick = held.character.intent.stick.map(|[x, y]| [x, -y]);
+            let facing = forward_key_or_stick(pad).character.yaw;
+            held.character.yaw = facing;
+            body.record(held, &Flat, SEA);
+            assert!(
+                body.position().y > start().y,
+                "pad {pad}: the first record goes forward: {:?}",
+                body.position()
+            );
+            for _ in 1..LUNGE_RECORDS {
+                body.record(held, &Flat, SEA);
+            }
+            let at = body.position();
+            assert!(
+                (at.x - start().x).abs() < CLOSE && (at.y - (start().y + 1.0)).abs() < CLOSE,
+                "pad {pad}: the root motion's end, not the back key's: {at:?}"
+            );
+            for _ in 0..LUNGE_RECORDS {
+                body.record(held, &Flat, SEA);
+            }
+            assert!(
+                body.position().y < at.y - CLOSE,
+                "pad {pad}: the keys move it after the motion: {:?}",
+                body.position()
+            );
+        }
+    }
+
+    /// The forward key or the full forward stick, with no camera.
+    fn forward_key_or_stick(pad: bool) -> TrackInput {
+        let mut record = keys(1, 0.0);
+        if pad {
+            let (stick, yaw) = Intent::default()
+                .with_stick(Some([0.0, 1.0]))
+                .toward_stick(0.0);
+            record.character.intent = stick;
+            record.character.yaw = yaw;
+        }
+        record
+    }
+
+    /// A body not from the camera, standing at the start.
+    fn led_body() -> TrackedBody {
+        let mut body = TrackedBody::new(start());
+        body.set_body_from_camera(false);
+        body
+    }
+
+    const CHARGE_RECORDS: usize = 30;
+
+    /// The client's charge is a full-body action: its movement keys do nothing until the
+    /// attack starts or the charge ends.
+    #[test]
+    fn a_charge_holds_the_body_against_its_keys_with_keyboard_and_controller() {
+        for pad in [false, true] {
+            let mut body = led_body();
+            body.start_charge(0.0, &Flat, SEA);
+            assert!(body.is_charging());
+            assert!(!body.is_resting(), "a charge is an action");
+            for _ in 0..CHARGE_RECORDS {
+                body.record(forward_key_or_stick(pad), &Flat, SEA);
+            }
+            assert!(
+                body.position().horizontal_distance(start()) < CLOSE,
+                "pad {pad}: the keys moved a charging body to {:?}",
+                body.position()
+            );
+            body.end_charge();
+            assert!(!body.is_charging());
+            for _ in 0..CHARGE_RECORDS {
+                body.record(forward_key_or_stick(pad), &Flat, SEA);
+            }
+            assert!(
+                body.position().y - start().y > 1.0,
+                "pad {pad}: the keys move it again after the charge: {:?}",
+                body.position()
+            );
+        }
+    }
+
+    /// A body that runs along its facing keeps its velocity into the charge and brakes; one
+    /// that runs back stops at once.
+    #[test]
+    fn a_charge_brakes_a_forward_run_and_stops_another_with_keyboard_and_controller() {
+        for pad in [false, true] {
+            let mut body = led_body();
+            for _ in 0..CHARGE_RECORDS {
+                body.record(forward_key_or_stick(pad), &Flat, SEA);
+            }
+            let speed = body.velocity()[0].hypot(body.velocity()[1]);
+            assert!(speed > 3.0, "pad {pad}: it runs at {speed} m/s");
+            let from = body.position();
+            body.start_charge(0.0, &Flat, SEA);
+            for _ in 0..CHARGE_RECORDS {
+                body.record(forward_key_or_stick(pad), &Flat, SEA);
+            }
+            let slid = body.position().y - from.y;
+            let kept = speed.min(CHARGE_KEPT_MAX_MPS);
+            let brake_m = kept * kept / (2.0 * CHARGE_KEPT_DECEL_MPS2);
+            assert!(
+                slid > 0.3 && slid < brake_m + 0.3,
+                "pad {pad}: it slid {slid} m, the brake way is {brake_m} m"
+            );
+            let stopped = body.position();
+            body.record(forward_key_or_stick(pad), &Flat, SEA);
+            assert!(body.position().horizontal_distance(stopped) < CLOSE);
+        }
+        let mut back = led_body();
+        for _ in 0..CHARGE_RECORDS {
+            back.record(keys(-1, 0.0), &Flat, SEA);
+        }
+        let from = back.position();
+        back.start_charge(0.0, &Flat, SEA);
+        for _ in 0..CHARGE_RECORDS {
+            back.record(keys(-1, 0.0), &Flat, SEA);
+        }
+        assert!(
+            back.position().horizontal_distance(from) < CLOSE,
+            "a run against the facing is not kept: {:?} from {from:?}",
+            back.position()
+        );
+    }
+
+    /// The server learns of a charge after its records moved the body: they are taken again.
+    #[test]
+    fn a_charge_the_server_learns_late_takes_its_records_again() {
+        const LATE_RECORDS: usize = 3;
+        let mut body = led_body();
+        for _ in 0..LATE_RECORDS {
+            body.record(keys(1, 0.0), &Flat, SEA);
+        }
+        assert!(body.position().y - start().y > CLOSE, "the keys moved it");
+        #[allow(clippy::cast_precision_loss, reason = "three records")]
+        let since_ms = LATE_RECORDS as f32 * DT * MS_PER_SECOND;
+        body.start_charge(since_ms, &Flat, SEA);
+        assert!(
+            body.position().horizontal_distance(start()) < CLOSE,
+            "the charge held it from its start: {:?}",
+            body.position()
+        );
+    }
+
+    /// A dodge or a block ends the charge, and the same charge does not hold the body again;
+    /// the next one does. A body from the camera takes no charge.
+    #[test]
+    fn a_dodge_or_a_block_ends_the_charge_until_the_next_one() {
+        for ends_by_block in [false, true] {
+            let mut body = led_body();
+            body.start_charge(0.0, &Flat, SEA);
+            let mut record = keys(1, 0.0);
+            record.character.intent.block = ends_by_block;
+            record.character.intent.dodge = !ends_by_block;
+            body.record(record, &Flat, SEA);
+            assert!(!body.is_charging(), "block {ends_by_block}");
+            body.start_charge(0.0, &Flat, SEA);
+            assert!(!body.is_charging(), "the broken charge does not come back");
+            body.end_charge();
+            body.start_charge(0.0, &Flat, SEA);
+            assert!(body.is_charging(), "the next charge holds it");
+        }
+        let mut carried = TrackedBody::new(start());
+        carried.start_charge(0.0, &Flat, SEA);
+        assert!(!carried.is_charging(), "the camera carries this body");
+    }
+
+    /// An attack takes the charge's place, and a movement key ends the attack as before.
+    #[test]
+    fn an_attack_takes_the_place_of_the_charge() {
+        let mut body = led_body();
+        body.start_charge(0.0, &Flat, SEA);
+        body.start_attack(lunge(), (NO_KEYS_MS, None), None, 0.0, &Flat, SEA);
+        assert!(!body.is_charging());
+        for _ in 0..LUNGE_RECORDS {
+            body.record(keys(0, 0.0), &Flat, SEA);
+        }
+        assert!((body.position().y - (start().y + 1.0)).abs() < CLOSE);
+    }
+
+    /// A body not from the camera whose attack homes to a 0.5 m capsule at `target` (east and
+    /// north of the start, m), after the homing's time, with the keys or the stick held back.
+    fn homed_to(target: [f32; 2], stick: bool) -> Position {
+        const TARGET_RADIUS_M: f32 = 0.5;
+        const HOMING_RECORDS: usize = 15;
+        let target = crate::CharacterBody {
+            x: start().x + target[0],
+            y: start().y + target[1],
+            radius_m: TARGET_RADIUS_M,
+        };
+        let mut body = TrackedBody::new(start());
+        body.set_body_from_camera(false);
+        body.start_attack(lunge(), (NO_KEYS_MS, None), Some(target), 0.0, &Flat, SEA);
+        let mut input = keys(-1, 0.0);
+        if stick {
+            input.character.intent = Intent::default().with_stick(Some([0.0, -1.0]));
+        }
+        for _ in 0..HOMING_RECORDS {
+            body.record(input, &Flat, SEA);
+        }
+        body.position()
+    }
+
+    #[test]
+    fn an_attack_s_homing_takes_the_body_to_its_target_with_keyboard_and_controller() {
+        for stick in [false, true] {
+            // 3 m ahead: 2.5 m to the capsule, farther than the lunge's 1 m of root motion.
+            let ahead = homed_to([0.0, 3.0], stick);
+            assert!(
+                (ahead.y - start().y - (2.5 - HOMING_STOP_GAP_M)).abs() < CLOSE
+                    && (ahead.x - start().x).abs() < CLOSE,
+                "stick {stick}: the body stops {HOMING_STOP_GAP_M} m from the capsule: {ahead:?}"
+            );
+            // Off the view: the body goes straight toward the target, not along the view.
+            let aside = homed_to([1.5, 2.0], stick);
+            let gone = [aside.x - start().x, aside.y - start().y];
+            assert!(
+                (gone[0].hypot(gone[1]) - (2.0 - HOMING_STOP_GAP_M)).abs() < CLOSE
+                    && (gone[0] / gone[1] - 1.5 / 2.0).abs() < CLOSE,
+                "stick {stick}: toward the target: {gone:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_attack_s_homing_leaves_a_body_near_its_target_where_it_stands() {
+        for stick in [false, true] {
+            // 1 m ahead: 0.5 m to the capsule, nearer than the homing's stop.
+            let near = homed_to([0.0, 1.0], stick);
+            assert!(
+                near.horizontal_distance(start()) < CLOSE,
+                "stick {stick}: no step toward a target in reach: {near:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_body_from_the_camera_keeps_its_attack_s_root_motion_with_a_target() {
+        let target = crate::CharacterBody {
+            x: start().x,
+            y: start().y + 3.0,
+            radius_m: 0.5,
+        };
+        let mut body = TrackedBody::new(start());
+        body.start_attack(lunge(), (NO_KEYS_MS, None), Some(target), 0.0, &Flat, SEA);
+        for _ in 0..LUNGE_RECORDS {
+            body.record(keys(0, 0.0), &Flat, SEA);
+        }
+        let gone = body.position().y - start().y;
+        assert!((gone - 1.0).abs() < CLOSE, "the lunge's 1 m: {gone}");
+    }
+
     #[test]
     fn an_attack_halts_at_the_capsule_of_the_character_it_meets() {
         // The camera looks along +y; a character's 0.4 m capsule stands 1.2 m ahead.
@@ -1491,7 +2396,7 @@ mod tests {
             characters: &characters,
         };
         let mut body = TrackedBody::new(start());
-        body.start_attack(lunge(), (NO_KEYS_MS, None), 0.0, &ground, SEA);
+        body.start_attack(lunge(), (NO_KEYS_MS, None), None, 0.0, &ground, SEA);
         for _ in 0..LUNGE_RECORDS {
             body.record(keys(0, 0.0), &ground, SEA);
         }
@@ -1506,7 +2411,7 @@ mod tests {
     fn an_attack_older_than_the_body_s_records_goes_on_from_where_it_is() {
         // Started 200 ms ago, before any record the body took: 0.6 m of its 1 m are behind it.
         let mut body = TrackedBody::new(start());
-        body.start_attack(lunge(), (NO_KEYS_MS, None), 200.0, &Flat, SEA);
+        body.start_attack(lunge(), (NO_KEYS_MS, None), None, 200.0, &Flat, SEA);
         for _ in 0..FIRST_STEP_RECORDS {
             body.record(keys(0, 0.0), &Flat, SEA);
         }
@@ -1520,7 +2425,7 @@ mod tests {
     #[test]
     fn an_attack_that_starts_later_waits_for_its_start() {
         let mut body = TrackedBody::new(start());
-        body.start_attack(lunge(), (NO_KEYS_MS, None), -100.0, &Flat, SEA);
+        body.start_attack(lunge(), (NO_KEYS_MS, None), None, -100.0, &Flat, SEA);
         for _ in 0..FIRST_STEP_RECORDS {
             body.record(keys(0, 0.0), &Flat, SEA);
         }
@@ -1541,9 +2446,9 @@ mod tests {
         for _ in 0..FIRST_STEP_RECORDS {
             late.record(keys(1, 0.0), &Flat, SEA);
         }
-        late.start_attack(lunge(), (NO_KEYS_MS, None), 100.0, &Flat, SEA);
+        late.start_attack(lunge(), (NO_KEYS_MS, None), None, 100.0, &Flat, SEA);
         let mut early = TrackedBody::new(start());
-        early.start_attack(lunge(), (NO_KEYS_MS, None), 0.0, &Flat, SEA);
+        early.start_attack(lunge(), (NO_KEYS_MS, None), None, 0.0, &Flat, SEA);
         for _ in 0..FIRST_STEP_RECORDS {
             early.record(keys(1, 0.0), &Flat, SEA);
         }

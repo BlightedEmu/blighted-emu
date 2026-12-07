@@ -9,6 +9,8 @@ publish.workspace = true
 
 [dependencies]
 nw-content.workspace = true
+nw-formats.workspace = true
+nw-messages.workspace = true
 nw-world.workspace = true
 thiserror.workspace = true
 

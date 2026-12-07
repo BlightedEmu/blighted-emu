@@ -73,7 +73,8 @@ pub(super) fn numbers_near(
 /// came into view): its card and its damage receiver (retail nodule groups).
 pub(super) fn group(objects: &QuestObjects, number: u64, slot: Slot) -> Option<BundleGroup> {
     let index = usize::try_from(number.checked_sub(QUEST_OBJECT_ENTITY_BASE)?).ok()?;
-    let id = objects.get(index)?.id?;
+    let object = objects.get(index)?;
+    let id = object.id.filter(|_| object.takes_hits)?;
     slot.new.then(|| BundleGroup {
         interest: u64::from(slot.interest),
         members: vec![
@@ -290,8 +291,6 @@ impl SimWorld {
         {
             self.fire_game_event(number, &event, now_ms);
         }
-        let play = self.interaction_play(request.kind);
-        self.play_interaction(entity, play);
     }
 
     /// Fires game event `event` for player `number`: its whisper plays on the client (5070),
@@ -643,6 +642,10 @@ mod tests {
     use crate::world::tests::{NOW, SERVER_TIME, admit_at, world_with_spawns};
 
     const PLAYER: u64 = 4;
+    /// `MB::GDEMetadataReplicatedState`.
+    const GDE_METADATA_CLASS: u64 = 10;
+    /// `MB::DamageReceiverComponentReplicatedState`.
+    const DAMAGE_RECEIVER_CLASS: u64 = 1528;
 
     #[test]
     fn a_gain_takes_its_size_again_from_the_rested_pool_while_it_lasts() {
@@ -715,6 +718,87 @@ mod tests {
         )
     }
 
+    /// Live 2026-12-01: the group of the boat landing spawn group's capital (the point of
+    /// `Gimmick_BreakingWallsCannon` at 6766.87, 2175.18 of the open world) put a damage
+    /// receiver state on a spawner component, and each game client that came within view of it
+    /// closed in `SpawnerComponentClientFacet`.
+    #[test]
+    fn only_a_hit_object_s_capital_gets_the_card_and_damage_receiver() {
+        use nw_content::gathering::{DetectionSpheres, Gatherable, Gatherables};
+        use nw_world::records::{Capital, GatherablePoint};
+
+        const CANNON: &str = "Gimmick_BreakingWallsCannon";
+        const CANNON_EVENT: &str = "IO_Gimmick_BreakingWallsCannon_interact";
+        const NODULE_GUID: &str = "aaaaaaaa-0000-0000-0000-000000000001";
+        const BOAT_GROUP_GUID: &str = "bbbbbbbb-0000-0000-0000-000000000002";
+        const BOAT_GROUP_EAST_M: f32 = 10.0;
+        const INTEREST: u16 = 5;
+        let gatherables = Gatherables::build([Gatherable {
+            id: CANNON.to_owned(),
+            gather_ms: 0,
+            respawn_ms: (0, 0),
+            loot_table: None,
+            loot_container: false,
+            tradeskill: None,
+            tool_required: false,
+            by_hand: true,
+            game_event: Some(CANNON_EVENT.to_owned()),
+            action: None,
+            fragment: None,
+        }]);
+        let point = |x| GatherablePoint {
+            gatherable_id: lowercase_crc32(CANNON),
+            position: [x, 0.0, 0.0],
+            ..GatherablePoint::default()
+        };
+        let capital = |guid: &str, slice: &str, x| Capital {
+            id: guid.to_owned(),
+            slice_name: slice.to_owned(),
+            position: [x, 0.0, 0.0],
+            ..Capital::default()
+        };
+        let objects = QuestObjects::build(
+            &[point(0.0), point(BOAT_GROUP_EAST_M)],
+            &gatherables,
+            &DetectionSpheres::default(),
+            &std::collections::HashSet::from([CANNON_EVENT.to_lowercase()]),
+            &[
+                capital(NODULE_GUID, "slices/IO_Custom_MSQ_CorruptedNodule_A", 0.0),
+                capital(
+                    BOAT_GROUP_GUID,
+                    "WorldEvents/Universal/BoatLanding/POI/Nautilez_of_Nunez_Boat_Encounter_SpawnGroup_Master",
+                    BOAT_GROUP_EAST_M,
+                ),
+            ],
+        );
+        let slot = Slot {
+            interest: INTEREST,
+            new: true,
+        };
+        let nodule = group(&objects, QUEST_OBJECT_ENTITY_BASE, slot).expect("the nodule's group");
+        let members: Vec<(u64, u64)> = nodule
+            .members
+            .iter()
+            .map(|member| (member.component, member.state.type_index()))
+            .collect();
+        assert_eq!(
+            members,
+            [
+                (CARD_COMPONENT, GDE_METADATA_CLASS),
+                (OBJECT_DAMAGE_RECEIVER_COMPONENT, DAMAGE_RECEIVER_CLASS)
+            ]
+        );
+        assert!(
+            objects.get(1).is_some_and(|object| object.id.is_some()),
+            "the spawn group's capital is known"
+        );
+        assert_eq!(
+            group(&objects, QUEST_OBJECT_ENTITY_BASE + 1, slot),
+            None,
+            "a spawn group's capital gets no group"
+        );
+    }
+
     #[test]
     fn one_hit_breaks_a_damageable_tablet_for_its_quest_drop() {
         use nw_content::gathering::{DetectionSpheres, Gatherable, Gatherables};
@@ -760,7 +844,8 @@ mod tests {
             tool_required: false,
             by_hand: true,
             game_event: Some(TABLET_EVENT.to_owned()),
-            animation: None,
+            action: None,
+            fragment: None,
         }]);
         let mut world = world_with_spawns(Vec::new());
         // The kit and the quest come before the admit: the bag is made from the kit.
@@ -920,7 +1005,8 @@ mod tests {
             tool_required: false,
             by_hand: true,
             game_event: Some(COFFIN_EVENT.to_owned()),
-            animation: None,
+            action: None,
+            fragment: None,
         }]);
         let quest_objects = QuestObjects::build(
             &[GatherablePoint {

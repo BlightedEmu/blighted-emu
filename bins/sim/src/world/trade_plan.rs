@@ -699,7 +699,8 @@ mod tests {
             tool_required: false,
             by_hand: false,
             game_event: game_event.map(str::to_owned),
-            animation: None,
+            action: None,
+            fragment: None,
         }
     }
 

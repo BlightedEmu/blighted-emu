@@ -2218,14 +2218,7 @@ fn spawn_one(
             .copied()
             .unwrap_or(encounter.position)
     };
-    // The encounter's yaw and its location's turn ([`Spawn::turns_deg`]).
-    let yaw_of = |number: u32| {
-        encounter.yaw_deg
-            + location_of(number)
-                .and_then(|location| spawn.turns_deg.get(location))
-                .copied()
-                .unwrap_or_default()
-    };
+    let yaw_of = |number: u32| spawn_yaw(encounter, spawn, location_of(number));
     let difficulty = encounter.difficulty;
     let mobs: Vec<(usize, &TargetMob, u32)> = target
         .slices
@@ -2365,6 +2358,7 @@ fn spawn_one(
             continue;
         };
         let at = at_of(number);
+        spawn_nested_objects(host, &target.slices[slice], at, yaw_of(number));
         let members = &target.slices[slice].members;
         if !members.is_empty() {
             // A spawner slice of mixed mobs makes each point spawner's mob at its own place.
@@ -2781,6 +2775,8 @@ fn refill_due(
         .partition(|refill| refill.stage == stage && refill.due_ms <= now_ms);
     run.refills = later;
     let difficulty = encounter.difficulty;
+    // The points whose nested objects came back in this tick: one for the mobs of one point.
+    let mut points_back: Vec<(usize, usize, [f32; 3])> = Vec::new();
     for refill in due {
         let Some(target) = encounter.targets.get(refill.target) else {
             continue;
@@ -2807,6 +2803,11 @@ fn refill_due(
         else {
             continue;
         };
+        let point = (refill.target, refill.slice, refill.at);
+        if !points_back.contains(&point) {
+            points_back.push(point);
+            spawn_nested_objects(host, slice, refill.at, refill_yaw(encounter, &refill));
+        }
         let mob = alias_rolled(host, slice, mob, difficulty);
         let place = (refill.target, refill.slice, refill.stage);
         spawn_mob(
@@ -2818,6 +2819,87 @@ fn refill_due(
             target,
             None,
         );
+    }
+}
+
+/// The turn of spawn `spawn` at its location `location`: the encounter's yaw and the location's
+/// turn ([`Spawn::turns_deg`]).
+fn spawn_yaw(encounter: &Encounter, spawn: &Spawn, location: Option<usize>) -> f32 {
+    encounter.yaw_deg
+        + location
+            .and_then(|location| spawn.turns_deg.get(location))
+            .copied()
+            .unwrap_or_default()
+}
+
+/// The turn of the spawn of `refill`'s stage and target whose location is the refill's point;
+/// the encounter's yaw when no location is that point (a point of an area spawner's own list).
+fn refill_yaw(encounter: &Encounter, refill: &Refill) -> f32 {
+    encounter
+        .stages
+        .get(refill.stage)
+        .and_then(|stage| {
+            stage
+                .spawns
+                .iter()
+                .filter(|spawn| spawn.target == refill.target)
+                .find_map(|spawn| {
+                    let location = spawn
+                        .locations
+                        .iter()
+                        .position(|location| *location == refill.at)?;
+                    Some(spawn_yaw(encounter, spawn, Some(location)))
+                })
+        })
+        .unwrap_or(encounter.yaw_deg)
+}
+
+/// A part of a nested encounter slice that is no mob: it comes with each spawn of the spawner
+/// slice that spawns the nested slice ([`TargetSlice::spawned_slices`]), as a start object of
+/// its own at the spawn's place and turn.
+struct NestedObject {
+    /// The nested encounter slice.
+    nested: &'static str,
+    /// The start object slice.
+    object: &'static str,
+}
+
+/// The nested objects. Observed (own capture of the Windsward Demon Storm quests, 2026-11-30):
+/// each spawn of the storm priest's `damned_cultist_chaplain_spawn_minionspawn` (its card at
+/// 574.946, 589.948 and 599.947 s) brought its nested `damned_cultist_chaplain_minionspawn`
+/// (575.181 s) and with it the card of the swarmer portal `damned_cultist_chaplain_portal` at the
+/// same place and turn (575.247, 590.148, 600.246 s); the refill of the first portal's swarmers
+/// brought the nested slice and the portal again (608.678 and 608.713 s). Inferred: the portal
+/// comes with the swarmers' spawn (retail: 0.2 to 0.3 s after the spawner's card); it is no mob
+/// of the encounter, and its own script ends it (`encounter_roots::object_scripts`).
+const NESTED_OBJECTS: [NestedObject; 1] = [NestedObject {
+    nested: "slices/encounters/msq/damned_cultist_chaplain_minionspawn.dynamicslice",
+    object: "slices/encounters/msq/damned_cultist_chaplain_portal.dynamicslice",
+}];
+
+/// Spawns the nested objects ([`NESTED_OBJECTS`]) of a spawn of spawner slice `slice` at `at`,
+/// turned `yaw_deg`.
+fn spawn_nested_objects(
+    host: &mut impl ScriptHost,
+    slice: &TargetSlice,
+    at: [f32; 3],
+    yaw_deg: f32,
+) {
+    for nested in NESTED_OBJECTS.iter().filter(|nested| {
+        slice
+            .spawned_slices
+            .iter()
+            .any(|path| path == nested.nested)
+    }) {
+        if host
+            .spawn_object((nested.object, None), at, yaw_deg)
+            .is_none()
+        {
+            tracing::debug!(
+                slice = nested.object,
+                "a nested object that is no start object"
+            );
+        }
     }
 }
 
@@ -3919,6 +4001,8 @@ mod tests {
     /// The start object of the Preiddeu Farms defence: its cart, a start object of the
     /// encounter objects table.
     const LAKESIDE_CART: &str = "io_preddieuencounter_lakeside_cart";
+    /// The storm priest's swarmer portal, a nested object ([`NESTED_OBJECTS`]).
+    const CHAPLAIN_PORTAL: &str = "damned_cultist_chaplain_portal";
     const ADD_VITALS: &str = "Risen_DG_Windsward_00";
     const LEVEL: u32 = 25;
     const T0: u64 = 1_000;
@@ -3972,7 +4056,7 @@ mod tests {
             at: [f32; 3],
             yaw_deg: f32,
         ) -> Option<u64> {
-            let object = [START_OBJECT, HAZARD_OBJECT, LAKESIDE_CART]
+            let object = [START_OBJECT, HAZARD_OBJECT, LAKESIDE_CART, CHAPLAIN_PORTAL]
                 .iter()
                 .any(|part| slice.contains(part));
             object.then(|| {
@@ -6108,6 +6192,13 @@ mod tests {
         /// The retail portal places (the minion spawner cards), in their order.
         const PORTALS: [[f32; 2]; 3] = [[9706.0, 2552.8], [9707.2, 2539.9], [9715.3, 2549.0]];
         const PORTAL_AFTER_S: [u64; 3] = [0, 15, 25];
+        /// The turns of the retail portal cards (own capture 2026-11-30, Windsward: rotation z
+        /// 61789 at 575.247 s, 63668 with `w` below 0 at 590.148 s, 36721 at 600.246 s; the
+        /// refilled first portal 61789 at 608.713 s).
+        const PORTAL_YAWS_DEG: [f32; 3] = [124.67, -141.14, 13.86];
+        const YAW_NEAR_DEG: f32 = 0.1;
+        const PORTAL_SLICE: &str =
+            "slices/encounters/msq/damned_cultist_chaplain_portal.dynamicslice";
         const PER_PORTAL: usize = 2;
         const NEAR_M: f32 = 0.2;
         const STEP_MS: u64 = 100;
@@ -6185,6 +6276,25 @@ mod tests {
             );
         }
 
+        // Each portal's swarmers come with their portal, at its place and turn.
+        let portals = spawned_of(&host, PORTAL_SLICE);
+        assert_eq!(portals.len(), PORTALS.len(), "{:?}", host.spawned);
+        for ((_, place), [x, y]) in portals.iter().zip(PORTALS) {
+            assert!(
+                (place[0] - x).hypot(place[1] - y) < NEAR_M,
+                "portal at {place:?}"
+            );
+        }
+        let turned_as = |yaw_deg: f32, retail_deg: f32| {
+            (yaw_deg - retail_deg)
+                .rem_euclid(360.0)
+                .min((retail_deg - yaw_deg).rem_euclid(360.0))
+                < YAW_NEAR_DEG
+        };
+        for (yaw_deg, retail_deg) in host.object_yaws.iter().zip(PORTAL_YAWS_DEG) {
+            assert!(turned_as(*yaw_deg, retail_deg), "portal turned {yaw_deg}");
+        }
+
         // One swarmer of the first portal dies: it does not come back alone.
         let first_pair: Vec<u64> = spawned_of(&host, SWARMER)
             .iter()
@@ -6207,6 +6317,20 @@ mod tests {
             spawned_of(&host, SWARMER).len(),
             came.len() + PER_PORTAL,
             "the pair came back"
+        );
+        // With one new portal at its point and turn.
+        let portals = spawned_of(&host, PORTAL_SLICE);
+        assert_eq!(portals.len(), PORTALS.len() + 1, "one portal came back");
+        let [x, y] = PORTALS[0];
+        let place = portals[PORTALS.len()].1;
+        assert!(
+            (place[0] - x).hypot(place[1] - y) < NEAR_M,
+            "portal back at {place:?}"
+        );
+        let back_yaw = host.object_yaws[PORTALS.len()];
+        assert!(
+            turned_as(back_yaw, PORTAL_YAWS_DEG[0]),
+            "portal back turned {back_yaw}"
         );
 
         // His death takes his living swarmers.

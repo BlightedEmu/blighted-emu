@@ -11,10 +11,14 @@
 //! action the heavy attack, the first one taken while the key is held (no condition, or the
 //! heavy magic check) with another action the charged attack. Each action's fragment (the action
 //! lists) holds its hit: `CAGE-Damage` clips (in the weapon's attach database, else the player
-//! one), a `CAGE-RangedAttack` clip, a `CAGE-CastSpell` clip, or a spell the action casts while
-//! a fragment marker (a `CAGE-Named` clip) is on. A clip with a `Condition` counts when the named
-//! condition holds for a character with the stance's tags and nothing else: no perk, status
-//! effect, aim or lock (`Condition::holds`).
+//! one), `CAGE-RangedAttack` clips, `CAGE-CastSpell` clips, or a spell the action casts while a
+//! fragment marker (a `CAGE-Named` clip) is on. A clip whose named `Condition` reads only tags
+//! counts when it holds for the stance's tags; a clip whose condition reads the character's
+//! state (an active ability or upgrade, a status effect, the target lock) stays with its
+//! condition, and the server reads it as the attack starts (`MeleeShape::condition`,
+//! `BasicAttack::hit_cases`). The hit of a ranged or cast clip keeps its shot's flat index in
+//! the ranged attack database (`BasicAttack::ranged_attack`): the server names it in its answer
+//! to a spread shot.
 //!
 //! Each melee attack gets its hit shapes' paths ([`crate::melee_shapes`]), its fragment's length
 //! and its combo links: its `CAGE-TransitionInstant` and `CAGE-TransitionBuffered` clips whose new
@@ -34,29 +38,32 @@ use nw_content::player_attacks::{
 };
 use nw_content::sheathe::SheatheAction;
 use nw_formats::azcs::{decode_azcs, is_azcs};
+use nw_formats::blend_space::BlendSpace;
 use nw_formats::caf::Caf;
 use nw_formats::character::CharacterDefinition;
 use nw_formats::mannequin::{
     Action, ActionList, AnimClip, AnimDatabase, AnimationList, CageGrid, Condition, ControllerDef,
-    DrivenMotion, Fragment, GridList, ProcClip, ReactionRow, TagDefinition, reaction_table,
+    DrivenMotion, Fragment, GridList, GridRule, ProcClip, ReactionRow, TagDefinition,
+    reaction_table,
 };
 use nw_formats::objectstream::{Element, lowercase_crc32, parse_object_stream};
 use nw_formats::skeleton::Skeleton;
 
 use crate::error::ToolError;
 use crate::melee_shapes::{
-    ANIMATION_LIST_SUFFIX, Bodies, CLIP_SUFFIX, ClipContext, DEFINITION_SUFFIX, EQUIP_TYPES,
-    MS_PER_SECOND, PLAYER_ANIMATION_LIST, PLAYER_ANIMATION_LIST_FOLDER, PLAYER_DEFINITION,
-    PLAYER_SKELETON, RootPath, WeaponBody, clip_folders, equip_attachments, melee_shape, ms,
-    normalized, root_path,
+    ANIMATION_LIST_SUFFIX, BLEND_SPACE_SUFFIX, Bodies, CLIP_SUFFIX, ClipContext, DEFINITION_SUFFIX,
+    EQUIP_TYPES, MS_PER_SECOND, PLAYER_ANIMATION_LIST, PLAYER_ANIMATION_LIST_FOLDER,
+    PLAYER_DEFINITION, PLAYER_SKELETON, RootPath, WeaponBody, clip_folders, ends_in_loop,
+    equip_attachments, melee_shape, ms, normalized, root_path,
 };
+use crate::player_abilities::TRANSITION_CLIP;
 use crate::source::GameSource;
 
 /// The root motion multiplier where no row of an attack's motion sets one.
 const DEFAULT_MOTION_MULTIPLIER: f32 = 1.0;
 /// The player animation databases.
-const PLAYER_ADB_PREFIX: &str = "animations/mannequin/adb/player/";
-const ADB_SUFFIX: &str = ".adb";
+pub(crate) const PLAYER_ADB_PREFIX: &str = "animations/mannequin/adb/player/";
+pub(crate) const ADB_SUFFIX: &str = ".adb";
 /// The player action lists.
 const PLAYER_ACTIONS_PREFIX: &str = "sharedassets/springboardentitites/playerdata/cage/";
 const ACTION_LIST_SUFFIX: &str = ".actionlist";
@@ -64,11 +71,16 @@ const ACTION_LIST_SUFFIX: &str = ".actionlist";
 const ITEM_CLASS_SEPARATOR: char = '+';
 /// The player's CAGE grid: its action lists and the weapon classes each is on for.
 const PLAYER_GRID: &str = "sharedassets/springboardentitites/playerdata/cage/player.grid";
+/// The player's slice: its `PlayerSettingsComponent` lists the player settings.
+const PLAYER_SLICE: &str = "slices/player.dynamicslice";
+/// A player setting's name and console variable fields.
+const SETTING_NAME_FIELD: &str = "m_name";
+const SETTING_CONSOLE_VARIABLE_FIELD: &str = "m_consoleVarName";
 /// The player's Mannequin controller definitions: the scopes each fragment plays on.
 const PLAYER_CONTROLLER: &str = "animations/mannequin/adb/player/playermalecontrollerdefs.xml";
 /// The player's Mannequin tag definition: the `<Tags filename>` of [`PLAYER_CONTROLLER`]
 /// (`Animations/Mannequin/ADB/Player/PlayerMaleTags.xml`, build 25810808), as the paks name it.
-const PLAYER_TAGS: &str = "animations/mannequin/adb/player/playermaletags.xml";
+pub(crate) const PLAYER_TAGS: &str = "animations/mannequin/adb/player/playermaletags.xml";
 /// The folder of the client's input profiles ([`nw_formats::input_profile`]).
 const INPUT_PROFILE_FOLDER: &str = "libs/config/";
 /// The suffix of an input profile file.
@@ -84,8 +96,13 @@ const MESH_SEPARATOR: char = '|';
 /// The attach database of a player weapon (`AnimDbPath`).
 const PLAYER_ATTACH_PREFIX: &str = "animations/mannequin/adb/playermaleanims_";
 
-/// The charge actions, in the order the player action lists hold them.
-const CHARGE_ACTIONS: [&str; 2] = ["Attack_Start_Charge", "Attack_Start_Charge_Upperbody"];
+/// The charge actions of a press: the upper-body one for a stance with its own fragment of it,
+/// else the full-body one. Observed: only the two staffs and the two gauntlets hold a tagged
+/// `Attack_Start_Charge_UpperBody` fragment, and retail started their press in the second slayer
+/// slot (the life staff's `16=33 18=934`) and their heavy cast 19 records after it, the 0.667 s
+/// of that fragment; their full-body fragment (heavy at 0.167 s) is the crouched one
+/// (`Attack_Start_Charge` wants no `UseUpperBodyAttacks`, the upper-body action wants it).
+const CHARGE_ACTIONS: [&str; 2] = ["Attack_Start_Charge_Upperbody", "Attack_Start_Charge"];
 /// The dodge action and the item use of quick slot 1.
 const DODGE_ACTION: &str = "Dodge";
 const USE_ACTION: &str = "Use_QuickSlot_1";
@@ -104,7 +121,7 @@ const TRANSITION_BUFFERED: &str = "CAGE-TransitionBuffered";
 const DAMAGE_CLIP: &str = "CAGE-Damage";
 /// The clip of a ranged attack (a player's or a mob's).
 pub const RANGED_CLIP: &str = "CAGE-RangedAttack";
-const CAST_CLIP: &str = "CAGE-CastSpell";
+pub(crate) const CAST_CLIP: &str = "CAGE-CastSpell";
 pub(crate) const NAMED_CLIP: &str = "CAGE-Named";
 pub(crate) const NAMED_CLIP_NAME: &str = "Name";
 /// The marker whose start lets the next attack action start (the action lists unset
@@ -114,6 +131,8 @@ const CAN_TRANSITION_MARKER: &str = "CanTransition";
 const DODGE_CANCEL_MARKER: &str = "CanDodgeCancel";
 /// The marker clip of the windows the block does not rise in ([`BasicAttack::block_disabled_ms`]).
 const BLOCK_DISABLED_MARKER: &str = "BlockDisabled";
+/// The marker clip of the windows the attack forces a walk in ([`BasicAttack::force_walk_ms`]).
+const FORCE_WALK_MARKER: &str = "ForceWalk";
 const HOMING_CLIP: &str = "Homing";
 /// The clip that turns grit on while it plays ([`BasicAttack::grit`]), and its parameter and
 /// value that do so on its start.
@@ -122,7 +141,7 @@ const GRIT_ON_ENTER: &str = "OptionOnEnter";
 const GRIT_ACTIVATE: &str = "ActivateGritOptions::Activate";
 /// The player reaction table the `Reaction` actions' `SetReactionFragment` names
 /// (`ReactionTablePath`, `playeractions_reaction.actionlist`).
-const PLAYER_REACTION_TABLE: &str =
+pub(crate) const PLAYER_REACTION_TABLE: &str =
     "sharedassets/springboardentitites/playerdata/cage/playerreactiontableharness.actionlist";
 /// The separator of a reaction entry's animation names ([`ReactionEntry::animations`]).
 const ANIMATION_SEPARATOR: &str = "+";
@@ -138,19 +157,39 @@ const NEW_ACTION: &str = "NewAction";
 const NEW_FRAGMENT: &str = "NewFragment";
 const DAMAGE_ROW: &str = "DamageTableRow";
 const RANGED_ATTACK_NAME: &str = "RangedAttackName";
-const SPELL_NAME: &str = "SpellName";
+pub(crate) const SPELL_NAME: &str = "SpellName";
 const TRUE_TEXT: &str = "true";
 
-/// The conditions of the charge fragment that wait for the key's release.
-const RELEASE_CONDITIONS: [&str; 5] = [
+/// The conditions of the charge fragment that wait for the key's release. The two staffs have
+/// their own (Observed: `playeractions_ability_lifemagic.actionlist` and the fire staff's list
+/// define `CanAttack_Light_LifeStaff` and `CanAttack_Light_FireStaff` as the attack key up, or
+/// down with too little mana for the heavy cast, the form of `Attack_Heavy_NotHeld_Magic`).
+const RELEASE_CONDITIONS: [&str; 7] = [
     "Attack_Heavy_NotHeld",
     "Attack_Heavy_NotHeld_Ammo",
     "Attack_Heavy_NotHeld_Magic",
     "Attack_Primary_NotHeld",
-    "Attack_Primary_Released",
+    KEY_RELEASED_CONDITION,
+    "CanAttack_Light_FireStaff",
+    "CanAttack_Light_LifeStaff",
 ];
-/// The conditions of the charge fragment that fire while the key is held.
-const HELD_CONDITIONS: [&str; 3] = ["", "Test_AlwaysTrue", "CanAttack_Heavy_Magic"];
+/// The one release condition that waits for the key's release input
+/// (`attack_primary_release`); the others hold as soon as a record has neither the press
+/// (`attack_primary`) nor the hold (`attack_primary_hold`) input (Observed,
+/// `playeractions_attack.actionlist` and the two staffs' lists).
+const KEY_RELEASED_CONDITION: &str = "Attack_Primary_Released";
+/// The conditions of the charge fragment that fire while the key is held. The two staffs have
+/// their own (Observed, the same lists: `CanAttack_Heavy_LifeStaff` and
+/// `CanAttack_Heavy_FireStaff` are the heavy cast's mana test, the form of
+/// `CanAttack_Heavy_Magic`; the staffs' charge fragments take them 667 ms after the press, and
+/// retail's own slayer states started the heavy cast 19 records after it).
+const HELD_CONDITIONS: [&str; 5] = [
+    "",
+    "Test_AlwaysTrue",
+    "CanAttack_Heavy_Magic",
+    "CanAttack_Heavy_FireStaff",
+    "CanAttack_Heavy_LifeStaff",
+];
 
 /// The `Homing` parameters.
 const HOMING_RADIUS: &str = "Radius";
@@ -179,6 +218,11 @@ const UP_AXIS: usize = 2;
 /// The ammo row a weapon of an ammo type fires when the player's ammo is not known: the
 /// `Default<AmmoType>` row (`DefaultArrow`, `DefaultShot`; Observed ids).
 const DEFAULT_AMMO_PREFIX: &str = "Default";
+/// The ammo of a thrown weapon's ranged profile: `Base<profile>Ammo` (`AmmoItemDefinitions`, build
+/// 25810808: `BaseHatchetAmmo`, `BaseSpearAmmo` and `BaseDaggerAmmo`, the profiles of the three
+/// player weapons whose `AmmoType` is `Thrown`, which has no `Default` row).
+const BASE_AMMO_PREFIX: &str = "Base";
+const BASE_AMMO_SUFFIX: &str = "Ammo";
 
 /// What the build did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -206,6 +250,10 @@ pub struct AnimationSources {
     pub action_paths: Vec<String>,
     /// The action lists of the player grid (`player.grid`), in grid order.
     pub grid: Vec<GridList>,
+    /// The player grid's aliases, in file order.
+    pub grid_aliases: Vec<String>,
+    /// The player grid's transition rules, in file order.
+    pub grid_rules: Vec<GridRule>,
     /// The player's controller definitions.
     pub controller: ControllerDef,
     /// The player's tag definition ([`PLAYER_TAGS`]).
@@ -214,14 +262,16 @@ pub struct AnimationSources {
     pub sheathe: Option<SheatheAction>,
     /// The rows of the player reaction table, in file order.
     pub reactions: Vec<ReactionRow>,
-    /// The ranged attack database: (profile, attack) to (range, radius, hit scan).
-    pub ranged: HashMap<(String, String), (f32, f32, bool)>,
+    /// The ranged attack database: (profile, attack) to its shot.
+    pub ranged: HashMap<(String, String), RangedShot>,
     /// The projectile flights, by lowercase prefab path.
     pub flights: HashMap<String, Flight>,
     /// The client's input profile files (`libs/config/*.xml` and its includes), by pak path.
     pub input_files: HashMap<String, String>,
     /// The skeletons, attachments and clips of the hit shapes.
     pub bodies: Bodies,
+    /// The names of the player settings in the order of their bits ([`player_settings`]).
+    pub player_settings: Vec<String>,
 }
 
 impl AnimationSources {
@@ -246,23 +296,11 @@ impl AnimationSources {
         self.action(action).map(|action| action.fragment.as_str())
     }
 
-    /// Whether `clip` plays for a character with `tags` and no other state: it has no
-    /// `Condition`, or its named condition holds ([`nw_formats::mannequin::Condition::holds`]).
-    /// The ranged and cast clips are read so; a damage clip keeps a run-time condition
-    /// ([`Self::clip_play`]).
-    fn plays(&self, clip: &ProcClip, tags: &[&str]) -> bool {
-        match self.clip_play(clip, tags) {
-            ClipPlay::Always => true,
-            ClipPlay::Never => false,
-            ClipPlay::When(condition) => condition.holds(tags, &[]),
-        }
-    }
-
     /// When `clip` plays for a character with `tags`: always (no `Condition`, or a named one that
     /// reads only tags and holds), never (an unknown name, or one of tags alone that does not
     /// hold), or while its named condition holds at run time (it reads an active ability, the
     /// equipment or other state; [`Condition::reads_state`]).
-    fn clip_play(&self, clip: &ProcClip, tags: &[&str]) -> ClipPlay {
+    pub(crate) fn clip_play(&self, clip: &ProcClip, tags: &[&str]) -> ClipPlay {
         let Some(name) = clip.param(CONDITION).filter(|name| !name.is_empty()) else {
             return ClipPlay::Always;
         };
@@ -292,7 +330,7 @@ impl AnimationSources {
 }
 
 /// When a clip plays ([`AnimationSources::clip_play`]).
-enum ClipPlay {
+pub(crate) enum ClipPlay {
     /// Every time its fragment plays.
     Always,
     /// Never for this weapon.
@@ -313,6 +351,19 @@ pub struct RangedAttackEntry<'a> {
     pub attack: String,
     /// The attack's data (`value2`).
     pub data: &'a Element,
+}
+
+/// The shot of an attack of the ranged attack database ([`ranged_attacks`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RangedShot {
+    /// Its flat index ([`RangedAttackEntry::index`]).
+    pub index: u64,
+    /// How far it reaches (`m_maxRange`), m.
+    pub range_m: f32,
+    /// Its radius (`m_projectileRadius`), m.
+    pub radius_m: f32,
+    /// It is a hit scan (`m_isHitScan`).
+    pub hit_scan: bool,
 }
 
 /// The attacks of the ranged attack database in `root`, in stream order. The index counts every
@@ -350,8 +401,8 @@ pub fn ranged_attack_entries(root: &Element) -> Vec<RangedAttackEntry<'_>> {
         .collect()
 }
 
-/// The ranged attack database in `root`: (profile, attack) to (range, radius, hit scan).
-pub fn ranged_attacks(root: &Element) -> HashMap<(String, String), (f32, f32, bool)> {
+/// The ranged attack database in `root`: (profile, attack) to its shot.
+pub fn ranged_attacks(root: &Element) -> HashMap<(String, String), RangedShot> {
     let crc = lowercase_crc32;
     ranged_attack_entries(root)
         .into_iter()
@@ -366,12 +417,21 @@ pub fn ranged_attacks(root: &Element) -> HashMap<(String, String), (f32, f32, bo
             else {
                 return None;
             };
-            Some(((entry.profile, entry.attack), (range, radius, hit_scan)))
+            Some((
+                (entry.profile, entry.attack),
+                RangedShot {
+                    index: entry.index,
+                    range_m: range,
+                    radius_m: radius,
+                    hit_scan,
+                },
+            ))
         })
         .collect()
 }
 
-fn find_field(element: &Element, crc: u32) -> Option<&Element> {
+/// The first element of `element` (itself included, depth first) whose name CRC is `crc`.
+pub(crate) fn find_field(element: &Element, crc: u32) -> Option<&Element> {
     if element.name_crc == Some(crc) {
         return Some(element);
     }
@@ -463,7 +523,12 @@ impl BundleRows {
             weapon.ammo_prefab = row
                 .ammo_type
                 .as_ref()
-                .and_then(|kind| ammo.get(&format!("{DEFAULT_AMMO_PREFIX}{kind}")).cloned());
+                .and_then(|kind| ammo.get(&format!("{DEFAULT_AMMO_PREFIX}{kind}")).cloned())
+                .or_else(|| {
+                    let profile = row.ranged_attack_profile.as_ref()?;
+                    ammo.get(&format!("{BASE_AMMO_PREFIX}{profile}{BASE_AMMO_SUFFIX}"))
+                        .cloned()
+                });
             weapon
                 .equip_types
                 .extend(row.equip_type.as_deref().map(str::to_lowercase));
@@ -628,6 +693,28 @@ fn attack_of(
     fragment_attack(sources, rows, weapon, body, tags, action, fragment_name)
 }
 
+/// Damage clip `clip` of a fragment whose animation layers play `length_s`, with an end: its
+/// own, else (the last clip of its layer, on while its fragment plays) the end of the animation
+/// layers, or its own start when it starts after them, in the loop of a fragment that loops: it
+/// strikes once, as it starts, and its action's end cuts it (`SimWorld::cut_ability_strike`).
+/// Observed (build 25810808): the fire staff's `Ability_Fire_Staff_FlameThrower` strikes in 49
+/// clips (`playermaleanims_2h_rangedattach.adb`) every 0.5 s from 0.667 s, the last at 24.833 s
+/// with no end, while its animation loops from 0.633 s; the ice gauntlet's
+/// `Ability_IceMagic_WindChill_Aim` (`player_magicgauntlet_ice.adb`), which loops from 0 s,
+/// strikes in eleven steps from 0.067 to 2.0 s, the last with no end, and moves on to its outro
+/// at 2.0 s. Retail struck in each step (section "Retail damage" of the findings
+/// `2026-12-01-abilities-refused.md`).
+fn with_damage_end(clip: &ProcClip, length_s: f64) -> ProcClip {
+    ProcClip {
+        end_s: Some(clip.end_s.unwrap_or(length_s.max(clip.start_s))),
+        ..clip.clone()
+    }
+}
+
+/// The hit of one clip of an attack's fragment: its damage row, when and how it hits and its
+/// shot ([`RangedShot::index`]), else why it has none ([`fragment_attack`]).
+type ClipHit = Result<(String, AttackHit, u64), String>;
+
 /// The attack of fragment `fragment_name` that action `action` plays for `tags` ([`attack_of`]).
 pub(crate) fn fragment_attack(
     sources: &AnimationSources,
@@ -660,30 +747,38 @@ pub(crate) fn fragment_attack(
     .into_iter()
     .flatten()
     .collect();
-    let playing_in = |kind: &'static str| -> (Vec<&ProcClip>, ClipContext) {
+    // The clips of `kind` that may play, each with its run-time condition (`None`: always;
+    // [`AnimationSources::clip_play`]), of the first fragment that has one, and its context. A
+    // clip that strikes allies only (`AffectAlliesOnly`: the flail blast's ally heal row) never
+    // hits a foe: the spell of the action reaches the allies.
+    let clips_in = |kind: &'static str| {
         fragments
             .iter()
             .map(|(fragment, context)| {
                 let clips = fragment
                     .clips_of(kind)
-                    .filter(|clip| sources.plays(clip, tags))
+                    .filter(|clip| clip.param(ALLIES_ONLY) != Some(TRUE_TEXT))
+                    .filter_map(|clip| match sources.clip_play(clip, tags) {
+                        ClipPlay::Always => Some((clip, None)),
+                        ClipPlay::When(condition) => Some((clip, Some(condition))),
+                        ClipPlay::Never => None,
+                    })
                     .collect::<Vec<_>>();
                 (clips, *context)
             })
             .find(|(clips, _)| !clips.is_empty())
             .unwrap_or((Vec::new(), ClipContext::Character))
     };
-    let playing = |kind: &'static str| playing_in(kind).0;
-    let length_ms = player
+    let length_s = player
         .map(|fragment| {
             sources
                 .bodies
                 .fragment_length_s(fragment)
-                .map(ms)
                 .ok_or_else(|| format!("{fragment_name}: an animation clip file is missing"))
         })
         .transpose()?
         .unwrap_or_default();
+    let length_ms = ms(length_s);
     // When a marker clip (`CAGE-Named`) of the fragment starts.
     let marker_start = |marker: &str| {
         fragments.iter().find_map(|(fragment, _)| {
@@ -705,6 +800,7 @@ pub(crate) fn fragment_attack(
     let dodge_cancel = marker_windows(DODGE_CANCEL_MARKER);
     let dodge_cancel_ms = (!dodge_cancel.is_empty()).then_some(dodge_cancel);
     let block_disabled_ms = marker_windows(BLOCK_DISABLED_MARKER);
+    let force_walk_ms = marker_windows(FORCE_WALK_MARKER);
     // Grit clips play in the character's fragment (Observed: none in an attach database).
     let grit: Vec<GritWindow> = player
         .into_iter()
@@ -722,54 +818,69 @@ pub(crate) fn fragment_attack(
             })
         })
         .collect();
-    let motion = match (
+    // A fragment that ends in a loop moves its player until its last transition clip moves it
+    // on (Observed: `Ability_Fire_Staff_Speed_Loop`, whose `CAGE-TransitionInstant` at 0.867 s
+    // goes on to `Ability_Fire_Staff_Speed_Stop`; the fragment's own length is 0, the start of
+    // its loop).
+    let motion_length_ms = player
+        .filter(|fragment| ends_in_loop(fragment))
+        .into_iter()
+        .flat_map(|fragment| fragment.clips_of(TRANSITION_CLIP))
+        .map(|clip| ms(clip.start_s))
+        .fold(length_ms, u64::max);
+    // A loop that moves its player lasts as long as its motion: the keys take the body back
+    // only after it (`BasicAttack::next_attack_from_ms`).
+    let (motion, attack_length_ms) = match (
         sources
             .action(action)
             .and_then(|action| action.driven_motion.as_ref()),
         player.and_then(Fragment::main_animation),
     ) {
-        (Some(driven), Some(body_clip)) => Some(
-            attack_motion(sources, driven, body_clip, &fragments, tags, length_ms)
-                .map_err(|why| format!("{fragment_name}: {why}"))?,
-        ),
-        _ => None,
+        (Some(driven), Some(body_clip)) => {
+            let motion_over = |length_ms: u64| {
+                attack_motion(sources, driven, body_clip, &fragments, tags, length_ms)
+                    .map_err(|why| format!("{fragment_name}: {why}"))
+            };
+            let looped = motion_over(motion_length_ms)?;
+            // A loop that does not move its player keeps the fragment's own length: its keys
+            // move it (Observed: Flame Thrower's loop holds the strafe, `ForceStrafeNav`).
+            let moves = looped
+                .offsets
+                .last()
+                .is_some_and(|offset| offset[0].hypot(offset[1]) >= STILL_ROOT_M);
+            if motion_length_ms == length_ms || moves {
+                (Some(looped), motion_length_ms)
+            } else {
+                (Some(motion_over(length_ms)?), length_ms)
+            }
+        }
+        _ => (None, length_ms),
     };
-    let attack = |damage_row: &str, hit| BasicAttack {
+    let attack = |damage_row: &str, hit, ranged_attack| BasicAttack {
         action: action.to_owned(),
         fragment: fragment_name.to_owned(),
         damage_row: damage_row.to_owned(),
         hit,
-        length_ms,
+        length_ms: attack_length_ms,
         links: Vec::new(),
         can_transition_ms,
         dodge_cancel_ms: dodge_cancel_ms.clone(),
         block_disabled_ms: block_disabled_ms.clone(),
+        force_walk_ms: force_walk_ms.clone(),
         motion: motion.clone(),
         grit: grit.clone(),
         hit_cases: Vec::new(),
+        ranged_attack,
     };
     // A damage clip whose condition reads the character's state at run time stays, with the
     // condition (Observed: `Ability_Flail_Slam`'s `Slam_Upgrade_Standard_Damage` tests
     // `IfAbilityActive` and the kite shield; read with tags alone it never held, and the slam
     // struck nothing).
-    let (melee, context): (Vec<(&ProcClip, Option<Condition>)>, ClipContext) = fragments
-        .iter()
-        .map(|(fragment, context)| {
-            // A clip that strikes allies only (`AffectAlliesOnly`: the flail blast's ally heal
-            // row) never hits a foe: the spell of the action reaches the allies.
-            let clips = fragment
-                .clips_of(DAMAGE_CLIP)
-                .filter(|clip| clip.param(ALLIES_ONLY) != Some(TRUE_TEXT))
-                .filter_map(|clip| match sources.clip_play(clip, tags) {
-                    ClipPlay::Always => Some((clip, None)),
-                    ClipPlay::When(condition) => Some((clip, Some(condition))),
-                    ClipPlay::Never => None,
-                })
-                .collect::<Vec<_>>();
-            (clips, *context)
-        })
-        .find(|(clips, _)| !clips.is_empty())
-        .unwrap_or((Vec::new(), ClipContext::Character));
+    let (damage_clips, context) = clips_in(DAMAGE_CLIP);
+    let melee: Vec<(ProcClip, Option<Condition>)> = damage_clips
+        .into_iter()
+        .map(|(clip, condition)| (with_damage_end(clip, length_s), condition))
+        .collect();
     if let Some((first, _)) = melee.first() {
         let damage_row = first
             .param(DAMAGE_ROW)
@@ -780,11 +891,8 @@ pub(crate) fn fragment_attack(
             .fold(f64::MAX, f64::min);
         let end = melee
             .iter()
-            .map(|(clip, _)| clip.end_s)
-            .try_fold(f64::MIN, |end, clip_end| {
-                clip_end.map(|clip_end| end.max(clip_end))
-            })
-            .ok_or_else(|| format!("{fragment_name}: a damage clip lasts to the fragment's end"))?;
+            .filter_map(|(clip, _)| clip.end_s)
+            .fold(f64::MIN, f64::max);
         let homing = player
             .and_then(|fragment| fragment.clips_of(HOMING_CLIP).next())
             .map(|clip| -> Result<Homing, String> {
@@ -829,26 +937,29 @@ pub(crate) fn fragment_attack(
                 homing,
                 shapes,
             },
+            None,
         ));
     }
-    let ranged_hit =
-        |fire_ms: u64, (range_m, radius_m, hit_scan): (f32, f32, bool), prefab: Option<&String>| {
-            if hit_scan {
-                return Ok(AttackHit::HitScan { fire_ms, range_m });
-            }
-            let prefab = prefab.ok_or_else(|| format!("{fragment_name}: no projectile prefab"))?;
-            let flight = sources
-                .flights
-                .get(&prefab.to_lowercase())
-                .copied()
-                .ok_or_else(|| format!("{fragment_name}: no flight in {prefab}"))?;
-            Ok::<AttackHit, String>(AttackHit::Projectile {
+    let ranged_hit = |fire_ms: u64, shot: RangedShot, prefab: Option<&String>| {
+        if shot.hit_scan {
+            return Ok(AttackHit::HitScan {
                 fire_ms,
-                range_m,
-                radius_m,
-                flight,
-            })
-        };
+                range_m: shot.range_m,
+            });
+        }
+        let prefab = prefab.ok_or_else(|| format!("{fragment_name}: no projectile prefab"))?;
+        let flight = sources
+            .flights
+            .get(&prefab.to_lowercase())
+            .copied()
+            .ok_or_else(|| format!("{fragment_name}: no flight in {prefab}"))?;
+        Ok::<AttackHit, String>(AttackHit::Projectile {
+            fire_ms,
+            range_m: shot.range_m,
+            radius_m: shot.radius_m,
+            flight,
+        })
+    };
     let ranged_attack = |profile: &String, name: &str| {
         sources
             .ranged
@@ -856,7 +967,40 @@ pub(crate) fn fragment_attack(
             .copied()
             .ok_or_else(|| format!("{fragment_name}: no ranged attack {profile}/{name}"))
     };
-    if let Some(clip) = playing(RANGED_CLIP).first() {
+    // The attack of the ranged or cast `clips` that may play (`clips_in`), each hit and shot as
+    // `hit_of` says: the first clip's hit when none has a run-time condition, else each clip is
+    // a case in file order, a clip without a condition a `True` one ([`BasicAttack::hit_cases`]).
+    // Observed (`player_blunderbuss.adb`, build 25810808): the Azoth Shrapnel Blast fires
+    // `BlunderbussASB_Spreadshot` on `NoMods`, `BlunderbussASB_Spreadshot_mod1` on `ASB_Mod1`
+    // and `BlunderbussASB_Spreadshot_mod2v2` on `Discord`, each an `IfAbilityActive` test of an
+    // upgrade; read with tags alone only `NoMods` held.
+    let clips_attack = |clips: Vec<(&ProcClip, Option<Condition>)>,
+                        hit_of: &dyn Fn(&ProcClip) -> ClipHit| {
+        let cased = clips.iter().any(|(_, condition)| condition.is_some());
+        let kept = if cased { clips.len() } else { 1 };
+        let cases = clips
+            .into_iter()
+            .take(kept)
+            .map(|(clip, condition)| {
+                let (damage_row, hit, shot) = hit_of(clip)?;
+                Ok(HitCase {
+                    condition: condition.unwrap_or(Condition::True),
+                    damage_row,
+                    hit,
+                    ranged_attack: Some(shot),
+                })
+            })
+            .collect::<Result<Vec<HitCase>, String>>()?;
+        let first = cases
+            .first()
+            .ok_or_else(|| format!("{fragment_name}: no clip to hit by"))?;
+        let mut clip_attack = attack(&first.damage_row, first.hit.clone(), first.ranged_attack);
+        if cased {
+            clip_attack.hit_cases = cases;
+        }
+        Ok::<BasicAttack, String>(clip_attack)
+    };
+    let ranged_clip_hit = |clip: &ProcClip| -> ClipHit {
         let profile = weapon.profile.as_ref().ok_or_else(|| {
             format!("{fragment_name}: ranged attack of a weapon without a profile")
         })?;
@@ -865,62 +1009,41 @@ pub(crate) fn fragment_attack(
             .param(DAMAGE_ROW)
             .ok_or_else(|| format!("{fragment_name}: ranged clip without a row"))?;
         let hit = ranged_hit(ms(clip.start_s), ranged, weapon.ammo_prefab.as_ref())?;
-        return Ok(attack(damage_row, hit));
+        Ok((damage_row.to_owned(), hit, ranged.index))
+    };
+    let (ranged_clips, _) = clips_in(RANGED_CLIP);
+    if !ranged_clips.is_empty() {
+        return clips_attack(ranged_clips, &ranged_clip_hit);
     }
-    // A cast clip, else a spell the action casts while a marker clip is on.
-    let cast = playing(CAST_CLIP)
-        .first()
-        .map(|clip| (clip.start_s, clip.param(SPELL_NAME).unwrap_or_default()))
-        .or_else(|| {
-            sources.action(action)?.casts.iter().find_map(|cast| {
-                cast.condition.markers().into_iter().find_map(|marker| {
-                    let start_s = marker_start(marker)?;
-                    cast.condition
-                        .holds(tags, &[marker])
-                        .then_some((start_s, cast.spell.as_str()))
-                })
-            })
-        });
-    let spell_hit = |start_s: f64, spell: &str| -> Result<(String, AttackHit), String> {
+    let spell_hit = |start_s: f64, spell: &str| -> ClipHit {
         let (damage_row, profile, name, prefab) = rows
             .spells
             .get(spell)
             .ok_or_else(|| format!("{fragment_name}: no projectile spell {spell}"))?;
-        let hit = ranged_hit(ms(start_s), ranged_attack(profile, name)?, Some(prefab))?;
-        Ok((damage_row.clone(), hit))
+        let shot = ranged_attack(profile, name)?;
+        let hit = ranged_hit(ms(start_s), shot, Some(prefab))?;
+        Ok((damage_row.clone(), hit, shot.index))
     };
-    if let Some((start_s, spell)) = cast {
-        let (damage_row, hit) = spell_hit(start_s, spell)?;
-        return Ok(attack(&damage_row, hit));
+    // Cast clips, else a spell the action casts while a marker clip is on.
+    let (cast_clips, _) = clips_in(CAST_CLIP);
+    if !cast_clips.is_empty() {
+        return clips_attack(cast_clips, &|clip: &ProcClip| {
+            spell_hit(clip.start_s, clip.param(SPELL_NAME).unwrap_or_default())
+        });
     }
-    // Cast clips whose conditions hold only at run time: the attack keeps each as a case
-    // ([`BasicAttack::hit_cases`]).
-    let cases = fragments
-        .iter()
-        .map(|(fragment, _)| {
-            fragment
-                .clips_of(CAST_CLIP)
-                .filter_map(|clip| match sources.clip_play(clip, tags) {
-                    ClipPlay::When(condition) => Some((clip, condition)),
-                    ClipPlay::Always | ClipPlay::Never => None,
-                })
-                .map(|(clip, condition)| {
-                    let (damage_row, hit) =
-                        spell_hit(clip.start_s, clip.param(SPELL_NAME).unwrap_or_default())?;
-                    Ok(HitCase {
-                        condition,
-                        damage_row,
-                        hit,
-                    })
-                })
-                .collect::<Result<Vec<HitCase>, String>>()
+    let marker_cast = sources.action(action).and_then(|played| {
+        played.casts.iter().find_map(|cast| {
+            cast.condition.markers().into_iter().find_map(|marker| {
+                let start_s = marker_start(marker)?;
+                cast.condition
+                    .holds(tags, &[marker])
+                    .then_some((start_s, cast.spell.as_str()))
+            })
         })
-        .find(|cases| cases.as_ref().map_or(true, |cases| !cases.is_empty()))
-        .transpose()?;
-    if let Some(cases) = cases {
-        let mut cased = attack(&cases[0].damage_row, cases[0].hit.clone());
-        cased.hit_cases = cases;
-        return Ok(cased);
+    });
+    if let Some((start_s, spell)) = marker_cast {
+        let (damage_row, hit, shot) = spell_hit(start_s, spell)?;
+        return Ok(attack(&damage_row, hit, Some(shot)));
     }
     if fragments.is_empty() {
         return Err(format!("{fragment_name}: no entry for the stance"));
@@ -1186,6 +1309,16 @@ fn is_charge(sources: &AnimationSources, tags: &[&str], action: &str) -> bool {
     })
 }
 
+/// Whether the light attacks whose charge fragments take them on `conditions` (one per combo
+/// step) come as soon as a record does not hold the key: every step has a light, and none
+/// waits for the key's release input ([`KEY_RELEASED_CONDITION`]).
+fn lights_when_not_held(conditions: &[&str]) -> bool {
+    !conditions.is_empty()
+        && conditions
+            .iter()
+            .all(|condition| *condition != KEY_RELEASED_CONDITION)
+}
+
 /// The light, heavy and charged transitions of a charge fragment's `transitions`: the first one
 /// taken when the key is let go is the light attack, a later one with another action the heavy
 /// attack, the first one taken while the key is held with another action the charged attack.
@@ -1294,11 +1427,13 @@ fn stance_of(
         .into_iter()
         .collect();
     let mut steps: Vec<ChargeStep> = Vec::new();
+    let mut light_conditions: Vec<&str> = Vec::new();
     while let Some(charge_action) = chain.get(steps.len()).cloned() {
         let transitions = charge_fragment(sources, &tags, &charge_action)
             .map(transitions_of)
             .unwrap_or_default();
         let [light, heavy, charged] = schedule_of(&transitions);
+        light_conditions.extend(light.map(|transition| transition.condition));
         let mut build = |transition: Option<&Transition>| {
             let action = transition?.action;
             let built = attack_of(sources, rows, weapon, body.as_ref(), &tags, action).and_then(
@@ -1370,6 +1505,7 @@ fn stance_of(
         heavy: first.as_ref().and_then(|step| step.heavy.clone()),
         charged_at_ms: first.as_ref().and_then(|step| step.charged_at_ms),
         charged: first.and_then(|step| step.charged),
+        light_when_not_held: lights_when_not_held(&light_conditions),
         dodge_invulnerable_ms: dodge,
         sheathe_ms,
         uses,
@@ -1452,7 +1588,34 @@ pub fn build_stances(
 }
 
 /// The ObjectStream root of a pak entry, AZCS or not.
-fn stream_root(bytes: &[u8]) -> Option<Element> {
+/// The names of the player settings of the player slice `root`, in stream order: each element
+/// with a name and a console variable. The order is the bit order of the settings mask the
+/// client sends (message 2515; Observed, findings `2026-12-03-player-settings.md` of the research
+/// repository: 20 settings, `LockedStrafeMovement` bit 8, `AttackFacing` bit 9).
+fn player_settings(root: &Element) -> Vec<String> {
+    fn walk(element: &Element, found: &mut Vec<String>) {
+        let name = element
+            .child(lowercase_crc32(SETTING_NAME_FIELD))
+            .and_then(|name| name.as_string().ok());
+        if let Some(name) = name
+            && element
+                .child(lowercase_crc32(SETTING_CONSOLE_VARIABLE_FIELD))
+                .is_some()
+        {
+            found.push(name.to_owned());
+        }
+        for child in &element.children {
+            walk(child, found);
+        }
+    }
+    let mut found = Vec::new();
+    walk(root, &mut found);
+    found
+}
+
+/// The root element of the object stream `bytes` (AZCS-compressed or not); `None` when it is
+/// not one.
+pub(crate) fn stream_root(bytes: &[u8]) -> Option<Element> {
     let decoded;
     let bytes = if is_azcs(bytes) {
         decoded = decode_azcs(bytes).ok()?;
@@ -1472,22 +1635,33 @@ fn clip_names<'a>(databases: impl Iterator<Item = &'a AnimDatabase>) -> BTreeSet
         .collect()
 }
 
-/// The animation name of the clip file at `path` (lower case) under the clip folders `folders`
-/// ([`clip_folders`]).
-fn clip_name<'a>(path: &'a str, folders: &[String]) -> Option<&'a str> {
+/// The animation name of the file at `path` (lower case) with suffix `suffix` (a clip's or a
+/// blend space's) under the clip folders `folders` ([`clip_folders`]).
+fn animation_name<'a>(path: &'a str, folders: &[String], suffix: &str) -> Option<&'a str> {
     folders
         .iter()
         .any(|folder| path.starts_with(folder.as_str()))
-        .then(|| path.strip_suffix(CLIP_SUFFIX))
+        .then(|| path.strip_suffix(suffix))
         .flatten()
         .and_then(|stem| stem.rsplit('/').next())
 }
 
+/// Keeps the clip file `bytes` of animation `name` in `bodies` (two files of one name: the name
+/// is not known for sure).
+fn keep_clip(bodies: &mut Bodies, name: &str, bytes: &[u8]) {
+    bodies
+        .clips
+        .entry(name.to_owned())
+        .and_modify(|known| *known = None)
+        .or_insert_with(|| Caf::parse(bytes).ok());
+}
+
 /// Reads the animation sources of `rows` from `source`: a first walk for the databases, action
 /// lists, ranged attacks, projectile slices, character definitions, equip types and the
-/// player's animation lists, a second for the skeletons and the clips the databases name, in the
-/// folders of the player's animation list ([`clip_folders`]); then the databases' chained clips
-/// are timed with the clip lengths ([`AnimDatabase::time_chained_clips`]).
+/// player's animation lists, a second for the skeletons and the clips and blend spaces the
+/// databases name, in the folders of the player's animation list ([`clip_folders`]), a third for
+/// the clips of the blend spaces' examples; then the databases' chained clips are timed with the
+/// animation lengths ([`AnimDatabase::time_chained_clips`], [`Bodies::animation_length_s`]).
 ///
 /// # Errors
 ///
@@ -1506,6 +1680,8 @@ pub fn read_sources(source: &GameSource, rows: &BundleRows) -> Result<AnimationS
         actions: Vec::new(),
         action_paths: Vec::new(),
         grid: Vec::new(),
+        grid_aliases: Vec::new(),
+        grid_rules: Vec::new(),
         controller: ControllerDef::default(),
         tags: TagDefinition::default(),
         sheathe: None,
@@ -1514,6 +1690,7 @@ pub fn read_sources(source: &GameSource, rows: &BundleRows) -> Result<AnimationS
         flights: HashMap::new(),
         input_files: HashMap::new(),
         bodies: Bodies::default(),
+        player_settings: Vec::new(),
     };
     let mut animation_lists: HashMap<String, AnimationList> = HashMap::new();
     source.for_each_entry(
@@ -1528,6 +1705,7 @@ pub fn read_sources(source: &GameSource, rows: &BundleRows) -> Result<AnimationS
                 || path == RANGED_ATTACK_DATABASE
                 || prefab_slices.contains_key(path)
                 || path == PLAYER_DEFINITION
+                || path == PLAYER_SLICE
                 || path == EQUIP_TYPES
                 || definitions.contains(path)
                 || (path.starts_with(PLAYER_ANIMATION_LIST_FOLDER)
@@ -1546,6 +1724,10 @@ pub fn read_sources(source: &GameSource, rows: &BundleRows) -> Result<AnimationS
             } else if path == EQUIP_TYPES {
                 if let Some(root) = stream_root(&bytes) {
                     sources.bodies.equip_attachments = equip_attachments(&root);
+                }
+            } else if path == PLAYER_SLICE {
+                if let Some(root) = stream_root(&bytes) {
+                    sources.player_settings = player_settings(&root);
                 }
             } else if let Some(prefab) = prefab_slices.get(path) {
                 if let Some(flight) = stream_root(&bytes).as_ref().and_then(slice_flight) {
@@ -1570,8 +1752,10 @@ pub fn read_sources(source: &GameSource, rows: &BundleRows) -> Result<AnimationS
                     sources.input_files.insert(path.to_owned(), text.to_owned());
                 }
             } else if path == PLAYER_GRID {
-                if let Some(lists) = text().and_then(|text| CageGrid::lists(text).ok()) {
-                    sources.grid = lists;
+                if let Some(text) = text() {
+                    sources.grid = CageGrid::lists(text).unwrap_or_default();
+                    sources.grid_aliases = CageGrid::aliases(text).unwrap_or_default();
+                    sources.grid_rules = CageGrid::rules(text).unwrap_or_default();
                 }
             } else if path == PLAYER_CONTROLLER {
                 if let Some(controller) = text().and_then(|text| ControllerDef::parse(text).ok()) {
@@ -1620,7 +1804,9 @@ pub fn read_sources(source: &GameSource, rows: &BundleRows) -> Result<AnimationS
     source.for_each_entry(
         |path| {
             skeletons.contains(path)
-                || clip_name(path, &folders).is_some_and(|name| names.contains(name))
+                || [CLIP_SUFFIX, BLEND_SPACE_SUFFIX].into_iter().any(|suffix| {
+                    animation_name(path, &folders, suffix).is_some_and(|name| names.contains(name))
+                })
         },
         |path, bytes| {
             if skeletons.contains(path) {
@@ -1630,14 +1816,37 @@ pub fn read_sources(source: &GameSource, rows: &BundleRows) -> Result<AnimationS
                     }
                     bodies.skeletons.insert(path.to_owned(), skeleton);
                 }
-            } else if let Some(name) = clip_name(path, &folders) {
+            } else if let Some(name) = animation_name(path, &folders, CLIP_SUFFIX) {
+                keep_clip(bodies, name, &bytes);
+            } else if let Some(name) = animation_name(path, &folders, BLEND_SPACE_SUFFIX) {
                 // Two files of one name: the name is not known for sure.
-                let clip = Caf::parse(&bytes).ok();
+                let space = std::str::from_utf8(&bytes)
+                    .ok()
+                    .and_then(|text| BlendSpace::parse(text).ok());
                 bodies
-                    .clips
+                    .blend_spaces
                     .entry(name.to_owned())
                     .and_modify(|known| *known = None)
-                    .or_insert(clip);
+                    .or_insert(space);
+            }
+            Ok::<(), ToolError>(())
+        },
+    )?;
+    let examples: BTreeSet<String> = bodies
+        .blend_spaces
+        .values()
+        .flatten()
+        .flat_map(|space| &space.examples)
+        .map(|name| name.to_lowercase())
+        .filter(|name| !bodies.clips.contains_key(name))
+        .collect();
+    source.for_each_entry(
+        |path| {
+            animation_name(path, &folders, CLIP_SUFFIX).is_some_and(|name| examples.contains(name))
+        },
+        |path, bytes| {
+            if let Some(name) = animation_name(path, &folders, CLIP_SUFFIX) {
+                keep_clip(bodies, name, &bytes);
             }
             Ok::<(), ToolError>(())
         },
@@ -1648,12 +1857,7 @@ pub fn read_sources(source: &GameSource, rows: &BundleRows) -> Result<AnimationS
         bodies,
         ..
     } = &mut sources;
-    let length_s = |name: &str| {
-        bodies
-            .clip(name)
-            .ok()
-            .map(|caf| f64::from(caf.duration_s()))
-    };
+    let length_s = |name: &str| bodies.animation_length_s(name);
     for database in player.iter_mut().chain(attach.values_mut()) {
         database.time_chained_clips(&length_s);
     }
@@ -1735,7 +1939,7 @@ mod tests {
 
     /// The sword's attach database cut (`playermaleanims_1h_meleeattach.adb`): the light
     /// attack's capsule on the weapon, 333-433 ms, the second light attack's, and a heavy whose
-    /// clip lasts to the fragment's end.
+    /// clip is the last of its layer (no end).
     const ATTACH_ADB: &str = r#"<AnimDB><FragmentList>
  <Attack_Primary><Fragment Tags="1H_Melee+Sword"><ProcLayer>
   <Blend ExitTime="0.33333334"/><Procedural type="CAGE-Damage"><ProceduralParams><DamageTableRow value="1H_Sword_Attack1"/><OffsetX value="0"/><OffsetY value="0"/><OffsetZ value="0.5"/><MeleeAttackShapeCastType value="MeleeAttackShapeCastTypeCapsule"/><MeleeAttackShapeRadius value="0.3"/><MeleeAttackCapsuleHalfHeight value="0.3"/><JointName value=""/><xRotationOffset value="0"/><yRotationOffset value="0"/><zRotationOffset value="0"/><Condition value=""/></ProceduralParams></Procedural>
@@ -1803,6 +2007,8 @@ mod tests {
             actions: vec![ActionList::parse(ACTIONS).expect("actions")],
             action_paths: vec![String::new()],
             grid: Vec::new(),
+            grid_aliases: Vec::new(),
+            grid_rules: Vec::new(),
             controller: ControllerDef::default(),
             tags: TagDefinition::default(),
             sheathe: SheatheAction::parse(ACTIONS, SHEATHE_ACTION).expect("actions"),
@@ -1811,6 +2017,7 @@ mod tests {
             flights: HashMap::new(),
             input_files: HashMap::new(),
             bodies: crate::melee_shapes::test_support::bodies(),
+            player_settings: Vec::new(),
         }
     }
 
@@ -1839,6 +2046,43 @@ mod tests {
             .iter()
             .find(|stance| stance.tags == SWORD)
             .expect("sword")
+    }
+
+    #[test]
+    fn the_player_settings_are_the_named_entries_with_a_console_variable_in_stream_order() {
+        let text = |name: &str, value: &str| {
+            Element::with_value(lowercase_crc32(name), value.as_bytes().to_vec())
+        };
+        let setting = |name: &str, variable: &str| {
+            Element::with_children(
+                lowercase_crc32("element"),
+                vec![
+                    text(SETTING_NAME_FIELD, name),
+                    text(SETTING_CONSOLE_VARIABLE_FIELD, variable),
+                ],
+            )
+        };
+        let root = Element {
+            children: vec![Element::with_children(
+                lowercase_crc32("m_settings"),
+                vec![
+                    setting(
+                        "Sprint_InputMode_PressAndHold",
+                        "g_PlayerSetting_Sprint_InputMode",
+                    ),
+                    Element::with_children(
+                        lowercase_crc32("element"),
+                        vec![text(SETTING_NAME_FIELD, "NotASetting")],
+                    ),
+                    setting("LockedStrafeMovement", "g_PlayerSetting_StrafeCamera"),
+                ],
+            )],
+            ..Element::default()
+        };
+        assert_eq!(
+            player_settings(&root),
+            ["Sprint_InputMode_PressAndHold", "LockedStrafeMovement"]
+        );
     }
 
     #[test]
@@ -1963,8 +2207,12 @@ mod tests {
             Some(767),
             "its CanTransition marker"
         );
-        assert_eq!(sword.heavy, None, "its clip has no end");
+        assert_eq!(sword.heavy, None, "no player animation for its shapes");
         assert_eq!(sword.charged, None, "no clip at all");
+        assert!(
+            sword.light_when_not_held,
+            "both steps take their light on Attack_Heavy_NotHeld"
+        );
         assert_eq!(sword.dodge_invulnerable_ms, Some([0, 500]));
         assert_eq!(
             sword.sheathe_ms,
@@ -1980,8 +2228,51 @@ mod tests {
             report
                 .skipped
                 .iter()
-                .any(|(cell, why)| cell == SWORD && why.contains("fragment's end")),
+                .any(|(cell, why)| cell == SWORD && why.contains("no animation for the shapes")),
             "{report:?}"
+        );
+    }
+
+    /// Observed: the life staff's charge takes its light on `CanAttack_Light_LifeStaff`; the
+    /// sword's first step (`player_sword.adb`) on `Attack_Primary_Released`.
+    #[test]
+    fn a_light_comes_without_the_hold_only_when_no_step_waits_for_the_release() {
+        assert!(lights_when_not_held(&["CanAttack_Light_LifeStaff"]));
+        assert!(lights_when_not_held(&[
+            "Attack_Heavy_NotHeld",
+            "Attack_Heavy_NotHeld"
+        ]));
+        assert!(!lights_when_not_held(&[
+            KEY_RELEASED_CONDITION,
+            "Attack_Heavy_NotHeld"
+        ]));
+        assert!(!lights_when_not_held(&[]), "no light at all");
+    }
+
+    #[test]
+    fn a_damage_clip_without_an_end_strikes_to_the_animation_end_or_once_in_the_loop() {
+        let clip = |start_s: f64, end_s: Option<f64>| ProcClip {
+            kind: DAMAGE_CLIP.to_owned(),
+            start_s,
+            end_s,
+            ..ProcClip::default()
+        };
+        // Flame Thrower: the animation loops from 0.633 s; its clips run every 0.5 s.
+        const LOOP_FROM_S: f64 = 0.633;
+        assert_eq!(
+            with_damage_end(&clip(0.667, Some(1.167)), LOOP_FROM_S).end_s,
+            Some(1.167),
+            "a clip's own end"
+        );
+        assert_eq!(
+            with_damage_end(&clip(24.833, None), LOOP_FROM_S).end_s,
+            Some(24.833),
+            "the last clip, in the loop: once, as it starts"
+        );
+        assert_eq!(
+            with_damage_end(&clip(0.2, None), 1.0).end_s,
+            Some(1.0),
+            "the last clip before the animation's end: to that end"
         );
     }
 
@@ -2084,6 +2375,15 @@ mod tests {
         const BOW: &str = "Bow,LongBow";
         /// The hit scan of the test profiles: 200 m.
         const RANGE_M: f32 = 200.0;
+        /// The test profiles' `Basic` shots: their flat indexes in the ranged attack database.
+        const MUSKET_SHOT: u64 = 0;
+        const BOW_SHOT: u64 = 1;
+        let basic_shot = |index| RangedShot {
+            index,
+            range_m: RANGE_M,
+            radius_m: 0.0,
+            hit_scan: true,
+        };
         let weapon = |profile: &str| WeaponStance {
             attach: None,
             profile: Some(profile.to_owned()),
@@ -2097,6 +2397,8 @@ mod tests {
             actions: vec![ActionList::parse(AIM_ACTION_LIST).expect("actions")],
             action_paths: vec![String::new()],
             grid: Vec::new(),
+            grid_aliases: Vec::new(),
+            grid_rules: Vec::new(),
             controller: ControllerDef::default(),
             tags: TagDefinition::default(),
             sheathe: None,
@@ -2104,13 +2406,14 @@ mod tests {
             ranged: HashMap::from([
                 (
                     ("Musket".to_owned(), "Basic".to_owned()),
-                    (RANGE_M, 0.0, true),
+                    basic_shot(MUSKET_SHOT),
                 ),
-                (("Bow".to_owned(), "Basic".to_owned()), (RANGE_M, 0.0, true)),
+                (("Bow".to_owned(), "Basic".to_owned()), basic_shot(BOW_SHOT)),
             ]),
             flights: HashMap::new(),
             input_files: HashMap::new(),
             bodies: crate::melee_shapes::test_support::bodies(),
+            player_settings: Vec::new(),
         };
         let rows = BundleRows {
             weapons: BTreeMap::from([
@@ -2140,6 +2443,7 @@ mod tests {
                 range_m: RANGE_M
             }
         );
+        assert_eq!(aimed.ranged_attack, Some(MUSKET_SHOT), "its clip's shot");
         assert_eq!(musket.aimed_charged, None, "lowering the gun is no charge");
         let bow = of(BOW);
         assert_eq!(
@@ -2154,6 +2458,110 @@ mod tests {
             "the charge's release"
         );
         assert_eq!(of("").aimed, None, "no weapon aims");
+    }
+
+    /// The blunderbuss's Azoth Shrapnel Blast, cut (`player_blunderbuss.adb` and
+    /// `playeractions_ability_blunderbuss.actionlist`, build 25810808): three
+    /// `CAGE-RangedAttack` clips, each on an upgrade condition that reads the abilities on
+    /// (`IfAbilityActive`). Each is a case of the attack in file order, with its own shot: 12 m
+    /// on `NoMods` (radb 224), 16 m on `ASB_Mod1` (225) and on `Discord` (226). Before, the
+    /// conditions were read with tags alone: only `NoMods` held, and the table had no upgraded
+    /// blast.
+    #[test]
+    fn each_ranged_clip_on_a_run_time_condition_is_a_case_of_its_attack() {
+        const BLAST: &str = "Ability_Blunderbuss_AzothShrapnelBlast";
+        const TAGS: [&str; 2] = ["2H_Ranged", "Blunderbuss"];
+        const PROFILE: &str = "Blunderbuss";
+        const PREFAB: &str = "Items/Weapons/Blunderbuss_Ammo";
+        const ROW: &str = "Blunderbuss_Azoth_Shrapnel";
+        const PLAIN: &str = "BlunderbussASB_Spreadshot";
+        const FIRST_UPGRADE: &str = "BlunderbussASB_Spreadshot_mod1";
+        const SECOND_UPGRADE: &str = "BlunderbussASB_Spreadshot_mod2v2";
+        const PLAIN_M: f32 = 12.0;
+        const UPGRADED_M: f32 = 16.0;
+        /// The clips' shots: their flat indexes in the ranged attack database (build 25810808).
+        const PLAIN_SHOT: u64 = 224;
+        const FIRST_UPGRADE_SHOT: u64 = 225;
+        const SECOND_UPGRADE_SHOT: u64 = 226;
+        const PLAIN_FIRE_MS: u64 = 167;
+        const UPGRADED_FIRE_MS: u64 = 200;
+        const FLIGHT: Flight = Flight {
+            base_speed_mps: 250.0,
+            extra_speed_mps: 50.0,
+            time_for_max_speed_s: 0.33,
+            gravity_mps2: 12.0,
+            lifetime_s: 1.0,
+        };
+        const ADB: &str = r#"<AnimDB><FragmentList>
+ <Ability_Blunderbuss_AzothShrapnelBlast><Fragment Tags="2H_Ranged+Blunderbuss"><ProcLayer>
+  <Blend ExitTime="0.16666667"/><Procedural type="CAGE-RangedAttack"><ProceduralParams><RangedAttackName value="BlunderbussASB_Spreadshot"/><DamageTableRow value="Blunderbuss_Azoth_Shrapnel"/><Condition value="NoMods"/></ProceduralParams></Procedural>
+ </ProcLayer><ProcLayer>
+  <Blend ExitTime="0.2"/><Procedural type="CAGE-RangedAttack"><ProceduralParams><RangedAttackName value="BlunderbussASB_Spreadshot_mod1"/><DamageTableRow value="Blunderbuss_Azoth_Shrapnel"/><Condition value="ASB_Mod1"/></ProceduralParams></Procedural>
+ </ProcLayer><ProcLayer>
+  <Blend ExitTime="0.2"/><Procedural type="CAGE-RangedAttack"><ProceduralParams><RangedAttackName value="BlunderbussASB_Spreadshot_mod2v2"/><DamageTableRow value="Blunderbuss_Azoth_Shrapnel"/><Condition value="Discord"/></ProceduralParams></Procedural>
+ </ProcLayer></Fragment></Ability_Blunderbuss_AzothShrapnelBlast>
+</FragmentList></AnimDB>"#;
+        const CONDITIONS: &str = r#"<ActionList><Actions></Actions><Conditions>
+ <And Name="ASB_Mod1"><IfAbilityActive AbilityName="Blunderbuss_AzothShrapnelBlast_Mod1"/><Not><IfAbilityActive AbilityName="Blunderbuss_AzothShrapnelBlast_Mod2"/></Not></And>
+ <And Name="Discord"><IfAbilityActive AbilityName="Blunderbuss_AzothShrapnelBlast_Mod2"/></And>
+ <And Name="NoMods"><Not><IfAbilityActive AbilityName="Blunderbuss_AzothShrapnelBlast_Mod1"/></Not></And>
+</Conditions></ActionList>"#;
+        let ranged = |name: &str, index: u64, range_m: f32| {
+            let shot = RangedShot {
+                index,
+                range_m,
+                radius_m: 0.0,
+                hit_scan: false,
+            };
+            ((PROFILE.to_owned(), name.to_owned()), shot)
+        };
+        let sources = AnimationSources {
+            player: vec![AnimDatabase::parse(ADB).expect("player")],
+            actions: vec![ActionList::parse(CONDITIONS).expect("conditions")],
+            ranged: HashMap::from([
+                ranged(PLAIN, PLAIN_SHOT, PLAIN_M),
+                ranged(FIRST_UPGRADE, FIRST_UPGRADE_SHOT, UPGRADED_M),
+                ranged(SECOND_UPGRADE, SECOND_UPGRADE_SHOT, UPGRADED_M),
+            ]),
+            flights: HashMap::from([(PREFAB.to_lowercase(), FLIGHT)]),
+            ..sources()
+        };
+        let weapon = WeaponStance {
+            attach: None,
+            profile: Some(PROFILE.to_owned()),
+            ammo_prefab: Some(PREFAB.to_owned()),
+            equip_types: BTreeSet::new(),
+            definitions: BTreeSet::new(),
+        };
+        let blast = fragment_attack(&sources, &rows(), &weapon, Ok(&None), &TAGS, BLAST, BLAST)
+            .expect("the blast");
+        let case = |condition: &str, shot: u64, range_m: f32, fire_ms: u64| HitCase {
+            condition: sources.actions[0]
+                .condition(condition)
+                .cloned()
+                .expect("condition"),
+            damage_row: ROW.to_owned(),
+            hit: AttackHit::Projectile {
+                fire_ms,
+                range_m,
+                radius_m: 0.0,
+                flight: FLIGHT,
+            },
+            ranged_attack: Some(shot),
+        };
+        assert_eq!(
+            blast.hit_cases,
+            [
+                case("NoMods", PLAIN_SHOT, PLAIN_M, PLAIN_FIRE_MS),
+                case("ASB_Mod1", FIRST_UPGRADE_SHOT, UPGRADED_M, UPGRADED_FIRE_MS),
+                case("Discord", SECOND_UPGRADE_SHOT, UPGRADED_M, UPGRADED_FIRE_MS),
+            ]
+        );
+        assert_eq!(
+            (blast.damage_row.as_str(), &blast.hit, blast.ranged_attack),
+            (ROW, &blast.hit_cases[0].hit, Some(PLAIN_SHOT)),
+            "the first case's"
+        );
     }
 
     #[test]
@@ -2215,7 +2623,8 @@ mod tests {
             |name: &str, value: f32| Element::with_value(crc(name), value.to_be_bytes().to_vec());
         let text =
             |name: &str, value: &str| Element::with_value(crc(name), value.as_bytes().to_vec());
-        // `Bow` / `Basic` of build 25810808: 100 m, radius 0.15, no hit scan.
+        // `Bow` / `Basic` of build 25810808: 100 m, radius 0.15, no hit scan; the test database's
+        // only attack, index 0.
         let attack = Element::with_children(
             0,
             vec![
@@ -2248,7 +2657,12 @@ mod tests {
         let ranged = ranged_attacks(&stream_root(&bytes).expect("root"));
         assert_eq!(
             ranged.get(&("Bow".to_owned(), "Basic".to_owned())),
-            Some(&(100.0, 0.15, false))
+            Some(&RangedShot {
+                index: 0,
+                range_m: 100.0,
+                radius_m: 0.15,
+                hit_scan: false,
+            })
         );
         // `basic_arrow.dynamicslice`: 100 m/s, 25 more over 1 s, `m_accel` (0, 0, -9.8), 10 s.
         let accel: Vec<u8> = [0.0_f32, 0.0, -9.8]
@@ -2282,6 +2696,37 @@ mod tests {
         assert_eq!(
             slice_path("Items/Weapons/basic_arrow"),
             "slices/items/weapons/basic_arrow.dynamicslice"
+        );
+    }
+
+    #[test]
+    fn a_force_walk_marker_is_extracted_with_its_window_or_to_the_fragment_end() {
+        // Proof: `player_magicstaff_fire.adb` (`Magic_Staff_Cast_Primary_C1`) has `ForceWalk`
+        // from 0 s with no end; `player_magicgauntlet_void.adb` (`Attack_Heavy_Upperbody`) has
+        // `ForceWalk` from 0 s to 0.8 s.
+        let mut sources = sources();
+        let with_force_walk = PLAYER_ADB.replace(
+            "<Blend ExitTime=\"0.5\"/><Procedural type=\"\"/>\n </ProcLayer><ProcLayer>\n  <Blend ExitTime=\"0.33333334\"/><Procedural type=\"CAGE-TransitionBuffered\">",
+            "<Blend ExitTime=\"0.5\"/><Procedural type=\"\"/>\n </ProcLayer><ProcLayer>\n  <Blend ExitTime=\"0\"/><Procedural type=\"CAGE-Named\"><ProceduralParams><Name value=\"ForceWalk\"/></ProceduralParams></Procedural>\n  <Blend ExitTime=\"0.8\"/><Procedural type=\"\"/>\n </ProcLayer><ProcLayer>\n  <Blend ExitTime=\"0.33333334\"/><Procedural type=\"CAGE-TransitionBuffered\">",
+        );
+        let with_force_walk = with_force_walk.replace(
+            "<Blend ExitTime=\"0.1\"/><Procedural type=\"CAGE-TransitionInstant\"><ProceduralParams><Condition value=\"CanAttack_Heavy\"/><NewAction value=\"Attack_Start_Charge\"/></ProceduralParams></Procedural>",
+            "<Blend ExitTime=\"0.1\"/><Procedural type=\"CAGE-TransitionInstant\"><ProceduralParams><Condition value=\"CanAttack_Heavy\"/><NewAction value=\"Attack_Start_Charge\"/></ProceduralParams></Procedural>\n </ProcLayer><ProcLayer>\n  <Blend ExitTime=\"0\"/><Procedural type=\"CAGE-Named\"><ProceduralParams><Name value=\"ForceWalk\"/></ProceduralParams></Procedural>",
+        );
+        sources.player = vec![AnimDatabase::parse(&with_force_walk).expect("player")];
+        let (stances, _) = build_stances(&sources, &rows());
+        let sword = sword(&stances);
+        let light = sword.light.as_ref().expect("light");
+        assert_eq!(
+            light.force_walk_ms,
+            vec![[0, 800]],
+            "bounded ForceWalk window"
+        );
+        let light_2 = sword.combo[0].light.as_ref().expect("second light");
+        assert_eq!(
+            light_2.force_walk_ms,
+            vec![[0, light_2.length_ms]],
+            "open ForceWalk window runs to the fragment end"
         );
     }
 }

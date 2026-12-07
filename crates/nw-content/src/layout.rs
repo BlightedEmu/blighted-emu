@@ -336,6 +336,14 @@ content_files! {
     PLAYER_ABILITIES: BuildFile = "player-abilities", Combat, "player-abilities.json", Scope::Build, Install;
     /// The attack, block, aim, dodge and jump sequences.
     PLAYER_SEQUENCES: BuildFile = "player-sequences", Combat, "player-sequences.json", Scope::Build, Pack;
+    /// The recipes of the client's player Slayer sequences, read out of the game program.
+    SLAYER_RECIPES: BuildFile = "slayer-recipes", Combat, "slayer-recipes.json", Scope::Build, Install;
+    /// The player's Slayer sequence of each fragment and tag state.
+    PLAYER_SLAYER: BuildFile = "player-slayer", Combat, "player-slayer.json", Scope::Build, Install;
+    /// The Slayer layer and state of each player fragment, measured in the retail captures.
+    FRAGMENT_STATES: BuildFile = "fragment-states", Combat, "fragment-states.json", Scope::Build, Pack;
+    /// Every action list of the player grid, its aliases and its transition rules.
+    PLAYER_CAGE: BuildFile = "player-cage", Combat, "player-cage.json", Scope::Build, Install;
     /// The instance type of every ability instance slice.
     ABILITY_INSTANCES: BuildFile = "ability-instances", Combat, "ability-instances.json", Scope::Build, Install;
     /// The entities a cast spell shows.
@@ -447,6 +455,12 @@ pub enum Step {
     PlayerAttacks,
     /// `player-abilities`.
     PlayerAbilities,
+    /// `slayer-recipes`.
+    SlayerRecipes,
+    /// `player-slayer`.
+    PlayerSlayer,
+    /// `player-cage`.
+    PlayerCage,
     /// `dungeon-gates`.
     DungeonGates,
     /// `ability-instances`.
@@ -565,7 +579,7 @@ const fn install_step(
 }
 
 /// Every step, in build order: each step's inputs come from steps before it or the pack.
-pub const STEPS: [StepSpec; 25] = [
+pub const STEPS: [StepSpec; 28] = [
     install_step(
         Step::RetailBundle,
         "build",
@@ -643,6 +657,27 @@ pub const STEPS: [StepSpec; 25] = [
         "player-abilities",
         StepLevels::None,
         &[StepFile::Build(PLAYER_ABILITIES)],
+        &[StepFile::Build(BUNDLE)],
+    ),
+    install_step(
+        Step::SlayerRecipes,
+        "slayer-recipes",
+        StepLevels::None,
+        &[StepFile::Build(SLAYER_RECIPES)],
+        &[],
+    ),
+    install_step(
+        Step::PlayerSlayer,
+        "player-slayer",
+        StepLevels::None,
+        &[StepFile::Build(PLAYER_SLAYER)],
+        &[StepFile::Build(BUNDLE), StepFile::Build(SLAYER_RECIPES)],
+    ),
+    install_step(
+        Step::PlayerCage,
+        "player-cage",
+        StepLevels::None,
+        &[StepFile::Build(PLAYER_CAGE)],
         &[StepFile::Build(BUNDLE)],
     ),
     install_step(
@@ -1358,9 +1393,13 @@ mod tests {
     }
 
     #[test]
-    fn the_pack_tables_are_the_15_capture_made_files() {
+    fn the_pack_tables_are_the_16_capture_made_files() {
         let names: Vec<_> = pack_files().map(|file| file.name).collect();
-        assert_eq!(names.len(), 15);
+        assert_eq!(names.len(), 16);
+        assert!(
+            !names.contains(&"slayer-recipes"),
+            "read out of the game program"
+        );
         assert!(names.contains(&"ftue-entities"));
         assert!(names.contains(&"breach-tiers"));
     }

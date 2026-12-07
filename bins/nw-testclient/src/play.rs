@@ -31,7 +31,7 @@ use nw_carrier::MESSAGE_CHANNEL;
 use nw_content::character_points::{CONSTITUTION, CharacterPoints, DEXTERITY, STRENGTH};
 use nw_content::poi_tags::PoiTags;
 use nw_formats::objectstream::lowercase_crc32;
-use nw_messages::client_input::{TALK_KIND, TRIGGER_KIND};
+use nw_messages::client_input::{CRAFTING_STATION_KIND, TALK_KIND, TRIGGER_KIND};
 use nw_messages::entity_ids::{facet_of_raw_id, raw_id_of_entity};
 use nw_messages::fishing::{FISHING_FACET, FishingClientMsg};
 use nw_messages::item_calls::ItemCallMsg;
@@ -41,9 +41,9 @@ use nw_messages::travel::{
     FAST_TRAVEL_LANDMARK_TYPE_INDEX, TravelClientMsg, component as travel_component,
 };
 use nw_messages::{
-    AfkWarningMsg, Bit8, BodyCodec, ClientFacetMsg, ConversationClientMsg, FacetHeader, FrameKey,
-    InteractionRequest, PersistentAttributes, PointsClientMsg, REQUEST_RESPAWN_TYPE_INDEX,
-    RequestRespawnMsg, ServerMessage,
+    AfkWarningMsg, Bit8, BodyCodec, ClientFacetMsg, ClientKey, ConversationClientMsg, FacetHeader,
+    InputDevice, InteractionRequest, PersistentAttributes, PointsClientMsg,
+    REQUEST_RESPAWN_TYPE_INDEX, RequestRespawnMsg, ServerMessage,
 };
 use nw_reflect::LoginToken;
 use nw_sim_core::{CameraView, Position, yaw_toward};
@@ -68,16 +68,16 @@ use crate::gather::GatherNode;
 use crate::gm_help::{GmLines, gives_no_help};
 use crate::group::{GroupSeat, accept_call, convert_to_raid_call, invite_call};
 use crate::hunt::{ATTACK_FRAMES, MAX_SWINGS_WITHOUT_HIT, planar, send_input};
+use crate::own_state_check::{OwnStateCheck, OwnStateContent, OwnStateReport};
 use crate::pair::{INPUT_CHANNEL, PairError, session_with};
-use crate::record_walk::{
-    ARRIVED_M, CAMERA_BOOM_M, InputDevice, InteractionEnd, LevelGrounds, Mover,
-};
+use crate::record_walk::{ARRIVED_M, CAMERA_BOOM_M, InteractionEnd, LevelGrounds, Mover};
 use crate::rep::{Received, RepClient, RepError};
 use crate::retail_compare::{ActionKind, Compare, OWN_MOVE, RetailCards};
 use crate::udp::RepOutcome;
 use crate::view::{CombatView, InteractionAnswer, WorldView};
 use crate::walk::{WalkSettings, login_token, walk};
 use nw_messages::GameModeClientMsg;
+use nw_messages::facet::SET_CRAFTING_DETAILS_TYPE_INDEX;
 use nw_messages::facet::component::GAME_MODE_PARTICIPANT;
 use nw_messages::game_mode::MATCHMAKING_LOGIN_REQUESTED_TYPE_INDEX;
 use nw_messages::social::groups::SIEGE_WARFARE_ENDED_TYPE_INDEX;
@@ -344,7 +344,7 @@ const TAKE_INTERVAL: Duration = Duration::from_secs(2);
 /// the go-to and kill plans of `withered_mines_30112` do).
 const AREA_LEFT_M: f32 = 300.0;
 /// The status of a taken interaction (3743).
-const ACCEPTED: u8 = 1;
+pub(crate) const ACCEPTED: u8 = 1;
 /// The name mark before an NPC id in a talk (`@12_JeongIseul`).
 const NPC_MARK: &str = "@";
 
@@ -533,6 +533,8 @@ pub struct PlayReport {
     pub game_master: bool,
     /// Its actions against retail recordings ([`crate::retail_compare`]).
     pub retail: Compare,
+    /// Its own states against the client's check ([`crate::own_state_check`]).
+    pub own_state: OwnStateReport,
 }
 
 impl PlayReport {
@@ -596,6 +598,7 @@ impl PlayReport {
             "## Against retail\n\nThe server's answers to the bot's actions and the cards it sent, against retail recordings of the same.\n\n{}",
             self.retail.table()
         );
+        text.push_str(&self.own_state.markdown());
         text
     }
 }
@@ -1604,6 +1607,8 @@ struct Player {
     teleported_to: Option<Position>,
     /// The bot's own body: every input record it sends ([`Mover`]).
     mover: Mover,
+    /// Its own states against the client's check ([`crate::own_state_check`]).
+    own_check: OwnStateCheck,
     /// The grounds of the levels it comes into ([`PlayData::walking`]).
     grounds: Arc<LevelGrounds>,
     /// The own states of the server it took so far.
@@ -2129,6 +2134,9 @@ impl Player {
         }
         if let Some(input) = self.mover.frame(since) {
             send_input(client, &input)?;
+            self.own_check.sent(&input, self.mover.place(), |target| {
+                self.combat.asset_of(target)
+            });
         }
         if let Some(body) = self.mover.place() {
             self.watch
@@ -2194,6 +2202,7 @@ impl Player {
         }
         for answer in &self.answers[self.answers_taken..] {
             self.mover.answered(answer);
+            self.own_check.answered(answer);
         }
         self.answers_taken = self.answers.len();
     }
@@ -2209,6 +2218,9 @@ impl Player {
             // A message that does not decode fails nothing here: the plays read the answers.
             let _ = self.world.read(received);
             let _ = self.combat.read(received);
+            for update in self.combat.take_own_updates() {
+                self.own_check.received(&update);
+            }
             if let Some(type_index) = received.envelope.type_index() {
                 self.compare.got(type_index, since);
             }
@@ -3631,9 +3643,9 @@ impl Player {
             }
             FishAct::FishingKey => {
                 self.mover.look([fishing.yaw, LEVEL_PITCH]);
-                self.mover.press(&[&[FrameKey::FishingToggle], &[]]);
+                self.mover.press(&[&[ClientKey::Fishing], &[]]);
             }
-            FishAct::Hold { .. } | FishAct::LetGo => {
+            FishAct::Hold | FishAct::LetGo => {
                 self.mover.look([fishing.yaw, LEVEL_PITCH]);
                 crate::fishing::attack_key(&mut self.mover, act);
             }
@@ -3692,7 +3704,8 @@ impl Player {
 
     /// Sends interaction `request` with the name `name` in the bot's input, with a fresh
     /// interaction id (and the bot's own entity as its target entity when it names none);
-    /// returns the id, whose answer the step waits for.
+    /// returns the id, whose answer the step waits for. A crafting station's records stay in
+    /// the interaction until the bot closes the station ([`Mover::open_station`]).
     fn interact(
         &mut self,
         own: u64,
@@ -3719,6 +3732,9 @@ impl Player {
         };
         self.mover
             .interact(Bit8::of_interaction(request, name)?, end);
+        if request.kind == CRAFTING_STATION_KIND {
+            self.mover.open_station();
+        }
         Ok(self.interaction)
     }
 
@@ -3777,7 +3793,7 @@ impl Player {
                         )?;
                     }
                 }
-                Act::SummonKey => self.mover.press(&[&[FrameKey::SummonMount], &[]]),
+                Act::SummonKey => self.mover.press(&[&[ClientKey::SummonMount], &[]]),
                 Act::OpenBagItem(item_index) => {
                     if let Some((bag_slot, instance)) = self.combat.bag_slot_of(*item_index) {
                         Self::call(
@@ -3817,6 +3833,9 @@ impl Player {
                     let (type_index, body) = make(own)?;
                     if type_index == FAST_TRAVEL_LANDMARK_TYPE_INDEX {
                         self.compare.did(ActionKind::FastTravel, since);
+                    }
+                    if type_index == SET_CRAFTING_DETAILS_TYPE_INDEX {
+                        self.mover.craft();
                     }
                     client.send_message(MESSAGE_CHANNEL, true, type_index, body)?;
                 }
@@ -4023,7 +4042,9 @@ impl Player {
                     }
                 }
                 Act::EndInteraction { target_entity } => {
+                    self.mover.close_station();
                     if let Some(interaction) = running.interaction {
+                        self.own_check.ended(interaction);
                         Self::call(
                             client,
                             &ClientFacetMsg::CancelInteraction {
@@ -4963,6 +4984,9 @@ pub struct PlayData {
     /// Retail's spawn group members of the slices of the content's retail tables: the cards the
     /// bot sees are checked against them ([`crate::retail_compare`]).
     pub retail_cards: Arc<RetailCards>,
+    /// The tables of the own state check, or why they did not load
+    /// ([`crate::own_state_check`]).
+    pub own_state: Result<Arc<OwnStateContent>, String>,
 }
 
 /// How a bot's body walks ([`Mover`]): its input device, the grounds of the levels it comes
@@ -5054,10 +5078,14 @@ impl Player {
             attribute_plan,
             walking,
             retail_cards,
+            own_state,
         } = data;
+        let mut combat = CombatView::default();
+        combat.keep_own_updates();
         Self {
             world: WorldView::default(),
-            combat: CombatView::default(),
+            combat,
+            own_check: OwnStateCheck::new(own_state),
             read: 0,
             afk_warned: false,
             own_since: None,
@@ -5228,6 +5256,7 @@ pub async fn run_play(
         gm_lines: player.gm_lines,
         game_master: player.game_master,
         retail: player.compare,
+        own_state: player.own_check.report(),
     })
 }
 
@@ -5493,6 +5522,7 @@ mod tests {
             attribute_plan: Arc::from(Vec::new()),
             walking: flat_walking(),
             retail_cards: Arc::default(),
+            own_state: Err("no own state tables in this test".to_owned()),
         };
         Player::new(&settings, data)
     }
@@ -7331,6 +7361,7 @@ mod tests {
             gm_lines: GmLines::default(),
             game_master: true,
             retail: Compare::default(),
+            own_state: OwnStateReport::default(),
             quests: vec![
                 QuestPlay {
                     quest: "A".to_owned(),

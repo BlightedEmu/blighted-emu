@@ -22,6 +22,7 @@ pub mod housing;
 pub mod hunt;
 pub mod influence_tower;
 pub mod mob_trees;
+pub mod own_state_check;
 pub mod pair;
 pub mod play;
 pub mod random_queue;

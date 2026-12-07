@@ -224,7 +224,8 @@ entries of that pak already are), so it needs no Oodle encoder; it reads the Ood
 with the `oodle-tool` helper (`--oodle-tool`, else `$NW_OODLE_TOOL`, the file next to the script,
 then `~/nw-re/out-charselect/q2-icon/oodle-tool/target/release/oodle-tool`). The changed copy is
 `DataStrm-part3.blighted.pak` next to the official pak; the first run backs the official pak up
-to `DataStrm-part3.pak.orig`. `--verify` checks the copy, `--revert` deletes it. Tests:
+to `DataStrm-part3.pak.orig`. The content tools read the official paks only: they leave the copy
+out (`nw_formats::pak::PATCHED_PAK_SUFFIX`). `--verify` checks the copy, `--revert` deletes it. Tests:
 `scripts/patch-client-lua.test.sh`.
 
 ## Seventh change: AWS proxy (`--aws-proxy`)
@@ -297,13 +298,32 @@ scripts/patch-client.py "<Bin64>" --verify --aws-proxy
 The reasoning, the options and the safety analysis are in
 [docs/re/2026-09-20-windows-launcher-network.md](re/2026-09-20-windows-launcher-network.md).
 
-## Own-movement correction (removed)
+## Own-movement correction limits
 
-An earlier version of the tool also raised two own-movement correction limits of the client
-(`g_localPlayer_CorrectionThreshold` and `g_localPlayer_ErrorDistanceForFullCorrection`). The
-tool no longer makes that change. The client keeps its retail correction values.
+The client predicts its own movement and corrects it toward the own place the server sends. A
+place correction blends the gap in step by step, or past the full-correction distance takes it
+at once (`FUN_144870090`); it plays no input again. The input replay (a cast, a sheathe, an open
+loot window or the idle pose starting over) comes from another check: a slayer layer of the own
+state that differs from the client's own (`FUN_1421ae2c0`). The retail limits are 0.01 m while
+the player moves and 0.3 m over the ground at rest; retail's server and client agree to the
+centimetre. The server's copy of both rules is `nw_sim_core::take_over`
+(`CorrectionLimits::RETAIL` and `CorrectionLimits::PATCHED`).
 
-For reference, these are the eight correction variables of the client. The game settings
+Since 2026-12-01 the server alone places the player body and numbers its own states as retail
+does, so the client takes the server's place. The server's movement is within 0.15 to 0.3 m of
+the client's, not yet within 0.01 m. The tool therefore raises two limits to 0.5 m:
+`g_localPlayer_CorrectionThreshold` and `g_localPlayer_IdleHorizontalCorrectionThreshold`. The
+client still takes the server's place past that distance, and a full correction still happens
+past `ErrorDistanceForFullCorrection`. Lower the value (`CORRECTION_LIMIT_M` in the tool) as the
+server's movement comes nearer to the client's. Every traced live play since 2026-12-01 ran with
+these 0.5 m limits: a pull count of such a play under the retail limits says what an unpatched
+client would do, not what the live client did.
+
+History: a version of September 2026 raised the correction threshold and the full correction
+distance to 100,000 m (the client never took the server's place); that change was removed on
+2026-09-28.
+
+These are the eight correction variables of the client. The game settings
 constructor writes their defaults (build 25810808: `MOV dword ptr [RDI + field], imm32` at
 `0x140FEC21A`), and `FUN_141031800` registers them:
 

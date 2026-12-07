@@ -21,7 +21,9 @@
 //! tags the item keeps after the character's are cleared. Any other test (an input, an item in
 //! another slot, a status effect) does not hold.
 
-use nw_formats::mannequin::{Fragment, MannequinError, Node, ProcClip, parse_tree};
+use nw_formats::mannequin::{
+    Fragment, MannequinError, Node, ProcClip, parse_tree, same_condition_name,
+};
 
 /// Elements and attributes of an action list.
 const ACTION_ELEMENT: &str = "Action";
@@ -297,11 +299,12 @@ impl SheatheAction {
         }))
     }
 
-    /// Whether the named condition `name` holds; a name the list does not have does not.
+    /// Whether the named condition `name` (any case, [`same_condition_name`]) holds; a name the
+    /// list does not have does not.
     fn holds(&self, name: &str, tags: &[String], weapon: &[String]) -> bool {
         self.conditions
             .iter()
-            .find(|(known, _)| known == name)
+            .find(|(known, _)| same_condition_name(known, name))
             .is_some_and(|(_, test)| test.holds(tags, weapon))
     }
 

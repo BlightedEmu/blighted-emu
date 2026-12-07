@@ -37,8 +37,10 @@
 //! - The jump: a moving jump holds its speed from the press to the landing, and a jump that
 //!   lands at the sprint's full speed with a move key held plays the sprint landing
 //!   (`Land_Sprint`), whose clip moves the body at 0.8 of its root.
+//! - The traversals: a jump press steps up onto an obstacle up to 1.25 m high (`StepUp`), and a
+//!   jump press, a jump or a fall climbs one up to 3 m high (`Mantle`).
 
-use nw_world::collision_index::FLOOR_SEARCH_ABOVE_M;
+use nw_world::collision_index::{FLOOR_SEARCH_ABOVE_M, MAX_WALKABLE_SLOPE_DEG};
 
 use nw_content::mounts::{MountMovement, MountSurface, SurfaceSpeeds};
 use nw_content::player_sequences::Direction;
@@ -85,6 +87,16 @@ pub const PLAYER_RADIUS_M: f32 = 0.41;
 /// the feet, so the body is 1.62 m high (`slices/player.dynamicslice`: the character's capsule
 /// shape, `m_height` 0.8 with `m_radius` 0.41 along z).
 pub const PLAYER_CAPSULE_LINE_M: f32 = 0.8;
+/// Half the middle line of the crouching capsule, m (`slices/player.dynamicslice`
+/// `m_characterControllerResizeParams` `m_crouchCapsuleHalfHeight` 0.17).
+const CROUCH_CAPSULE_HALF_LINE_M: f32 = 0.17;
+/// Half the middle line of the prone capsule, m (`m_crawlCapsuleHalfHeight` 0.01).
+const PRONE_CAPSULE_HALF_LINE_M: f32 = 0.01;
+/// Half the middle line of the mounted capsule, m (`m_mountCapsuleHalfHeight` 1.0).
+const MOUNT_CAPSULE_HALF_LINE_M: f32 = 1.0;
+/// The upright lines at the capsule's radius on which [`capsule_fits`] looks for a solid.
+/// Inferred: an own choice, one each 45° around the middle line.
+const CAPSULE_RING_LINES: u8 = 8;
 /// How high above the feet a solid is a wall to a walking body, m: the character controller's
 /// highest step-up detection (`slices/player.dynamicslice` `m_stepUpMaxDetectionHeight` 1.3); a
 /// solid lower than that is stepped onto or slid over. The level collision of the tutorial beach
@@ -123,6 +135,12 @@ pub const BLOCK_SPEED_MPS: f32 = 2.0;
 /// actionlist` `Nav` `Speed` 1.65 in every direction; retail newchar: back 1.647 m/s, median of 87
 /// steady block windows with quartiles 1.647 and 1.674, back and right 1.58 of 19).
 pub const BLOCK_BACK_SPEED_MPS: f32 = 1.65;
+/// The speed while a ranged weapon aims (the block key held with no melee block,
+/// [`Character::set_blocks_not_aims`]) in every direction, m/s (`playeractions_nav.actionlist`
+/// `Stand_Walk` `Speed` 1.65; live 2026-12-07, client trace of the own predicted place: 1.66 m/s
+/// median of 349 forward records of hatchet, musket and bow aims, where the forward block speed
+/// gave 2.00 m/s and pulled the client back).
+pub const AIM_SPEED_MPS: f32 = 1.65;
 /// How fast the speed rises and falls while blocking, m/s² (`Block_Nav_Speed` `Accel` and `Decel`
 /// 25).
 pub const BLOCK_ACCELERATION_MPS2: f32 = 25.0;
@@ -187,6 +205,11 @@ pub const PRONE_SLOW_DECELERATION_MPS2: f32 = 5.0;
 /// `walk_running_crouch_prone` captures, 2.00 m/s forward, back and to the side, medians of 7
 /// periods of 49 to 321 steady windows; the action lists' `Stand_Walk` row says 1.65).
 pub const WALK_SPEED_MPS: f32 = 2.0;
+/// The speed of a standing body held in `Stand_Walk` by a `ForceWalk` fragment marker, in every
+/// direction, m/s (`playeractions_nav.actionlist` `Stand_Walk` `Speed` 1.65, `Accel` and `Decel`
+/// 25; client trace 2026-12-04, fire staff light and heavy casts and ice gauntlet light casts:
+/// 1.61 to 1.66 m/s while the cast plays, 3.20 m/s during the charge without `ForceWalk`).
+pub const FORCE_WALK_SPEED_MPS: f32 = 1.65;
 /// How fast a standing walk's speed rises and falls, m/s² (`playeractions_nav.actionlist`
 /// `Stand_Walk` `Accel` and `Decel` 25).
 pub const WALK_ACCELERATION_MPS2: f32 = 25.0;
@@ -283,6 +306,27 @@ const LAND_SPRINT_ROOT: [(u8, f32); 24] = [
     (22, 3.937),
     (23, 4.089),
 ];
+/// Minimum duration of `JumpDelayTimer` after landing from a jump (`bundle.bin` `JumpDelayTimer`:
+/// `0.17..0.20 s`; live 2026-12-05 `live-20261205e` c=1416 `+2` ticks, `live-20261205f` c=733
+/// `+3..4` ticks and c=1780 `+3` ticks: client ignored jump presses within `0.20 s` of landing
+/// and continued into `Sprint 3049`).
+const JUMP_DELAY_S: f32 = 0.20;
+/// Mid-air body yaw turn speed toward camera yaw (`100 deg/s` = `0.05818 rad` per 30 Hz tick;
+/// live 2026-12-05 `live-20261205f` c=988..995 sheathed and c=1792..1802 drawn).
+const AIR_TURN_RATE_RAD_S: f32 = 100.0 * std::f32::consts::PI / 180.0;
+/// Mid-air horizontal key control shares of `jump_speed_mps` in `air_body_yaw` space: `3.0 / 5.5`
+/// (`0.545`) forward and `1.8 / 5.5` (`0.327`) side/back, scaled by `FRAC_1_SQRT_2` on diagonals
+/// (`live-20261205f` 44 airborne turning ticks: `0.098 m/s` mean error while keeping straight-ahead
+/// jumps at exact `jump_speed_mps` for any liftoff speed).
+const AIR_CTRL_FWD_SHARE: f32 = 3.0 / SPRINT_SPEED_MPS;
+const AIR_CTRL_SIDE_SHARE: f32 = 1.8 / SPRINT_SPEED_MPS;
+const AIR_CTRL_BACK_SHARE: f32 = 1.8 / SPRINT_SPEED_MPS;
+/// Cosine of the 30-degree `IfVelocityWithinInputAngle` window for `Land_Sprint`
+/// (`playeractions_fall.actionlist` `Land_Sprint`: `AngleTolerance="30.0"`; live 2026-12-05
+/// `live-20261205f` c=662 exited at `34°`, c=997 turned `72°` and never locked into `LAND_SPRINT_ROOT`).
+const LAND_SPRINT_COS_MIN: f32 = 0.866_025_4;
+/// Duration of `Sprint_Start` exponential yaw lag before `Sprint` snaps `body_yaw` to `view_yaw`.
+const SPRINT_START_YAW_S: f32 = 1.366;
 /// The sprint landing's share of its clip's root motion (`Land_Sprint` `AnimationDrivenMotion`
 /// `MotionMultiplier` 0.80). Observed, move physics study 2026-11-29 (1,201 retail forward jumps
 /// of 284 ledgers, the move key held for 1 s): the 521 jumps pressed at a sprint (retail 5.43
@@ -336,10 +380,74 @@ const STEP_UP_LIFT_ROOT: [(u8, f32); 11] = [
     (11, 1.0),
     (22, 1.0),
 ];
+/// The lowest obstacle a mantle climbs from a jump press on a floor, m (the `StepUp` action gives
+/// way to the mantle for an obstacle `MinHeight` 1.25 to `MaxHeight` 5.00 within 1.5 m, its
+/// `IfTraversal` `mantle`).
+const MANTLE_FROM_FLOOR_M: f32 = 1.25;
+/// The lowest obstacle a mantle climbs from the air, m (`playeractions_traversal.actionlist`
+/// `Mantle`: `IfTraversal` `MinHeight` 1.0 while the jump plays, `IsJumping`, or the fall).
+const MANTLE_FROM_AIR_M: f32 = 1.0;
+/// The highest obstacle a mantle climbs (`Mantle` `IfTraversal` `MaxHeight` 3.00), m.
+const MANTLE_TO_M: f32 = 3.0;
+/// How far ahead a mantle finds its obstacle (`Mantle` `IfTraversal` `MaxXYRange` 1.50), m.
+const MANTLE_REACH_M: f32 = 1.5;
+/// The length of the mantle clips, s (`Mantle` `TraversalFixUp` `BaseAnimationLength`: 0.486
+/// for `Mantle_Low`, 0.435 for `Mantle_High` over [`MANTLE_HIGH_FROM_M`]).
+const MANTLE_LOW_S: f32 = 0.486;
+/// See [`MANTLE_LOW_S`].
+const MANTLE_HIGH_S: f32 = 0.435;
+/// The obstacle height from which the mantle plays its high clip (`Mantle_HigherThan_2.2`), m.
+const MANTLE_HIGH_FROM_M: f32 = 2.2;
 /// The fastest speed the step-up keeps of the body's (`StepUp` `InheritVelocityMaxSpeed` 6), m/s.
 const STEP_UP_KEPT_MAX_MPS: f32 = 6.0;
 /// How fast the kept speed falls in the step-up (`StepUp` `Decel` 20), m/s².
 const STEP_UP_KEPT_DECEL_MPS2: f32 = 20.0;
+/// How far along its way the character controller looks for the automatic step-up's obstacle,
+/// m (`slices/player.dynamicslice` `m_traversalRaycastParams` `m_stepUpDetectionRange` 0.75;
+/// the client casts its sphere that far, `FUN_1441601e0`).
+const STEP_UP_DETECTION_RANGE_M: f32 = 0.75;
+/// The radius of the sphere the step-up casts, m (`m_sphereRadius` 0.14).
+const TRAVERSAL_SPHERE_RADIUS_M: f32 = 0.14;
+/// How far over the step-up's highest detection height its high cast runs, m
+/// (`m_sphereCastBuffer` 0.14).
+const TRAVERSAL_SPHERE_BUFFER_M: f32 = 0.14;
+/// The height over the feet of the step-up's high cast, m: the highest detection height
+/// ([`WALL_HEIGHT_M`], `m_stepUpMaxDetectionHeight` 1.3) and the buffer. Observed in the client
+/// (`FUN_1441601e0`): a solid that the cast meets within the range ends the step-up.
+const STEP_UP_HIGH_CAST_M: f32 = WALL_HEIGHT_M + TRAVERSAL_SPHERE_BUFFER_M;
+/// How far past the step's edge the middle of the step-up's standing space lies, m
+/// (`m_platformCenterDistance` 0.25; client `FUN_144168a60`).
+const PLATFORM_CENTER_M: f32 = 0.25;
+/// How far from the middle the standing space's samples lie, m (`m_platformSphereRadius` 0.3).
+const PLATFORM_RADIUS_M: f32 = 0.3;
+/// How far the floor at a sample may lie from the step's top, m (`m_platformHeightThreshold`
+/// 0.35).
+const PLATFORM_HEIGHT_M: f32 = 0.35;
+/// How high over the step's top the standing space's casts start down, m: twice the buffer and
+/// the samples' radius (client `FUN_144168a60`).
+const PLATFORM_CAST_ABOVE_M: f32 = 2.0 * (TRAVERSAL_SPHERE_BUFFER_M + PLATFORM_RADIUS_M);
+/// The standing space's samples: shares of [`PLATFORM_RADIUS_M`] along the body's way and to its
+/// side from the middle (client `FUN_144168a60`: the middle, a whole and a half radius ahead, a
+/// radius to each side and the two forward diagonals; its constants 0.5 at `0x147efb368` and
+/// ±0.7071068 at `0x1483164d0` and `0x148316500`).
+const PLATFORM_SAMPLES: [[f32; 2]; 7] = [
+    [0.0, 0.0],
+    [1.0, 0.0],
+    [0.0, 1.0],
+    [0.0, -1.0],
+    [0.5, 0.0],
+    [
+        std::f32::consts::FRAC_1_SQRT_2,
+        std::f32::consts::FRAC_1_SQRT_2,
+    ],
+    [
+        std::f32::consts::FRAC_1_SQRT_2,
+        -std::f32::consts::FRAC_1_SQRT_2,
+    ],
+];
+/// How often the way to a step is halved to find its edge ([`step_edge`]). Inferred: an own
+/// choice; 4 halvings leave a sixteenth of a record's step, at most 1.2 cm at the sprint.
+const STEP_EDGE_HALVINGS: u8 = 4;
 /// The rounding of a speed taken back from a step's length, m/s (a sprint's 5.5 m/s step on flat
 /// ground measures 5.4999995).
 const SPEED_ROUNDING_MPS: f32 = 1e-3;
@@ -758,6 +866,40 @@ impl Posture {
     }
 }
 
+/// The shapes of the player's character controller (`CharacterControllerResizeTypes`: the
+/// action lists' `IfCanResizeCharacterController` `ResizeType`), in the order of the client's
+/// resize type numbers (`FUN_14415c800`: 0 `Default`, 1 `Crouch`, 2 `Prone`, 3 `Mount`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CapsuleShape {
+    /// Standing: the capsule of the character's shape ([`PLAYER_CAPSULE_LINE_M`]).
+    Default,
+    /// Crouching.
+    Crouch,
+    /// Lying prone.
+    Prone,
+    /// Riding a mount.
+    Mount,
+}
+
+impl CapsuleShape {
+    /// Every shape, in the order of the client's resize type numbers.
+    pub const ALL: [Self; 4] = [Self::Default, Self::Crouch, Self::Prone, Self::Mount];
+
+    /// Half the shape's middle line, m: the standing shape's half of [`PLAYER_CAPSULE_LINE_M`],
+    /// the others' from the resize params. Inferred: a resize param's half height is half the
+    /// middle line, as the standing shape's `m_height` is its middle line (half a whole capsule
+    /// could not be 0.17 m with the 0.41 m radius). The radius stays [`PLAYER_RADIUS_M`]
+    /// (Inferred: the resize params hold no radius).
+    const fn half_line_m(self) -> f32 {
+        match self {
+            Self::Default => PLAYER_CAPSULE_LINE_M / 2.0,
+            Self::Crouch => CROUCH_CAPSULE_HALF_LINE_M,
+            Self::Prone => PRONE_CAPSULE_HALF_LINE_M,
+            Self::Mount => MOUNT_CAPSULE_HALF_LINE_M,
+        }
+    }
+}
+
 /// A speed and how fast it is reached, from one action list row.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Pace {
@@ -1022,6 +1164,8 @@ fn clip_length_s(keys: &[(u8, f32)]) -> f32 {
 /// along the way it pressed, onto the obstacle's top.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct StepUp {
+    /// The jump's step-up, or a mantle.
+    climb: Climb,
     /// The direction of the step-up (a unit vector in the ground plane).
     direction: [f32; 2],
     /// The height of its feet at the press, m.
@@ -1032,6 +1176,18 @@ struct StepUp {
     kept_mps: f32,
     /// Seconds since the press.
     at_s: f32,
+}
+
+/// What a traversal climbs with.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Climb {
+    /// The jump's step-up (`StepUp`): its clip's root and the speed it keeps.
+    StepUp,
+    /// A mantle (`Mantle`: `ClearMotion`, no kept speed, `FixupXY` and `FixupZ` onto the
+    /// obstacle's top). Own rule: the mantle clips' roots are not read, so the body goes evenly
+    /// over the clip's length (`seconds`) to `reach_m` ahead (the obstacle's face and a capsule
+    /// radius onto its top) and up to the top.
+    Mantle { seconds: f32, reach_m: f32 },
 }
 
 /// A sprint landing under way (`Land_Sprint`): the root of its clip moves the body along the
@@ -1050,6 +1206,16 @@ struct Dodge {
     root: DodgeRoot,
     /// The direction of the dodge (a unit vector in the ground plane).
     direction: [f32; 2],
+    /// Facing yaw of the body during the dodge (radians; 0 faces north, positive turns west).
+    body_yaw: f32,
+    /// Angle from `body_yaw` to the clip's root-motion direction (`0` forward, `PI` back/none,
+    /// `+FRAC_PI_2` left, `-FRAC_PI_2` right).
+    clip_offset: f32,
+    /// Key-direction offset for side dodges (`+FRAC_PI_2` left, `-FRAC_PI_2` right, `0` otherwise).
+    side_offset: f32,
+    /// Whether this dodge is a back or no-key dodge (`BackNav`), whose transition into forward
+    /// sprint resets velocity to zero after one `25 m/s²` frame.
+    is_back: bool,
     /// Seconds since the press.
     at_s: f32,
 }
@@ -1082,6 +1248,13 @@ pub struct Character {
     moving_jump: bool,
     /// The speed a moving jump holds on the ground plane ([`Character::holds_jump_speed`]).
     jump_speed_mps: f32,
+    /// Horizontal velocity captured when a moving jump lifts off (`WindUp -> Jumping`), used as
+    /// the base vector for CryEngine mid-air steering.
+    jump_liftoff_vel: [f32; 2],
+    /// Body yaw while airborne in a jump, turning toward camera yaw at [`AIR_TURN_RATE_RAD_S`].
+    air_body_yaw: Option<f32>,
+    /// Seconds left of `JumpDelayTimer` after landing from a jump ([`JUMP_DELAY_S`]).
+    jump_delay_s: f32,
     /// The sprint landing under way.
     landing: Option<Landing>,
     /// The jump's step-up under way.
@@ -1102,6 +1275,9 @@ pub struct Character {
     equip_load: EquipLoad,
     /// A held status effect keeps it from sprinting (`NoSprint`).
     no_sprint: bool,
+    /// A fragment's `ForceWalk` marker holds the body at `Stand_Walk` / `Crouch_Walk` speed
+    /// ([`Character::set_force_walk`]).
+    force_walk: bool,
     /// Seconds left of the road boost.
     road_haste_s: f32,
     /// The road boost's action is on (`Traversal_Road_Sprint_Speed_Boost` installed): the
@@ -1109,6 +1285,68 @@ pub struct Character {
     road_boost_on: bool,
     /// Seconds left while combat keeps the road boost off.
     combat_s: f32,
+    /// Its weapon is drawn: it faces the camera and strafes ([`Character::set_faces_camera`]).
+    faces_camera: bool,
+    /// Right-click is a shield/weapon block rather than a ranged/throw aim
+    /// ([`Character::set_blocks_not_aims`]).
+    blocks_not_aims: bool,
+    /// The block key was held on the previous `key_step` record.
+    was_blocking: bool,
+    /// The last record's motion was the keys' ([`Character::key_step`]): keys that reverse it
+    /// slow it first. A dodge's, a landing's, a step-up's or an action's motion is none.
+    keys_moved: bool,
+    /// A land dodge ended on the previous record (the next key record may brake along the dodge
+    /// heading if reversing, or stop immediately at `0 m/s` if a fast roll ends with no keys).
+    just_dodged: bool,
+    /// The dodge that just ended was a back/no-key dodge (`BackNav`).
+    just_dodged_back: bool,
+    /// Decelerating from dodge speed (`~8.4..9.1 m/s`) down to key target speed with no 1-tick lag
+    /// (at `25 m/s²` into back-strafe, `20 m/s²` into sprint; live 2026-12-05 `live-20261205d`
+    /// c=1282, c=1521, c=1735, c=1782, c=2219, c=6011).
+    post_dodge_decel: bool,
+    /// Braking out of a dodge into an opposing movement key (`25 m/s²` along the old dodge
+    /// heading, live 2026-12-05 `live-20261205c` c=579..582).
+    dodge_braking: bool,
+    /// The last keys' record moved backwards while standing (`intent.forward < 0`, `Strafe_*`):
+    /// transitioning directly into a standing sprint resets client velocity to zero and accelerates
+    /// from rest (live 2026-12-05 `live-20261205a` c=4798 Flail, c=6095 Hatchet, c=9306 Life
+    /// Staff: all 3 dropped from `4.0 m/s` to `0.66 -> 1.32 -> 1.97 -> 2.65 m/s`).
+    moving_back: bool,
+    /// Body yaw during `Sprint_Start` (`sprint_s < 1.366 s`, `0.33/tick`) or `Prone` (`0.20/tick`),
+    /// turning exponentially toward camera yaw (live 2026-12-05 `live-20261205b` c=2148..2164,
+    /// `live-20261205c` c=1319..1335).
+    body_yaw: Option<f32>,
+    /// Active direct `Sprint_LeftToRight_180` / `Sprint_RightToLeft_180` root-motion curve
+    /// `(old_heading, new_heading, next_tick_index)` (live 2026-12-05 `live-20261205b` c=699..711,
+    /// c=1112..1124; `live-20261205c` c=303..305, c=358..360, c=811..813).
+    sprint_180_step: Option<([f32; 2], [f32; 2], u8)>,
+    /// Braking inside a standing pure side-sprint 180 reversal (`Sprint_RightToLeft_180` /
+    /// `Sprint_LeftToRight_180`); crossing zero arms `sprint_180_exit`.
+    sprint_180_braking: bool,
+    /// Remaining ticks (2 -> 1 -> 0) of `Sprint_180` root-motion push-off (`3.35 -> 5.50 m/s`,
+    /// live 2026-12-05 `live-20261205b` c=609..611, c=658..660, c=708..710).
+    sprint_180_exit: u8,
+    /// Ticks remaining before a sheathed brief-stop side reversal enters `SPRINT_180_CURVE_MPS`
+    /// at `T0+4` (`live-20261205h` c=854..858: `Nav_Stop` + `Strafe` holds 4 ticks from `T0`, then
+    /// `Sprint_*_180` starts `SPRINT_180_CURVE_MPS` at `-7.10 -> -6.50 -> -5.39 m/s`).
+    sheathed_180_wait: Option<u8>,
+    /// Consecutive key-release stop ticks on the ground (0 while moving).
+    stop_ticks: u8,
+    /// Resuming movement in a new direction while still coasting from a `Nav_Stop` (`stop_ticks > 0`):
+    /// blends 2D velocity at `pace.acceleration_mps2` (`20 m/s²`) rather than mid-sprint `42/84 m/s²`
+    /// (`live-20261205i` c=4004..4010: `0.00 m/s` error vs `0.38 m` drift).
+    resuming_from_stop: bool,
+    /// The current stop began from a short move (`sprint_s < 0.27 s`, speed `< 4.5 m/s`), which
+    /// decelerates at `25 m/s²` after the first release tick (live 2026-12-05 `live-20261205b`
+    /// c=396/412/425).
+    stopped_from_short: bool,
+    /// Actual horizontal speed (m/s) integrated on the previous `key_step` tick.
+    last_moved_mps: f32,
+    /// Previous `key_step` tick was accelerating with 1-tick lag (`before_mps < self.speed_mps`).
+    was_accelerating: bool,
+    /// The previous record slid along a wall (`next != free`), so its heading deflection is wall
+    /// slide rather than a player key turn.
+    wall_slid: bool,
     /// The mount it rides.
     mount: Option<Mounted>,
 }
@@ -1129,7 +1367,18 @@ pub fn swim_floor_at(
     ground.water_surface(x, y, sea_level_m).map(swim_floor)
 }
 
-/// The unit vectors in the ground plane of camera yaw `yaw`: forward and right.
+/// Wraps an angle in radians into `(-PI, PI]`.
+fn wrap_angle(mut angle: f32) -> f32 {
+    while angle > std::f32::consts::PI {
+        angle -= std::f32::consts::TAU;
+    }
+    while angle <= -std::f32::consts::PI {
+        angle += std::f32::consts::TAU;
+    }
+    angle
+}
+
+/// The unit vector in the ground plane of camera yaw `yaw`: forward and right.
 pub fn yaw_axes(yaw: f32) -> ([f32; 2], [f32; 2]) {
     let (sin, cos) = yaw.sin_cos();
     ([-sin, cos], [cos, sin])
@@ -1143,12 +1392,22 @@ pub fn wall_between(
     from: Position,
     to: Position,
 ) -> Option<[f32; 2]> {
+    wall_ahead(ground, from, to, from.z + WALL_HEIGHT_M)
+}
+
+/// The wall of `ground` that a body at `from` meets on its way to `to` in the ground plane, at
+/// height `height`, with its capsule's [`PLAYER_RADIUS_M`] ahead of it ([`wall_between`]).
+fn wall_ahead(
+    ground: &(impl Ground + ?Sized),
+    from: Position,
+    to: Position,
+    height: f32,
+) -> Option<[f32; 2]> {
     let (dx, dy) = (to.x - from.x, to.y - from.y);
     let length = dx.hypot(dy);
     if length <= f32::EPSILON {
         return None;
     }
-    let height = from.z + WALL_HEIGHT_M;
     let reach = (length + PLAYER_RADIUS_M) / length;
     ground.wall(
         Position { z: height, ..from },
@@ -1158,6 +1417,105 @@ pub fn wall_between(
             z: height,
         },
     )
+}
+
+/// Where a body at `from` stops whose step to `to` meets a structure that rises `rise` over its
+/// feet and that it does not climb: slid along the structure's face (the step less its part into
+/// the face, the face found halfway between the plain step [`STEP_UP_M`] and the top, where only
+/// a solid stands, with the capsule's radius ahead as [`wall_between`] finds a wall: the floor
+/// search finds a structure's top a crack's width before its face, `CollisionIndex::floor_at`),
+/// when `free` (a floor within the plain step there) holds at the slide's end; else at `from`.
+/// With no face on the way the rise is a top beside the path that the floor search reads (the
+/// body passes a structure's corner): the body goes on to `to`, as before the slide. The height
+/// stays `from`'s. Observed (live 2026-12-03 17:33:04 UTC, a loot crate 0.50 m high, sim player
+/// record 8785): strafing into it with a side key alone, the client stayed on the ground and
+/// moved along the crate. Observed (rubber1 log 2026-12-03 18:56:17, sim record 2038): a body
+/// that passed a box 1.06 m high facing it stood with its feet at 44.97 m in the box, whose top
+/// was 46.01 m, where its client stood beside the box.
+fn slide_off_rise(
+    ground: &(impl Ground + ?Sized),
+    from: Position,
+    to: Position,
+    rise: f32,
+    free: impl Fn(&Position) -> bool,
+) -> Position {
+    let probe_z = from.z + (STEP_UP_M + rise) / 2.0;
+    let Some(normal) = wall_ahead(ground, from, to, probe_z) else {
+        return to;
+    };
+    let step = [to.x - from.x, to.y - from.y];
+    let into = (step[0] * normal[0] + step[1] * normal[1]).min(0.0);
+    let slid = Position {
+        x: from.x + step[0] - into * normal[0],
+        y: from.y + step[1] - into * normal[1],
+        z: from.z,
+    };
+    if free(&slid) { slid } else { from }
+}
+
+/// The first place on the way from `from` to `to` (in the ground plane, at `from`'s height)
+/// where `rises` holds, found by halving the way [`STEP_EDGE_HALVINGS`] times: the edge of the
+/// step the body meets when `rises` is a floor too high for the plain step. `to` when `rises`
+/// holds at none of the halves before it.
+fn step_edge(from: Position, to: Position, rises: impl Fn(&Position) -> bool) -> Position {
+    let at = |share: f32| Position {
+        x: from.x + (to.x - from.x) * share,
+        y: from.y + (to.y - from.y) * share,
+        z: from.z,
+    };
+    let (mut below, mut above) = (0.0, 1.0);
+    for _ in 0..STEP_EDGE_HALVINGS {
+        let middle = f32::midpoint(below, above);
+        if rises(&at(middle)) {
+            above = middle;
+        } else {
+            below = middle;
+        }
+    }
+    at(above)
+}
+
+/// Whether the automatic step-up takes a body at `from` that moves along `way` (a unit vector
+/// in the ground plane) onto the step whose edge is at `edge` and whose top stands at `top_m`
+/// (the client's step-up detection, `FUN_1441601e0`): no solid of `ground` is on its high cast
+/// ([`STEP_UP_HIGH_CAST_M`] over the feet, [`STEP_UP_DETECTION_RANGE_M`] and the sphere's radius
+/// along the way), and the top holds the body (its standing space, `m_stepUpCheckStandingSpace`,
+/// `FUN_144168a60`): at each of [`PLATFORM_SAMPLES`] around the middle [`PLATFORM_CENTER_M`] past
+/// the edge, the first floor down from [`PLATFORM_CAST_ABOVE_M`] over the top lies within
+/// [`PLATFORM_HEIGHT_M`] of the top. Observed (live 2026-12-03 17:33 UTC, a loot crate 0.5 m
+/// high, client trace `ownaction-body-20261203b` lines 8743 to 8754): facing the crate a capsule
+/// off its face, with the crate's end 0.2 m to its side, the client did not step up; the sample
+/// a radius to that side lies past the end, on the ground 0.5 m down. Inferred: the edge stands
+/// for the client's contact on the face, and the floor search for its casts down.
+fn auto_step_up_holds(
+    ground: &(impl Ground + ?Sized),
+    from: Position,
+    way: [f32; 2],
+    edge: Position,
+    top_m: f32,
+) -> bool {
+    let high = |reach_m: f32| Position {
+        x: from.x + way[0] * reach_m,
+        y: from.y + way[1] * reach_m,
+        z: from.z + STEP_UP_HIGH_CAST_M,
+    };
+    let high_cast_m = STEP_UP_DETECTION_RANGE_M + TRAVERSAL_SPHERE_RADIUS_M;
+    if ground.first_solid(high(0.0), high(high_cast_m)).is_some() {
+        return false;
+    }
+    let middle = [
+        edge.x + way[0] * PLATFORM_CENTER_M,
+        edge.y + way[1] * PLATFORM_CENTER_M,
+    ];
+    let side = [way[1], -way[0]];
+    let search_feet_m = top_m + PLATFORM_CAST_ABOVE_M - FLOOR_SEARCH_ABOVE_M;
+    PLATFORM_SAMPLES.iter().all(|[along, across]| {
+        let x = middle[0] + (way[0] * along + side[0] * across) * PLATFORM_RADIUS_M;
+        let y = middle[1] + (way[1] * along + side[1] * across) * PLATFORM_RADIUS_M;
+        ground
+            .floor_at(x, y, search_feet_m)
+            .is_some_and(|floor| (floor - top_m).abs() <= PLATFORM_HEIGHT_M)
+    })
 }
 
 /// How often a slide that meets a second wall is halved to find the part of it that is free
@@ -1190,6 +1548,49 @@ pub fn stop_at_walls(ground: &(impl Ground + ?Sized), from: Position, to: Positi
         share /= 2.0;
     }
     Position { z: to.z, ..from }
+}
+
+/// Whether the character controller's capsule of `shape` fits on `ground` with its feet at
+/// `feet` (`IfCanResizeCharacterController`; the client reads the controller's bit of the
+/// shape, `FUN_14415c800`). The capsule stands on the feet with [`PLAYER_RADIUS_M`] and no solid
+/// of `ground` crosses it more than the plain step [`STEP_UP_M`] over the floor under it (a
+/// lower solid is one the body steps onto): on its middle line from there to its top, and on 8
+/// upright lines at its radius from its round bottom's widest part (or the plain step over the
+/// floor there, where that is higher) to its middle line's top. Inferred: the overlap test of
+/// the client's character controller is Unknown; the lines find a roof, a beam or a ledge in
+/// the capsule. A wall beside the body is not in it (the walls keep the body out of them), and
+/// a solid whose top is a floor within the floor search at a ring line (a crate the body stands
+/// against: the floor search stops a walk into it short of its face) is not tested there.
+pub fn capsule_fits(ground: &(impl Ground + ?Sized), feet: Position, shape: CapsuleShape) -> bool {
+    let line_top = feet.z + PLAYER_RADIUS_M + 2.0 * shape.half_line_m();
+    let free = |x: f32, y: f32, from: f32, to: f32| {
+        from >= to
+            || ground
+                .first_solid(Position { x, y, z: from }, Position { x, y, z: to })
+                .is_none()
+    };
+    free(
+        feet.x,
+        feet.y,
+        feet.z + STEP_UP_M,
+        line_top + PLAYER_RADIUS_M,
+    ) && (0..CAPSULE_RING_LINES).all(|line| {
+        let turn = f32::from(line) * std::f32::consts::TAU / f32::from(CAPSULE_RING_LINES);
+        let (sin, cos) = turn.sin_cos();
+        let (x, y) = (
+            feet.x + cos * PLAYER_RADIUS_M,
+            feet.y + sin * PLAYER_RADIUS_M,
+        );
+        let floor = ground
+            .floor_at(x, y, feet.z)
+            .map_or(feet.z, |floor| floor.max(feet.z));
+        free(
+            x,
+            y,
+            (floor + STEP_UP_M).max(feet.z + PLAYER_RADIUS_M),
+            line_top,
+        )
+    })
 }
 
 /// The unit vector in the ground plane of the keys of `intent` with camera yaw `yaw`, when they
@@ -1226,6 +1627,9 @@ impl Character {
             jump_held: false,
             moving_jump: false,
             jump_speed_mps: 0.0,
+            jump_liftoff_vel: [0.0, 0.0],
+            air_body_yaw: None,
+            jump_delay_s: 0.0,
             landing: None,
             step_up: None,
             swimming: false,
@@ -1237,9 +1641,30 @@ impl Character {
             posture_change_s: 0.0,
             equip_load: EquipLoad::Normal,
             no_sprint: false,
+            force_walk: false,
             road_haste_s: 0.0,
             road_boost_on: false,
             combat_s: 0.0,
+            faces_camera: false,
+            blocks_not_aims: false,
+            was_blocking: false,
+            keys_moved: false,
+            just_dodged: false,
+            just_dodged_back: false,
+            post_dodge_decel: false,
+            dodge_braking: false,
+            moving_back: false,
+            body_yaw: None,
+            sprint_180_step: None,
+            sprint_180_braking: false,
+            sprint_180_exit: 0,
+            sheathed_180_wait: None,
+            stop_ticks: 0,
+            resuming_from_stop: false,
+            stopped_from_short: false,
+            last_moved_mps: 0.0,
+            was_accelerating: false,
+            wall_slid: false,
             mount: None,
         }
     }
@@ -1368,6 +1793,19 @@ impl Character {
         self.equip_load = load;
     }
 
+    /// Whether it faces the camera and strafes, as a body with its weapon drawn does; a body
+    /// that does not turns to face where its keys move it ([`Character::walk`]'s step-up).
+    pub const fn set_faces_camera(&mut self, faces_camera: bool) {
+        self.faces_camera = faces_camera;
+    }
+
+    /// Right-click on the current drawn weapon is a block rather than an aim (so pressing block
+    /// while sprinting drops speed to zero on the press tick and accelerates at block pace,
+    /// `live-20261205i` c=586, c=640, c=696, c=780).
+    pub const fn set_blocks_not_aims(&mut self, blocks_not_aims: bool) {
+        self.blocks_not_aims = blocks_not_aims;
+    }
+
     /// Its equip load category.
     pub const fn equip_load(&self) -> EquipLoad {
         self.equip_load
@@ -1376,6 +1814,12 @@ impl Character {
     /// A held status effect keeps it from sprinting (`NoSprint`), or no longer does.
     pub const fn set_no_sprint(&mut self, no_sprint: bool) {
         self.no_sprint = no_sprint;
+    }
+
+    /// A fragment's `ForceWalk` marker holds the body at `Stand_Walk` (1.65 m/s) or `Crouch_Walk`
+    /// (0.825 m/s) speed (`playeractions_nav.actionlist`), or no longer does.
+    pub const fn set_force_walk(&mut self, force_walk: bool) {
+        self.force_walk = force_walk;
     }
 
     /// Whether it may sprint: neither overburdened (`SprintDisabled`: `Overburdened`) nor held
@@ -1428,6 +1872,13 @@ impl Character {
         self.dodge = None;
         self.landing = None;
         self.step_up = None;
+    }
+
+    /// Moves it to `at` keeping all of its motion (its speed, its ground state, its dodge, its
+    /// landing and its step): a place check that is no server move (`sim live-replay` holds its
+    /// body on the live sim's path).
+    pub const fn shift_to(&mut self, at: Position) {
+        self.position = at;
     }
 
     /// Puts it at `at` falling, keeping its speed (the camera check found it past an edge).
@@ -1489,6 +1940,17 @@ impl Character {
         };
         if let Some(step_up) = self.step_up {
             self.jump_held = intent.jump;
+            self.keys_moved = false;
+            self.just_dodged = false;
+            self.dodge_braking = false;
+            self.moving_back = false;
+            self.body_yaw = None;
+            self.sprint_180_step = None;
+            self.sprint_180_braking = false;
+            self.sprint_180_exit = 0;
+            self.stop_ticks = 0;
+            self.stopped_from_short = false;
+            self.was_accelerating = false;
             return self.step_up_step(step_up, dt_s, ground);
         }
         if intent.walk_toggle {
@@ -1525,21 +1987,48 @@ impl Character {
         // A record is in the dash when its middle is.
         let dashing = self.swimming && self.dash_s > dt_s / 2.0;
         self.dash_s = (self.dash_s - dt_s).max(0.0);
+        self.jump_delay_s = (self.jump_delay_s - dt_s).max(0.0);
         // The sprint landing ends where the keys stop (`Nav_Stop`: `No_Input_Detected` while
-        // `Land_Sprint` plays), at a block, a posture change, an action's motion or a dodge.
-        self.landing = self.landing.filter(|_| {
-            intent.moves()
+        // `Land_Sprint` plays), when the input direction turns more than 30 degrees away from the
+        // landing heading (`IfVelocityWithinInputAngle AngleTolerance="30.0"`; live 2026-12-05
+        // `live-20261205f` c=662 exited at 34 deg, c=997 turned 72 deg), at a block, a posture
+        // change, an action's motion or a dodge.
+        let landing_before = self.landing.is_some();
+        self.landing = self.landing.filter(|landing| {
+            let aligned = key_direction(intent, yaw).is_some_and(|way| {
+                way[0] * landing.direction[0] + way[1] * landing.direction[1] >= LAND_SPRINT_COS_MIN
+            });
+            aligned
                 && !intent.block
                 && self.posture == posture
                 && driven.is_none()
                 && self.dodge.is_none()
         });
+        if landing_before && self.landing.is_none() && intent.moves() && intent.forward >= 0 {
+            self.sprint_s = self.sprint_s.max(SPRINT_START_YAW_S);
+        }
+        let by_keys = matches!((driven, self.dodge, self.landing), (None, None, None));
         let distance = match (driven, self.dodge, self.landing) {
             (Some(motion), _, _) => self.driven_step(motion, dt_s),
-            (None, Some(dodge), _) => self.dodge_step(dodge, intent, dt_s),
+            (None, Some(dodge), _) => self.dodge_step(dodge, intent, yaw, dt_s),
             (None, None, Some(landing)) => self.landing_step(landing, dt_s),
             (None, None, None) => self.key_step(intent, yaw, dt_s, dashing, wading),
         };
+        self.keys_moved = by_keys;
+        if !by_keys {
+            self.moving_back = false;
+            self.body_yaw = None;
+            self.sprint_180_step = None;
+            self.sprint_180_braking = false;
+            self.sprint_180_exit = 0;
+            self.stop_ticks = 0;
+            self.stopped_from_short = false;
+            self.was_accelerating = false;
+            if driven.is_some() || self.landing.is_some() {
+                self.just_dodged = false;
+                self.dodge_braking = false;
+            }
+        }
         let jumping = matches!(self.vertical, Vertical::Jumping(_));
         self.update_road_boost(ground, dt_s);
         if driven.is_none() {
@@ -1547,7 +2036,9 @@ impl Character {
             // Observed, Linux newchar 94.9 s: a jump pressed in a roll on the tutorial ship, and
             // retail's own place stayed at 89.45 to 89.47 m).
             let blocked = self.swimming || wading || self.dodge.is_some();
-            if !self.start_step_up(intent, blocked, ground) {
+            if !self.start_step_up(intent, blocked, ground)
+                && !self.start_mantle(intent, blocked, ground)
+            {
                 self.start_jump(intent.jump, blocked);
             }
         }
@@ -1558,6 +2049,7 @@ impl Character {
             z: start.z,
         };
         let mut next = stop_at_walls(ground, start, free);
+        self.wall_slid = false;
         if driven.is_some() && next != free {
             // An attack's motion halts on what it meets (`SetHaltMotionOnCollision`, the attack
             // actions of `playeractions_attack.actionlist`: `MaxAngleToHaltMotion` 170).
@@ -1568,6 +2060,7 @@ impl Character {
             // kept. Move physics study 2026-11-21, 284 retail ledgers: keeping the keys' speed at
             // walls and mobs instead made the jumps 0.80 m off retail at 0.5 s (median, n 2,562)
             // against 0.68 m, and the stops 0.38 against 0.35 m.
+            self.wall_slid = true;
             let kept = start.horizontal_distance(next);
             if kept > f32::EPSILON {
                 self.heading = [(next.x - start.x) / kept, (next.y - start.y) / kept];
@@ -1575,13 +2068,15 @@ impl Character {
             self.speed_mps *= kept / start.horizontal_distance(free);
         }
         let distance = start.horizontal_distance(next);
+        // The automatic step-up climbs only what the body moves into facing it.
+        let climbs = intent.moves() && (intent.forward > 0 || !self.faces_camera);
         match self.vertical {
-            Vertical::Grounded => self.walk(&mut next, distance, ground, swim),
+            Vertical::Grounded => self.walk(&mut next, distance, ground, (swim, climbs)),
             Vertical::WindUp { left, standing } => {
                 if standing {
                     next = start;
                 } else {
-                    self.walk(&mut next, distance, ground, swim);
+                    self.walk(&mut next, distance, ground, (swim, climbs));
                 }
                 // A floor that fell away under the wind-up is a fall, not the jump.
                 if !matches!(self.vertical, Vertical::Falling(_)) {
@@ -1592,6 +2087,11 @@ impl Character {
                                 // with: on a slope less than its speed along the floor.
                                 self.speed_mps = start.horizontal_distance(next) / dt_s;
                                 self.jump_speed_mps = self.speed_mps;
+                                self.jump_liftoff_vel = [
+                                    self.heading[0] * self.speed_mps,
+                                    self.heading[1] * self.speed_mps,
+                                ];
+                                self.air_body_yaw = Some(self.body_yaw.unwrap_or(yaw));
                             }
                             Vertical::Jumping(JUMP_SPEED_MPS)
                         }
@@ -1618,11 +2118,20 @@ impl Character {
         if !self.swimming {
             self.dash_s = 0.0;
         }
-        if jumping && self.is_grounded() && self.lands_into_sprint(intent) {
-            self.landing = Some(Landing {
-                direction: self.heading,
-                at_s: 0.0,
-            });
+        if jumping && self.is_grounded() {
+            self.jump_delay_s = JUMP_DELAY_S;
+            self.air_body_yaw = None;
+            if self.moving_jump && intent.moves() && intent.forward >= 0 && !self.swimming {
+                // Landing from a moving jump into `Sprint` skips `Sprint_Start` yaw lag
+                // (`Land_Sprint` gives `SkipSprintStartTimer`).
+                self.sprint_s = self.sprint_s.max(SPRINT_START_YAW_S);
+            }
+            if self.lands_into_sprint(intent, yaw) {
+                self.landing = Some(Landing {
+                    direction: self.heading,
+                    at_s: 0.0,
+                });
+            }
         }
         self.position = next;
         [next.x - start.x, next.y - start.y]
@@ -1634,9 +2143,12 @@ impl Character {
     /// of the water. Inferred: the sprint's full speed stands in for the client's `Sprint` state;
     /// in the move physics study 2026-11-29 retail's jumps pressed at 1.1 and 4.5 m/s (489 and
     /// 191 jumps) went on at their own speed after the landing, not at the landing's.
-    fn lands_into_sprint(&self, intent: Intent) -> bool {
+    fn lands_into_sprint(&self, intent: Intent, yaw: f32) -> bool {
+        let aligned = key_direction(intent, yaw).is_some_and(|way| {
+            way[0] * self.heading[0] + way[1] * self.heading[1] >= LAND_SPRINT_COS_MIN
+        });
         self.moving_jump
-            && intent.moves()
+            && aligned
             && !self.swimming
             && self.posture == Posture::Stand
             && self.speed_mps >= SPRINT_SPEED_MPS * self.sprint_speed_mod() - SPEED_ROUNDING_MPS
@@ -1703,26 +2215,68 @@ impl Character {
             intent.right > 0,
         );
         let direction = key_direction(intent, yaw).unwrap_or([-forward[0], -forward[1]]);
+        let (clip_offset, side_offset) = match keys {
+            Direction::Forward => (0.0, 0.0),
+            Direction::Back | Direction::None => (std::f32::consts::PI, 0.0),
+            Direction::Left => (std::f32::consts::FRAC_PI_2, std::f32::consts::FRAC_PI_2),
+            Direction::Right => (-std::f32::consts::FRAC_PI_2, -std::f32::consts::FRAC_PI_2),
+        };
+        let dir_angle = (-direction[0]).atan2(direction[1]);
         Dodge {
             root: DodgeRoot::of(self.equip_load, keys),
             direction,
+            body_yaw: wrap_angle(dir_angle - clip_offset),
+            clip_offset,
+            side_offset,
+            is_back: matches!(keys, Direction::Back | Direction::None),
             at_s: 0.0,
         }
     }
 
-    /// One record of the dodge `dodge`: the clip's distance in the record. After
-    /// [`DODGE_CONTROL_S`] a movement key ends it and the keys move the body on from the
-    /// dodge's speed; without one the clip runs to its end.
-    fn dodge_step(&mut self, dodge: Dodge, intent: Intent, dt_s: f32) -> f32 {
+    /// One record of the dodge `dodge`: the clip's distance in the record. Starting 5 ticks
+    /// (`0.167 s`) into the dodge, held movement keys steer `body_yaw` exponentially at `0.10`
+    /// per 30 Hz tick and rotate the dodge direction with it (live 2026-12-05 `live-20261205c`
+    /// c=1647..1661 and c=1685..1698: exact to `0.001 rad`). After [`DODGE_CONTROL_S`] a movement
+    /// key ends it and the keys move the body on from the dodge's speed; without one the clip runs
+    /// to its end.
+    fn dodge_step(&mut self, mut dodge: Dodge, intent: Intent, yaw: f32, dt_s: f32) -> f32 {
+        const DODGE_STEER_DELAY_S: f32 = 5.0 / 30.0 - 1e-4;
+        const DODGE_STEER_RATE_30HZ: f32 = 0.10;
+        if dodge.at_s >= DODGE_STEER_DELAY_S
+            && let Some(kd) = key_direction(intent, yaw)
+        {
+            let tgt_dir = (-kd[0]).atan2(kd[1]);
+            let tgt_by = if intent.forward < 0 {
+                wrap_angle(tgt_dir + std::f32::consts::PI)
+            } else {
+                wrap_angle(tgt_dir - dodge.side_offset)
+            };
+            let alpha = 1.0 - (1.0 - DODGE_STEER_RATE_30HZ).powf(dt_s * 30.0);
+            dodge.body_yaw =
+                wrap_angle(dodge.body_yaw + wrap_angle(tgt_by - dodge.body_yaw) * alpha);
+            let dir_angle = dodge.body_yaw + dodge.clip_offset;
+            dodge.direction = [-dir_angle.sin(), dir_angle.cos()];
+        }
         let end_s = dodge.at_s + dt_s;
         let distance = dodge.root.distance(end_s) - dodge.root.distance(dodge.at_s);
         self.heading = dodge.direction;
         self.speed_mps = distance / dt_s;
-        let taken_over = end_s >= DODGE_CONTROL_S && intent.moves();
-        self.dodge = (!taken_over && end_s < dodge.root.length_s()).then_some(Dodge {
+        // Fast rolls (`*_light_to_crch`) always end their active roll at `0.500 s` (15 ticks),
+        // even when movement keys were released before `0.500 s` (live 2026-12-05
+        // `live-20261205d` c=1313..1328: client stopped at `0.00 m/s` on tick 16 while `in=(0,0)`).
+        // A 5 ms epsilon prevents 15 real frames averaging `0.03328 s` (`0.4992 s`) from adding an
+        // extra roll tick.
+        let at_control = end_s + 0.005 >= DODGE_CONTROL_S;
+        let taken_over = at_control && (intent.moves() || self.equip_load == EquipLoad::Fast);
+        let finished = taken_over || end_s >= dodge.root.length_s();
+        self.dodge = (!finished).then_some(Dodge {
             at_s: end_s,
             ..dodge
         });
+        self.just_dodged = finished;
+        self.just_dodged_back = finished && dodge.is_back;
+        self.post_dodge_decel = false;
+        self.dodge_braking = false;
         distance
     }
 
@@ -1753,15 +2307,99 @@ impl Character {
         dashing: bool,
         wading: bool,
     ) -> f32 {
+        const SPRINT_START_TURN_RATE_30HZ: f32 = 0.33;
+        const PRONE_TURN_RATE_30HZ: f32 = 0.20;
+        const SPRINT_TURN_ACCEL_MPS2: f32 = 42.0;
+        const SHARP_TURN_ACCEL_MPS2: f32 = 84.0;
+        const BACK_TURN_ACCEL_MPS2: f32 = 25.0;
+        const DODGE_REVERSE_DECEL_MPS2: f32 = 25.0;
+        const FULL_STOP_DECEL_MPS2: f32 = 18.5;
+        const SHORT_STOP_DECEL_MPS2: f32 = 25.0;
+        const SHORT_STOP_S: f32 = 0.27;
+        const SPRINT_180_EXIT_FIRST_MPS: f32 = 3.35;
+        const REVERSE_DOT_MAX: f32 = -0.85;
+        /// Signed root-motion speed profile (m/s, negative along old heading, positive along new
+        /// heading) of a direct `Sprint_LeftToRight_180` / `Sprint_RightToLeft_180` turn at 30 Hz
+        /// (live 2026-12-05 `live-20261205b` c=699..710, c=1112..1123; `live-20261205c` c=303..305,
+        /// c=358..360, c=811..813).
+        const SPRINT_180_CURVE_MPS: [f32; 11] = [
+            -7.10, -6.50, -5.39, -3.70, -2.36, -1.80, -1.27, -0.85, -0.50, 0.07, 3.35,
+        ];
+
         let before_mps = self.speed_mps;
+        let just_dodged = std::mem::take(&mut self.just_dodged);
+        let just_dodged_back = std::mem::take(&mut self.just_dodged_back);
         if self.posture_change_s > 0.0 {
             // The posture change holds the body: it slows in its own direction.
             self.posture_change_s = (self.posture_change_s - dt_s).max(0.0);
             self.speed_mps = (self.speed_mps - POSTURE_CHANGE_DECELERATION_MPS2 * dt_s).max(0.0);
             self.sprint_s = 0.0;
+            self.moving_back = false;
+            self.post_dodge_decel = false;
+            self.dodge_braking = false;
+            self.body_yaw = None;
+            self.sprint_180_step = None;
+            self.sprint_180_braking = false;
+            self.sprint_180_exit = 0;
+            self.stop_ticks = 0;
+            self.was_accelerating = false;
+            self.last_moved_mps = before_mps;
             return before_mps * dt_s;
         }
         if self.holds_jump_speed() {
+            // While airborne (`Vertical::Jumping`), keyboard jumps steer `air_body_yaw` toward
+            // `yaw` at `100 deg/s` (`AIR_TURN_RATE_RAD_S`) and blend horizontal velocity from
+            // `jump_liftoff_vel` toward the held key control vector (`3.0 m/s` forward, `1.8 m/s`
+            // side/back; live 2026-12-05 `live-20261205f` 44 turning ticks: `0.098 m/s` mean
+            // error). During `WindUp` (before liftoff) or with a stick, velocity stays locked.
+            if matches!(self.vertical, Vertical::Jumping(_))
+                && intent.stick.is_none()
+                && self.jump_speed_mps > 0.1
+            {
+                let cur_by = self.air_body_yaw.unwrap_or(yaw);
+                let max_turn = AIR_TURN_RATE_RAD_S * dt_s;
+                let diff = wrap_angle(yaw - cur_by);
+                let next_by = wrap_angle(cur_by + diff.clamp(-max_turn, max_turn));
+                self.air_body_yaw = Some(next_by);
+                self.body_yaw = Some(next_by);
+                let v0 = self.jump_liftoff_vel;
+                let (vx, vy) = if intent.forward != 0 || intent.right != 0 {
+                    let (fwd_axis, right_axis) = yaw_axes(next_by);
+                    let mut cf = match intent.forward.cmp(&0) {
+                        std::cmp::Ordering::Greater => self.jump_speed_mps * AIR_CTRL_FWD_SHARE,
+                        std::cmp::Ordering::Less => -self.jump_speed_mps * AIR_CTRL_BACK_SHARE,
+                        std::cmp::Ordering::Equal => 0.0,
+                    };
+                    let mut cr =
+                        f32::from(intent.right) * self.jump_speed_mps * AIR_CTRL_SIDE_SHARE;
+                    if intent.forward != 0 && intent.right != 0 {
+                        cf *= std::f32::consts::FRAC_1_SQRT_2;
+                        cr *= std::f32::consts::FRAC_1_SQRT_2;
+                    }
+                    let cx = cf * fwd_axis[0] + cr * right_axis[0];
+                    let cy = cf * fwd_axis[1] + cr * right_axis[1];
+                    let cmag = cx.hypot(cy);
+                    let keep = (1.0 - cmag / self.jump_speed_mps).max(0.0);
+                    (v0[0] * keep + cx, v0[1] * keep + cy)
+                } else {
+                    (v0[0], v0[1])
+                };
+                let nspd = vx.hypot(vy);
+                if nspd > f32::EPSILON {
+                    self.heading = [vx / nspd, vy / nspd];
+                }
+                self.speed_mps = nspd;
+                self.moving_back = false;
+                self.post_dodge_decel = false;
+                self.dodge_braking = false;
+                self.sprint_180_step = None;
+                self.sprint_180_braking = false;
+                self.sprint_180_exit = 0;
+                self.stop_ticks = 0;
+                self.was_accelerating = false;
+                self.last_moved_mps = nspd;
+                return nspd * dt_s;
+            }
             // A wall or the client's camera ([`Character::slow_to`]) slowed it: it goes back to
             // the jump's speed at the keys' rates, along its way.
             let target = self.jump_speed_mps;
@@ -1770,30 +2408,499 @@ impl Character {
             } else {
                 (self.speed_mps - DECELERATION_MPS2 * dt_s).max(target)
             };
+            self.moving_back = false;
+            self.post_dodge_decel = false;
+            self.dodge_braking = false;
+            self.body_yaw = None;
+            self.sprint_180_step = None;
+            self.sprint_180_braking = false;
+            self.sprint_180_exit = 0;
+            self.stop_ticks = 0;
+            self.was_accelerating = false;
+            self.last_moved_mps = before_mps;
             return before_mps * dt_s;
         }
-        let heading = key_direction(intent, yaw);
-        self.heading = heading.unwrap_or(self.heading);
+        if just_dodged
+            && !intent.moves()
+            && self.equip_load == EquipLoad::Fast
+            && self.posture == Posture::Stand
+            && !dashing
+            && !self.swimming
+            && !wading
+        {
+            // A fast roll (`*_light_to_crch`) released with no movement keys at `0.50 s` enters
+            // `Idle_Crouch -> Stand_FromCrouch` at `0 m/s` instead of sliding from `8.7 m/s`
+            // (live 2026-12-05 `live-20261205c` c=1099..1116, c=1703..1705; `live-20261205d`
+            // c=1313..1328).
+            self.speed_mps = 0.0;
+            self.sprint_s = 0.0;
+            self.moving_back = false;
+            self.post_dodge_decel = false;
+            self.dodge_braking = false;
+            self.sprint_180_step = None;
+            self.sprint_180_braking = false;
+            self.sprint_180_exit = 0;
+            self.stop_ticks = 0;
+            self.resuming_from_stop = false;
+            self.was_accelerating = false;
+            self.last_moved_mps = 0.0;
+            return 0.0;
+        }
+        let just_blocked = intent.block && !self.was_blocking;
+        self.was_blocking = intent.block;
+        let standing_free = self.posture == Posture::Stand
+            && !(dashing || self.swimming || wading || intent.block || intent.walk)
+            && !self.walking;
+        let travel_sprint_intent =
+            intent.moves() && standing_free && self.may_sprint() && intent.forward >= 0;
+        let back_to_sprint_intent = self.moving_back && travel_sprint_intent;
+        if just_dodged && !just_dodged_back && travel_sprint_intent && !dashing {
+            // Leaving a non-back dodge into sprint enters `Sprint` (`3049`) directly rather than
+            // `Sprint_Start`, so `body_yaw` snaps straight to `yaw` with no 1.366 s turn lag
+            // (live 2026-12-05 `live-20261205f` c=1918..1939: eliminated 0.54..0.69 m turning lag).
+            self.sprint_s = self.sprint_s.max(SPRINT_START_YAW_S);
+        }
+        let prone_crawling = self.posture == Posture::Prone
+            && intent.moves()
+            && intent.stick.is_none()
+            && !(dashing || self.swimming || wading || intent.block);
+        // During `Sprint_Start` (`sprint_s < 1.366 s`, keyboard movement) client `body_yaw` turns
+        // exponentially toward `view_yaw` at `0.33` per 30 Hz tick (`live-20261205b` c=2148..2164);
+        // while crawling `Prone`, `body_yaw` turns at `0.20` per 30 Hz tick (`live-20261205c`
+        // c=1319..1335, `0.0004 rad` max error). Once `Sprint` starts or on `back_to_sprint`,
+        // `body_yaw` snaps to `view_yaw`.
+        let turn_rate = if travel_sprint_intent
+            && intent.stick.is_none()
+            && !back_to_sprint_intent
+            && self.sprint_s < SPRINT_START_YAW_S
+        {
+            Some(SPRINT_START_TURN_RATE_30HZ)
+        } else if prone_crawling {
+            Some(PRONE_TURN_RATE_30HZ)
+        } else {
+            None
+        };
+        let move_yaw = if let Some(rate) = turn_rate {
+            let prev = self.body_yaw.unwrap_or(yaw);
+            let diff = wrap_angle(yaw - prev);
+            let alpha = 1.0 - (1.0 - rate).powf(dt_s * 30.0);
+            let next = wrap_angle(prev + diff * alpha);
+            self.body_yaw = Some(next);
+            next
+        } else {
+            self.body_yaw = Some(yaw);
+            yaw
+        };
+        let heading = key_direction(intent, move_yaw);
         let pace = self.pace(intent, dashing, wading);
         let target = if heading.is_some() {
             pace.speed_mps
         } else {
             0.0
         };
-        self.speed_mps = if dashing && heading.is_some() {
-            // The dash takes its speed at once (the dodge inherits it).
-            target
-        } else if target >= self.speed_mps {
-            (self.speed_mps + pace.acceleration_mps2 * dt_s).min(target)
-        } else {
-            (self.speed_mps - pace.deceleration_mps2 * dt_s).max(target)
-        };
-        let travel_sprint = heading.is_some()
+        if self.blocks_not_aims
+            && just_blocked
             && self.posture == Posture::Stand
-            && !(dashing || self.swimming || wading || intent.block || intent.walk)
-            && !self.walking
-            && self.may_sprint()
-            && intent.forward >= 0;
+            && self.is_grounded()
+            && !dashing
+            && !self.swimming
+            && !wading
+            && self.mount.is_none()
+            && self.speed_mps > pace.speed_mps
+        {
+            // Pressing shield/weapon block while sprinting drops client velocity to `0.00 m/s` on
+            // the press tick, then accelerates at `BLOCK_ACCELERATION_MPS2` (`0.00 -> 0.81..0.83 ->
+            // 1.63..1.68 -> 2.00 m/s`; live 2026-12-05 `live-20261205i` c=586, c=640, c=696, c=780).
+            self.speed_mps = 0.0;
+            self.sprint_s = 0.0;
+            self.moving_back = false;
+            self.post_dodge_decel = false;
+            self.dodge_braking = false;
+            self.sprint_180_step = None;
+            self.sprint_180_braking = false;
+            self.sprint_180_exit = 0;
+            self.sheathed_180_wait = None;
+            self.stop_ticks = 0;
+            self.resuming_from_stop = false;
+            self.was_accelerating = false;
+            self.last_moved_mps = 0.0;
+            return 0.0;
+        }
+        if let Some((old_heading, new_heading, idx)) = self.sprint_180_step {
+            let continues = heading.is_some_and(|way| {
+                standing_free
+                    && self.may_sprint()
+                    && intent.forward == 0
+                    && intent.right != 0
+                    && way[0] * new_heading[0] + way[1] * new_heading[1] > 0.5
+            });
+            if continues {
+                let out = if let Some(&v) = SPRINT_180_CURVE_MPS.get(usize::from(idx)) {
+                    if v < 0.0 {
+                        self.heading = old_heading;
+                        self.speed_mps = -v;
+                        self.sprint_s = 0.0;
+                    } else {
+                        self.heading = new_heading;
+                        self.speed_mps = v.min(target);
+                        self.sprint_s += dt_s;
+                    }
+                    self.sprint_180_step = Some((old_heading, new_heading, idx + 1));
+                    self.speed_mps
+                } else {
+                    self.heading = new_heading;
+                    self.speed_mps = target;
+                    self.sprint_s += dt_s;
+                    self.sprint_180_step = None;
+                    target
+                };
+                self.moving_back = false;
+                self.dodge_braking = false;
+                self.stop_ticks = 0;
+                self.was_accelerating = false;
+                self.last_moved_mps = out;
+                return out * dt_s;
+            }
+            self.sprint_180_step = None;
+        }
+        let travel_sprint =
+            heading.is_some() && standing_free && self.may_sprint() && intent.forward >= 0;
+        // Back-dodge (`BackNav`) transitioning directly into a forward sprint (`W`) plays one tick
+        // of `25 m/s²` deceleration (`Strafe` transition, `-7.57 m/s`) and then enters `Sprint` on
+        // the next tick, resetting backward velocity to zero and accelerating forward from rest
+        // (live 2026-12-05 `live-20261205d` c=1448..1465: `-8.41 -> -7.57 -> +0.66 -> +1.33`).
+        if just_dodged && just_dodged_back && travel_sprint && !dashing {
+            self.speed_mps = (self.speed_mps - DODGE_REVERSE_DECEL_MPS2 * dt_s).max(0.0);
+            self.sprint_s = 0.0;
+            self.moving_back = true;
+            self.post_dodge_decel = false;
+            self.dodge_braking = false;
+            self.stop_ticks = 0;
+            self.was_accelerating = false;
+            self.last_moved_mps = self.speed_mps;
+            return self.speed_mps * dt_s;
+        }
+        let back_to_sprint = self.moving_back && travel_sprint && !dashing;
+        if back_to_sprint && let Some(way) = heading {
+            // Leaving a standing back-strafe (`Strafe_*`) or coasting backward out of a back-dodge
+            // into a standing sprint (`Sprint_Start`/`Sprint`) resets client velocity to zero and
+            // accelerates from rest immediately with no 1-tick lag (live 2026-12-05
+            // `live-20261205a` c=4798/6095/9306; `live-20261205d` c=1464, c=1540, c=2236).
+            self.heading = way;
+            self.speed_mps = (pace.acceleration_mps2 * dt_s).min(target);
+            self.sprint_s += dt_s;
+            self.moving_back = false;
+            self.post_dodge_decel = false;
+            self.dodge_braking = false;
+            self.sprint_180_braking = false;
+            self.sprint_180_exit = 0;
+            self.stop_ticks = 0;
+            self.resuming_from_stop = false;
+            self.stopped_from_short = false;
+            self.was_accelerating = false;
+            self.last_moved_mps = self.speed_mps;
+            return self.speed_mps * dt_s;
+        }
+        let reverses = heading.is_some_and(|way| {
+            !dashing
+                && (self.keys_moved || just_dodged || self.dodge_braking)
+                && self.speed_mps > 0.0
+                && way[0] * self.heading[0] + way[1] * self.heading[1] < REVERSE_DOT_MAX
+        });
+        if !reverses {
+            self.sheathed_180_wait = None;
+        }
+        if reverses {
+            // A direct pure side-sprint 180° reversal plays the `Sprint_180` root-motion curve
+            // (`SPRINT_180_CURVE_MPS`, sliding `0.98 m` over 9 ticks then pushing off
+            // `0.07 -> 3.33 -> 5.48 m/s`; live 2026-12-05 `live-20261205d` c=754, 834, 2304).
+            // A side reversal across a brief `Nav_Stop` (`stop_ticks` in `1..=6`,
+            // `speed_mps >= 1.0`) brakes through `Nav_Stop` + `Strafe` and starts
+            // `SPRINT_180_CURVE_MPS` at `T0+4` when sheathed (`live-20261205h` c=854..858) and
+            // `T0+5` when drawn (`live-20261205j` c=6219..6224, c=1845..1850).
+            let pure_side = standing_free
+                && self.may_sprint()
+                && intent.stick.is_none()
+                && intent.forward == 0
+                && intent.right != 0
+                && !just_dodged
+                && !self.dodge_braking;
+            let brief_stop_fire = if pure_side {
+                if let Some(wait) = self.sheathed_180_wait {
+                    if wait == 0 {
+                        self.sheathed_180_wait = None;
+                        true
+                    } else {
+                        self.sheathed_180_wait = Some(wait - 1);
+                        false
+                    }
+                } else if self.faces_camera && self.stop_ticks == 1 && self.speed_mps >= 1.0 {
+                    // Drawn 1-tick brief-stop side reversal fires `SPRINT_180_CURVE_MPS` at T0+5
+                    // (`live-20261205j` c=6219..6224, c=1845..1850).
+                    let wait = 5_u8.saturating_sub(self.stop_ticks);
+                    self.sheathed_180_wait = Some(wait - 1);
+                    false
+                } else if self.faces_camera
+                    && (4..=6).contains(&self.stop_ticks)
+                    && self.speed_mps >= 1.0
+                {
+                    // Drawn 4..6-tick stop (`Nav_Stop` past `100 ms` `CanTransition`): client plays
+                    // 1 tick of `Strafe` then enters `Sprint_*_180` (`live-20261206a` c=7506->7507
+                    // `v=1.8 -> 7.1 -> 6.5`, c=7553->7554; matches `SlayerTrack` `TURN_180_STOP_MAX_RECORDS=6`).
+                    self.sheathed_180_wait = Some(0);
+                    false
+                } else if !self.faces_camera
+                    && (1..=6).contains(&self.stop_ticks)
+                    && self.speed_mps >= 1.0
+                {
+                    let wait = 4_u8.saturating_sub(self.stop_ticks);
+                    if wait == 0 {
+                        true
+                    } else {
+                        self.sheathed_180_wait = Some(wait - 1);
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                self.sheathed_180_wait = None;
+                false
+            };
+            let direct_180 = self.speed_mps > 4.5 && self.sprint_s >= 0.067;
+            if pure_side
+                && (direct_180 || brief_stop_fire)
+                && let Some(way) = heading
+            {
+                let v0 = -SPRINT_180_CURVE_MPS[0];
+                self.sprint_180_step = Some((self.heading, way, 1));
+                self.speed_mps = v0;
+                self.sprint_s = 0.0;
+                self.moving_back = false;
+                self.post_dodge_decel = false;
+                self.dodge_braking = false;
+                self.sprint_180_braking = false;
+                self.sprint_180_exit = 0;
+                self.sheathed_180_wait = None;
+                self.stop_ticks = 0;
+                self.was_accelerating = false;
+                self.last_moved_mps = v0;
+                return v0 * dt_s;
+            }
+            // Keys that turn the way opposite to the motion slow the body along its old way first;
+            // it turns to the new way once it stands. Reversing immediately out of a dodge brakes
+            // at `25 m/s²` along the dodge heading instead of flipping velocity 180° in one frame
+            // (live 2026-12-05 `live-20261205c` c=579..582).
+            let from_dodge = just_dodged || self.dodge_braking;
+            if from_dodge {
+                self.dodge_braking = true;
+            } else if standing_free
+                && self.may_sprint()
+                && intent.forward == 0
+                && intent.right != 0
+                && self.speed_mps > 1.0
+            {
+                self.sprint_180_braking = true;
+            }
+            let decel = if from_dodge {
+                DODGE_REVERSE_DECEL_MPS2
+            } else {
+                pace.deceleration_mps2
+            };
+            self.speed_mps = (self.speed_mps - decel * dt_s).max(0.0);
+            if self.speed_mps <= 0.0 {
+                self.dodge_braking = false;
+                if self.sprint_180_braking {
+                    self.sprint_180_exit = 2;
+                    self.sprint_180_braking = false;
+                }
+            }
+            self.sprint_s = 0.0;
+            self.moving_back = false;
+            self.post_dodge_decel = false;
+            self.stop_ticks = 0;
+            self.resuming_from_stop = false;
+            self.was_accelerating = false;
+            let out = if from_dodge {
+                self.speed_mps
+            } else {
+                before_mps
+            };
+            self.last_moved_mps = out;
+            return out * dt_s;
+        }
+        self.dodge_braking = false;
+        let mut moved_mps: Option<f32> = None;
+
+        if let Some(way) = heading {
+            if self.stop_ticks > 0 {
+                self.resuming_from_stop = true;
+            }
+            self.stop_ticks = 0;
+            self.stopped_from_short = false;
+            self.sprint_180_braking = false;
+            // When a sheathed non-back dodge ends into non-back movement, the client snaps its
+            // body facing to `camera_yaw` (`move_yaw`) and carries the dodge speed along that
+            // forward vector, then blends the 2D velocity vector toward `way * target` at
+            // `20 m/s²` (`pace.deceleration_mps2`) instead of teleporting `self.heading = way`
+            // (live 2026-12-05 `live-20261205e` c=2092..2093, c=2510..2515: `0.01..0.06 m/s` error
+            // vs `1.37 m` / `30.5 m/s` snaps).
+            let post_dodge_turn = just_dodged
+                && !just_dodged_back
+                && standing_free
+                && travel_sprint
+                && !dashing
+                && intent.stick.is_none();
+            if post_dodge_turn && !self.faces_camera {
+                self.heading = [-move_yaw.sin(), move_yaw.cos()];
+            }
+            if post_dodge_turn {
+                self.post_dodge_decel = self.speed_mps > target + SPEED_ROUNDING_MPS;
+            }
+            let dot = way[0] * self.heading[0] + way[1] * self.heading[1];
+            if dashing {
+                self.heading = way;
+                self.speed_mps = target;
+                self.sprint_180_exit = 0;
+                self.post_dodge_decel = false;
+                self.resuming_from_stop = false;
+                moved_mps = Some(target);
+            } else if self.sprint_180_exit > 0
+                && travel_sprint
+                && intent.forward == 0
+                && intent.right != 0
+            {
+                // `Sprint_RightToLeft_180` / `Sprint_LeftToRight_180` root-motion push-off at the
+                // end of the turn: client jumps `0.07 -> 3.35 -> 5.48 m/s` in 2 ticks instead of
+                // crawling linearly for 8 ticks (live 2026-12-05 `live-20261205b` c=609..611,
+                // c=658..660, c=708..710).
+                self.heading = way;
+                let push = if self.sprint_180_exit == 2 {
+                    SPRINT_180_EXIT_FIRST_MPS.min(target)
+                } else {
+                    target
+                };
+                self.speed_mps = push;
+                self.sprint_180_exit -= 1;
+                self.post_dodge_decel = false;
+                moved_mps = Some(push);
+            } else if standing_free
+                && (self.keys_moved || post_dodge_turn || self.post_dodge_decel)
+                && !self.wall_slid
+                && intent.stick.is_none()
+                && self.speed_mps > 0.1
+                && dot < 0.999
+            {
+                // Non-reversal direction turns (both sheathed and drawn, e.g. W+A -> W, W -> W+A,
+                // W -> A, D -> S+D) step the 2D velocity vector toward `way * target` at `42 m/s²`
+                // (`84 m/s²` for obtuse `> 90°` turns, `25 m/s²` when entering back-strafe, and
+                // `20 m/s²` while decelerating out of a non-back dodge) instead of teleporting
+                // `self.heading` in one tick (live 2026-12-05 `live-20261205b` c=378..388,
+                // c=1082..1102; `live-20261205c` c=356..357, c=930, c=1081..1085; `live-20261205e`
+                // c=2092..2093, c=2510..2515).
+                self.sprint_180_exit = 0;
+                let from_post_dodge = post_dodge_turn || self.post_dodge_decel;
+                let cur = [
+                    self.heading[0] * self.speed_mps,
+                    self.heading[1] * self.speed_mps,
+                ];
+                let tgt = [way[0] * target, way[1] * target];
+                let dv = [tgt[0] - cur[0], tgt[1] - cur[1]];
+                let dvn = dv[0].hypot(dv[1]);
+                let rate = if intent.forward < 0 {
+                    BACK_TURN_ACCEL_MPS2
+                } else if from_post_dodge {
+                    pace.deceleration_mps2
+                } else if self.resuming_from_stop {
+                    pace.acceleration_mps2
+                } else if dot < 0.0 {
+                    SHARP_TURN_ACCEL_MPS2
+                } else {
+                    SPRINT_TURN_ACCEL_MPS2
+                };
+                let step = rate * dt_s;
+                let next = if dvn <= step {
+                    tgt
+                } else {
+                    [cur[0] + dv[0] * (step / dvn), cur[1] + dv[1] * (step / dvn)]
+                };
+                let nspd = next[0].hypot(next[1]);
+                if nspd > f32::EPSILON {
+                    self.heading = [next[0] / nspd, next[1] / nspd];
+                } else {
+                    self.heading = way;
+                }
+                self.speed_mps = nspd;
+                self.post_dodge_decel =
+                    from_post_dodge && dvn > step && nspd > target + SPEED_ROUNDING_MPS;
+                self.resuming_from_stop = self.resuming_from_stop && dvn > step;
+                moved_mps = Some(nspd);
+            } else {
+                self.resuming_from_stop = false;
+                self.sprint_180_exit = 0;
+                self.heading = way;
+                if target >= self.speed_mps {
+                    self.post_dodge_decel = false;
+                    self.speed_mps = (self.speed_mps + pace.acceleration_mps2 * dt_s).min(target);
+                    if self.blocks_not_aims && intent.block {
+                        moved_mps = Some(self.speed_mps);
+                    }
+                } else if (just_dodged || self.post_dodge_decel) && standing_free {
+                    // Decelerating out of a dodge down to target speed has no 1-tick lag, and
+                    // back-strafe slows at `25 m/s²` (`live-20261205d` c=1282, 1521, 1735, 1782,
+                    // 2219, 6011).
+                    let decel = if intent.forward < 0 {
+                        DODGE_REVERSE_DECEL_MPS2
+                    } else {
+                        pace.deceleration_mps2
+                    };
+                    self.speed_mps = (self.speed_mps - decel * dt_s).max(target);
+                    self.post_dodge_decel = self.speed_mps > target + SPEED_ROUNDING_MPS;
+                    moved_mps = Some(self.speed_mps);
+                } else {
+                    self.post_dodge_decel = false;
+                    self.speed_mps = (self.speed_mps - pace.deceleration_mps2 * dt_s).max(target);
+                }
+            }
+        } else {
+            self.sprint_180_braking = false;
+            self.sprint_180_exit = 0;
+            self.post_dodge_decel = false;
+            self.resuming_from_stop = false;
+            if self.faces_camera && standing_free && intent.stick.is_none() {
+                // Drawn-weapon stops decelerate immediately on the key-release tick (8 of 8 stops
+                // in live 2026-12-05 `live-20261205b`: c=379/396/412/425/437/1345/2231/4023), at
+                // `18.5 m/s²` for full sprint stops (`0.725 m` slide, matching retail median
+                // `0.71 m`) and `25 m/s²` after tick 0 for short stops (`sprint_s < 0.27 s`).
+                if self.stop_ticks == 0 {
+                    if self.was_accelerating && self.last_moved_mps < self.speed_mps {
+                        self.speed_mps = self.last_moved_mps;
+                    }
+                    self.stopped_from_short = self.sprint_s < SHORT_STOP_S && self.speed_mps < 4.5;
+                }
+                let decel = if self.stopped_from_short && self.stop_ticks >= 1 {
+                    SHORT_STOP_DECEL_MPS2
+                } else if self.stopped_from_short {
+                    pace.deceleration_mps2
+                } else {
+                    FULL_STOP_DECEL_MPS2
+                };
+                self.speed_mps = (self.speed_mps - decel * dt_s).max(0.0);
+                self.stop_ticks = self.stop_ticks.saturating_add(1);
+                moved_mps = Some(self.speed_mps);
+            } else {
+                self.speed_mps = (self.speed_mps - pace.deceleration_mps2 * dt_s).max(0.0);
+                self.stop_ticks = self.stop_ticks.saturating_add(1);
+            }
+        }
+        // Keep `moving_back` alive while coasting to a stop from backward motion / back-dodge so
+        // pressing forward mid-stop still resets velocity via `back_to_sprint` (`live-20261205d`
+        // c=1538..1541).
+        self.moving_back = if heading.is_some() {
+            standing_free && intent.forward < 0
+        } else {
+            self.moving_back && self.speed_mps > 0.0
+        };
         if travel_sprint {
             self.sprint_s += dt_s;
         } else if self.is_grounded() {
@@ -1803,11 +2910,17 @@ impl Character {
         // retail moved 0.000 m, median of 447 block stops, in the record after the release; the
         // block's move rows are `Forced`, `playeractions_nav.actionlist` `Block_Nav_Speed`).
         let blocking_slows = intent.block && self.speed_mps < before_mps;
-        if (dashing && heading.is_some()) || blocking_slows {
-            self.speed_mps * dt_s
+        let out_mps = if let Some(speed) = moved_mps {
+            speed
+        } else if blocking_slows {
+            self.speed_mps
         } else {
-            before_mps * dt_s
-        }
+            before_mps
+        };
+        self.was_accelerating =
+            heading.is_some() && moved_mps.is_none() && self.speed_mps > out_mps;
+        self.last_moved_mps = out_mps;
+        out_mps * dt_s
     }
 
     /// The speed its keys ask for in its mode now, and how fast it gets there; `dashing` in a
@@ -1841,7 +2954,9 @@ impl Character {
             };
         }
         if intent.block {
-            let speed = if intent.forward > 0 {
+            let speed = if !self.blocks_not_aims {
+                AIM_SPEED_MPS
+            } else if intent.forward > 0 {
                 BLOCK_SPEED_MPS
             } else {
                 BLOCK_BACK_SPEED_MPS
@@ -1854,6 +2969,12 @@ impl Character {
             deceleration_mps2: PRONE_SLOW_DECELERATION_MPS2,
         };
         match self.posture {
+            Posture::Stand if self.force_walk => {
+                Pace::even(FORCE_WALK_SPEED_MPS, WALK_ACCELERATION_MPS2)
+            }
+            Posture::Crouch if self.force_walk => {
+                Pace::even(CROUCH_WALK_SPEED_MPS, CROUCH_WALK_ACCELERATION_MPS2)
+            }
             Posture::Stand if intent.walk => Pace::even(WALK_SPEED_MPS, WALK_ACCELERATION_MPS2),
             Posture::Crouch if intent.walk => {
                 Pace::even(CROUCH_WALK_SPEED_MPS, CROUCH_WALK_ACCELERATION_MPS2)
@@ -2005,10 +3126,81 @@ impl Character {
         self.jump_held = true;
         self.landing = None;
         self.step_up = Some(StepUp {
+            climb: Climb::StepUp,
             direction: self.heading,
             from_m: at.z,
             rise_m,
             kept_mps: self.speed_mps.min(STEP_UP_KEPT_MAX_MPS),
+            at_s: 0.0,
+        });
+        true
+    }
+
+    /// Starts a mantle (`Mantle`) unless `blocked`: on a new press of the jump key on a floor
+    /// when an obstacle [`MANTLE_FROM_FLOOR_M`] to [`MANTLE_TO_M`] high stands ahead, or in a
+    /// jump or a fall when one [`MANTLE_FROM_AIR_M`] to [`MANTLE_TO_M`] over its feet does. The
+    /// obstacle is a floor of `ground` that high at [`JUMP_STEP_UP_REACH_M`] or
+    /// [`MANTLE_REACH_M`] ahead along its way, the nearer first, and a wall on the way to it at
+    /// half its height. No move key is needed (the action's condition has none). In the air the
+    /// mantle starts in a fall as well as in a jump (`Mantle`: `IfFragmentPlaying` `Fall`);
+    /// measured (fresh 1 s windows, 2026-12-01): the open world jump windows past 0.5 m from
+    /// retail fell from 69 % to 68 % with the jump alone and to 64 % with the fall too, the
+    /// tutorial walks from 21 % to 17 %. Gives whether it started.
+    fn start_mantle(
+        &mut self,
+        intent: Intent,
+        blocked: bool,
+        ground: &(impl Ground + ?Sized),
+    ) -> bool {
+        let pressed = intent.jump && !self.jump_held;
+        let from_m = match self.vertical {
+            Vertical::Grounded if pressed => MANTLE_FROM_FLOOR_M,
+            Vertical::Jumping(_) | Vertical::Falling(_) => MANTLE_FROM_AIR_M,
+            _ => return false,
+        };
+        if blocked {
+            return false;
+        }
+        let at = self.position;
+        let found = [JUMP_STEP_UP_REACH_M, MANTLE_REACH_M]
+            .into_iter()
+            .find_map(|reach_m| {
+                let ahead = Position {
+                    x: at.x + self.heading[0] * reach_m,
+                    y: at.y + self.heading[1] * reach_m,
+                    z: at.z,
+                };
+                let rise_m = ground
+                    .floor_at(ahead.x, ahead.y, at.z + MANTLE_TO_M - FLOOR_SEARCH_ABOVE_M)
+                    .map(|floor| floor - at.z)
+                    .filter(|rise| (from_m..=MANTLE_TO_M).contains(rise))?;
+                let face = |position: Position| Position {
+                    z: at.z + rise_m / 2.0,
+                    ..position
+                };
+                ground
+                    .wall(face(at), face(ahead))
+                    .map(|_| (rise_m, reach_m + PLAYER_RADIUS_M))
+            });
+        let Some((rise_m, reach_m)) = found else {
+            return false;
+        };
+        self.jump_held = intent.jump;
+        self.landing = None;
+        self.vertical = Vertical::Grounded;
+        self.step_up = Some(StepUp {
+            climb: Climb::Mantle {
+                seconds: if rise_m > MANTLE_HIGH_FROM_M {
+                    MANTLE_HIGH_S
+                } else {
+                    MANTLE_LOW_S
+                },
+                reach_m,
+            },
+            direction: self.heading,
+            from_m: at.z,
+            rise_m,
+            kept_mps: 0.0,
             at_s: 0.0,
         });
         true
@@ -2025,18 +3217,32 @@ impl Character {
         ground: &(impl Ground + ?Sized),
     ) -> [f32; 2] {
         let end_s = step_up.at_s + dt_s;
-        let distance = clip_root(&STEP_UP_FORWARD_ROOT, end_s)
-            - clip_root(&STEP_UP_FORWARD_ROOT, step_up.at_s)
-            + step_up.kept_mps * dt_s;
+        let (distance, lift, length_s) = match step_up.climb {
+            Climb::StepUp => (
+                clip_root(&STEP_UP_FORWARD_ROOT, end_s)
+                    - clip_root(&STEP_UP_FORWARD_ROOT, step_up.at_s)
+                    + step_up.kept_mps * dt_s,
+                clip_root(&STEP_UP_LIFT_ROOT, end_s),
+                clip_length_s(&STEP_UP_FORWARD_ROOT),
+            ),
+            Climb::Mantle { seconds, reach_m } => {
+                let share = |at_s: f32| (at_s / seconds).min(1.0);
+                (
+                    reach_m * (share(end_s) - share(step_up.at_s)),
+                    share(end_s),
+                    seconds,
+                )
+            }
+        };
         let start = self.position;
         let mut next = Position {
             x: start.x + step_up.direction[0] * distance,
             y: start.y + step_up.direction[1] * distance,
-            z: step_up.from_m + step_up.rise_m * clip_root(&STEP_UP_LIFT_ROOT, end_s),
+            z: step_up.from_m + step_up.rise_m * lift,
         };
         self.heading = step_up.direction;
         self.speed_mps = distance / dt_s;
-        let over = end_s + dt_s / 2.0 >= clip_length_s(&STEP_UP_FORWARD_ROOT);
+        let over = end_s + dt_s / 2.0 >= length_s;
         self.step_up = (!over).then_some(StepUp {
             kept_mps: (step_up.kept_mps - STEP_UP_KEPT_DECEL_MPS2 * dt_s).max(0.0),
             at_s: end_s,
@@ -2050,11 +3256,12 @@ impl Character {
     }
 
     /// Starts a jump on a new press of the jump key while it stands on a floor, unless
-    /// `blocked` (wading, swimming or in a dodge).
+    /// `blocked` (wading, swimming or in a dodge) or `JumpDelayTimer` is still active after a
+    /// landing ([`JUMP_DELAY_S`]).
     fn start_jump(&mut self, held: bool, blocked: bool) {
         let pressed = held && !self.jump_held;
         self.jump_held = held;
-        if pressed && self.vertical == Vertical::Grounded && !blocked {
+        if pressed && self.vertical == Vertical::Grounded && !blocked && self.jump_delay_s <= 0.0 {
             let standing = self.speed_mps == 0.0;
             self.moving_jump = !standing;
             self.jump_speed_mps = self.speed_mps;
@@ -2072,26 +3279,40 @@ impl Character {
 
     /// A walk to `next` on the floor (the floor of `ground`, or the water at `swim` where that is
     /// higher): along a floor within a step, the distance is along its slope; a floor further
-    /// down starts a fall; a floor more than [`AUTO_STEP_UP_M`] up is an obstacle: the body
-    /// keeps its place before the terrain and its height in a structure; with
-    /// no floor known (no height data) it keeps its height.
+    /// down starts a fall; with no floor known (no height data) it keeps its height. A floor more
+    /// than [`STEP_UP_M`] up is the automatic step-up's, up to [`AUTO_STEP_UP_M`], only when the
+    /// body `climbs` (a move key or the stick moves it toward where it faces: a forward key with
+    /// its weapon drawn, any move without) and the step-up takes it ([`auto_step_up_holds`]: its
+    /// high cast is free and the top holds the body). Any other such floor is an obstacle: the
+    /// body keeps its place before the terrain, and slides along a structure's face
+    /// ([`slide_off_rise`]). Observed (live 2026-12-03 17:33:04 UTC, a loot crate, a war hammer
+    /// drawn, sim player records 8749 and 8785): sliding to a stop with no key and strafing with a
+    /// side key alone, the client stayed on the ground beside the crate, 0.50 m below its top,
+    /// where ours stepped onto it; the client then stood 0.5 to 0.7 m below the server body, and
+    /// its gather of the crate was cancelled again and again. With the forward key it did not
+    /// climb the crate either (client trace `ownaction-body-20261203b`: lines 8743 to 8754 stood
+    /// against the face; the rise of lines 8786 to 8791 was the server's pull, its correction
+    /// 0.46 to 0.17 m up, not a climb of the client's own).
     ///
     /// On the terrain the slope is the floor's rise in the record (module comment). A structure's
     /// physics mesh is no smooth slope (a rock pile's triangles rise and fall by up to a step from
     /// one record to the next), so its slope is the rise across the body's capsule
-    /// ([`PLAYER_RADIUS_M`] ahead and behind), and only a climb shortens the step. Replay of the
-    /// retail captures with the level collision (level-collision note 2026-09-20): with the
-    /// per-record rise on structures too, a median of 0.59 m from retail's own place in the
-    /// tutorial; with no slope on structures 0.221 m and 1,370 pull-backs; with the climb across
-    /// the capsule 0.226 m and 1,314 pull-backs (open world 1,611 and 1,580, 1,495 and 1,460; a
-    /// climb or descent across the capsule: 1,283 in the tutorial but medians up to 0.026 m
-    /// worse).
+    /// ([`PLAYER_RADIUS_M`] ahead and behind), and a climb and a descent both shorten the step.
+    /// Own rule, measured with the body led by the server (fresh 1 s windows from retail's own
+    /// place, 2026-12-01, `server-led-2026-12-01/walk`): with only the climb shortened the body
+    /// went a median 0.55 m farther than retail in the open world walks down a 24° grade and
+    /// 0.39 m at 18°; with the descent too 0.08 and 0.01 m, and the tutorial walks past 0.5 m
+    /// from retail fell from 29 % to 21 %. The terrain keeps the rise in the record: its square
+    /// of the slope's cosine left the uphill walks 0.09 to 0.21 m short (a median), where the
+    /// cosine leaves them 0.02 to 0.04 m long. (With the camera leading the body, before
+    /// 2026-12-01: the climb across the capsule 0.226 m from retail's own place in the
+    /// tutorial, a climb or descent 0.026 m worse; level-collision note 2026-09-20.)
     fn walk(
         &mut self,
         next: &mut Position,
         distance: f32,
         ground: &(impl Ground + ?Sized),
-        swim: f32,
+        (swim, climbs): (f32, bool),
     ) {
         let start = self.position;
         let floor_at = |at: &Position| {
@@ -2103,17 +3324,28 @@ impl Character {
             return;
         };
         let rise = floor - next.z;
-        if rise > AUTO_STEP_UP_M {
+        let within_plain_step =
+            |at: &Position| floor_at(at).is_none_or(|floor| floor - start.z <= STEP_UP_M);
+        let steps_up = rise <= STEP_UP_M
+            || (climbs && rise <= AUTO_STEP_UP_M && {
+                let edge = step_edge(start, *next, |at| !within_plain_step(at));
+                let top_m = floor_at(&edge).unwrap_or(floor);
+                auto_step_up_holds(ground, start, self.heading, edge, top_m)
+            });
+        if !steps_up {
             // A rise of the terrain is an obstacle the body stays out of: it keeps its place
             // (VM 2026-11-30 05:46:18: a player climbing a slope at 8213.9 4979.8 stood 1.05 m
-            // under the terrain, 68.03, with no floor over the feet). A structure that low is
-            // passed at the old height, as retail passed the beach rocks.
+            // under the terrain, 68.03, with no floor over the feet). A structure is one too:
+            // the body slides along its face, and passes a top beside its path that has no face
+            // on its way (the beach rocks).
             let terrain_rise = ground
                 .height_at(next.x, next.y)
                 .is_some_and(|terrain| (terrain - floor).abs() <= f32::EPSILON);
             if terrain_rise {
                 next.x = start.x;
                 next.y = start.y;
+            } else {
+                *next = slide_off_rise(ground, start, *next, rise, within_plain_step);
             }
             return;
         }
@@ -2124,23 +3356,23 @@ impl Character {
         let on_terrain = ground
             .height_at(next.x, next.y)
             .is_some_and(|terrain| (terrain - floor).abs() <= f32::EPSILON);
-        let slope_rise = if on_terrain {
-            Some(rise)
-        } else {
-            let floor_along = |offset: f32| {
-                ground
-                    .floor_at(
-                        next.x + self.heading[0] * offset,
-                        next.y + self.heading[1] * offset,
-                        floor,
-                    )
-                    .map(|floor| floor.max(swim))
-            };
-            floor_along(PLAYER_RADIUS_M)
-                .zip(floor_along(-PLAYER_RADIUS_M))
-                .map(|(ahead, behind)| (ahead - behind) / (2.0 * PLAYER_RADIUS_M) * distance)
-                .filter(|climb| *climb > 0.0)
+        let floor_along = |offset: f32| {
+            ground
+                .floor_at(
+                    next.x + self.heading[0] * offset,
+                    next.y + self.heading[1] * offset,
+                    floor,
+                )
+                .map(|floor| floor.max(swim))
         };
+        // An edge ahead (a floor further down than the steepest walkable slope gives across
+        // the capsule's radius) is no descent: the body walks to it and falls.
+        let edge_drop_m = PLAYER_RADIUS_M * MAX_WALKABLE_SLOPE_DEG.to_radians().tan();
+        let across = floor_along(PLAYER_RADIUS_M)
+            .filter(|ahead| floor - ahead <= edge_drop_m)
+            .zip(floor_along(-PLAYER_RADIUS_M))
+            .map(|(ahead, behind)| (ahead - behind) / (2.0 * PLAYER_RADIUS_M) * distance);
+        let slope_rise = if on_terrain { Some(rise) } else { across };
         if let Some(rise) = slope_rise.filter(|_| distance > 0.0) {
             let along = distance / distance.hypot(rise);
             next.x = start.x + (next.x - start.x) * along;
@@ -2351,9 +3583,15 @@ mod tests {
 
     #[test]
     fn a_diagonal_turns_at_once_and_keeps_the_speed() {
+        // Live 2026-12-05 (`live-20261205b` c=378..388, `live-20261205c` c=356..357, c=930,
+        // c=1081..1085): non-reversal keyboard direction changes step the 2D velocity vector at
+        // 42 m/s² toward the new 45° target, reaching 45° at full sprint speed in 3 ticks.
         let mut character = Character::new(origin());
         run(&mut character, 30, 1, 0);
         character.step(input(1, 1), &Flat, SEA);
+        let [x1, y1] = character.velocity();
+        assert!(x1 > 1.0 && y1 > 4.5, "2D turn tick 1: {x1} {y1}");
+        run(&mut character, 3, 1, 1);
         let [x, y] = character.velocity();
         assert!((x - y).abs() < CLOSE, "45°: {x} {y}");
         assert!((x.hypot(y) - SPRINT_SPEED_MPS).abs() < CLOSE);
@@ -2410,7 +3648,7 @@ mod tests {
     }
 
     #[test]
-    fn on_a_structure_a_climb_is_along_it_and_a_descent_is_not() {
+    fn on_a_structure_a_climb_and_a_descent_are_along_it() {
         /// A 45° rock ramp up to the east, 50 m over the terrain.
         struct RockRamp;
         impl Ground for RockRamp {
@@ -2439,7 +3677,10 @@ mod tests {
             step(&mut character, -1);
         }
         let descent = step(&mut character, -1);
-        assert!((descent - SPRINT_SPEED_MPS * DT).abs() < 1e-3, "{descent}");
+        assert!(
+            (descent - SPRINT_SPEED_MPS * DT / 2.0_f32.sqrt()).abs() < 1e-3,
+            "{descent}"
+        );
         assert!(
             (character.position().z - character.position().x).abs() < CLOSE,
             "on the ramp"
@@ -2552,6 +3793,7 @@ mod tests {
     #[test]
     fn blocking_moves_at_the_block_speeds() {
         let mut character = Character::new(origin());
+        character.set_blocks_not_aims(true);
         character.step(moving(1, 0, true, false), &Flat, SEA);
         assert!(
             (character.velocity()[1] - BLOCK_ACCELERATION_MPS2 * DT).abs() < CLOSE,
@@ -2741,6 +3983,30 @@ mod tests {
                 ..input(0, 0)
             },
         ]
+    }
+
+    /// A ranged weapon's aim (the block key with no melee block) walks at `Stand_Walk` speed
+    /// forward too, with each input device; a melee block goes forward at the block speed (live
+    /// 2026-12-07: aims went 1.66 m/s on the client and 2.00 m/s on the server).
+    #[test]
+    fn an_aim_walks_forward_at_the_walk_speed_with_keyboard_and_controller() {
+        for blocks in [false, true] {
+            for device in devices(1, 0, |intent| intent.block = true) {
+                let mut character = Character::new(origin());
+                character.set_faces_camera(true);
+                character.set_blocks_not_aims(blocks);
+                for _ in 0..SETTLE {
+                    character.step(device, &Flat, SEA);
+                }
+                let want = if blocks {
+                    BLOCK_SPEED_MPS
+                } else {
+                    AIM_SPEED_MPS
+                };
+                let speed = character.velocity()[1];
+                assert!((speed - want).abs() < CLOSE, "blocks {blocks}: {speed}");
+            }
+        }
     }
 
     #[test]
@@ -3026,6 +4292,87 @@ mod tests {
         }
     }
 
+    /// Retail, 131 reversals of 5 own ledgers: the body slows along its old way at the keys'
+    /// deceleration and turns to the new way once it stands.
+    #[test]
+    fn a_reversed_key_slows_the_body_on_its_old_way_before_it_turns_with_keyboard_and_controller() {
+        for (left, right) in devices(0, -1, |_| ())
+            .into_iter()
+            .zip(devices(0, 1, |_| ()))
+        {
+            let mut character = Character::new(origin());
+            settle(&mut character, left);
+            let way = character.velocity();
+            let speed = way[0].hypot(way[1]);
+            assert!(speed > 1.0, "it runs: {speed}");
+            let start = character.position();
+            let mut old_way_m = Vec::new();
+            for _ in 0..SETTLE {
+                character.step(right, &Flat, SEA);
+                let at = character.position();
+                old_way_m.push(((at.x - start.x) * way[0] + (at.y - start.y) * way[1]) / speed);
+            }
+            let stop_m = speed * speed / (2.0 * DECELERATION_MPS2);
+            let furthest = old_way_m.iter().copied().fold(f32::MIN, f32::max);
+            assert!(
+                (furthest - stop_m).abs() < 2.0 * speed * DT,
+                "slid {furthest} m on the old way, a stop at the deceleration is {stop_m} m"
+            );
+            assert!(
+                old_way_m.last().is_some_and(|last| *last < furthest),
+                "then it goes the new way: {old_way_m:?}"
+            );
+        }
+    }
+
+    /// Live 2026-12-03 17:33:04 UTC, a loot crate with a war hammer drawn: strafing with a side
+    /// key alone, the client stayed beside the crate.
+    #[test]
+    fn a_body_facing_the_camera_climbs_a_step_only_moving_toward_it_with_keyboard_and_controller() {
+        /// A step whose top stands [`STEP_M`] high from 1 m along the unit vector `0` on: its
+        /// edge runs across the way of a body that moves along it.
+        struct Step([f32; 2]);
+        impl Ground for Step {
+            fn height_at(&self, x: f32, y: f32) -> Option<f32> {
+                Some(if x * self.0[0] + y * self.0[1] < 1.0 {
+                    0.0
+                } else {
+                    STEP_M
+                })
+            }
+        }
+        const STEP_M: f32 = 0.5;
+        const EAST: [f32; 2] = [1.0, 0.0];
+        const NORTH_EAST: [f32; 2] = [
+            std::f32::consts::FRAC_1_SQRT_2,
+            std::f32::consts::FRAC_1_SQRT_2,
+        ];
+        let [strafe_keys, strafe_pad] = devices(0, 1, |_| ());
+        let [diagonal_keys, _] = devices(1, 1, |_| ());
+        // The keyboard's side key strafes; the pad's stick runs where it points.
+        for (keys, faces_camera, across, onto) in [
+            (strafe_keys, true, EAST, false),
+            (diagonal_keys, true, NORTH_EAST, true),
+            (strafe_pad, true, EAST, true),
+            (strafe_keys, false, EAST, true),
+        ] {
+            let mut character = Character::new(origin());
+            character.set_faces_camera(faces_camera);
+            for _ in 0..SETTLE {
+                character.step(keys, &Step(across), SEA);
+            }
+            let z = character.position().z;
+            if onto {
+                assert!(
+                    (z - STEP_M).abs() < CLOSE,
+                    "{keys:?} {faces_camera}: on it, {z}"
+                );
+            } else {
+                assert!(z.abs() < CLOSE, "{keys:?} {faces_camera}: beside it, {z}");
+            }
+        }
+    }
+
     #[test]
     fn a_jump_up_a_slope_keeps_the_ground_plane_s_share_of_its_speed_with_keyboard_and_controller()
     {
@@ -3108,14 +4455,75 @@ mod tests {
             assert!((character.position().z - BOX_M).abs() < CLOSE, "on the box");
             assert!(character.is_grounded());
         }
-        // A box too high for it: the jump is a plain jump.
+        // A box too high for any climb: the jump is a plain jump.
         let mut character = Character::new(origin());
-        let tall = BoxAhead(JUMP_STEP_UP_TO_M + CLOSE);
+        let tall = BoxAhead(MANTLE_TO_M + CLOSE);
         while character.position().x < 1.0 - JUMP_STEP_UP_REACH_M + CLOSE {
             character.step(input(0, 1), &tall, SEA);
         }
         character.step(keyed(0, 1, |keys| keys.jump = true), &tall, SEA);
         assert!(!character.is_stepping_up() && character.is_jumping());
+    }
+
+    /// Steps `character` through its traversal with `keys`; gives the seconds it took.
+    fn traverse(character: &mut Character, keys: CharacterInput, ground: &BoxAhead) -> f32 {
+        let mut seconds = 0.0;
+        while character.is_stepping_up() {
+            character.step(keys, ground, SEA);
+            seconds += DT;
+        }
+        seconds
+    }
+
+    #[test]
+    fn a_jump_at_a_wall_up_to_three_metres_mantles_onto_it_with_keyboard_and_controller() {
+        const WALL_M: f32 = 2.5;
+        let ground = BoxAhead(WALL_M);
+        for (run_keys, jump_keys) in devices(0, 1, |_| ())
+            .into_iter()
+            .zip(devices(0, 1, |keys| keys.jump = true))
+        {
+            let mut character = Character::new(origin());
+            while character.position().x < 1.0 - JUMP_STEP_UP_REACH_M + CLOSE {
+                character.step(run_keys, &ground, SEA);
+            }
+            character.step(jump_keys, &ground, SEA);
+            assert!(character.is_stepping_up(), "the mantle starts at the press");
+            let seconds = traverse(&mut character, jump_keys, &ground);
+            assert!((seconds - MANTLE_HIGH_S).abs() <= DT, "{seconds}");
+            assert!(character.position().x > 1.0, "{:?}", character.position());
+            assert!(
+                (character.position().z - WALL_M).abs() < CLOSE,
+                "on the top"
+            );
+            assert!(character.is_grounded());
+        }
+    }
+
+    #[test]
+    fn a_jump_out_of_the_step_up_s_reach_mantles_in_the_air_with_keyboard_and_controller() {
+        // A 1.1 m box, too low for a mantle from the floor: the jump lifts, then mantles.
+        const BOX_M: f32 = 1.1;
+        const FROM_BOX_M: f32 = 1.3;
+        let ground = BoxAhead(BOX_M);
+        for (run_keys, jump_keys) in devices(0, 1, |_| ())
+            .into_iter()
+            .zip(devices(0, 1, |keys| keys.jump = true))
+        {
+            let mut character = Character::new(origin());
+            while character.position().x < 1.0 - FROM_BOX_M {
+                character.step(run_keys, &ground, SEA);
+            }
+            character.step(jump_keys, &ground, SEA);
+            assert!(!character.is_stepping_up(), "no climb at the press");
+            while !character.is_stepping_up() {
+                assert!(character.is_jumping(), "it jumps until the mantle");
+                character.step(run_keys, &ground, SEA);
+            }
+            traverse(&mut character, run_keys, &ground);
+            assert!(character.position().x > 1.0, "{:?}", character.position());
+            assert!((character.position().z - BOX_M).abs() < CLOSE, "on the box");
+        }
     }
 
     #[test]
@@ -3170,6 +4578,17 @@ mod tests {
     }
 
     #[test]
+    fn a_force_walk_marker_walks_at_stand_walk_speed_until_it_ends() {
+        let mut casting = Character::new(origin());
+        casting.set_no_sprint(true);
+        casting.set_force_walk(true);
+        assert!((settle(&mut casting, input(1, 0)) - FORCE_WALK_SPEED_MPS).abs() < CLOSE);
+        assert!((settle(&mut casting, input(-1, 0)) - FORCE_WALK_SPEED_MPS).abs() < CLOSE);
+        casting.set_force_walk(false);
+        assert!((settle(&mut casting, input(1, 0)) - RUN_SPEED_MPS).abs() < CLOSE);
+    }
+
+    #[test]
     fn a_dodge_in_wading_water_or_in_the_air_moves_nothing() {
         let mut wader = Character::new(Position {
             z: SHALLOW_FLOOR_M,
@@ -3199,6 +4618,25 @@ mod tests {
             character.step(keys, &Flat, SEA);
         }
         speed(character)
+    }
+
+    #[test]
+    fn a_shift_moves_the_body_and_keeps_its_speed() {
+        const SHIFT_M: f32 = 4.0;
+        let mut character = Character::new(origin());
+        let running = settle(&mut character, input(1, 0));
+        let at = Position {
+            x: SHIFT_M,
+            y: SHIFT_M,
+            z: 0.0,
+        };
+        character.shift_to(at);
+        assert_eq!(character.position(), at);
+        assert!(
+            (speed(&character) - running).abs() < CLOSE,
+            "{}",
+            speed(&character)
+        );
     }
 
     #[test]
@@ -3775,6 +5213,67 @@ mod tests {
         assert!(peak > 0.5, "on land it jumps: {peak}");
     }
 
+    /// The half width of a [`walled`] box along its face.
+    const WALL_HALF_WIDTH_M: f32 = 5.0;
+
+    /// Half the depth of a [`walled`] box.
+    const WALL_HALF_DEPTH_M: f32 = 1.0;
+
+    /// A box of a test level: the middle of its south face, its turn about the up axis there
+    /// (radians), half its width along the face, half its depth, and its bottom and top heights.
+    struct Block {
+        face: [f32; 2],
+        turn: f32,
+        half_width_m: f32,
+        half_depth_m: f32,
+        bottom_m: f32,
+        top_m: f32,
+    }
+
+    /// Flat ground at 0 with the boxes `boxes`.
+    fn blocks(boxes: &[Block]) -> crate::LevelGround<crate::test_support::FlatGround> {
+        use nw_world::collision::{Body, Geometry, LevelCollision};
+        use nw_world::collision_index::CollisionIndex;
+        let geometries = boxes
+            .iter()
+            .map(|block| Geometry::Box {
+                half_extents: [
+                    block.half_width_m,
+                    block.half_depth_m,
+                    (block.top_m - block.bottom_m) / 2.0,
+                ],
+            })
+            .collect();
+        let bodies = boxes
+            .iter()
+            .zip(0..)
+            .map(|(block, geometry)| {
+                let (sin, cos) = block.turn.sin_cos();
+                // The box's centre is half its depth north of the face's middle, turned with it.
+                let centre = [
+                    block.face[0] - sin * block.half_depth_m,
+                    block.face[1] + cos * block.half_depth_m,
+                ];
+                let place = [
+                    [cos, -sin, 0.0, centre[0]],
+                    [sin, cos, 0.0, centre[1]],
+                    [0.0, 0.0, 1.0, f32::midpoint(block.bottom_m, block.top_m)],
+                ];
+                Body { geometry, place }
+            })
+            .collect();
+        let collision = CollisionIndex::new(LevelCollision {
+            level: "ftue_v2".to_owned(),
+            geometries,
+            bodies,
+            ..LevelCollision::default()
+        });
+        crate::LevelGround::new(
+            crate::test_support::FlatGround(0.0),
+            std::sync::Arc::new(collision),
+        )
+    }
+
     /// Flat ground at 0 with a box `height` m high whose south face runs along y = `face_y`
     /// over x from -5 to 5, turned by `turn` radians about the up axis at (0, `face_y`).
     fn walled(
@@ -3782,30 +5281,14 @@ mod tests {
         face_y: f32,
         turn: f32,
     ) -> crate::LevelGround<crate::test_support::FlatGround> {
-        use nw_world::collision::{Body, Geometry, LevelCollision};
-        use nw_world::collision_index::CollisionIndex;
-        const HALF_DEPTH_M: f32 = 1.0;
-        const HALF_WIDTH_M: f32 = 5.0;
-        let (sin, cos) = turn.sin_cos();
-        // The box's centre is half its depth north of the face's middle, turned with it.
-        let centre = [-sin * HALF_DEPTH_M, face_y + cos * HALF_DEPTH_M];
-        let place = [
-            [cos, -sin, 0.0, centre[0]],
-            [sin, cos, 0.0, centre[1]],
-            [0.0, 0.0, 1.0, height / 2.0],
-        ];
-        let collision = CollisionIndex::new(LevelCollision {
-            level: "ftue_v2".to_owned(),
-            geometries: vec![Geometry::Box {
-                half_extents: [HALF_WIDTH_M, HALF_DEPTH_M, height / 2.0],
-            }],
-            bodies: vec![Body { geometry: 0, place }],
-            ..LevelCollision::default()
-        });
-        crate::LevelGround::new(
-            crate::test_support::FlatGround(0.0),
-            std::sync::Arc::new(collision),
-        )
+        blocks(&[Block {
+            face: [0.0, face_y],
+            turn,
+            half_width_m: WALL_HALF_WIDTH_M,
+            half_depth_m: WALL_HALF_DEPTH_M,
+            bottom_m: 0.0,
+            top_m: height,
+        }])
     }
 
     #[test]
@@ -3893,20 +5376,189 @@ mod tests {
     }
 
     #[test]
-    fn a_solid_lower_than_a_step_up_is_no_wall() {
-        // The rocks beside the beach path stand 1.1 to 1.2 m over the sand (run 15).
-        const ROCK_M: f32 = 1.15;
+    fn a_strafe_slides_along_a_crate_it_does_not_climb_with_keyboard_and_controller() {
+        // Live 2026-12-03 17:33:04 UTC, a loot crate 0.50 m high (sim player record 8785):
+        // strafing into it with a side key and the weapon drawn, the client stayed on the ground
+        // and moved along the crate. A pad's stick runs where it points: its way meets the turned
+        // face at a slant, where a side sample of the step-up's standing space lies off the crate,
+        // so it slides along the face too.
+        const CRATE_M: f32 = 0.5;
+        const FACE_Y: f32 = 1.0;
+        /// The face turned 30 degrees clockwise: it comes south as it goes east.
+        const TURN: f32 = -std::f32::consts::FRAC_PI_6;
+        // The east end of the face, turned.
+        let face_end_x = WALL_HALF_WIDTH_M * TURN.cos();
+        let ground = walled(CRATE_M, FACE_Y, TURN);
+        for strafe in devices(0, 1, |_| ()) {
+            let mut character = Character::new(origin());
+            character.set_faces_camera(true);
+            for _ in 0..SETTLE {
+                character.step(strafe, &ground, SEA);
+                let at = character.position();
+                assert!(at.z.abs() < CLOSE, "{strafe:?} stays on the ground: {at:?}");
+            }
+            let at = character.position();
+            assert!(
+                at.x > face_end_x,
+                "{strafe:?} went on past the crate: {at:?}"
+            );
+            // Along the face from where it met it, 1/tan(30°) m east, to its end.
+            let along_face_m = face_end_x - FACE_Y / TURN.tan().abs();
+            assert!(
+                at.y < -along_face_m * TURN.tan().abs() + CLOSE.sqrt(),
+                "{strafe:?} slid south along the face, not through the crate: {at:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_box_too_high_to_step_up_stops_the_body_short_of_it_with_keyboard_and_controller() {
+        // Rubber1 log 2026-12-03 18:56:17 (sim record 2038): a box 1.06 m high that a body
+        // walked into facing it held the body's feet 1.04 m under its top, where the client
+        // stood beside it.
+        const BOX_M: f32 = 1.06;
         const FACE_Y: f32 = 3.0;
-        let ground = walled(ROCK_M, FACE_Y, 0.0);
+        let ground = walled(BOX_M, FACE_Y, 0.0);
+        for forward in devices(1, 0, |_| ()) {
+            let mut character = Character::new(origin());
+            for _ in 0..SETTLE {
+                character.step(forward, &ground, SEA);
+                let at = character.position();
+                assert!(
+                    at.z.abs() < CLOSE,
+                    "{forward:?} stays on the ground: {at:?}"
+                );
+                assert!(at.y < FACE_Y, "{forward:?} stays out of the box: {at:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_top_beside_the_path_is_no_wall() {
+        // The rocks beside the beach path stand 1.1 to 1.2 m over the sand (run 15); the floor
+        // search reads a top a crack's width beside the feet. A rock whose side runs 0.05 m east
+        // of the path, from 5 m south to 5 m north of the start.
+        const ROCK_M: f32 = 1.15;
+        const SIDE_X: f32 = 0.05;
+        const HALF_LENGTH_M: f32 = 5.0;
+        let ground = blocks(&[Block {
+            face: [SIDE_X + WALL_HALF_WIDTH_M, -HALF_LENGTH_M],
+            turn: 0.0,
+            half_width_m: WALL_HALF_WIDTH_M,
+            half_depth_m: HALF_LENGTH_M,
+            bottom_m: 0.0,
+            top_m: ROCK_M,
+        }]);
+        assert!(
+            ground
+                .floor_at(0.0, 0.0, 0.0)
+                .is_some_and(|floor| (floor - ROCK_M).abs() < CLOSE),
+            "the floor search reads the rock's top beside the path"
+        );
         let mut character = Character::new(origin());
-        for _ in 0..90 {
+        for _ in 0..SETTLE {
             character.step(input(1, 0), &ground, SEA);
+            let at = character.position();
+            assert!(at.z.abs() < CLOSE, "it stays on the sand: {at:?}");
         }
         assert!(
-            character.position().y > FACE_Y,
-            "{:?}",
+            character.position().y > HALF_LENGTH_M,
+            "it passed the rock: {:?}",
             character.position()
         );
+    }
+
+    #[test]
+    fn the_automatic_step_up_takes_a_crate_only_where_its_top_holds_the_body_with_keyboard_and_controller()
+     {
+        // Live 2026-12-03 17:33 UTC (client trace `ownaction-body-20261203b` lines 8743 to
+        // 8754): facing a loot crate 0.5 m high a capsule off its face, with the crate's end
+        // about 0.2 m to its side, the client did not step up. A crate 1.6 m wide and 0.9 m deep
+        // whose end lies 0.15 m east of the path (past the floor search's crack reach from the
+        // standing space's side sample), and the same crate met at its middle.
+        const CRATE_M: f32 = 0.5;
+        const FACE_Y: f32 = 1.0;
+        const HALF_WIDTH_M: f32 = 0.8;
+        const HALF_DEPTH_M: f32 = 0.45;
+        const END_X: f32 = 0.15;
+        let middle_x = END_X - HALF_WIDTH_M;
+        let ground = blocks(&[Block {
+            face: [middle_x, FACE_Y],
+            turn: 0.0,
+            half_width_m: HALF_WIDTH_M,
+            half_depth_m: HALF_DEPTH_M,
+            bottom_m: 0.0,
+            top_m: CRATE_M,
+        }]);
+        for forward in devices(1, 0, |_| ()) {
+            let mut near_end = Character::new(origin());
+            let mut at_middle = Character::new(Position {
+                x: middle_x,
+                ..origin()
+            });
+            let mut on_it = false;
+            for _ in 0..SETTLE {
+                near_end.step(forward, &ground, SEA);
+                at_middle.step(forward, &ground, SEA);
+                let at = near_end.position();
+                assert!(
+                    at.z.abs() < CLOSE && at.y < FACE_Y,
+                    "{forward:?} near the end stays on the ground before it: {at:?}"
+                );
+                on_it |= (at_middle.position().z - CRATE_M).abs() < CLOSE;
+            }
+            assert!(on_it, "{forward:?} at the middle steps onto it");
+        }
+    }
+
+    #[test]
+    fn a_capsule_fits_where_no_roof_beam_or_lintel_crosses_it() {
+        // The capsules stand 1.62 m (standing), 1.16 m (crouching), 0.84 m (prone) and 2.82 m
+        // (mounted) high; their middle lines end 1.21, 0.75, 0.43 and 2.41 m up.
+        let feet = origin();
+        /// A slab over the feet, from `bottom_m` to `top_m`, from `south_m` to `north_m` of them.
+        fn slab(bottom_m: f32, top_m: f32, south_m: f32, north_m: f32) -> Block {
+            Block {
+                face: [0.0, south_m],
+                turn: 0.0,
+                half_width_m: WALL_HALF_WIDTH_M,
+                half_depth_m: (north_m - south_m) / 2.0,
+                bottom_m,
+                top_m,
+            }
+        }
+        /// Whether each shape fits at `at` ([`CapsuleShape::ALL`]).
+        fn fits(ground: &dyn Ground, at: Position) -> [bool; 4] {
+            CapsuleShape::ALL.map(|shape| capsule_fits(ground, at, shape))
+        }
+        let open = walled(WALL_HEIGHT_M, WALL_HALF_WIDTH_M, 0.0);
+        assert_eq!(fits(&open, feet), [true; 4], "in the open");
+        let roof = blocks(&[slab(1.2, 1.5, -1.0, 1.0)]);
+        assert_eq!(
+            fits(&roof, feet),
+            [false, true, true, false],
+            "a roof 1.2 m up"
+        );
+        // A beam beside the middle line, under the ring of upright lines at the radius.
+        let beam = blocks(&[slab(1.1, 1.4, 0.2, 0.5)]);
+        assert_eq!(
+            fits(&beam, feet),
+            [false, true, true, false],
+            "a beam 1.1 m up"
+        );
+        let lintel = blocks(&[slab(2.0, 2.3, -0.5, 0.5)]);
+        assert_eq!(
+            fits(&lintel, feet),
+            [true, true, true, false],
+            "a lintel 2.0 m up"
+        );
+        // Beside a loot crate 1.06 m high whose face stands 0.25 m off the feet (the floor search
+        // stops a walk into it short of its face, the capsule's ring in it), and against a wall
+        // 0.3 m off them: neither is over the capsule.
+        let crate_beside = walled(1.06, 0.25, 0.0);
+        assert_eq!(fits(&crate_beside, feet), [true; 4], "beside a crate");
+        let wall_beside = walled(4.0, 0.3, 0.0);
+        assert_eq!(fits(&wall_beside, feet), [true; 4], "against a wall");
     }
 
     /// `ConfigMountRiding_0` (`javelindata_mount_movement`): the run and walk of each surface,
@@ -4039,5 +5691,672 @@ mod tests {
         ride(&mut rider, forward, &Flat, SHALLOW_SEA_M);
         assert!((rider.velocity()[1] - paces.shallow_water.run_mps).abs() < CLOSE);
         assert!(!rider.is_swimming());
+    }
+
+    #[test]
+    fn leaving_back_strafe_for_side_sprint_resets_velocity_and_accelerates_from_rest() {
+        // Live 2026-12-05 (`live-20261205a` c=4798 Flail, c=6095 Hatchet, c=9306 Life Staff):
+        // releasing S while holding D switches from back-diagonal `Strafe_*` (4.0 m/s) into
+        // `Sprint_Start`/`Sprint`, where the client accelerates from rest at 20 m/s²
+        // (`0.66 -> 1.33 -> 2.00 m/s`).
+        let mut character = Character::new(origin());
+        let back_right = CharacterInput {
+            intent: Intent {
+                forward: -1,
+                right: 1,
+                ..Intent::default()
+            },
+            yaw: 0.0,
+            dt_s: DT,
+        };
+        settle(&mut character, back_right);
+        let speed_back = character.velocity()[0].hypot(character.velocity()[1]);
+        assert!(
+            (speed_back - BACK_SPEED_MPS).abs() < CLOSE,
+            "settled back-diagonal speed: {speed_back}"
+        );
+        let pure_right = CharacterInput {
+            intent: Intent {
+                forward: 0,
+                right: 1,
+                ..Intent::default()
+            },
+            yaw: 0.0,
+            dt_s: DT,
+        };
+        character.step(pure_right, &Flat, SEA);
+        let after_first = character.velocity()[0].hypot(character.velocity()[1]);
+        let expected_first = ACCELERATION_MPS2 * DT;
+        assert!(
+            (after_first - expected_first).abs() < CLOSE,
+            "transition tick resets speed to one accel step ({expected_first}), got {after_first}"
+        );
+        character.step(pure_right, &Flat, SEA);
+        let after_second = character.velocity()[0].hypot(character.velocity()[1]);
+        assert!(
+            (after_second - 2.0 * expected_first).abs() < CLOSE,
+            "second tick accelerates from rest ({}), got {after_second}",
+            2.0 * expected_first
+        );
+    }
+
+    #[test]
+    fn drawn_weapon_diagonal_turn_and_immediate_stop_follow_2d_velocity_and_decel() {
+        // Live 2026-12-05 (`live-20261205b` c=378..388, c=412, c=4008..4010, c=4023):
+        // drawn weapons turn 2D velocity smoothly (`42 m/s²`) and decelerate immediately on key
+        // release (`18.5 m/s²` full stop, `25 m/s²` short stop after tick 0) without a 1-tick
+        // acceleration overshoot.
+        let mut character = Character::new(origin());
+        character.set_faces_camera(true);
+        let diag = CharacterInput {
+            intent: Intent {
+                forward: 1,
+                right: -1,
+                ..Intent::default()
+            },
+            yaw: 0.0,
+            dt_s: DT,
+        };
+        settle(&mut character, diag);
+        let fwd = CharacterInput {
+            intent: Intent {
+                forward: 1,
+                ..Intent::default()
+            },
+            yaw: 0.0,
+            dt_s: DT,
+        };
+        let before_turn = character.position();
+        character.step(fwd, &Flat, SEA);
+        let after_turn = character.position();
+        let step_v = [
+            (after_turn.x - before_turn.x) / DT,
+            (after_turn.y - before_turn.y) / DT,
+        ];
+        // Still retains ~2/3 of leftward velocity (-2.56 m/s) instead of snapping to (0, 5.5).
+        assert!(
+            step_v[0] < -2.0 && step_v[0] > -3.0 && step_v[1] > 4.2 && step_v[1] < 4.7,
+            "2D turn tick 1 expected ~(-2.56, +4.42), got {step_v:?}"
+        );
+        // Immediate stop on release: speed drops on the very first release tick, not 1 tick late.
+        let release = CharacterInput {
+            intent: Intent::default(),
+            yaw: 0.0,
+            dt_s: DT,
+        };
+        let speed_before = character.velocity()[0].hypot(character.velocity()[1]);
+        let before_stop = character.position();
+        character.step(release, &Flat, SEA);
+        let after_stop = character.position();
+        let stop_v = (after_stop.x - before_stop.x).hypot(after_stop.y - before_stop.y) / DT;
+        assert!(
+            stop_v < speed_before - 0.4,
+            "must decelerate immediately on release tick: before={speed_before}, stop_v={stop_v}"
+        );
+    }
+
+    #[test]
+    fn sprint_start_turns_body_yaw_exponentially_then_snaps_in_sprint() {
+        // Live 2026-12-05 (`live-20261205b` c=1268..1274 vs c=2148..2164, c=3695..3702):
+        // during `Sprint_Start` (< 1.366 s), body yaw turns exponentially at 0.33/tick toward
+        // `view_yaw`; once `Sprint` starts (>= 1.366 s), movement follows `view_yaw` immediately.
+        let mut character = Character::new(origin());
+        character.set_faces_camera(true);
+        let fwd_zero = CharacterInput {
+            intent: Intent {
+                forward: 1,
+                ..Intent::default()
+            },
+            yaw: 0.0,
+            dt_s: DT,
+        };
+        for _ in 0..10 {
+            character.step(fwd_zero, &Flat, SEA);
+        }
+        let turn_yaw = 1.0_f32;
+        let turned = CharacterInput {
+            yaw: turn_yaw,
+            ..fwd_zero
+        };
+        character.step(turned, &Flat, SEA);
+        let vel = character.velocity();
+        let move_yaw = (-vel[0]).atan2(vel[1]);
+        assert!(
+            move_yaw > 0.15 && move_yaw < 0.60,
+            "Sprint_Start must lag view_yaw smoothly (~0.33 rad), got {move_yaw}"
+        );
+        // After 1.5 s (> 1.366 s) into Sprint, turning snaps immediately to view_yaw.
+        for _ in 0..45 {
+            character.step(turned, &Flat, SEA);
+        }
+        let snap_yaw = 1.5_f32;
+        character.step(
+            CharacterInput {
+                yaw: snap_yaw,
+                ..fwd_zero
+            },
+            &Flat,
+            SEA,
+        );
+        let vel_sprint = character.velocity();
+        let sprint_yaw = (-vel_sprint[0]).atan2(vel_sprint[1]);
+        assert!(
+            (sprint_yaw - snap_yaw).abs() < 0.35,
+            "in full Sprint, velocity steers promptly toward {snap_yaw}, got {sprint_yaw}"
+        );
+    }
+
+    #[test]
+    fn side_sprint_180_reversal_pushes_off_after_zero_crossing() {
+        // Live 2026-12-05 (`live-20261205b` c=609..611, c=658..660, c=708..710):
+        // after braking to zero in a drawn side-sprint 180 reversal, the client pushes off to
+        // ~3.35 m/s then 5.50 m/s in 2 ticks instead of crawling from 0.67 m/s.
+        let mut character = Character::new(origin());
+        character.set_faces_camera(true);
+        let left = CharacterInput {
+            intent: Intent {
+                right: -1,
+                ..Intent::default()
+            },
+            yaw: 0.0,
+            dt_s: DT,
+        };
+        let right = CharacterInput {
+            intent: Intent {
+                right: 1,
+                ..Intent::default()
+            },
+            yaw: 0.0,
+            dt_s: DT,
+        };
+        settle(&mut character, left);
+        let mut crossed_at = None;
+        for step in 0..20 {
+            let before = character.position();
+            character.step(right, &Flat, SEA);
+            let vx = (character.position().x - before.x) / DT;
+            if vx > 1.0 {
+                crossed_at = Some((step, vx));
+                break;
+            }
+        }
+        let (_, push_vx) = crossed_at.expect("reverses to right");
+        assert!(
+            push_vx > 3.0,
+            "first positive tick after Sprint_180 zero crossing must push off (~3.35 m/s), got {push_vx}"
+        );
+    }
+
+    #[test]
+    fn dodge_mid_roll_steers_body_yaw_after_five_ticks() {
+        // Live 2026-12-05 (`live-20261205c` c=1647..1661): starting 5 ticks (0.167 s) into a
+        // forward dodge, holding left turns the dodge direction exponentially at 0.10/tick.
+        let mut character = Character::new(origin());
+        character.set_equip_load(EquipLoad::Fast);
+        character.step(keyed(1, 0, |k| k.dodge = true), &Flat, SEA);
+        // Ticks 1..4 stay locked forward (0.0 rad) even with left key held.
+        for _ in 0..4 {
+            character.step(input(0, -1), &Flat, SEA);
+            assert!(
+                character.heading()[0].abs() < 1e-4,
+                "first 5 ticks stay straight: {:?}",
+                character.heading()
+            );
+        }
+        // Tick 5 starts steering west (-x) at 0.10 toward +FRAC_PI_2.
+        character.step(input(0, -1), &Flat, SEA);
+        let ang = (-character.heading()[0]).atan2(character.heading()[1]);
+        let expected = std::f32::consts::FRAC_PI_2 * 0.10;
+        assert!(
+            (ang - expected).abs() < 0.01,
+            "tick 5 steers to {expected:.3} rad, got {ang:.3} rad"
+        );
+    }
+
+    #[test]
+    fn dodge_followed_by_opposite_key_brakes_instead_of_flipping_velocity() {
+        // Live 2026-12-05 (`live-20261205c` c=564..582): holding S right as a forward dodge ends
+        // must brake along the forward dodge heading (~25 m/s²) instead of flipping +9.1 -> -9.1
+        // m/s in one tick.
+        let mut character = Character::new(origin());
+        character.set_equip_load(EquipLoad::Fast);
+        character.step(keyed(1, 0, |k| k.dodge = true), &Flat, SEA);
+        for _ in 1..14 {
+            character.step(input(0, 0), &Flat, SEA);
+        }
+        // Tick 14 (end_s = 0.50 s) with back key ends the dodge.
+        character.step(input(-1, 0), &Flat, SEA);
+        assert!(!character.is_dodging());
+        // Tick 15 with back key must still move forward (braking), NOT flip backward at 9 m/s.
+        let before = character.position();
+        character.step(input(-1, 0), &Flat, SEA);
+        let vy = (character.position().y - before.y) / DT;
+        assert!(
+            vy > 6.5 && vy < 9.0,
+            "post-dodge reversal must brake forward (~8.3 m/s), got {vy}"
+        );
+    }
+
+    #[test]
+    fn fast_dodge_released_with_no_keys_stops_immediately() {
+        // Live 2026-12-05 (`live-20261205c` c=1099..1116): releasing all keys right as a fast
+        // roll ends enters Idle_Crouch -> Stand_FromCrouch at 0 m/s instead of sliding 1.9 m.
+        let mut character = Character::new(origin());
+        character.set_equip_load(EquipLoad::Fast);
+        character.step(keyed(0, -1, |k| k.dodge = true), &Flat, SEA);
+        for _ in 1..15 {
+            character.step(input(0, -1), &Flat, SEA);
+        }
+        assert!(!character.is_dodging());
+        let before = character.position();
+        character.step(input(0, 0), &Flat, SEA);
+        assert!(
+            before.horizontal_distance(character.position()) < CLOSE && character.is_resting(),
+            "fast roll released with no keys must stop at 0 m/s"
+        );
+    }
+
+    #[test]
+    fn prone_crawling_turns_body_yaw_at_twenty_percent_per_tick() {
+        // Live 2026-12-05 (`live-20261205c` c=1319..1335): crawling prone turns body_yaw
+        // exponentially toward camera yaw at 0.20 per 30 Hz tick.
+        let mut character = Character::new(origin());
+        character.step(keyed(0, 0, |k| k.prone_toggle = true), &Flat, SEA);
+        run(&mut character, 25, 0, 0);
+        assert_eq!(character.posture(), Posture::Prone);
+        character.step(
+            CharacterInput {
+                intent: Intent::of_keys(true, false, false, false),
+                yaw: 0.0,
+                dt_s: DT,
+            },
+            &Flat,
+            SEA,
+        );
+        character.step(
+            CharacterInput {
+                intent: Intent::of_keys(true, false, false, false),
+                yaw: 1.0,
+                dt_s: DT,
+            },
+            &Flat,
+            SEA,
+        );
+        let ang = (-character.heading()[0]).atan2(character.heading()[1]);
+        assert!(
+            (ang - 0.20).abs() < 0.01,
+            "prone body_yaw must turn 0.20 toward 1.0 rad, got {ang:.3}"
+        );
+    }
+
+    #[test]
+    fn brief_stop_side_strafe_reversal_brakes_from_reduced_speed_before_push_off() {
+        // Live 2026-12-05 (`live-20261205d` c=635, c=1076, c=2257, c=2347, c=2386;
+        // `live-20261205g` c=39312..39324): a side reversal across a brief `Nav_Stop` keeps
+        // braking from the speed left after the stop instead of restarting the direct turn's
+        // full-speed `7.10 m/s` root-motion curve. It crosses zero, then pushes off the new way.
+        let mut character = Character::new(origin());
+        character.set_faces_camera(true);
+        run(&mut character, 20, 0, 1);
+        assert!(speed(&character) > 5.0);
+        run(&mut character, 2, 0, 0);
+        let mut vx = Vec::new();
+        for _ in 0..11 {
+            let p0 = character.position();
+            character.step(input(0, -1), &Flat, SEA);
+            vx.push((character.position().x - p0.x) / DT);
+        }
+        let push_tick = vx
+            .iter()
+            .position(|v| *v < 0.0)
+            .expect("brief-stop reversal pushes off the new way");
+        let slide_m: f32 = vx[..push_tick].iter().sum::<f32>() * DT;
+        assert!(
+            vx[0] > 3.0 && vx[0] < 5.0,
+            "first reversal tick must keep the reduced speed, not restart at 7.10 m/s: {vx:?}"
+        );
+        assert!(
+            (6..=8).contains(&push_tick),
+            "reduced-speed braking must cross zero around tick 7, got tick {push_tick}: {vx:?}"
+        );
+        assert!(
+            vx[push_tick] < -3.0,
+            "the first new-way tick must use the turn push-off, got {vx:?}"
+        );
+        assert!(
+            slide_m > 0.30 && slide_m < 0.60,
+            "the reduced-speed slide must stay below the direct turn's 0.98 m, got {slide_m:.3} m"
+        );
+    }
+
+    #[test]
+    fn drawn_five_tick_stop_side_reversal_enters_sprint_180_after_one_strafe_tick() {
+        // Live 2026-12-06 (`live-20261206a` c=7501..7519, c=7547..7566): drawn side strafe
+        // reversed after 5..6 stop ticks (past `Nav_Stop` 100 ms `CanTransition`) plays one
+        // `Strafe` tick (`v ~ 1.8 m/s`) then enters `Sprint_*_180` (`7.10 -> 6.50 m/s`),
+        // matching `SlayerTrack`'s `TURN_180_STOP_MAX_RECORDS = 6`.
+        let mut character = Character::new(origin());
+        character.set_faces_camera(true);
+        run(&mut character, 20, 0, -1);
+        run(&mut character, 5, 0, 0);
+        let mut vx = Vec::new();
+        for _ in 0..4 {
+            let p0 = character.position();
+            character.step(input(0, 1), &Flat, SEA);
+            vx.push((character.position().x - p0.x) / DT);
+        }
+        assert!(
+            vx[0] < 0.0 && vx[0] > -4.0,
+            "first reversal tick plays reduced-speed strafe brake, got {vx:?}"
+        );
+        assert!(
+            vx[1] < -6.5,
+            "second reversal tick enters Sprint_*_180 (-7.10 m/s), got {vx:?}"
+        );
+        assert!(
+            vx[2] < -6.0 && vx[2] > -7.0,
+            "third reversal tick follows Sprint_*_180 (-6.50 m/s), got {vx:?}"
+        );
+    }
+
+    #[test]
+    fn fast_back_dodge_followed_by_forward_resets_velocity_after_one_tick() {
+        // Live 2026-12-05 (`live-20261205d` c=1448..1465): fast back-dodge followed immediately by
+        // forward (`W`) plays one `25 m/s²` frame (`-7.57 m/s`), then enters `Sprint` from rest
+        // (`+0.67 -> +1.33 m/s`) instead of braking backward for 11 ticks.
+        let mut character = Character::new(origin());
+        character.set_equip_load(EquipLoad::Fast);
+        character.step(keyed(-1, 0, |k| k.dodge = true), &Flat, SEA);
+        for _ in 1..15 {
+            character.step(input(-1, 0), &Flat, SEA);
+        }
+        assert!(!character.is_dodging());
+        let p0 = character.position();
+        character.step(input(1, 0), &Flat, SEA);
+        let v1 = (character.position().y - p0.y) / DT;
+        let p1 = character.position();
+        character.step(input(1, 0), &Flat, SEA);
+        let v2 = (character.position().y - p1.y) / DT;
+        assert!(
+            v1 < -7.0 && v1 > -8.0,
+            "tick 15 back-dodge->W must step ~-7.57 m/s, got {v1:.2}"
+        );
+        assert!(
+            (v2 - 20.0 * DT).abs() < 0.05,
+            "tick 16 back-dodge->W must reset and accelerate forward (+0.67 m/s), got {v2:.2}"
+        );
+    }
+
+    #[test]
+    fn fast_back_dodge_released_before_control_ends_at_half_second() {
+        // Live 2026-12-05 (`live-20261205d` c=1313..1329): releasing all keys before `0.500 s`
+        // during a fast roll still finishes the roll at 15 ticks and stops at `0.00 m/s` on tick 16.
+        let mut character = Character::new(origin());
+        character.set_equip_load(EquipLoad::Fast);
+        character.step(keyed(-1, 0, |k| k.dodge = true), &Flat, SEA);
+        for _ in 1..12 {
+            character.step(input(-1, 0), &Flat, SEA);
+        }
+        // Release keys for ticks 12, 13, 14 (reaching `0.500 s` on tick 14 with no keys held).
+        for _ in 12..15 {
+            character.step(input(0, 0), &Flat, SEA);
+        }
+        assert!(
+            !character.is_dodging(),
+            "fast roll must end at 0.500 s even with no keys held"
+        );
+        let before = character.position();
+        character.step(input(0, 0), &Flat, SEA);
+        assert!(
+            before.horizontal_distance(character.position()) < CLOSE && character.is_resting(),
+            "tick 16 after fast back-dodge with no keys must stop at 0 m/s"
+        );
+    }
+
+    #[test]
+    fn back_dodge_coasting_stop_then_forward_resets_velocity() {
+        // Live 2026-12-05 (`live-20261205d` c=1521..1542): holding `S` after a back-dodge slows at
+        // `25 m/s²` with no 1-tick lag, and releasing `S` for 2 ticks before pressing `W` resets
+        // backward speed to 0 and accelerates forward immediately.
+        let mut character = Character::new(origin());
+        character.set_equip_load(EquipLoad::Fast);
+        character.step(keyed(-1, 0, |k| k.dodge = true), &Flat, SEA);
+        for _ in 1..15 {
+            character.step(input(-1, 0), &Flat, SEA);
+        }
+        let p0 = character.position();
+        character.step(input(-1, 0), &Flat, SEA);
+        let v_back = (character.position().y - p0.y) / DT;
+        assert!(
+            v_back < -7.2 && v_back > -7.9,
+            "tick 15 holding S after back-dodge must decelerate immediately at 25 m/s² (~-7.6 m/s), got {v_back:.2}"
+        );
+        run(&mut character, 2, 0, 0);
+        let p1 = character.position();
+        character.step(input(1, 0), &Flat, SEA);
+        let v_fwd = (character.position().y - p1.y) / DT;
+        assert!(
+            (v_fwd - 20.0 * DT).abs() < 0.05,
+            "pressing W while coasting backward must reset and move forward (+0.67 m/s), got {v_fwd:.2}"
+        );
+    }
+
+    #[test]
+    fn sheathed_forward_diagonal_dodge_into_side_strafe_blends_from_camera_yaw() {
+        // Live 2026-12-05 (`live-20261205e` c=2092..2093, c=2510..2515): a sheathed forward-right
+        // fast dodge ending while holding `D` snaps heading to `camera_yaw` (y+ at yaw=0) and
+        // blends the 2D velocity vector toward `D * 5.5` (x+) at `20 m/s²` (`0.01..0.04 m/s` error)
+        // instead of teleporting `9.08 m/s` sideways onto `D`.
+        let mut character = Character::new(origin());
+        character.set_equip_load(EquipLoad::Fast);
+        character.step(keyed(1, 1, |k| k.dodge = true), &Flat, SEA);
+        for _ in 1..15 {
+            character.step(input(1, 1), &Flat, SEA);
+        }
+        assert!(!character.is_dodging());
+        // Tick 15: release `W`, hold `D` (`forward=0, right=1`, target = `(+5.5, 0)`).
+        let p0 = character.position();
+        character.step(input(0, 1), &Flat, SEA);
+        let p1 = character.position();
+        let vx1 = (p1.x - p0.x) / DT;
+        let vy1 = (p1.y - p0.y) / DT;
+        // Starting from `(0, ~9.08)` and stepping `20 * DT = 0.667 m/s` toward `(5.5, 0)`:
+        // `vx1 ≈ +0.34 m/s`, `vy1 ≈ +8.52 m/s`.
+        assert!(
+            vy1 > 8.0 && vx1 > 0.1 && vx1 < 1.0,
+            "tick 15 post-dodge turn must carry camera-forward velocity and blend at 20 m/s², got ({vx1:.2}, {vy1:.2})"
+        );
+        // Tick 16: continues blending at 20 m/s² (`vy2 ≈ +7.95 m/s`, `vx2 ≈ +0.69 m/s`).
+        character.step(input(0, 1), &Flat, SEA);
+        let p2 = character.position();
+        let vx2 = (p2.x - p1.x) / DT;
+        let vy2 = (p2.y - p1.y) / DT;
+        assert!(
+            vy2 > 7.4 && vy2 < 8.4 && vx2 > 0.4 && vx2 < 1.2,
+            "tick 16 post-dodge turn must continue 20 m/s² blend, got ({vx2:.2}, {vy2:.2})"
+        );
+    }
+
+    #[test]
+    fn airborne_jump_steers_toward_camera_and_skips_sprint_landing_past_thirty_degrees() {
+        // Live 2026-12-05 (`live-20261205f` c=988..1011): turning the camera while airborne turns
+        // `air_body_yaw` at 100 deg/s and steers horizontal velocity; landing > 30 deg off the
+        // jump direction skips the locked `LAND_SPRINT_ROOT` clip.
+        let mut character = Character::new(origin());
+        settle(&mut character, input(1, 0));
+        character.step(keyed(1, 0, |k| k.jump = true), &Flat, SEA);
+        for _ in 0..MOVING_JUMP_WIND_UP {
+            character.step(input(1, 0), &Flat, SEA);
+        }
+        assert!(character.is_lifted());
+        // Turn camera 70 degrees right (-1.22 rad) while holding W in the air until landing.
+        let turned = CharacterInput {
+            intent: Intent::of_keys(true, false, false, false),
+            yaw: -1.22,
+            dt_s: DT,
+        };
+        let mut mid_x_vel = 0.0_f32;
+        for _ in 0..35 {
+            let p0 = character.position();
+            character.step(turned, &Flat, SEA);
+            let vx = (character.position().x - p0.x) / DT;
+            if character.is_lifted() {
+                mid_x_vel = vx;
+            } else {
+                break;
+            }
+        }
+        assert!(
+            mid_x_vel > 1.5,
+            "turning camera right in mid-air must steer velocity +x, got {mid_x_vel:.2}"
+        );
+        assert!(
+            character.landing.is_none(),
+            "landing > 30 deg off jump heading must not lock into LAND_SPRINT_ROOT"
+        );
+        // Pressing jump 2 ticks after landing is blocked by `JumpDelayTimer` (0.20 s).
+        character.step(turned, &Flat, SEA);
+        let jump_again = CharacterInput {
+            intent: Intent {
+                jump: true,
+                ..turned.intent
+            },
+            ..turned
+        };
+        character.step(jump_again, &Flat, SEA);
+        assert!(
+            !character.is_jumping(),
+            "double-jump within 0.20 s of landing must be blocked by JumpDelayTimer"
+        );
+    }
+
+    #[test]
+    fn post_dodge_sprint_snaps_yaw_without_sprint_start_lag() {
+        // Live 2026-12-05 (`live-20261205f` c=1918..1939): leaving a forward dodge into `Sprint`
+        // (`3049`) immediately follows camera yaw instead of applying 1.366 s of `Sprint_Start`
+        // yaw lag.
+        let mut character = Character::new(origin());
+        character.set_equip_load(EquipLoad::Fast);
+        character.set_faces_camera(true);
+        character.step(keyed(1, 0, |k| k.dodge = true), &Flat, SEA);
+        for _ in 1..15 {
+            character.step(input(1, 0), &Flat, SEA);
+        }
+        // Tick 15..20: turn camera by +0.5 rad while holding W.
+        let turn_yaw = 0.5_f32;
+        let turn_in = CharacterInput {
+            intent: Intent::of_keys(true, false, false, false),
+            yaw: turn_yaw,
+            dt_s: DT,
+        };
+        character.step(turn_in, &Flat, SEA);
+        assert!(
+            (character.body_yaw.unwrap_or(0.0) - turn_yaw).abs() < 0.01,
+            "post-dodge Sprint must snap body_yaw to camera yaw, got {:?}",
+            character.body_yaw
+        );
+    }
+
+    #[test]
+    fn sheathed_brief_stop_side_reversal_fires_sprint_180_curve_at_t4() {
+        // Live 2026-12-05 (`live-20261205h` c=852..867): sheathed side sprint right, 2-tick
+        // `Nav_Stop` (`c=854..855`), then left (`c=856..867`) brakes through `T0+3` (`c=857`) and
+        // enters `SPRINT_180_CURVE_MPS` (`7.10 -> 6.50 -> 5.39 m/s` along old heading) at `T0+4`
+        // (`c=858`), matching the client (`7.12 -> 6.51 -> 5.38 m/s`).
+        let mut character = Character::new(origin());
+        character.set_faces_camera(false);
+        // Sprint right for 20 ticks to reach full 5.5 m/s.
+        for _ in 0..20 {
+            character.step(input(0, 1), &Flat, SEA);
+        }
+        // 2 ticks of `Nav_Stop` (`T0`, `T0+1`).
+        character.step(input(0, 0), &Flat, SEA);
+        character.step(input(0, 0), &Flat, SEA);
+        // Reverse left on `T0+2` and `T0+3`: keeps braking (< 5.0 m/s), does not jump yet.
+        let p_before = character.position();
+        character.step(input(0, -1), &Flat, SEA);
+        character.step(input(0, -1), &Flat, SEA);
+        let p_t3 = character.position();
+        assert!(p_t3.x > p_before.x, "still sliding right during T0+2..T0+3");
+        // `T0+4`: enters `SPRINT_180_CURVE_MPS[0]` (~7.10 m/s along old +x heading).
+        character.step(input(0, -1), &Flat, SEA);
+        let p_t4 = character.position();
+        let spd_t4 = (p_t4.x - p_t3.x) / DT;
+        assert!(
+            (spd_t4 - 7.10).abs() < 0.25,
+            "sheathed brief-stop reversal must fire SPRINT_180_CURVE_MPS[0] (~7.10 m/s) at T0+4, got {spd_t4:.2}"
+        );
+    }
+
+    #[test]
+    fn blocking_weapon_sprint_to_block_drops_to_zero_then_accelerates_without_lag() {
+        // Live 2026-12-05 (`live-20261205i` c=586, 640, 696, 780): pressing shield/weapon block
+        // while sprinting drops speed to `0.00 m/s` on the press tick and then accelerates at
+        // `25 m/s²` (`0.83 -> 1.67 -> 2.00 m/s`). Aiming weapons (`blocks_not_aims == false`)
+        // keep their normal coasting deceleration.
+        let mut blocker = Character::new(origin());
+        blocker.set_faces_camera(true);
+        blocker.set_blocks_not_aims(true);
+        for _ in 0..20 {
+            blocker.step(input(1, 0), &Flat, SEA);
+        }
+        let block_in = CharacterInput {
+            intent: Intent {
+                block: true,
+                ..Intent::of_keys(true, false, false, false)
+            },
+            yaw: 0.0,
+            dt_s: DT,
+        };
+        let p0 = blocker.position();
+        blocker.step(block_in, &Flat, SEA);
+        let p1 = blocker.position();
+        assert!(
+            (p1.y - p0.y).abs() < 0.001,
+            "block press tick must drop to 0.00 m/s, moved {:.4} m",
+            p1.y - p0.y
+        );
+        blocker.step(block_in, &Flat, SEA);
+        let p2 = blocker.position();
+        let v2 = (p2.y - p1.y) / DT;
+        assert!(
+            (v2 - 0.833).abs() < 0.05,
+            "first tick after block press must move ~0.83 m/s, got {v2:.3}"
+        );
+        blocker.step(block_in, &Flat, SEA);
+        let p3 = blocker.position();
+        let v3 = (p3.y - p2.y) / DT;
+        assert!(
+            (v3 - 1.667).abs() < 0.05,
+            "second tick after block press must move ~1.67 m/s, got {v3:.3}"
+        );
+    }
+
+    #[test]
+    fn resuming_from_nav_stop_into_perpendicular_direction_accelerates_at_twenty_mps2() {
+        // Live 2026-12-05 (`live-20261205i` c=4004..4010): resuming into a perpendicular key while
+        // still coasting from `Nav_Stop` accelerates 2D velocity at `20 m/s²` (`pace.acceleration_mps2`),
+        // not mid-sprint `42 m/s²` (which overshot by `0.38 m` in 6 ticks right before stairs).
+        let mut character = Character::new(origin());
+        character.set_faces_camera(true);
+        for _ in 0..20 {
+            character.step(input(1, 0), &Flat, SEA);
+        }
+        // Coast for 6 ticks (`Nav_Stop` -> speed ~1.8 m/s along +y).
+        for _ in 0..6 {
+            character.step(input(0, 0), &Flat, SEA);
+        }
+        let p_start = character.position();
+        // Press right (+x, perpendicular) for 6 ticks.
+        for _ in 0..6 {
+            character.step(input(0, 1), &Flat, SEA);
+        }
+        let p_end = character.position();
+        let dx = p_end.x - p_start.x;
+        // At 20 m/s²: ~0.39 m in 6 ticks (vs ~0.77 m at 42 m/s²).
+        assert!(
+            dx > 0.30 && dx < 0.50,
+            "perpendicular resume from Nav_Stop must travel ~0.39 m in 6 ticks, got {dx:.3} m"
+        );
     }
 }

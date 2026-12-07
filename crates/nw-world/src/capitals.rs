@@ -4,7 +4,10 @@
 
 use serde::Deserialize;
 
-use crate::height::TerrainCookie;
+use crate::height::{
+    CLIENT_DEFAULT_EDGE_NOISE, CLIENT_DEFAULT_EDGE_NOISE_FEATURE_SIZE,
+    CLIENT_DEFAULT_GROUND_NOISE_SCALE, TerrainCookie,
+};
 use crate::records::Capital;
 
 /// The slice name of a capital that is a plot, not a slice (`<PLOT>`). Observed: a plot often
@@ -49,7 +52,8 @@ struct CapitalJson {
     cookie: Option<CookieJson>,
 }
 
-/// A capital's `cookie`. A missing key reads as the client's default (`FUN_1469b55c0`): 0.
+/// A capital's `cookie`. A missing key reads as the client's default (`FUN_1469b55c0`): 0 for the
+/// radii and the blend, the `CLIENT_DEFAULT_*` values for the noise.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CookieJson {
@@ -59,6 +63,24 @@ struct CookieJson {
     outer_radius: f32,
     #[serde(default)]
     max_height_blend: f32,
+    #[serde(default = "default_edge_noise")]
+    edge_noise: f32,
+    #[serde(default = "default_edge_noise_feature_size")]
+    edge_noise_feature_size: f32,
+    #[serde(default = "default_ground_noise_scale")]
+    ground_noise_scale: f32,
+}
+
+fn default_edge_noise() -> f32 {
+    CLIENT_DEFAULT_EDGE_NOISE
+}
+
+fn default_edge_noise_feature_size() -> f32 {
+    CLIENT_DEFAULT_EDGE_NOISE_FEATURE_SIZE
+}
+
+fn default_ground_noise_scale() -> f32 {
+    CLIENT_DEFAULT_GROUND_NOISE_SCALE
 }
 
 #[derive(Deserialize)]
@@ -97,6 +119,9 @@ pub fn parse_capitals_and_cookies(bytes: &[u8]) -> Result<CapitalsRead, serde_js
                 inner_radius: cookie.inner_radius,
                 outer_radius: cookie.outer_radius,
                 max_height_blend: cookie.max_height_blend,
+                edge_noise: cookie.edge_noise,
+                edge_noise_feature_size: cookie.edge_noise_feature_size,
+                ground_noise_scale: cookie.ground_noise_scale,
             });
         }
         read.capitals.push(Capital {
@@ -231,6 +256,9 @@ mod tests {
                 inner_radius: 0.0,
                 outer_radius: 27.0,
                 max_height_blend: 1.0,
+                edge_noise: 0.1,
+                edge_noise_feature_size: CLIENT_DEFAULT_EDGE_NOISE_FEATURE_SIZE,
+                ground_noise_scale: CLIENT_DEFAULT_GROUND_NOISE_SCALE,
             }]
         );
         assert!(

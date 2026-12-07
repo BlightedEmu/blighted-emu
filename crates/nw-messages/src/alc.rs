@@ -762,9 +762,9 @@ impl SlayerState {
     /// The slayer state of the action `input` the client started, in ALC state `started`. The
     /// state (child 13) goes only with an action of the second slot: in the retail newchar capture
     /// all 7 actions with a second sequence carried 13, 16 and 18, and none of the 78 without one
-    /// carried 13, even when the client's state changed (206408 ms: state 10 after 27). An echoed
-    /// 13 = 10 left the client in its attack state, and it then refused to start the Thorpe
-    /// cutscene (live 2026-09-18, Inferred).
+    /// carried 13. The sender adds the state of an action that plays in another state than the
+    /// one it sent last (Observed, 1,214 retail ledgers, 2026-12-02: 44,440 of 44,869 such own
+    /// starts carried 13, 33,058 of 33,845 in the same state none).
     pub fn of_input(input: SlayerInput, started: u16) -> Self {
         let second_plays = input.second_sequence != 0;
         Self {
@@ -1866,14 +1866,45 @@ impl AlcState {
     /// Returns [`MessageError`] when the body does not walk or a value does not fit the prefix
     /// code.
     pub fn with_upper_slots(self, slots: UpperSlots) -> Result<Self, MessageError> {
+        if slots == UpperSlots::default() {
+            return Ok(self);
+        }
+        self.with_slot0_children(slots.children()?)
+    }
+
+    /// The same own state of slot 0 alone with the time into the sequence of each slayer slot
+    /// past the first that plays (`times`): each time child takes the place of the same child of
+    /// the state. Call it after [`AlcState::with_upper_slots`] and before
+    /// [`AlcState::with_footing`]: a body that sends slot 1 stays as it is.
+    ///
+    /// Observed (own states of `retail-2026-11-30-monarchs-pirate-camp-sleeping-navigator`):
+    /// child 4 went in 8,404 own states: in the state of a second-slot start (`4=7f 16=23
+    /// 17=410a 18=962b`), then in every state with a new time while the slot played (`82`, `85`,
+    /// `89`, in step with the first slot's child 2), with a new absolute part about every 2 s
+    /// (`4=7f 5=441a`, `461a`, `480d`), and in the state of the slot's end (`4=7c 16=2d`); none
+    /// after it. Ours sent the byte only with a slot change and its echoes: the client knew a
+    /// cast, a draw or an aim had started but not how far it had played.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MessageError`] when the body does not walk.
+    pub fn with_upper_times(self, times: UpperSequenceTimes) -> Result<Self, MessageError> {
+        if times == UpperSequenceTimes::default() {
+            return Ok(self);
+        }
+        self.with_slot0_children(times.children())
+    }
+
+    /// This state of slot 0 alone with the children `added`, each in the place of the same child
+    /// of the state; a body that sends slot 1 stays as it is.
+    fn with_slot0_children(self, added: Vec<(usize, Vec<u8>)>) -> Result<Self, MessageError> {
         let has_slot1 = self
             .bytes
             .first()
             .is_none_or(|mask| mask & SLOT_BITS[1] != 0);
-        if has_slot1 || slots == UpperSlots::default() {
+        if has_slot1 {
             return Ok(self);
         }
-        let added = slots.children()?;
         let mut children: Vec<(usize, Vec<u8>)> = self
             .slot0_children()?
             .into_iter()
@@ -2581,6 +2612,81 @@ mod tests {
         assert_eq!(plain().with_footing(None, None), plain(), "no change");
         let spawn = both.clone().with_footing(Some(0), Some(0));
         assert_eq!(spawn, both, "a body with slot 1 keeps it");
+    }
+
+    #[test]
+    fn an_own_step_carries_the_time_into_its_second_slot_as_retail() {
+        // Retail (`retail-2026-11-30-monarchs-pirate-camp-sleeping-navigator`, own states): a
+        // second-slot start `4=7f 16=23 17=410a 18=962b`, then `4=82` alone, and a new absolute
+        // part `4=7f 5=441a`.
+        const CAST_STATE: u64 = 0x23;
+        const CAST_RECORD: u16 = 0x410a;
+        const CAST_SEQUENCE: u64 = 2859;
+        const ECHO_REL: u8 = 0x81;
+        const PLAYING_REL: u8 = 0x82;
+        const NEW_ABS: u16 = 0x441a;
+        let stamp = AlcStamp {
+            id: 0x0102,
+            anchor_us: 0,
+            offset_ms: 0x0304,
+        };
+        let plain =
+            || AlcState::own_step(stamp, None, None, false, None, None, None).expect("step");
+        let second = |rel, abs| UpperSequenceTimes([Some(SequenceTime { rel, abs }), None, None]);
+        let child = |state: &AlcState, index: usize| {
+            state
+                .slot0_children()
+                .expect("walks")
+                .into_iter()
+                .find(|(child, _)| *child == index)
+                .map(|(_, bytes)| bytes)
+        };
+        let [rel, abs] = [
+            UPPER_SEQUENCE_TIME_REL_CHILDREN[0],
+            UPPER_SEQUENCE_TIME_ABS_CHILDREN[0],
+        ];
+        let start = UpperSlots {
+            second: SlotChange {
+                state: Some(CAST_STATE),
+                started: Some(CAST_RECORD),
+                sequence: Some(CAST_SEQUENCE),
+            },
+            ..UpperSlots::default()
+        };
+        let started = plain()
+            .with_upper_slots(UpperSlots {
+                time: Some(ECHO_REL),
+                ..start
+            })
+            .expect("slots")
+            .with_upper_times(second(SEQUENCE_TIME_REL_ZERO, None))
+            .expect("times");
+        assert_eq!(
+            child(&started, rel),
+            Some(vec![SEQUENCE_TIME_REL_ZERO]),
+            "the clock's byte takes the place of the change's own"
+        );
+        assert_eq!(
+            child(&started, SECOND_SLAYER_STARTED_CHILD),
+            Some(vec![0x41, 0x0a])
+        );
+        assert_eq!(child(&started, abs), None);
+        let playing = plain()
+            .with_upper_times(second(PLAYING_REL, None))
+            .expect("times");
+        assert_eq!(child(&playing, rel), Some(vec![PLAYING_REL]));
+        let renewed = plain()
+            .with_upper_times(second(SEQUENCE_TIME_REL_ZERO, Some(NEW_ABS)))
+            .expect("times");
+        assert_eq!(child(&renewed, rel), Some(vec![SEQUENCE_TIME_REL_ZERO]));
+        assert_eq!(child(&renewed, abs), Some(vec![0x44, 0x1a]));
+        assert_eq!(
+            plain()
+                .with_upper_times(UpperSequenceTimes::default())
+                .expect("none"),
+            plain(),
+            "no slot plays: no change"
+        );
     }
 
     #[test]

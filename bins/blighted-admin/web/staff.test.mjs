@@ -76,6 +76,7 @@ test('an economy row shows its coins in whole coins and its item change', () => 
 test('the character list takes a part of a name, and an offline move needs a place and a reason', () => {
   assert.equal(charactersUrl(''), '/api/staff/characters');
   assert.equal(charactersUrl(' ma '), '/api/staff/characters?search=ma');
+  assert.equal(charactersUrl('ma', 500), '/api/staff/characters?search=ma&limit=500');
   assert.match(moveOfflineRequest('', ['1', '2', '3'], 'stuck').error, /character id/);
   assert.match(moveOfflineRequest(CHARACTER, ['1', '2', '3'], ' ').error, /reason/);
   assert.match(moveOfflineRequest(CHARACTER, ['1', '', '3'], 'stuck').error, /numbers/);

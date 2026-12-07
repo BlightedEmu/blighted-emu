@@ -638,6 +638,11 @@ impl SimWorld {
             };
             let splashed =
                 centre.map_or_else(Vec::new, |centre| self.splashed(&flight, centre, first));
+            if flight.damage_id.as_deref() == Some("Musket_Trap_Toss")
+                && let Some(land_at) = centre
+            {
+                self.place_musket_trap(&flight.attacker, land_at, now_ms);
+            }
             let first = first.into_iter().map(|target| (target, true));
             for (target, paced) in first.chain(splashed.into_iter().map(|other| (other, false))) {
                 let Some(damage_id) = &flight.damage_id else {
@@ -694,7 +699,8 @@ impl SimWorld {
     }
 
     /// Puts the spell `effects` of player `source`, whose connection is `attacker`, on the
-    /// living target `target` of its attack: a mob, or a player.
+    /// living target `target` of its attack: a mob, with the caster's damage base
+    /// ([`SimWorld::spell_damage_base`]), or a player.
     pub(super) fn spell_effects_on_target(
         &mut self,
         attacker: &ConnectionRef,
@@ -706,8 +712,12 @@ impl SimWorld {
             let alive = self
                 .mob_states()
                 .any(|(mob, _, state)| mob == target && state.health > 0);
+            let damage_base = self
+                .by_connection
+                .get(attacker)
+                .map_or(0.0, |caster| self.spell_damage_base(*caster));
             if alive {
-                self.spell_effects_on_mob(target, effects, source, false);
+                self.spell_effects_on_mob(target, effects, (source, damage_base), false);
             }
             return;
         }

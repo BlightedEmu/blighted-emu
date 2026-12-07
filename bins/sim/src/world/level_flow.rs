@@ -38,6 +38,11 @@ const LATER_ENTRY_VERSION: u64 = 0;
 /// The achievement of the Rise of the Angry Earth expansion; every account of this server has it
 /// (retail sets it 5 s after login).
 const EXPANSION_UNLOCK: &str = "Expansion_2023_Unlock";
+/// The achievement of the retracted `CutlassKeysRetraction` milestone modal
+/// (`PlayerMilestoneModalStaticData`). Without it the client opens UI screen `0x8d922292` 3 s
+/// after login and leaves `IsHudScreenActive` false until another screen opens and closes, which
+/// suppresses `attack_primary_hold` every tick (live 2026-12-04, `FUN_14696a640`, `FUN_14248a190`).
+const CUTLASS_KEYS_RETRACTION_UNLOCK: &str = "10_CutlassKeysUnlock_Modal";
 /// The version of the first full achievement state (retail value).
 const FIRST_ACHIEVEMENT_VERSION: u64 = 3;
 
@@ -46,6 +51,9 @@ const FIRST_ACHIEVEMENT_VERSION: u64 = 3;
 pub struct AchievementRules {
     indexes: AchievementIndexes,
     expansion: Option<u32>,
+    /// The bit of [`CUTLASS_KEYS_RETRACTION_UNLOCK`], set on spawn so the client never opens the
+    /// retracted modal screen (`0x8d922292`).
+    cutlass_keys_retraction: Option<u32>,
     /// The bit of each archetype pick, by backstory id.
     archetypes: HashMap<String, u32>,
 }
@@ -71,6 +79,7 @@ impl AchievementRules {
     pub fn of(indexes: &AchievementIndexes, archetype_unlocks: &[(String, String)]) -> Self {
         Self {
             expansion: indexes.index(EXPANSION_UNLOCK),
+            cutlass_keys_retraction: indexes.index(CUTLASS_KEYS_RETRACTION_UNLOCK),
             archetypes: archetype_unlocks
                 .iter()
                 .filter_map(|(backstory, achievement)| {
@@ -233,7 +242,7 @@ impl LevelFlow {
             changes: Vec::new(),
         };
         let archetype = backstory.and_then(|backstory| rules.archetypes.get(backstory).copied());
-        for bit in [rules.expansion, archetype]
+        for bit in [rules.expansion, rules.cutlass_keys_retraction, archetype]
             .into_iter()
             .flatten()
             .chain(carried.iter().copied())
@@ -430,6 +439,7 @@ impl LevelFlow {
             ClientFacetMsg::AckLevelInfo { .. }
             | ClientFacetMsg::QteCompleted { .. }
             | ClientFacetMsg::UiScreenOpened { .. }
+            | ClientFacetMsg::RequestUnlockMilestoneModal { .. }
             | ClientFacetMsg::TimeSyncRequest { .. }
             | ClientFacetMsg::SwapItems { .. }
             | ClientFacetMsg::UnequipItem { .. }
@@ -621,6 +631,31 @@ mod tests {
         assert!(bit(&first, EXPANSION_BIT));
         assert!(bit(&first, WARMONGER_BIT));
         assert!(!bit(&first, INTRO_UNLOCK_BIT));
+        assert_eq!(flow.take_achievement_changes(), None);
+    }
+
+    #[test]
+    fn a_player_starts_with_the_cutlass_keys_retraction_modal_unlocked() {
+        const RETRACTION_BIT: u32 = 15_001;
+        let indexes = AchievementIndexes::build([
+            (EXPANSION_UNLOCK.to_owned(), EXPANSION_BIT),
+            (CUTLASS_KEYS_RETRACTION_UNLOCK.to_owned(), RETRACTION_BIT),
+        ]);
+        let rules = AchievementRules::of(&indexes, &[]);
+        let mut flow = LevelFlow::after_level_info(
+            ENTITY,
+            LevelInfoChangedMsg::of_level(OPEN_WORLD_LEVEL, LOGIN_CLIENT_CONTEXT, NOW, PHASE),
+            NOW,
+            0,
+            &rules,
+            false,
+            None,
+            &[],
+            0,
+        );
+        let first = flow.first_achievements();
+        assert!(bit(&first, EXPANSION_BIT));
+        assert!(bit(&first, RETRACTION_BIT));
         assert_eq!(flow.take_achievement_changes(), None);
     }
 

@@ -1132,6 +1132,7 @@ impl Tutorial {
             }
             ClientFacetMsg::AckLevelInfo { .. }
             | ClientFacetMsg::UiScreenOpened { .. }
+            | ClientFacetMsg::RequestUnlockMilestoneModal { .. }
             | ClientFacetMsg::TimeSyncRequest { .. }
             | ClientFacetMsg::LookingThroughLoadout { .. }
             | ClientFacetMsg::SwapItems { .. }
@@ -1635,7 +1636,9 @@ pub(crate) mod tests {
                 gear_score: 0,
             },
         ));
-        let data = CombatData::build(source, &CombatRows::default()).expect("rows");
+        let data = crate::combat::test_support::with_runner_tables(
+            CombatData::build(source, &CombatRows::default()).expect("rows"),
+        );
         committed().combat_settings(
             Arc::new(data),
             Arc::from([]),

@@ -224,7 +224,7 @@ mod tests {
     use nw_messages::item_calls::LOCATION_BAG;
     use nw_messages::paperdoll::slot;
 
-    use super::super::tests::{BACKSTORY, CHARACTER, FLINT, SWORD, kits};
+    use super::super::tests::{FLINT, SWORD, kits, starter_gear};
     use super::*;
     use crate::world::gear::ItemReason;
 
@@ -245,7 +245,7 @@ mod tests {
     }
 
     fn gear() -> Gear {
-        Gear::starter(&kits(), CHARACTER, Some(BACKSTORY)).expect("gear")
+        starter_gear().expect("gear")
     }
 
     fn sword(gear: &Gear) -> &Stack {

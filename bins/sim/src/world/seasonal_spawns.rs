@@ -19,19 +19,55 @@
 //! schedule constraint, and retail showed the presents on 2026-11-30. A sim keeps the share of a
 //! group's live count that its share of the group's locations gives. A gathered present goes at
 //! once (its slice's own delayed event was not timed).
+//!
+//! # Gimmick spawn groups (explosive barrels)
+//!
+//! The same file's gimmick groups ([`nw_world::seasonal_spawns::GimmickSpawnGroup`]) have no
+//! schedule: the sim keeps their live count standing all the time, by the same rule
+//! ([`SimWorld::keep_group`]). Each barrel is a start object with retail's own members that
+//! takes the players' hits and breaks (the barrel rows of the encounter objects file,
+//! `DEFENDED_OBJECTS` of [`super::encounter_roots`]: its card, health, break and end).
+//!
+//! **Observed** (own retail capture of 2026-11-30, the pirate shore camp of Monarch's Bluffs):
+//! - A barrel is its own entity with the card of `gimmick_static_pirate_explosive_barrel_10_12mb06`
+//!   (asset `0fe19e4f...`), a position, three vitals states (`Explosive_Barrel_10_12MB06`, level
+//!   10, 48 health), two damage receivers and two delayed events (3648112.30 s at 6852.78,
+//!   2314.38, the group's location at -2.22, 28.38; 17 such places, none at the capital). Its
+//!   place is the location's, height too (the raw height 4445 there is 42.44 m, the capital's
+//!   42 m and the location's 0.44 m).
+//! - One hit of the player broke each of 10 barrels (3648140.07 s to 3648515.80 s).
+//! - 3.04 s to 3.07 s after that hit (10 of 10) came the card of
+//!   `gimmick_static_pirate_explosive_barrel_explosion` (asset `5d758eab...`) at the barrel's
+//!   place: a position with no turn on component 1 (`010d0101...`), a delayed event of 0.1 s on
+//!   component 2 (`02833101032e6600`) that completed 0.08 s later, and one of 2 s on component
+//!   4 (`0483310103400000`; 3648143.135 s).
+//! - The level has two vitals spawns of the barrel at the group's capital; no barrel stood there.
+//!
+//! **Inferred**: the barrel's 3.0 s delayed event is the fuse ([`FUSE_MS`]); the explosion's row
+//! hits the players in its radius as a hit of the barrel ([`SimWorld::land_area_impact`]).
+//!
+//! **Unknown**: whether the explosion hurts mobs and other barrels (the capture holds the hits
+//! on the own player only, and the player took none).
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use nw_sim_core::Position;
-use nw_world::seasonal_spawns::SeasonalSpawnGroup;
+use nw_ai::data::DelayedEvent;
+use nw_sim_core::{Damage, Position, mob_hit};
+use nw_world::seasonal_spawns::{GimmickExplosion, GimmickSpawnGroup, SeasonalSpawnGroup};
+
+use crate::combat::AttackOutcome;
 
 use super::SimWorld;
+use super::mob_shot::AreaImpact;
 
 /// Milliseconds in one second.
 const MS_PER_SECOND: f32 = 1_000.0;
 /// The time between two looks at the groups.
 const CHECK_INTERVAL_MS: u64 = 1_000;
+/// The time from the hit that breaks a gimmick object to its explosion (module doc: the
+/// object's 3.0 s delayed event; retail's explosion card came 3.04 s to 3.07 s after the hit).
+const FUSE_MS: u64 = 3_000;
 
 /// The seasonal spawn groups as this sim runs them, in the order of the content's groups.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -39,17 +75,38 @@ pub(super) struct SeasonalRuns {
     groups: Vec<GroupRun>,
     /// When the groups were last looked at.
     checked_at_ms: Option<u64>,
+    /// The gimmick groups' runs, in the order of the content's; `None` before their first tick.
+    gimmicks: Option<Vec<GimmickRun>>,
+    /// When the gimmick groups were last kept at their live count.
+    gimmicks_kept_at_ms: Option<u64>,
+}
+
+/// One gimmick group's run.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct GimmickRun {
+    run: GroupRun,
+    /// Its broken objects, until they go.
+    fuses: Vec<Fuse>,
+}
+
+/// A broken gimmick object: it explodes [`FUSE_MS`] after its break.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Fuse {
+    object: u64,
+    at: Position,
+    explodes_ms: u64,
+    exploded: bool,
 }
 
 /// One group's run.
 #[derive(Debug, Clone, Default, PartialEq)]
 struct GroupRun {
-    /// Its schedule was open at the last look.
-    open: bool,
     /// The start object standing at each taken location (the location's index in the group).
     standing: HashMap<usize, u64>,
     /// When each spawn it owes is due.
     due_ms: Vec<u64>,
+    /// The content had no object of its slice at the last spawn (said once in the log).
+    slice_missing: bool,
 }
 
 impl SimWorld {
@@ -86,9 +143,164 @@ impl SimWorld {
         }
     }
 
-    /// Keeps open group `group` at its live count at `now_ms`: every object when its schedule
-    /// opened, then one for each spawn that is due; an object that went owes a spawn after the
-    /// group's respawn time.
+    /// Runs the gimmick spawn groups at `now_ms` (module doc): a broken object explodes and
+    /// goes, and each group is kept at its live count. Gives the hits of the explosions. Only
+    /// the open world has them.
+    pub(super) fn tick_gimmick_spawns(&mut self, now_ms: u64) -> Vec<AttackOutcome> {
+        if self.is_tutorial() || self.settings.instance_role {
+            return Vec::new();
+        }
+        let content = Arc::clone(&self.content);
+        let groups = &content.seasonal_spawns.gimmicks;
+        if groups.is_empty() {
+            return Vec::new();
+        }
+        let mut runs = match self.seasonal.gimmicks.take() {
+            Some(runs) => runs,
+            // The open world builds its start objects table in its first tick, after this
+            // call: the runs start at the first look that has the table, as the level spawns
+            // that get no mob are named by the table's objects.
+            None if !self.encounter_objects.has_kinds() => return Vec::new(),
+            None => self.start_gimmicks(groups),
+        };
+        let keep = self
+            .seasonal
+            .gimmicks_kept_at_ms
+            .is_none_or(|at_ms| now_ms >= at_ms.saturating_add(CHECK_INTERVAL_MS));
+        if keep {
+            self.seasonal.gimmicks_kept_at_ms = Some(now_ms);
+        }
+        let mut hits = Vec::new();
+        for (group, run) in groups.iter().zip(&mut runs) {
+            hits.extend(self.burn_fuses(group, run, now_ms));
+            if keep {
+                self.keep_group(&group.spawns, &mut run.run, now_ms);
+            }
+        }
+        self.seasonal.gimmicks = Some(runs);
+        hits
+    }
+
+    /// The runs of the gimmick groups `groups`, none standing yet: the level spawns at their
+    /// capitals, and those of their objects' vitals ids, get no mob from now on
+    /// ([`crate::mobs::Mobs::set_area_groups`]).
+    ///
+    /// **Observed** (local bot stack, 2026-12-01, bot ledger at 27.175 s): with the runs
+    /// started before the table was built, the table named no vitals id, and the two level
+    /// spawns of the boat landing (6766.87, 2175.18) went out as mobs with a creature's card.
+    fn start_gimmicks(&mut self, groups: &[GimmickSpawnGroup]) -> Vec<GimmickRun> {
+        self.mobs.set_area_groups(
+            groups.iter().map(|group| place(group.capital)).collect(),
+            self.encounter_objects.player_target_vitals(),
+        );
+        vec![GimmickRun::default(); groups.len()]
+    }
+
+    /// The broken objects of `group` at `now_ms`: one that broke since the last look gets its
+    /// fuse, and one whose fuse ran out explodes. Gives the hits of the explosions.
+    fn burn_fuses(
+        &mut self,
+        group: &GimmickSpawnGroup,
+        run: &mut GimmickRun,
+        now_ms: u64,
+    ) -> Vec<AttackOutcome> {
+        for object in run.run.standing.values() {
+            if run.fuses.iter().any(|fuse| fuse.object == *object) {
+                continue;
+            }
+            if let Some((at, broken_ms)) = self.encounter_objects.broken_at(*object) {
+                run.fuses.push(Fuse {
+                    object: *object,
+                    at,
+                    explodes_ms: broken_ms.saturating_add(FUSE_MS),
+                    exploded: false,
+                });
+            }
+        }
+        let mut hits = Vec::new();
+        for fuse in &mut run.fuses {
+            if fuse.exploded || now_ms < fuse.explodes_ms {
+                continue;
+            }
+            fuse.exploded = true;
+            if let Some(explosion) = &group.explosion {
+                hits.extend(self.explode(explosion, fuse.object, fuse.at, now_ms));
+            }
+        }
+        run.fuses
+            .retain(|fuse| !fuse.exploded || self.encounter_objects.stands(fuse.object));
+        hits
+    }
+
+    /// The explosion `explosion` of gimmick object `object` at `at` at `now_ms`: its entity
+    /// spawns with no turn and its row hits the players in its radius.
+    fn explode(
+        &mut self,
+        explosion: &GimmickExplosion,
+        object: u64,
+        at: Position,
+        now_ms: u64,
+    ) -> Vec<AttackOutcome> {
+        let delayed_events: Vec<DelayedEvent> = explosion
+            .delayed_events
+            .iter()
+            .map(|event| DelayedEvent {
+                component: event.component,
+                delay_s: event.delay_s,
+            })
+            .collect();
+        let impact = AreaImpact {
+            asset: explosion.asset,
+            table: &explosion.table,
+            row: &explosion.row,
+            radius_m: explosion.radius_m,
+            ownership_component: explosion.ownership_component,
+            position_component: explosion.position_component,
+            delayed_events: &delayed_events,
+        };
+        let mut hits = self.land_area_impact(object, (at, None), &impact, None, now_ms);
+        if let Some((attack, _)) = self.hit_source(object)
+            && let Some(row) = self
+                .combat
+                .data
+                .mob_attack(&explosion.table, &explosion.row)
+        {
+            let blast = (f64::from(mob_hit(&attack, 0.0).amount) * row.coefficient).round() as u32;
+            if blast > 0 {
+                for mob in self.living_mobs_within(at, explosion.radius_m) {
+                    if let Some((damage, left)) = self
+                        .mobs
+                        .get_mut(mob)
+                        .map(|m| (m.health.take(blast), m.health.current()))
+                    {
+                        tracing::debug!(mob, attacker = object, amount = blast, left, "mob hurt");
+                        let outcome = match damage {
+                            Damage::Killed => {
+                                self.mobs.died(mob, now_ms);
+                                AttackOutcome::Killed { target: mob }
+                            }
+                            Damage::Hurt | Damage::AlreadyDead => AttackOutcome::Hit {
+                                target: mob,
+                                amount: blast,
+                            },
+                        };
+                        hits.push(outcome);
+                    }
+                }
+            }
+        }
+        hits
+    }
+
+    /// Keeps open group `group` at this sim's share of its live count at `now_ms`: an object
+    /// that went owes a spawn after the group's respawn time, and every other object the share
+    /// lacks spawns at once (the first look, and each look after the sim's cells grew). An
+    /// object at a location this sim does not own goes: that cell's sim keeps it.
+    ///
+    /// **Observed** (local bot stack, 2026-12-01): a sim's first tick runs before the director
+    /// gives it its cells, so its first look at a group owns no location. A rule that spawned
+    /// the whole share only at the first look left every group that is open at the start (the
+    /// gimmick groups) empty for the sim's whole run.
     fn keep_group(&mut self, group: &SeasonalSpawnGroup, run: &mut GroupRun, now_ms: u64) {
         let own: Vec<usize> = group
             .locations
@@ -98,41 +310,59 @@ impl SimWorld {
             .map(|(index, _)| index)
             .collect();
         let wanted = own_share(group.live_count, own.len(), group.locations.len());
-        let objects = &self.encounter_objects;
+        run.standing.retain(|index, number| {
+            let kept = own.contains(index);
+            if !kept {
+                self.encounter_objects.remove(*number);
+            }
+            kept
+        });
         let before = run.standing.len();
-        run.standing.retain(|_, number| objects.stands(*number));
+        run.standing
+            .retain(|_, number| self.encounter_objects.stands(*number));
         for _ in run.standing.len()..before {
             let wait_ms = self.respawn_wait_ms(group);
             run.due_ms.push(now_ms.saturating_add(wait_ms));
         }
-        let mut spawns = if run.open {
-            let owed = run.due_ms.len();
-            run.due_ms.retain(|due_ms| now_ms < *due_ms);
-            owed - run.due_ms.len()
-        } else {
-            run.open = true;
-            run.due_ms.clear();
-            wanted.saturating_sub(run.standing.len())
-        };
+        run.due_ms.retain(|due_ms| now_ms < *due_ms);
+        let lacking = wanted.saturating_sub(run.standing.len() + run.due_ms.len());
         let mut free: Vec<usize> = own
             .into_iter()
             .filter(|index| !run.standing.contains_key(index))
             .collect();
-        while spawns > 0 && !free.is_empty() && run.standing.len() < wanted {
+        let mut first_place = None;
+        let mut spawned = 0_usize;
+        while spawned < lacking && !free.is_empty() {
             let pick = self
                 .dice
                 .below(u32::try_from(free.len()).unwrap_or(u32::MAX));
             let index = free.swap_remove(usize::try_from(pick).unwrap_or_default());
             let location = &group.locations[index];
-            let Some(number) =
+            let object =
                 self.encounter_objects
-                    .spawn(&group.slice, location.position, location.yaw_deg)
-            else {
-                tracing::warn!(slice = %group.slice, "seasonal slice is no start object of the table");
-                return;
+                    .spawn(&group.slice, location.position, location.yaw_deg);
+            let Some(number) = object else {
+                if !run.slice_missing {
+                    tracing::warn!(slice = %group.slice, "the content has no object of a spawn group's slice");
+                }
+                run.slice_missing = true;
+                break;
             };
+            run.slice_missing = false;
             run.standing.insert(index, number);
-            spawns -= 1;
+            first_place.get_or_insert(location.position);
+            spawned += 1;
+        }
+        if let Some(first_place) = first_place {
+            tracing::info!(
+                group = %group.name,
+                slice = %group.slice,
+                spawned,
+                standing = run.standing.len(),
+                wanted,
+                ?first_place,
+                "spawn group objects spawned"
+            );
         }
     }
 
@@ -179,9 +409,18 @@ mod tests {
     use nw_content::town_props::TownProps;
     use nw_world::seasonal_spawns::{SeasonalSpawns, SpawnLocation};
 
+    use nw_messages::{BundleMember, MemberState, ServerMessage};
+    use nw_reflect::Envelope;
+    use nw_world::seasonal_spawns::ExplosionEvent;
+
     use super::super::encounter_roots::EncounterObjects;
-    use super::super::tests::{CELL_M, table, world_with_spawns};
+    use super::super::encounter_roots::tests::{BARREL_HEALTH, BARREL_SLICE, barrel_table};
+    use super::super::tests::{CELL_M, connection, join, table, test_spawn, world_with_spawns};
     use super::*;
+    use crate::combat::AttackRefusal;
+    use crate::mob_ai::test_support::{TEST_MOB_ROW, TEST_MOB_TABLE};
+    use crate::mobs::mob_entity;
+    use crate::world::Vitals;
 
     const SCHEDULE: &str = "EventWinter";
     const SLICE: &str = "slices/holiday/winterconvergence/activities/lostpresent/winterconv_activity_lostpresent_standard_00.dynamicslice";
@@ -282,6 +521,347 @@ mod tests {
                 .iter()
                 .all(|number| !world.encounter_objects.stands(*number))
         );
+    }
+
+    #[test]
+    fn a_group_open_before_the_sim_has_its_cells_fills_up_when_they_come() {
+        let mut world = winter_world();
+        world
+            .set_table(&table(&["sim-b", "sim-c"]))
+            .expect("a table without this sim");
+        let unix_ms = world.unix_now_ms();
+        world.open_schedule(SCHEDULE, ONE_HOUR, unix_ms);
+        world.tick_seasonal_spawns(NOW);
+        assert!(standing(&world).is_empty(), "no cell, no object");
+        world.set_table(&table(&["sim-a", "sim-b"])).expect("table");
+        world.tick_seasonal_spawns(NOW + CHECK_INTERVAL_MS);
+        assert_eq!(standing(&world).len(), 2, "the live count");
+    }
+
+    /// The capital of the test gimmick group, where the level has its spawn.
+    const CAPITAL_X: f32 = CELL_M / 2.0;
+    /// `gimmick_static_pirate_explosive_barrel_10_12mb06.dynamicslice` and its explosion (asset
+    /// GUIDs of build 25810808).
+    const BARREL_ASSET: [u8; 16] = [
+        0x0f, 0xe1, 0x9e, 0x4f, 0x7a, 0x29, 0x57, 0x8c, 0xb5, 0xb0, 0x60, 0x15, 0xce, 0xab, 0x6b,
+        0x53,
+    ];
+    const EXPLOSION_ASSET: [u8; 16] = [
+        0x5d, 0x75, 0x8e, 0xab, 0x1c, 0x54, 0x51, 0xf2, 0xb6, 0xaf, 0xb3, 0xa2, 0x72, 0x76, 0xad,
+        0xca,
+    ];
+    /// The retail explosion's radius and its states: the position on 1, a delayed event of
+    /// 0.1 s on 2 and one of 2 s on 4.
+    const EXPLOSION_RADIUS_M: f32 = 5.0;
+    const EXPLOSION_POSITION: u64 = 1;
+    const EXPLOSION_EVENTS: [(u64, f32); 2] = [(2, 0.1), (4, 2.0)];
+    /// The live count, locations and respawn time of the test gimmick group.
+    const BARRELS: u32 = 2;
+    const BARREL_PLACES: usize = 3;
+    const BARREL_RESPAWN_S: f32 = 8.0;
+    const BARREL_RESPAWN_MS: u64 = 8_000;
+    /// The first location is this far east of the capital, and each next one a metre more.
+    const FIRST_PLACE_M: f32 = 10.0;
+    /// The time of one sim tick.
+    const TICK_MS: u64 = 33;
+    /// A second level spawn of the barrel's vitals id stands this far east of the capital (an
+    /// encounter's barrel entry).
+    const ENCOUNTER_M: f32 = 40.0;
+    /// The barrel's last delayed event ends this long after its break (retail: 3.5 s).
+    const END_MS: u64 = 3_500;
+    /// The server time of the test ticks (ms since 2000-01-01).
+    const SERVER_MS: u64 = 834_931_103_792;
+    /// A light sword swing of the test combat rows.
+    const LIGHT: &str = "1H_Sword_Attack1";
+
+    /// A world of `sim-a` with the level spawn of a gimmick group at its capital and one more of
+    /// its vitals id [`ENCOUNTER_M`] east of it, the group
+    /// with [`BARREL_PLACES`] locations in the cell, and player 1 at the second location. The
+    /// barrel is retail's row, its vitals named as the level spawn's (the test world's rows).
+    fn barrel_world() -> SimWorld {
+        let spawn = test_spawn(CAPITAL_X);
+        let barrel_vitals = Some((spawn.vitals_id, spawn.level));
+        let mut world = world_with_spawns(vec![spawn, test_spawn(CAPITAL_X + ENCOUNTER_M)]);
+        world.set_table(&table(&["sim-a", "sim-b"])).expect("table");
+        world.encounter_objects = EncounterObjects::build(&barrel_table(barrel_vitals));
+        join(&mut world, 1, CAPITAL_X + FIRST_PLACE_M + 1.0);
+        let mut content = (*world.content).clone();
+        content.seasonal_spawns.gimmicks = vec![GimmickSpawnGroup {
+            capital: [CAPITAL_X, 10.0, 50.0],
+            asset: BARREL_ASSET,
+            spawns: SeasonalSpawnGroup {
+                schedule: String::new(),
+                name: "Barrels".to_owned(),
+                slice: BARREL_SLICE.to_owned(),
+                live_count: BARRELS,
+                respawn_s: [BARREL_RESPAWN_S, BARREL_RESPAWN_S],
+                locations: (0..BARREL_PLACES)
+                    .map(|index| {
+                        // Three places a metre apart.
+                        #[allow(clippy::cast_precision_loss, reason = "an index below three")]
+                        let step = index as f32;
+                        SpawnLocation {
+                            position: [CAPITAL_X + FIRST_PLACE_M + step, 10.0, 50.0],
+                            yaw_deg: 0.0,
+                        }
+                    })
+                    .collect(),
+            },
+            explosion: Some(GimmickExplosion {
+                slice: "explosion.dynamicslice".to_owned(),
+                asset: EXPLOSION_ASSET,
+                table: TEST_MOB_TABLE.to_owned(),
+                row: TEST_MOB_ROW.to_owned(),
+                radius_m: EXPLOSION_RADIUS_M,
+                ownership_component: None,
+                position_component: Some(EXPLOSION_POSITION),
+                delayed_events: EXPLOSION_EVENTS
+                    .iter()
+                    .map(|(component, delay_s)| ExplosionEvent {
+                        component: *component,
+                        delay_s: *delay_s,
+                    })
+                    .collect(),
+            }),
+        }];
+        world.content = Arc::new(content);
+        world
+    }
+
+    fn barrels(world: &SimWorld) -> Vec<u64> {
+        let runs = world.seasonal.gimmicks.as_ref().expect("gimmick runs");
+        let mut numbers: Vec<u64> = runs[0].run.standing.values().copied().collect();
+        numbers.sort_unstable();
+        numbers
+    }
+
+    fn player_health(world: &mut SimWorld) -> u32 {
+        let entity = world.player_by_number(1).expect("player");
+        world
+            .world
+            .get::<Vitals>(entity)
+            .expect("vitals")
+            .health
+            .current()
+    }
+
+    /// The states of the explosion entities that stand: (component, state) of each.
+    fn explosions(world: &SimWorld) -> Vec<Vec<BundleMember>> {
+        world
+            .live_shots
+            .iter()
+            .filter_map(|shot| world.stations.members(shot.number))
+            .filter(|members| {
+                members.iter().any(|member| {
+                    matches!(&member.state, MemberState::GdeMetadata(card)
+                        if card.asset.is_some_and(|asset| asset.id == EXPLOSION_ASSET))
+                })
+            })
+            .map(<[BundleMember]>::to_vec)
+            .collect()
+    }
+
+    /// One tick of the start objects and the gimmick groups at `now_ms`: the explosions' hits.
+    fn step(world: &mut SimWorld, now_ms: u64) -> Vec<AttackOutcome> {
+        world.encounter_objects.tick(now_ms, SERVER_MS);
+        world.tick_gimmick_spawns(now_ms)
+    }
+
+    #[test]
+    fn a_gimmick_group_fills_up_when_the_sim_gets_its_cells_after_the_first_tick() {
+        let mut world = barrel_world();
+        let table_built = std::mem::take(&mut world.encounter_objects);
+        world
+            .set_table(&table(&["sim-b", "sim-c"]))
+            .expect("a table without this sim");
+        // The first tick: no start objects table yet and no cell.
+        step(&mut world, NOW);
+        assert!(
+            world.seasonal.gimmicks.is_none(),
+            "no run without the table"
+        );
+        world.encounter_objects = table_built;
+        step(&mut world, NOW + CHECK_INTERVAL_MS);
+        assert!(
+            barrels(&world).is_empty(),
+            "no object in a cell of another sim"
+        );
+        // The director gives the sim its cells: the whole share stands at the next look.
+        world.set_table(&table(&["sim-a", "sim-b"])).expect("table");
+        step(&mut world, NOW + 2 * CHECK_INTERVAL_MS);
+        let standing = barrels(&world);
+        assert_eq!(standing.len(), 2, "the live count");
+        assert!(
+            world.mobs.get(mob_entity(0)).is_none() && world.mobs.get(mob_entity(1)).is_none(),
+            "the table names the vitals id of the level spawns that get no mob"
+        );
+        // The sim loses its cells: its objects go, and they owe no spawn.
+        world
+            .set_table(&table(&["sim-b", "sim-c"]))
+            .expect("a table without this sim");
+        step(&mut world, NOW + 3 * CHECK_INTERVAL_MS);
+        assert!(barrels(&world).is_empty());
+        assert!(
+            standing
+                .iter()
+                .all(|number| !world.encounter_objects.stands(*number))
+        );
+        world.set_table(&table(&["sim-a", "sim-b"])).expect("table");
+        step(&mut world, NOW + 4 * CHECK_INTERVAL_MS);
+        assert_eq!(barrels(&world).len(), 2, "at once, with no respawn wait");
+    }
+
+    #[test]
+    fn a_gimmick_group_keeps_its_live_count_at_its_locations_and_none_at_its_capital() {
+        let mut world = barrel_world();
+        assert!(world.mobs.get(mob_entity(0)).is_some(), "the level spawn");
+        assert!(world.mobs.get(mob_entity(1)).is_some());
+        step(&mut world, NOW);
+        assert!(
+            world.mobs.get(mob_entity(0)).is_none(),
+            "no object stands at the capital"
+        );
+        assert!(
+            world.mobs.get(mob_entity(1)).is_none(),
+            "a level spawn of the barrel's vitals id is no mob at any place"
+        );
+        let standing = barrels(&world);
+        assert_eq!(standing.len(), 2, "the live count");
+        let targets: HashMap<u64, Position> = world.encounter_objects.player_targets().collect();
+        for barrel in &standing {
+            let at = targets.get(barrel).expect("a barrel that takes hits");
+            let east_m = at.x - CAPITAL_X - FIRST_PLACE_M;
+            assert!(
+                (0.0..3.0).contains(&east_m) && east_m.fract() == 0.0,
+                "{at:?}"
+            );
+            assert_eq!(
+                world.encounter_objects.slice_of(*barrel),
+                Some(BARREL_SLICE),
+                "a start object of the group's slice"
+            );
+        }
+        assert_eq!(
+            world.object_places().len(),
+            2,
+            "an attack meets each barrel"
+        );
+        // The cells come again: the level spawn still gets no mob.
+        world.mobs.set_cells(|_| true);
+        assert!(world.mobs.get(mob_entity(0)).is_none());
+    }
+
+    #[test]
+    fn a_barrel_a_player_breaks_explodes_after_its_fuse_and_another_comes() {
+        let mut world = barrel_world();
+        step(&mut world, NOW);
+        let first = barrels(&world);
+        let full = player_health(&mut world);
+        let card = world
+            .encounter_objects
+            .card_id_of(first[0])
+            .expect("the barrel's id");
+        // A player's hit lands on the barrel, and the player gets its 2071.
+        let lit = NOW + TICK_MS;
+        world.take_messages();
+        let hit = world.attack(&connection(1), first[0], LIGHT, lit);
+        let Ok(AttackOutcome::Hit { target, amount }) = hit else {
+            panic!("{hit:?}");
+        };
+        assert_eq!(target, first[0]);
+        assert_eq!(
+            world.encounter_objects.defended_health(first[0]),
+            Some(BARREL_HEALTH.saturating_sub(amount)),
+            "the barrel lost the hit's health"
+        );
+        let dealt: Vec<nw_messages::combat::DamageDealtMsg> = world
+            .take_messages()
+            .iter()
+            .flat_map(|outgoing| &outgoing.envelopes)
+            .filter_map(|bytes| {
+                match ServerMessage::from_envelope(&Envelope::decode(bytes).expect("envelope")) {
+                    Some(Ok(ServerMessage::DamageDealt(dealt))) => Some(dealt),
+                    _ => None,
+                }
+            })
+            .collect();
+        let [dealt] = dealt.try_into().expect("one 2071");
+        assert_eq!((dealt.raw_16, dealt.u64_c), card, "it names the barrel");
+        assert_eq!(dealt.items.len(), 1, "one damage item, as retail");
+        // The test world's hit may be weaker than a retail one: the barrel breaks now.
+        world.encounter_objects.hurt(first[0], BARREL_HEALTH, lit);
+        assert_eq!(
+            world
+                .encounter_objects
+                .broken_at(first[0])
+                .map(|(_, ms)| ms),
+            Some(lit)
+        );
+        assert_eq!(
+            world.object_places().len(),
+            1,
+            "a broken barrel is no target"
+        );
+        assert!(matches!(
+            world.attack(&connection(1), first[0], LIGHT, lit),
+            Err(AttackRefusal::TargetDead)
+        ));
+        assert!(
+            step(&mut world, lit + FUSE_MS - 1).is_empty(),
+            "not before the fuse ran out"
+        );
+        assert!(explosions(&world).is_empty());
+        assert_eq!(player_health(&mut world), full);
+        // The fuse ran out: the explosion's entity, with retail's states, and its hit on the
+        // player in its radius.
+        let hits = step(&mut world, lit + FUSE_MS);
+        assert_eq!(hits.len(), 1, "one hit on the one player in the radius");
+        assert!(player_health(&mut world) < full);
+        let [explosion] = explosions(&world).try_into().expect("one explosion");
+        let states: Vec<(u64, Option<f32>)> = explosion
+            .iter()
+            .filter_map(|member| match &member.state {
+                MemberState::DelayedEvent(event) => Some((member.component, event.total_delay_s)),
+                MemberState::Position(position) => {
+                    assert!(position.rotation.is_none(), "retail sent no turn");
+                    Some((member.component, None))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            states,
+            [(EXPLOSION_POSITION, None), (2, Some(0.1)), (4, Some(2.0))]
+        );
+        // Retail's own bytes of the two delayed events (3648143.135 s).
+        let sent: Vec<String> = explosion
+            .iter()
+            .filter(|member| matches!(member.state, MemberState::DelayedEvent(_)))
+            .map(|member| hex::encode(member.encode().expect("encodes")))
+            .collect();
+        assert_eq!(sent, ["02833101032e6600", "0483310103400000"]);
+        assert_eq!(explosion.len(), 4, "the card and retail's three states");
+        assert!(
+            step(&mut world, lit + FUSE_MS + TICK_MS).is_empty(),
+            "one explosion"
+        );
+        // The barrel stays to the end of its last event, then goes; another comes after the
+        // respawn time.
+        step(&mut world, lit + END_MS - 1);
+        assert!(world.encounter_objects.stands(first[0]));
+        step(&mut world, lit + END_MS);
+        let gone = lit + END_MS + TICK_MS;
+        step(&mut world, gone);
+        assert!(!world.encounter_objects.stands(first[0]));
+        let noticed = gone + CHECK_INTERVAL_MS;
+        step(&mut world, noticed);
+        assert_eq!(barrels(&world), vec![first[1]]);
+        step(&mut world, noticed + BARREL_RESPAWN_MS - 1);
+        assert_eq!(barrels(&world).len(), 1, "not before the respawn time");
+        step(&mut world, noticed + BARREL_RESPAWN_MS + CHECK_INTERVAL_MS);
+        let second = barrels(&world);
+        assert_eq!(second.len(), 2);
+        assert!(!second.contains(&first[0]), "a new barrel");
     }
 
     #[test]

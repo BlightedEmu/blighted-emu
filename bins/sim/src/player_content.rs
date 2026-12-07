@@ -1075,6 +1075,9 @@ pub struct PlayerContent {
     /// The achievement each archetype pick unlocks: (backstory id, achievement id), from
     /// `BackstoryDefinition.AchievementUnlockOverride`.
     pub archetype_unlocks: Vec<(String, String)>,
+    /// Each `PlayerMilestoneModalStaticData` row's achievement conditional, keyed by the CRC-32
+    /// of its lowercase `PlayerMilestoneModalId` (used by `RequestUnlockMilestoneModal`, 5929).
+    pub milestone_modals: HashMap<u32, String>,
     /// The vitals id and categories of every mob type, for quest kill tasks.
     pub kill_types: KillTypes,
     /// The task tree of the tutorial quest; `None` when the content lacks it.
@@ -1534,10 +1537,37 @@ pub struct QuestObject {
     /// the object by it (Observed: retail newchar 2026-09-18 carded Grace's four nodules, the
     /// capitals `IO_Custom_MSQ_CorruptedNodule_A` to `_D` on their points, by these ids).
     pub id: Option<u64>,
+    /// Its capital is the object's own entity with a damage receiver: the client gets its card
+    /// and damage receiver ([`crate::world`]'s quest object group). Only a capital of a slice
+    /// that weapon hits break ([`HIT_OBJECT_SLICE_MARKS`]) is one. Every other capital on a
+    /// point keeps its id and gets no group: its component at the damage receiver's number is
+    /// Unknown, and on a spawner slice it is a spawner's. Live 2026-11-30 and 2026-12-01: a game
+    /// client that got the group for the capital
+    /// `Nautilez_of_Nunez_Boat_Encounter_SpawnGroup_Master` (the point of
+    /// `Gimmick_BreakingWallsCannon` at 6766.87, 2175.18) closed in
+    /// `SpawnerComponentClientFacet` (client function `0x143c13cd0`): the state it took was a
+    /// `DamageReceiverComponentReplicatedState` (vtable `0x1485528c0`), and its second field
+    /// read is not a field there. Retail sent no group of that capital's own id in the capture
+    /// of the same camp (`retail-2026-11-30-monarchs-pirate-camp-sleeping-navigator`).
+    pub takes_hits: bool,
     /// The radius of its gatherable's detection sphere ([`DetectionSpheres`]) times its
     /// capital's scale, in metres: a player inside it sets off its game event (Observed:
     /// GothicTorch capitals scale 1.5, entries at 9.1-11.4 m of a 7 m sphere).
     pub detection_m: Option<f32>,
+}
+
+/// The parts of a slice name (lower case) that mark an object with a damage receiver at its
+/// component 1: the `*_Damageable_*` quest slices ([`DAMAGEABLE_SLICE_MARK`]; retail's hits
+/// named their ids) and the corruption nodules (Observed: retail newchar 2026-09-18 sent the
+/// card and damage receiver of the capitals `IO_Custom_MSQ_CorruptedNodule_A` to `_D`).
+const HIT_OBJECT_SLICE_MARKS: [&str; 2] = [DAMAGEABLE_SLICE_MARK, "io_custom_msq_corruptednodule"];
+
+/// Whether slice `name` is an object that weapon hits break ([`HIT_OBJECT_SLICE_MARKS`]).
+fn is_hit_object_slice(name: &str) -> bool {
+    let name = name.to_lowercase();
+    HIT_OBJECT_SLICE_MARKS
+        .iter()
+        .any(|mark| name.contains(mark))
 }
 
 /// The slices of the zone capital plots (`Darkness/Zone_CapitalPlot_SouthWindsward`), one per
@@ -1756,6 +1786,7 @@ impl QuestObjects {
                         .all(|(a, b)| (a - b).abs() <= CAPITAL_ON_POINT_M)
                 })
                 .map(|slice| slice.id);
+            object.takes_hits = object.id.is_some();
         }
         self
     }
@@ -1810,6 +1841,8 @@ impl QuestObjects {
                         position: Position { x, y, z },
                         respawn_ms: gatherable.respawn_ms.0,
                         id: capital.and_then(|capital| capital_id(&capital.id)),
+                        takes_hits: capital
+                            .is_some_and(|capital| is_hit_object_slice(&capital.slice_name)),
                         detection_m: spheres.radius_of(point.gatherable_id).map(|radius_m| {
                             radius_m
                                 * capital
@@ -1960,6 +1993,21 @@ impl PlayerContent {
                 .filter_map(|row| {
                     let unlock = row.achievement_unlock_override.clone()?;
                     Some((row.backstory_id.clone(), unlock))
+                })
+                .collect(),
+            milestone_modals: tables
+                .player_milestone_modal_static_data
+                .iter()
+                .flat_map(|table| &table.rows)
+                .filter(|row| {
+                    !row.player_milestone_modal_id.is_empty()
+                        && !row.modal_milestone_conditional.is_empty()
+                })
+                .map(|row| {
+                    (
+                        lowercase_crc32(&row.player_milestone_modal_id),
+                        row.modal_milestone_conditional.clone(),
+                    )
                 })
                 .collect(),
             kill_types: KillTypes::from_tables(tables),
@@ -2413,7 +2461,8 @@ mod tests {
             tool_required: false,
             by_hand: true,
             game_event: Some(EVENT.to_owned()),
-            animation: None,
+            action: None,
+            fragment: None,
         }]);
         let point = GatherablePoint {
             gatherable_id: lowercase_crc32(GONG),
@@ -2673,6 +2722,11 @@ mod tests {
         const MASTER: &str = "bbbbbbbb-0000-0000-0000-000000000002";
         const PLOT: &str = "cccccccc-0000-0000-0000-000000000003";
         const ON_PLOT: &str = "dddddddd-0000-0000-0000-000000000004";
+        const SPAWNER_PLOT: &str = "eeeeeeee-0000-0000-0000-000000000005";
+        const SPAWNER: &str = "ffffffff-0000-0000-0000-000000000006";
+        const BOAT_GROUP: &str = "abababab-0000-0000-0000-000000000007";
+        const TABLET_PLOT: &str = "cdcdcdcd-0000-0000-0000-000000000008";
+        const TABLET: &str = "efefefef-0000-0000-0000-000000000009";
         let gatherables = Gatherables::build([nw_content::gathering::Gatherable {
             id: NODULE.to_owned(),
             gather_ms: 0,
@@ -2683,7 +2737,8 @@ mod tests {
             tool_required: false,
             by_hand: true,
             game_event: Some(EVENT.to_owned()),
-            animation: None,
+            action: None,
+            fragment: None,
         }]);
         let point = |x| GatherablePoint {
             gatherable_id: lowercase_crc32(NODULE),
@@ -2697,7 +2752,14 @@ mod tests {
             ..Capital::default()
         };
         let objects = QuestObjects::build(
-            &[point(0.0), point(10.0), point(20.0)],
+            &[
+                point(0.0),
+                point(10.0),
+                point(20.0),
+                point(30.0),
+                point(40.0),
+                point(50.0),
+            ],
             &gatherables,
             &DetectionSpheres::default(),
             &HashSet::from([EVENT.to_lowercase()]),
@@ -2705,6 +2767,15 @@ mod tests {
                 capital(PLOT, PLOT_SLICE, 20.0),
                 capital(ON_PLOT, "slices/IO_Custom_MSQ_CorruptedNodule_A", 20.0),
                 capital(PLACED, "slices/IO_Custom_MSQ_CorruptedNodule_A", 0.0),
+                capital(SPAWNER_PLOT, PLOT_SLICE, 30.0),
+                capital(SPAWNER, "Master_Quest_Instanced", 30.0),
+                capital(
+                    BOAT_GROUP,
+                    "WorldEvents/Universal/BoatLanding/POI/Nautilez_of_Nunez_Boat_Encounter_SpawnGroup_Master",
+                    40.0,
+                ),
+                capital(TABLET_PLOT, PLOT_SLICE, 50.0),
+                capital(TABLET, "Master_Quest_Damageable_Instanced", 50.0),
                 capital(
                     MASTER,
                     "CoatGen\\831a57a1\\WorldEvent_SpawnGroup_Single_Master_bbbbbbbb",
@@ -2726,6 +2797,21 @@ mod tests {
             capital_id(ON_PLOT),
             "a plot on the point is not the object"
         );
+        assert!(
+            objects.get(2).is_some_and(|object| object.takes_hits),
+            "a nodule's own capital takes hits"
+        );
+        // A capital that is no hit object keeps its id (the loot tracker names it), and the
+        // client gets no damage receiver for it: a master spawner and a spawn group of a world
+        // event are spawners.
+        for (index, guid) in [(3, SPAWNER), (4, BOAT_GROUP)] {
+            let object = objects.get(index).expect("the object");
+            assert_eq!(object.id, capital_id(guid));
+            assert!(!object.takes_hits, "object {index} is no hit object");
+        }
+        let tablet = objects.get(5).expect("the sixth object");
+        assert_eq!(tablet.id, capital_id(TABLET));
+        assert!(tablet.takes_hits, "a damageable slice takes hits");
     }
 
     #[test]

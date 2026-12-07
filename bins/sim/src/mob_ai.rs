@@ -48,7 +48,7 @@ use nw_ai::data::{
     AiData, Archetype, CageAction, FacingMode, FragmentVariant, MobCage, NO_FACING_RAD, NavConfig,
     ProcWindow, SliceTriggerRef,
 };
-use nw_ai::keys::EngineKey;
+use nw_ai::keys::{EngineKey, PLACE_TASK_KEY, PLAYING_TASK_STATE};
 use nw_ai::node::{
     ActionTarget, EntityQueryParams, NodeId, NodeKind, PositionType, SelectPositionParams,
     TagOperation, TrackerParams,
@@ -191,6 +191,8 @@ const DIFFICULTY_TIER_PARAM: &str = "DifficultyTier";
 /// no tree mob ever walked home (live 2026-10-29: Janszoon stood 51 m from his spawn, past his
 /// 45 m leash).
 const DOES_LEASH_KEY: &str = "DoesLeash";
+/// How near its spawn a route point is to be the point the mob spawns at, m.
+const ROUTE_POINT_AT_SPAWN_M: f32 = 1.0;
 /// The slice config param that gives the engine key `Leash_Opt_Out` (a dungeon mob's opt-out of
 /// the leash); 0 without one.
 const LEASH_OPT_OUT_PARAM: &str = "Leash_Opt_Out";
@@ -220,6 +222,33 @@ const DEATH_ALIAS: &str = "Death";
 /// `<Procedural type="CAGE-Named"><ProceduralParams><Name value="DisableBlock"/>`).
 const NAMED_CLIP: &str = "CAGE-Named";
 const NAMED_CLIP_NAME: &str = "Name";
+/// The action list test that holds while the mob has a target.
+///
+/// Observed: `damned_global.actionlist` and `baseai_global.actionlist` `DeactivateEnraged`
+/// (`Empowered` and `Berserker` and not `IfHasAttackTarget`) clears `Empowered`, the tag the
+/// berserker trees read as "it rages". Retail (own capture of 2026-11-30, 3648224.7 s): the
+/// named berserker at (6771.84, 2284.26) played `Berserk_Rage_On` once and then its enraged
+/// attacks to its death 22 s later. Live 2026-12-01 13:10:44 UTC: with this test read as false
+/// the tag fell one tick after `Berserk_Rage_On` set it, and that mob played `Berserk_Rage_On`
+/// again and again for 57 s.
+const HAS_ATTACK_TARGET_TEST: &str = "IfHasAttackTarget";
+/// The blackboard key of the ring of a mob's place around its target, and the value a mob of
+/// this server holds: a place in the ring next to its target.
+///
+/// Observed: the trees read `Ticket`, no tree node writes it and the client's table of engine
+/// keys does not hold it (the game has a `PositionalTicketingComponent`). The hard berserker tree runs
+/// to its target between 3 m and 5 m only while `Ticket` is not 4
+/// (`EnragedMediumDistanceRunToTarget`); other trees hold a mob 6 to 10 m away while it is 4
+/// (`OuterTicket`) and test 1 to 3 for a mob that goes in (`ApproachAttackObstructed`). Retail
+/// (own capture of 2026-11-30, 3648226.3 s and 3648240.7 s): the named berserker at
+/// (6771.84, 2284.26), alone on its target, ran in with `Move_Combat` and played
+/// `Berserk_Run_Sword_Attack`, the attack of that branch. Live 2026-12-01 and module test
+/// `the_camp_captain_rages_once_and_then_fights`: with no `Ticket` that mob stood in
+/// `Combat_Idle` 4.7 m from its target.
+/// Own rule: this server has no ticket rings, so every mob holds the first inner ticket.
+/// Unknown: which of 1 to 3 retail gives, and when retail gives 4.
+const TICKET_KEY: &str = "Ticket";
+const INNER_TICKET: i64 = 1;
 /// The reaction action of a broken guard (`baseai_reaction.actionlist` and the creature
 /// reaction lists: fragment `BrokenGuard` or `r_BlockBroken`, tags `Alerted` and `BlockBroken`).
 const BROKEN_GUARD_ACTION: &str = "BrokenGuard";
@@ -383,6 +412,7 @@ struct Names {
     death: Option<NameId>,
     named_clip: Option<NameId>,
     named_clip_name: Option<NameId>,
+    has_attack_target: Option<NameId>,
     broken_guard: Option<NameId>,
     stagger: Option<NameId>,
     enable_stagger: Option<NameId>,
@@ -452,6 +482,7 @@ impl MobAi {
             death: name(DEATH_ALIAS),
             named_clip: name(NAMED_CLIP),
             named_clip_name: name(NAMED_CLIP_NAME),
+            has_attack_target: name(HAS_ATTACK_TARGET_TEST),
             broken_guard: name(BROKEN_GUARD_ACTION),
             stagger: name(STAGGER_ACTION),
             enable_stagger: name(ENABLE_STAGGER_EFFECT),
@@ -692,16 +723,20 @@ impl MobAi {
     }
 }
 
-/// How a patrol goes on after its last point.
+/// How a patrol goes on after a point.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum RouteMode {
-    /// Back to the first point.
+    /// On to the next point, and from the last back to the first.
     #[default]
     Loop,
     /// Back along the points, then forward again.
     BackAndForth,
     /// It stays at the last point.
     Once,
+    /// To a random point other than the one it is at (`AIPathTraversalPolicy` `RANDOM`: retail
+    /// lynx never went to the point they were at and went back to the point before at times).
+    /// Each other point is as likely (Inferred: the engine's draw is Unknown).
+    Random,
 }
 
 /// The waypoints a patrolling mob walks (admin studio spec section 6.4): the `Waypoint_Pos` and
@@ -753,6 +788,16 @@ struct RouteWalk {
     backwards: bool,
     /// The `Waypoint_Duration` of this visit of a point with a task.
     task_s: f32,
+    /// Where its move to its point arrived short of the point: at the reachable place nearest
+    /// it, the end of a partial way ([`PathPlan::walked_to_nearest`]), or as near as the walk
+    /// map lets its body come to a point that the map closes. Its tree takes that place for
+    /// the point until it goes on ([`Self::waypoint_pos`]). Retail mobs go on from such a
+    /// place after a stop as short as at a point they reach: a lynx of a five point spawner at
+    /// (8347.27, 3777.97) turned 1.62 to 1.89 m north of its point p4 after 0 to 0.37 s in 4
+    /// ledgers (0.33 to 0.35 s at p1 and p3), and a rat of the four point spawner at
+    /// (8838.90, 1034.53) turned 1.39 to 1.93 m from its p0 with no still sample. Ours stood
+    /// for good, 1.94 and 0.73 m from those points, in `PatrolMove` (patrol test 2026-12-07).
+    reached: Option<Position>,
 }
 
 impl RouteWalk {
@@ -760,8 +805,24 @@ impl RouteWalk {
         self.route.points.get(self.next).copied()
     }
 
+    /// The `Waypoint_Pos` of its tree: the place where its move arrived short of its point
+    /// ([`Self::reached`]), else the point.
+    fn waypoint_pos(&self) -> Option<Position> {
+        self.reached.or_else(|| self.point())
+    }
+
     fn task(&self) -> Option<&RouteTask> {
         self.route.tasks.get(self.next)?.as_ref()
+    }
+
+    /// Whether its point has a task that plays once (a visit with no duration: the Patrol
+    /// sub-tree's `POI_Waypoint`) and is at `place`.
+    fn plays_once_at(&self, place: Position) -> bool {
+        self.task().is_some()
+            && self.task_s <= 0.0
+            && self.point().is_some_and(|point| {
+                (point.x - place.x).hypot(point.y - place.y) <= ROUTE_POINT_AT_SPAWN_M
+            })
     }
 
     fn wait_s(&self) -> f32 {
@@ -779,12 +840,24 @@ impl RouteWalk {
         self.task_s = self.task().map_or(0.0, |task| task.duration_s(unit));
     }
 
-    /// Goes on to the point after `next`, as the mode says.
-    fn advance(&mut self) {
+    /// Goes on to the point after `next`, as the mode says; a random mode draws from `picks`.
+    fn advance(&mut self, picks: &mut Rng48) {
+        self.reached = None;
         let last = self.route.points.len().saturating_sub(1);
         match self.route.mode {
             RouteMode::Loop => self.next = if self.next >= last { 0 } else { self.next + 1 },
             RouteMode::Once => self.next = (self.next + 1).min(last),
+            RouteMode::Random => {
+                // One of the `last` points other than `next`.
+                let Some(highest) = last
+                    .checked_sub(1)
+                    .and_then(|highest| i64::try_from(highest).ok())
+                else {
+                    return;
+                };
+                let pick = usize::try_from(picks.whole(0, highest)).unwrap_or(0);
+                self.next = if pick >= self.next { pick + 1 } else { pick };
+            }
             RouteMode::BackAndForth => {
                 if last == 0 {
                     return;
@@ -963,6 +1036,7 @@ fn route_of(path: &PatrolPath, ai: &MobAi) -> Route {
             PathMode::Loop => RouteMode::Loop,
             PathMode::BackAndForth => RouteMode::BackAndForth,
             PathMode::Once => RouteMode::Once,
+            PathMode::Random => RouteMode::Random,
         },
         tasks: path
             .tasks
@@ -1194,23 +1268,28 @@ fn floor_step(
     (!ground.blocked(knee(last), knee(stand))).then_some(stand)
 }
 
-/// The end of a move from `from` toward `to` over the floors ([`floor_line`]); when the straight
-/// line is blocked, the move of the same length along the nearest turn of [`DETOUR_TURNS_DEG`]
-/// that is free.
+/// The end of a move from `from` toward `to` over the floors ([`floor_line`]), and whether the
+/// straight line took it there; when the straight line is blocked, the move of the same length
+/// along the nearest turn of [`DETOUR_TURNS_DEG`] that is free.
 pub(crate) fn floor_move(
     ground: &dyn Ground,
     from: Position,
     to: Position,
     max_slope_deg: Option<f32>,
-) -> Option<Position> {
-    floor_line(ground, from, to, max_slope_deg).or_else(|| {
-        let length = from.horizontal_distance(to);
-        let toward = yaw_toward(from, to);
-        DETOUR_TURNS_DEG.iter().find_map(|degrees| {
-            let side = ahead(from, turned(toward, *degrees), length);
-            floor_line(ground, from, side, max_slope_deg)
+) -> Option<(Position, bool)> {
+    floor_line(ground, from, to, max_slope_deg)
+        .map(|end| (end, true))
+        .or_else(|| {
+            let length = from.horizontal_distance(to);
+            let toward = yaw_toward(from, to);
+            DETOUR_TURNS_DEG
+                .iter()
+                .find_map(|degrees| {
+                    let side = ahead(from, turned(toward, *degrees), length);
+                    floor_line(ground, from, side, max_slope_deg)
+                })
+                .map(|end| (end, false))
         })
-    })
 }
 
 /// Whether a mob at `from` reaches `to` over the floors: straight, or around one solid through a
@@ -1313,6 +1392,10 @@ struct Motion {
     slot: Slot,
     kind: MotionKind,
     steering: Steering,
+    /// A move to the point of its route: a navigation whose select position starts at the
+    /// waypoint (the Patrol sub-tree's `PatrolMove`). It arrives where it ends short of the
+    /// point ([`RouteWalk::reached`]).
+    to_waypoint: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1853,7 +1936,7 @@ const FIT_TURNS_DEG: [f64; 8] = [0.0, 45.0, 90.0, 135.0, 180.0, 225.0, 270.0, 31
 /// retail mesh did not hold either (3,622 of the 115,965 open world spawns and 1,380 of the
 /// 50,921 patrol points are off the map, findings `2026-11-24-walk-map-phase0.md`, section 8),
 /// and the trees' arrival checks need a place the mob can stand on.
-fn on_map_near(ground: &dyn Ground, at: Position) -> Position {
+pub(crate) fn on_map_near(ground: &dyn Ground, at: Position) -> Position {
     let stand = |place: Position| Position {
         z: height_after_move(ground, place),
         ..place
@@ -1929,10 +2012,19 @@ impl MindState {
         self.stall = None;
     }
 
+    /// Whether `motion`, a move to its route's point, ends where the mob stands: at the end of
+    /// its way to the reachable place nearest the point ([`PathPlan::walked_to_nearest`]). It
+    /// takes that way, so that a next move to a point near this one searches anew.
+    fn short_of_point(&mut self, motion: &Motion) -> bool {
+        motion.to_waypoint && self.path.take_if(|plan| plan.walked_to_nearest()).is_some()
+    }
+
     /// Whether its motion to `goal` has failed because it makes no way: a mob that stays within
     /// [`STALL_REACH_M`] of one place for [`STALL_MS`] searches a new way from where it stands,
     /// and a move to a place (`to_a_place`: a waypoint, its home) that stands at the end of a
-    /// way that does not reach it has failed, so that its tree picks again. Without it a move
+    /// way that does not reach it has failed, so that its tree picks again (a move to its
+    /// route's point arrives at the end of a way to the reachable place nearest the point
+    /// before that, [`RouteWalk::reached`]). Without it a move
     /// whose every step found a free side step never searched a way and went on against the
     /// solid, and a patrol mob at the end of a partial way stood for good (live 2026-11-26
     /// 01:49:18 to 01:54:40: a patrol mob of a beach camp in `PatrolMove` for 322 s with no
@@ -2008,7 +2100,14 @@ impl MindState {
         let wait_ms = PATH_RETRY_MS << self.path_misses.min(PATH_BACKOFF_DOUBLINGS);
         self.next_path_ms = around.now_ms + wait_ms;
         let Some(paths) = around.paths else {
-            return Some(find_path(around.ground, from, to, max_slope, self.off_map));
+            return Some(find_path(
+                around.ground,
+                from,
+                to,
+                max_slope,
+                self.body_radius_m,
+                self.off_map,
+            ));
         };
         self.pending_path = Some(PendingPath {
             id: paths.ask(
@@ -2091,16 +2190,26 @@ impl MindState {
         }
         let max_slope = ai.arch(self.archetype).and_then(|arch| arch.max_slope_deg);
         match self.ask_path(around, PathPurpose::Way, at, goal, max_slope) {
-            Some(plan) => self.way_found(ai, goal, plan),
+            Some(plan) => self.way_found(ai, at, goal, plan),
             None => true,
         }
     }
 
-    /// Takes the way a search found to `goal`. A mob on its way home with no way found over the
-    /// walk map goes off the map: its next search and its moves are without the map until its
-    /// reset ends (the map never holds a mob away from its home). With no way found without the
-    /// map either, it walks its trail of the way out back. Whether it has a way, or searches on.
-    fn way_found(&mut self, ai: &MobAi, goal: Position, plan: Option<PathPlan>) -> bool {
+    /// Takes the way a search from `from` found to `goal`. A mob on its way home with no way
+    /// found over the walk map goes off the map: its next search and its moves are without the
+    /// map until its reset ends (the map never holds a mob away from its home). With no way found
+    /// without the map either, it walks its trail of the way out back. A move to its route's
+    /// point whose search found no step nearer the point stands at the reachable place nearest
+    /// it ([`PathPlan::standing`]): the search found that the lynx of the five point spawner at
+    /// (8347.27, 3777.97) stood there, 1.9 to 2.2 m from its p4, on each of its rounds (real
+    /// level test 2026-12-07). Whether it has a way, or searches on.
+    fn way_found(
+        &mut self,
+        ai: &MobAi,
+        from: Position,
+        goal: Position,
+        plan: Option<PathPlan>,
+    ) -> bool {
         let complete = plan.as_ref().is_some_and(|plan| plan.complete);
         self.search_ended(goal, complete);
         if !complete && !self.off_map && self.resetting(ai) {
@@ -2119,10 +2228,13 @@ impl MindState {
                 points,
                 next: 0,
                 complete: true,
+                held_by_radius: false,
                 off_map: self.off_map,
+                narrow: false,
             })
         };
-        self.path = plan;
+        let to_waypoint = self.motion.is_some_and(|motion| motion.to_waypoint);
+        self.path = plan.or_else(|| to_waypoint.then(|| PathPlan::standing(from, goal)));
         self.path.is_some()
     }
 
@@ -2861,10 +2973,19 @@ impl MindState {
     ) {
         let now_ms = around.now_ms;
         self.off_map &= self.resetting(ai);
-        // A way found without the walk map is walked without it.
+        // A way found without the walk map is walked without it, a way found on the plain
+        // body's map ([`PathPlan::narrow`]) on that map.
         let off_map = self.off_map || self.path.as_ref().is_some_and(|plan| plan.off_map);
+        let narrow = self.path.as_ref().is_some_and(|plan| plan.narrow);
         let plain = OffMap(around.ground);
-        let ground: &dyn Ground = if off_map { &plain } else { around.ground };
+        let plain_body = SizedGround::new(around.ground, MOB_BODY.radius_m);
+        let ground: &dyn Ground = if off_map {
+            &plain
+        } else if narrow {
+            &plain_body
+        } else {
+            around.ground
+        };
         if let Some((start_ms, end_ms, from_yaw)) = self.turn {
             let facing = self
                 .shown
@@ -2896,10 +3017,14 @@ impl MindState {
         };
         let max_slope = ai.arch(self.archetype).and_then(|arch| arch.max_slope_deg);
         let flight = self.flight_goal(ai, *at, target);
+        // A move to its route's point that arrives short of the point ([`RouteWalk::reached`]).
+        let mut short_of_point = false;
         let outcome = match &mut motion.kind {
             MotionKind::To(goal) => {
-                steer_along(&mut self.path, &mut mover, *goal, &motion.steering, dt_s)
-                    .then_some(MotionOutcome::Arrived)
+                let arrived =
+                    steer_along(&mut self.path, &mut mover, *goal, &motion.steering, dt_s);
+                short_of_point = !arrived && self.short_of_point(&motion);
+                (arrived || short_of_point).then_some(MotionOutcome::Arrived)
             }
             MotionKind::Follow {
                 goal,
@@ -2980,26 +3105,52 @@ impl MindState {
             MotionKind::Strafe { .. } => None,
             MotionKind::Away => flight,
         };
+        // Its goal is a place that only the walk map closes, and it stands at `place` as near as
+        // the map lets a body come: it has arrived there (a player beside a wall).
+        let at_closed_goal = |place: Position| {
+            goal.is_some_and(|goal| {
+                place.horizontal_distance(goal) <= GOAL_REACH_M && ground.closed_by_walk_map(goal)
+            })
+        };
         let outcome = match floor_move(ground, *at, mover.position, max_slope) {
-            Some(on_floor) => {
+            Some((on_floor, straight)) => {
                 *at = stand_after_move(ground, on_floor);
                 self.keep_trail(ai, *at);
-                outcome
+                // A step that the floor turned aside did not take the mob where its steering
+                // arrived: a move to its route's point arrives there only at a closed goal or
+                // where its search finds no step nearer the point, and walks on otherwise (the
+                // way the search found). Without it the rat of the four point spawner at
+                // (8838.90, 1034.53) arrived 0.75 to 0.85 m from its p1, a ledge of the walk
+                // map, and its tree sent it to the point again, for good (real level test
+                // 2026-12-07).
+                match (outcome, goal) {
+                    (Some(MotionOutcome::Arrived), Some(goal))
+                        if motion.to_waypoint && !short_of_point && !straight =>
+                    {
+                        short_of_point = at_closed_goal(*at)
+                            || (self.plan_way(ai, around, *at, goal)
+                                && self.short_of_point(&motion));
+                        short_of_point.then_some(MotionOutcome::Arrived)
+                    }
+                    _ => outcome,
+                }
             }
-            // Its goal is a place that only the walk map closes, and it stands as near as the
-            // map lets a body come: it has arrived (a player beside a wall).
-            None if goal.is_some_and(|goal| {
-                at.horizontal_distance(goal) <= GOAL_REACH_M && ground.closed_by_walk_map(goal)
-            }) =>
-            {
+            None if at_closed_goal(*at) => {
                 mover.speed_mps = 0.0;
+                short_of_point = motion.to_waypoint;
                 Some(MotionOutcome::Arrived)
             }
             // The straight move is closed: it searches a way around and walks it from its next
-            // step.
+            // step. A move to its route's point whose search found no step nearer the point
+            // arrives in this step ([`PathPlan::standing`]).
             None if goal.is_some_and(|goal| self.plan_way(ai, around, *at, goal)) => {
                 mover.speed_mps = 0.0;
-                outcome
+                if self.short_of_point(&motion) {
+                    short_of_point = true;
+                    Some(MotionOutcome::Arrived)
+                } else {
+                    outcome
+                }
             }
             // It cannot go on: no floor ahead within its slope, and no way around.
             None => {
@@ -3029,6 +3180,9 @@ impl MindState {
                         if window.at_ms == ON_CONTACT_MS {
                             window.at_ms = now_ms;
                         }
+                    }
+                    if short_of_point && let Some(route) = &mut self.route {
+                        route.reached = Some(*at);
                     }
                 }
                 brain.report_motion(motion.slot, outcome);
@@ -3091,6 +3245,9 @@ impl TreeMind {
         {
             brain.set_fact(key, Value::Bool(true));
         }
+        if let Some(key) = ai.data().key(TICKET_KEY) {
+            brain.set_fact(key, Value::Int(INNER_TICKET));
+        }
         if let Some(overrides) = spawn_ai {
             for (key, value) in &overrides.facts {
                 brain.set_fact(*key, *value);
@@ -3100,6 +3257,30 @@ impl TreeMind {
             {
                 brain.set_cooldown_times(name, seconds, seconds);
             }
+        }
+        let route = spawn_ai
+            .and_then(|overrides| overrides.route.clone())
+            .filter(|route| !route.points.is_empty())
+            .map(|route| {
+                let mut walk = RouteWalk {
+                    route,
+                    next: 0,
+                    backwards: false,
+                    task_s: 0.0,
+                    reached: None,
+                };
+                walk.visit(Rng48::new(seed).unit());
+                walk
+            });
+        // A mob that spawns at a point with a task it plays once is at that task from its
+        // spawn (Observed, own retail capture of 2026-11-30: the sleeper of a camp lay asleep
+        // when the player first saw it). Without this, a mob that saw a player in its first
+        // tick played the plain alert (live 2026-12-01 02:00:25 UTC, a teleport into a camp
+        // that no player had been near since the start of the sim).
+        if let Some(key) = ai.data().key(PLACE_TASK_KEY)
+            && route.as_ref().is_some_and(|walk| walk.plays_once_at(spawn))
+        {
+            brain.set_fact(key, Value::Float(PLAYING_TASK_STATE));
         }
         Some(Self {
             brain,
@@ -3144,19 +3325,7 @@ impl TreeMind {
                     .arch(archetype)
                     .map_or_else(Vec::new, |arch| arch.initial_effects.clone()),
                 reaction_until_ms: None,
-                route: spawn_ai
-                    .and_then(|overrides| overrides.route.clone())
-                    .filter(|route| !route.points.is_empty())
-                    .map(|route| {
-                        let mut walk = RouteWalk {
-                            route,
-                            next: 0,
-                            backwards: false,
-                            task_s: 0.0,
-                        };
-                        walk.visit(Rng48::new(seed).unit());
-                        walk
-                    }),
+                route,
                 next_tick_ms: 0,
                 last_step_ms: None,
                 picks: Rng48::new(seed.rotate_left(1)),
@@ -3495,11 +3664,14 @@ impl TreeMind {
                 .filter_map(|action| data.cage_actions.get(*action as usize))
                 .any(|cage| cage.fragment == fragment)
         };
+        let has_target = self.state.target.is_some();
+        let holds_test = |test: NameId| has_target && Some(test) == ai.names.has_attack_target;
         with(&MobCage {
             has_tag: &has_tag,
             has_marker: &has_marker,
             has_effect: &has_effect,
             plays_fragment: &plays_fragment,
+            holds_test: &holds_test,
             hit_angle_deg,
         })
     }
@@ -3630,7 +3802,7 @@ impl TreeMind {
             return;
         }
         let data = ai.data();
-        let (regen_off, blocking) = self.with_cage(ai, now_ms, held, |mob| {
+        let (regen_off, shown_blocks, blocking) = self.with_cage(ai, now_ms, held, |mob| {
             let runs = || {
                 self.state
                     .engine_runs
@@ -3649,10 +3821,23 @@ impl TreeMind {
                 .is_some_and(|cage| cage.raises_block(mob));
             (
                 regen_off,
+                shown,
                 shown || runs().any(|cage| cage.raises_block(mob)),
             )
         });
-        self.state.blocking = blocking;
+        // A mob actively firing a ranged attack cannot simultaneously hold a 100%-mitigation front
+        // block from a background engine run (`live-20261205j` 04:47:24..04:47:48:
+        // `UndeadPistoleer` blocked hits for `amount=0` while actively firing its pistol).
+        let firing_ranged = self.state.windows.iter().any(|window| {
+            matches!(
+                window.act,
+                WindowAct::Strike {
+                    ranged: Some(_),
+                    ..
+                }
+            )
+        });
+        self.state.blocking = shown_blocks || (blocking && !firing_ranged);
         if let Some(guard) = self.state.guard.as_mut() {
             let from = guard.regen_ms.unwrap_or(now_ms);
             guard.regen_ms = Some(now_ms);
@@ -3742,7 +3927,7 @@ impl TreeMind {
                 });
             }
             PathPurpose::Way => {
-                state.way_found(ai, pending.to, answer.plan);
+                state.way_found(ai, pending.from, pending.to, answer.plan);
             }
         }
     }
@@ -4261,17 +4446,19 @@ impl TreeMind {
                     // 2026-11-23 23:17:33 to 23:17:40: a skeleton of archetype 617 ran
                     // `RunToTarget_TicketPosition`, node 574, to the player's place of 3 s
                     // before and played `Attack_2H_Flurry` 11.35 m from the player).
-                    let around_target = match &ai.data().node(node).kind {
+                    let picks_around = |origin: PositionType| match &ai.data().node(node).kind {
                         NodeKind::Navigation(nav) => {
                             nav.nav_key.is_none()
                                 && nav
                                     .motion
                                     .select_position
                                     .as_ref()
-                                    .is_some_and(|params| params.origin == PositionType::Target)
+                                    .is_some_and(|params| params.origin == origin)
                         }
                         _ => false,
                     };
+                    let around_target = picks_around(PositionType::Target);
+                    let to_waypoint = picks_around(PositionType::WaypointPosition);
                     let repath_m = {
                         let view = self.state.view(ai, at, now_ms, passive);
                         self.repath_m(ai, node, config, &view)
@@ -4296,6 +4483,7 @@ impl TreeMind {
                         slot,
                         kind,
                         steering,
+                        to_waypoint,
                     });
                     self.log_decision(ai, others.entity, at, node, task);
                     self.state.show(ai, slot, task, now_ms);
@@ -4374,6 +4562,7 @@ impl TreeMind {
                             facing,
                         },
                         steering,
+                        to_waypoint: false,
                     });
                     self.state.show(ai, slot, task, now_ms);
                 }
@@ -4419,7 +4608,7 @@ impl TreeMind {
                     }
                     NodeKind::SelectWaypoint => {
                         if let Some(route) = &mut self.state.route {
-                            route.advance();
+                            route.advance(&mut self.state.picks);
                             route.visit(self.state.picks.unit());
                         }
                     }
@@ -4866,7 +5055,7 @@ impl World for View<'_> {
             EngineKey::LastDamagePos => vec3(state.last_damage?),
             EngineKey::FullBodyReaction => Value::Bool(state.reaction_until_ms.is_some()),
             EngineKey::Passive => Value::Int(i64::from(self.passive)),
-            EngineKey::WaypointPos => vec3(state.route.as_ref()?.point()?),
+            EngineKey::WaypointPos => vec3(state.route.as_ref()?.waypoint_pos()?),
             EngineKey::WaypointDuration => Value::Float(state.route.as_ref()?.wait_s()),
             EngineKey::WaypointTask => Value::Text(state.route.as_ref()?.task()?.task),
             EngineKey::WaypointDurationMin => {
@@ -4938,7 +5127,7 @@ impl World for View<'_> {
             }
             PositionType::SpawnPosition => state.spawn,
             PositionType::LastDamagePosition => state.last_damage?,
-            PositionType::WaypointPosition => state.route.as_ref()?.point()?,
+            PositionType::WaypointPosition => state.route.as_ref()?.waypoint_pos()?,
             PositionType::GuardObjectivePosition => return state.guard_objective,
             PositionType::AttackObjectivePosition => state.attack_objective?.1,
             // Group, nav link and above-start positions: the sim has no such data (a selected
@@ -6293,7 +6482,9 @@ mod tests {
             points: Vec::new(),
             next: 0,
             complete: false,
+            held_by_radius: false,
             off_map: false,
+            narrow: false,
         };
         // A move to a place at the end of a way that does not reach it: it fails.
         let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
@@ -6341,6 +6532,200 @@ mod tests {
                 .stalled(&ai, &around(STALL_MS), on, Some(goal), true)
         );
         assert_eq!(moving.state.stall, Some((on, STALL_MS)));
+    }
+
+    /// Flat ground with a rock that holds a point east of [`START`]: no way reaches the point.
+    #[derive(Clone, Copy)]
+    enum PointRock {
+        /// The rock around [`PointRock::AT_M`], a wall across the way before it: a way leads
+        /// around the wall.
+        BehindWall,
+        /// The rock around [`PointRock::AT_M`], at the end of a lane too narrow for a step aside.
+        AtALaneEnd,
+        /// A rock whose face is [`PointRock::SHALLOW_FACE_M`] east of [`START`], with the point
+        /// just behind the face, at [`PointRock::SHALLOW_M`].
+        Shallow,
+    }
+
+    impl PointRock {
+        /// The middle of the rock east of [`START`] and its half side, m.
+        const AT_M: f32 = 10.0;
+        const HALF_M: f32 = 1.5;
+        /// The wall across the way, its west and east sides east of [`START`] and its half
+        /// length, m.
+        const WALL_M: (f32, f32) = (3.0, 4.0);
+        const WALL_HALF_M: f32 = 5.0;
+        /// Half the lane's width, m: less than a step aside of the test's walk.
+        const LANE_HALF_M: f32 = 0.01;
+        /// The face of the shallow rock and its point east of [`START`], m: the point is nearer
+        /// than one step of the test's walk.
+        const SHALLOW_FACE_M: f32 = 0.2;
+        const SHALLOW_M: f32 = 0.4;
+
+        fn point(self) -> Position {
+            match self {
+                Self::BehindWall | Self::AtALaneEnd => east(Self::AT_M),
+                Self::Shallow => east(Self::SHALLOW_M),
+            }
+        }
+    }
+
+    impl Ground for PointRock {
+        fn height_at(&self, _: f32, _: f32) -> Option<f32> {
+            Some(GROUND_Z)
+        }
+
+        fn no_stand(&self, feet: Position) -> bool {
+            let (x, y) = (feet.x - START.x, feet.y - START.y);
+            let rock = (x - Self::AT_M).abs().max(y.abs()) <= Self::HALF_M;
+            match self {
+                Self::BehindWall => {
+                    let (west, east) = Self::WALL_M;
+                    rock || ((west..=east).contains(&x) && y.abs() <= Self::WALL_HALF_M)
+                }
+                Self::AtALaneEnd => rock || y.abs() > Self::LANE_HALF_M,
+                Self::Shallow => x >= Self::SHALLOW_FACE_M && y.abs() <= Self::HALF_M,
+            }
+        }
+    }
+
+    #[test]
+    fn a_move_to_its_route_point_arrives_at_once_at_the_reachable_place_nearest_it() {
+        /// A step of a tick, and a step of a mob that moves on its moving think (seven ticks),
+        /// ms.
+        const TICK_STEP_MS: u64 = 33;
+        const THINK_STEP_MS: u64 = 231;
+        const UNTIL_MS: u64 = 30_000;
+        const SLOT: Slot = 1;
+        /// A walk at the Patrol sub-tree's `PatrolMove` MinSpeed 2, TurnRate 720 and
+        /// ArrivalThreshold 0.1 (node 1173); its acceleration is the test's own.
+        const PATROL_WALK: Steering = Steering {
+            max_speed_mps: 2.0,
+            min_speed_mps: 2.0,
+            acceleration_mps2: 10.0,
+            deceleration_mps2: 10.0,
+            turn_rate_deg_s: 720.0,
+            arrival_m: 0.1,
+        };
+        let ai = test_ai(&[]);
+        // A move to the point of `ground` in steps of `step_ms` until its motion ends: the mind,
+        // where it stands, when it last moved and when its motion ended.
+        let walk = |ground: PointRock, to_waypoint: bool, step_ms: u64| {
+            let point = ground.point();
+            let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
+            mind.state.route = Some(RouteWalk {
+                route: Arc::new(Route {
+                    points: vec![point, START],
+                    waits_ms: Vec::new(),
+                    mode: RouteMode::Loop,
+                    tasks: Vec::new(),
+                }),
+                next: 0,
+                backwards: false,
+                task_s: 0.0,
+                reached: None,
+            });
+            mind.state.motion = Some(Motion {
+                slot: SLOT,
+                kind: MotionKind::To(point),
+                steering: PATROL_WALK,
+                to_waypoint,
+            });
+            let mut at = START;
+            let mut moved_ms = 0;
+            let mut ended_ms = None;
+            for now_ms in (0..UNTIL_MS).step_by(step_ms as usize) {
+                let before = at;
+                let around = Surroundings {
+                    now_ms,
+                    seen: &[],
+                    ground: &ground,
+                    health_share: 1.0,
+                    entity: 1,
+                    tagged: &[],
+                    held: None,
+                    paths: None,
+                };
+                #[allow(clippy::cast_precision_loss, reason = "a step of a few ticks")]
+                let dt_s = step_ms as f32 / MS_PER_S;
+                mind.state
+                    .move_and_turn(&ai, &mut mind.brain, &mut at, None, &around, dt_s);
+                assert!(!ground.no_stand(at), "never in a solid: {at:?}");
+                if at != before {
+                    moved_ms = now_ms;
+                }
+                if mind.state.motion.is_none() {
+                    ended_ms = Some(now_ms);
+                    break;
+                }
+            }
+            (mind, at, moved_ms, ended_ms.expect("the motion ends"))
+        };
+        let reached = |mind: TreeMind| mind.state.route.and_then(|route| route.reached);
+        // Around the wall to the end of the way to the place nearest the point: it arrives with
+        // its last step, and its tree takes that place for the point until it goes on.
+        let (mut patrol, at, moved_ms, ended_ms) = walk(PointRock::BehindWall, true, TICK_STEP_MS);
+        let point = PointRock::BehindWall.point();
+        assert!(
+            at.x > START.x + PointRock::WALL_M.1,
+            "it went around the wall: {at:?}"
+        );
+        assert!(
+            at.horizontal_distance(point) <= PointRock::HALF_M + GOAL_REACH_M,
+            "at the rock: {at:?}"
+        );
+        assert!(
+            ended_ms - moved_ms <= TICK_STEP_MS,
+            "it arrives with its last step, not after a stall: moved {moved_ms}, ended {ended_ms}"
+        );
+        let route = patrol.state.route.as_mut().expect("a route");
+        assert_eq!(route.reached, Some(at));
+        assert_eq!(route.waypoint_pos(), Some(at), "its tree takes that place");
+        route.advance(&mut Rng48::new(0));
+        assert_eq!(route.reached, None);
+        assert_eq!(route.waypoint_pos(), Some(START), "on to the next point");
+        // At the lane's end no step leads on and its search finds no step nearer the point: it
+        // arrives in that step.
+        let (patrol, end, moved_ms, ended_ms) = walk(PointRock::AtALaneEnd, true, TICK_STEP_MS);
+        assert!(
+            end.horizontal_distance(point) <= PointRock::HALF_M + GOAL_REACH_M,
+            "at the rock: {end:?}"
+        );
+        assert!(
+            ended_ms - moved_ms <= TICK_STEP_MS,
+            "it arrives at the lane's end: moved {moved_ms}, ended {ended_ms}"
+        );
+        assert_eq!(reached(patrol), Some(end));
+        // A step to the shallow point turns aside along the face: its steering arrived, it did
+        // not. Its search finds no step nearer, and it arrives where the step took it.
+        let shallow = PointRock::Shallow.point();
+        let (patrol, aside, _, ended_ms) = walk(PointRock::Shallow, true, THINK_STEP_MS);
+        assert_eq!(ended_ms, 0, "in its first step");
+        assert!(
+            aside.horizontal_distance(shallow) > PATROL_WALK.arrival_m,
+            "not at the point: {aside:?}"
+        );
+        assert_eq!(reached(patrol), Some(aside));
+        // Any other move stands at the end of the way around the wall and fails after its
+        // stall. Its stall clock starts where it comes within `STALL_REACH_M` of its end, at the
+        // walk's speed before its last step. No other move arrives short of the point.
+        let (other, other_at, moved_ms, ended_ms) =
+            walk(PointRock::BehindWall, false, TICK_STEP_MS);
+        assert!(other_at.horizontal_distance(at) <= GOAL_REACH_M);
+        let stall_start_ms = (STALL_REACH_M / PATROL_WALK.min_speed_mps * MS_PER_S) as u64;
+        assert!(
+            ended_ms - moved_ms + stall_start_ms >= STALL_MS,
+            "it stood its stall: moved {moved_ms}, ended {ended_ms}"
+        );
+        assert_eq!(reached(other), None);
+        assert_eq!(
+            reached(walk(PointRock::AtALaneEnd, false, TICK_STEP_MS).0),
+            None
+        );
+        assert_eq!(
+            reached(walk(PointRock::Shallow, false, THINK_STEP_MS).0),
+            None
+        );
     }
 
     #[test]
@@ -6409,7 +6794,7 @@ mod tests {
             to: east(14.0),
         };
         mind.state.pending_path = Some(pending);
-        let plan = find_path(&TwoWalls, START, east(14.0), None, false);
+        let plan = find_path(&TwoWalls, START, east(14.0), None, MOB_BODY.radius_m, false);
         assert!(plan.is_some(), "a way");
         mind.path_answered(
             &ai,
@@ -6437,7 +6822,8 @@ mod tests {
         const STEP_M: f32 = 0.5;
         let before = east(1.75);
         let into = east(1.75 + STEP_M);
-        let moved = floor_move(&Rock, before, into, None).expect("a free turn");
+        let (moved, straight) = floor_move(&Rock, before, into, None).expect("a free turn");
+        assert!(!straight, "turned aside");
         assert!(moved.x - START.x < 2.0, "not into the rock");
         assert!(
             (moved.horizontal_distance(before) - STEP_M).abs() < 0.01,
@@ -6445,7 +6831,7 @@ mod tests {
         );
         assert_eq!(
             floor_move(&Rock, START, east(1.0), None),
-            Some(east(1.0)),
+            Some((east(1.0), true)),
             "straight"
         );
     }
@@ -6554,11 +6940,13 @@ mod tests {
             next: 0,
             backwards: false,
             task_s: 0.0,
+            reached: None,
         };
         let visits = |mut walk: RouteWalk| {
+            let mut picks = Rng48::new(0);
             (0..5)
                 .map(|_| {
-                    walk.advance();
+                    walk.advance(&mut picks);
                     walk.next
                 })
                 .collect::<Vec<_>>()
@@ -6567,6 +6955,56 @@ mod tests {
         assert_eq!(visits(walk(RouteMode::BackAndForth)), [1, 2, 1, 0, 1]);
         assert_eq!(visits(walk(RouteMode::Once)), [1, 2, 2, 2, 2]);
         assert!((walk(RouteMode::Loop).wait_s() - 2.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_random_route_never_stays_at_its_point_and_reaches_every_point() {
+        // The retail lynx of a five point `RANDOM` spawner walked p1 p3 p2 p0 p1 p2 p1 p2 p3 p2
+        // p4 p3: never the point it was at, back to the point before at times.
+        const LYNX_POINTS: u8 = 5;
+        const VISITS: usize = 200;
+        /// Any seed.
+        const SEED: u64 = 0x5eed;
+        let walk = |points: u8| RouteWalk {
+            route: Arc::new(Route {
+                points: (0..points).map(|point| east(f32::from(point))).collect(),
+                waits_ms: Vec::new(),
+                mode: RouteMode::Random,
+                tasks: Vec::new(),
+            }),
+            next: 0,
+            backwards: false,
+            task_s: 0.0,
+            reached: None,
+        };
+        let mut picks = Rng48::new(SEED);
+        let mut lynx = walk(LYNX_POINTS);
+        let mut visited = vec![lynx.next];
+        for _ in 0..VISITS {
+            let from = lynx.next;
+            lynx.advance(&mut picks);
+            assert_ne!(lynx.next, from, "never the point it is at: {visited:?}");
+            visited.push(lynx.next);
+        }
+        assert!(
+            (0..usize::from(LYNX_POINTS)).all(|point| visited.contains(&point)),
+            "every point: {visited:?}"
+        );
+        assert!(
+            visited.windows(3).any(|three| three[0] == three[2]),
+            "back to the point before at times"
+        );
+        let mut alone = walk(1);
+        alone.advance(&mut picks);
+        assert_eq!(alone.next, 0, "one point: it stays");
+        let mut pair = walk(2);
+        let pair_visits: Vec<usize> = (0..4)
+            .map(|_| {
+                pair.advance(&mut picks);
+                pair.next
+            })
+            .collect();
+        assert_eq!(pair_visits, [1, 0, 1, 0], "two points: the other one");
     }
 
     #[test]
@@ -6589,6 +7027,7 @@ mod tests {
             next: 0,
             backwards: false,
             task_s: 0.0,
+            reached: None,
         };
         walk.visit(0.5);
         assert!(
@@ -6596,7 +7035,7 @@ mod tests {
             "the task's time, not the wait"
         );
         assert_eq!(walk.task().map(|task| task.task), Some(GRAZE));
-        walk.advance();
+        walk.advance(&mut Rng48::new(0));
         walk.visit(0.5);
         assert!(walk.wait_s() < 0.0, "no duration: the single task");
     }

@@ -22,6 +22,7 @@
 use bevy_ecs::entity::Entity;
 use nw_bus::{CarriedMount, ConnectionRef, GhostMount, MOUNT_DYE_LEN, PlayerMounts};
 use nw_content::mounts::{MountRule, MountRules, MountStaminaRules, MountTypeRule};
+use nw_formats::objectstream::lowercase_crc32;
 use nw_messages::items::{FIRST_VERSION, FullList};
 use nw_messages::mount::{
     LOGIN_STAMINA, LOGIN_STAMINA_RATE, NEUTRAL_MULTIPLIER, name_fits, riding_active_map,
@@ -31,6 +32,7 @@ use nw_messages::{
     MemberState, MountClientMsg, MountCustomization, MountServerMsg, MountState, PaperdollPublic,
     PaperdollState, RemoteFlags, SummonAuthorization, SummonCancelReason, put_is_changing_mount,
 };
+use nw_sim_core::cage_body::MountFacts;
 use nw_sim_core::character::SPRINT_SPEED_MPS;
 use nw_sim_core::{MountPaces, MoveLimits};
 
@@ -173,6 +175,38 @@ pub(super) struct PlayerMount {
 }
 
 impl PlayerMount {
+    /// Its facts for the mount tests of the player's action lists at `now_ms` (sim ms), the
+    /// ridden mount's type from `rules` ([`MountFacts`]).
+    pub(super) fn cage_facts(&self, rules: &MountRules, now_ms: u64) -> MountFacts {
+        let (riding, should_ride, overdue, type_crc) = match self.phase {
+            Phase::Idle => (false, false, false, None),
+            Phase::Summoning {
+                expires_ms,
+                authorized,
+                ..
+            } => (false, authorized, now_ms >= expires_ms, None),
+            Phase::Mounted { mount_id } => (
+                true,
+                true,
+                false,
+                rules
+                    .mount(mount_id)
+                    .map(|mount| lowercase_crc32(&mount.mount_type)),
+            ),
+        };
+        MountFacts {
+            riding,
+            should_ride,
+            summon_overdue: overdue,
+            dashing: self.dashing,
+            dash_toggle: self.dash_toggle,
+            slow_walk: self.slow_walk,
+            changing_mount: self.changing_mount,
+            stamina: f64::from(self.stamina),
+            type_crc,
+        }
+    }
+
     /// The mount phase in one word: `foot`, `summoning` or `riding`.
     pub(super) const fn phase_word(&self) -> &'static str {
         match self.phase {
@@ -258,11 +292,6 @@ impl PlayerMount {
             riding: self.riding(),
             summon_cooldown_end_ns: self.cooldown_end_ns,
         }
-    }
-
-    /// Whether its mount dashes.
-    pub(super) const fn dashing(&self) -> bool {
-        self.dashing
     }
 
     /// The mount it rides.
@@ -1331,6 +1360,7 @@ pub(super) fn push_mount_message(
 #[cfg(test)]
 mod tests {
     use nw_content::mounts::{MountMovement, SurfaceSpeeds};
+    use nw_messages::{ClientControls, ClientKey, InputDevice};
 
     use super::*;
     use crate::world::gear::ItemReason;
@@ -1567,45 +1597,40 @@ mod tests {
         assert!(remote_member(Some(dashing), dashing).is_none());
     }
 
-    /// Slots of a client record (19 words of the action set, as 10 values).
-    const ACTION_SLOTS: u8 = 19;
-    /// The neutral scaled bytes of a record.
-    const NEUTRAL_BYTES: [u8; 4] = [128; 4];
-    /// Input 26, the summon key (value 0).
-    const SUMMON_KEY: u64 = 1 << 26;
-    /// Input 67, the dodge key (value 1): the mount's dash.
-    const DASH_KEY: u64 = 1 << 3;
-    /// Input 41, the jump key (value 1).
-    const JUMP_KEY: u64 = 1 << 9;
+    /// The jump key down.
+    const JUMP: &[ClientKey] = &[ClientKey::Jump];
+    /// The dodge key down: the mount's dash.
+    const DASH: &[ClientKey] = &[ClientKey::Dodge];
+    /// No key down.
+    const UP: &[ClientKey] = &[];
 
-    fn record(counter: u16, values: Vec<u64>) -> InputRecord {
-        InputRecord {
-            u16_after_mask: counter,
-            slots: nw_messages::client_input::InputSlots {
-                count: ACTION_SLOTS,
-                values,
-                bytes: NEUTRAL_BYTES,
-            },
-            ..InputRecord::default()
-        }
+    /// Record `counter` of a keyboard player whose keys `keys` are down in it after the keys
+    /// `before`.
+    fn record(counter: u16, keys: &[ClientKey], before: &[ClientKey]) -> InputRecord {
+        let rest = ClientControls::new(InputDevice::Keys);
+        InputRecord::of_controls(
+            counter,
+            &rest.clone().with_keys(keys),
+            &rest.with_keys(before),
+        )
     }
 
     #[test]
     fn a_jump_on_the_mount_sets_the_regen_delay_once_per_press() {
         let mut mount = rider();
         mount.regen_delay_s = 0.0;
-        mount.read_keys(&record(1, vec![0, JUMP_KEY]));
+        mount.read_keys(&record(1, JUMP, UP));
         assert_eq!(mount.regen_delay_s, JUMP_REGEN_DELAY_S);
         assert_eq!(mount.change.regen_delay, Some(JUMP_REGEN_DELAY_S));
         mount.tick(0.5, true);
         let waited = mount.regen_delay_s;
-        mount.read_keys(&record(2, vec![0, JUMP_KEY]));
+        mount.read_keys(&record(2, JUMP, JUMP));
         assert_eq!(mount.regen_delay_s, waited, "a held key is one jump");
-        mount.read_keys(&record(3, vec![0, 0]));
-        mount.read_keys(&record(4, vec![0, JUMP_KEY]));
+        mount.read_keys(&record(3, UP, JUMP));
+        mount.read_keys(&record(4, JUMP, UP));
         assert_eq!(mount.regen_delay_s, JUMP_REGEN_DELAY_S, "a new press");
         let mut walker = PlayerMount::of(&PlayerMounts::default(), 0, 0);
-        walker.read_keys(&record(1, vec![0, JUMP_KEY]));
+        walker.read_keys(&record(1, JUMP, UP));
         assert_eq!(walker.regen_delay_s, 0.0, "only a rider");
     }
 
@@ -1615,21 +1640,21 @@ mod tests {
         let riding = Some(Phase::Mounted {
             mount_id: LION_BASIC,
         });
-        assert_eq!(mount.read_keys(&record(5, vec![0, DASH_KEY])), riding);
+        assert_eq!(mount.read_keys(&record(5, DASH, UP)), riding);
         assert!(mount.wants_dash(), "the held key dashes");
         assert_eq!(
-            mount.read_keys(&record(5, vec![0, DASH_KEY])),
+            mount.read_keys(&record(5, DASH, UP)),
             None,
             "a record read before"
         );
         mount.dash_toggle = true;
-        mount.read_keys(&record(6, vec![0, 0]));
-        mount.read_keys(&record(7, vec![0, DASH_KEY]));
+        mount.read_keys(&record(6, UP, DASH));
+        mount.read_keys(&record(7, DASH, UP));
         assert!(mount.wants_dash(), "a press toggles the dash on");
-        mount.read_keys(&record(8, vec![0, DASH_KEY]));
+        mount.read_keys(&record(8, DASH, DASH));
         assert!(mount.wants_dash(), "holding it changes nothing");
-        mount.read_keys(&record(9, vec![0, 0]));
-        mount.read_keys(&record(10, vec![0, DASH_KEY]));
+        mount.read_keys(&record(9, UP, DASH));
+        mount.read_keys(&record(10, DASH, UP));
         assert!(!mount.wants_dash(), "the next press toggles it off");
     }
 
@@ -1974,8 +1999,8 @@ mod tests {
             const DAILY_EXPIRE_S: i64 = 86_400;
             const RIDING_REWARD: f64 = 2_500.0;
             const RATIONS: u32 = 5;
-            /// Input 140, `Use_Quickslot_3` (value 2 bit 12).
-            const QUICK_SLOT_3_KEY: u64 = 1 << 12;
+            /// Quick slot key 3 down (`Use_Quickslot_3`, 140).
+            const QUICK_SLOT_3: &[ClientKey] = &[ClientKey::QuickSlot3];
             const FOOD_QUEST: &str = "q_feed";
             let task = |id: &str, kind: &str, children: &[&str]| TaskRow {
                 task_id: id.to_owned(),
@@ -2115,10 +2140,14 @@ mod tests {
                 world.combat_messages.clear();
                 world.attack_input(
                     &connection(PLAYER),
-                    &[record(counter, vec![0, 0, QUICK_SLOT_3_KEY])],
+                    &[record(counter, QUICK_SLOT_3, UP)],
                     at_ms,
                 );
-                world.attack_input(&connection(PLAYER), &[record(counter + 1, vec![0])], at_ms);
+                world.attack_input(
+                    &connection(PLAYER),
+                    &[record(counter + 1, UP, QUICK_SLOT_3)],
+                    at_ms,
+                );
                 let before = left(world);
                 world.drink_due(at_ms + MOUNT_FOOD_USE_MS - 1, SERVER_TIME);
                 assert_eq!(left(world), before, "nothing before the use time");
@@ -2281,7 +2310,7 @@ mod tests {
         fn press(world: &mut SimWorld, counter: u16, now_ms: u64) -> Vec<MountServerMsg> {
             world.mount_input(
                 &connection(PLAYER),
-                &[record(counter, vec![SUMMON_KEY])],
+                &[record(counter, &[ClientKey::SummonMount], UP)],
                 now_ms,
             );
             ticked(world, now_ms)
@@ -2564,14 +2593,12 @@ mod tests {
 
         #[test]
         fn a_crouch_cancels_the_summon_and_a_hit_on_a_rider_takes_stamina() {
-            /// A crouch press of any device: `crouch_toggle_virtual`, slot value 8 bit 31.
-            const CROUCH: u64 = 1 << 31;
             let mut world = world_with(vec![UNLOCK_BIT, GIFT_BIT]);
             ticked(&mut world, NOW);
             press(&mut world, 1, NOW + TICK_MS);
             world.mount_input(
                 &connection(PLAYER),
-                &[record(2, vec![0, 0, 0, 0, 0, 0, 0, 0, CROUCH])],
+                &[record(2, &[ClientKey::Crouch], UP)],
                 NOW + 2 * TICK_MS,
             );
             let cancelled = ticked(&mut world, NOW + 2 * TICK_MS);

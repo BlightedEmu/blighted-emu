@@ -8,7 +8,8 @@
 //! hit on a mob), from used consumables (`AddStatusEffects`; their health and stamina changes
 //! stay with [`super::item_calls`]), from other effects (`OnTickStatusEffect`,
 //! `OnEndStatusEffect`), from the equip load (`EquipLoad_*` effects, retail newchar spawn) and
-//! from being out of combat (`Status_OutOfCombat_PassiveRegen`).
+//! from the player's action lists (`ModifyStatusEffects`, which the script runner runs: such as
+//! the global list's out-of-combat regen `Status_OutOfCombat_PassiveRegen`).
 //!
 //! Retail sends the owner's state on each change only (no periodic resend), in the own group;
 //! this server sends the whole map at each change (a full list is what the client reads when
@@ -23,6 +24,7 @@ use nw_content::item_rules::Consumable;
 use nw_content::passive_abilities::EffectMatch;
 use nw_content::perk_effects::PerkEffects;
 use nw_content::status_effects::{Control, RowKey, StatusEffectRule, StatusEffectRules};
+use nw_formats::mannequin::StatusTest;
 use nw_formats::objectstream::lowercase_crc32;
 use nw_messages::{
     BundleMember, DamageDealtMsg, DamageItem, EffectMap, HIT_TAG, LocalEffect, MemberState,
@@ -221,6 +223,27 @@ impl StatusEffects {
     /// Whether it holds effect `crc`.
     pub(super) fn holds(&self, crc: u32) -> bool {
         self.index(crc).is_some()
+    }
+
+    /// It passes the status effect test `test` (`IfHasStatusEffect`) of the player whose
+    /// number is `owner`: the stacks of the effects the test names (by id, else by category; a
+    /// test with neither names none), of those the player applied when the test asks for its
+    /// own, compare with the test's stack size as it says, or are more than none.
+    pub(super) fn holds_test(
+        &self,
+        rules: &StatusEffectRules,
+        test: &StatusTest,
+        owner: u64,
+    ) -> bool {
+        let matched = match (&test.effect, &test.category) {
+            (Some(effect), _) => EffectMatch::Ids(vec![effect.clone()]),
+            (None, Some(category)) => EffectMatch::Categories(vec![category.clone()]),
+            (None, None) => return false,
+        };
+        let stacks = self.stacks_of(rules, &matched, test.owned_only.then_some(owner));
+        test.stack.map_or(stacks > 0, |(compare, size)| {
+            compare.holds(i32::try_from(stacks).unwrap_or(i32::MAX), size)
+        })
     }
 
     /// The stacks of its effects that `matched` names (by `StatusID` or category), of those
@@ -588,7 +611,6 @@ impl StatusEffects {
             .is_some_and(|rule| self.add(rules, rule.crc, application, now_ms))
     }
 
-    /// Ends effect `crc`.
     /// Ends held effect `crc` at server time `now_ms`, before its time: its `OnEndStatusEffect`
     /// effects follow, applied by `source` (Inferred: an action's `EffectsToRemoveOnExit`
     /// ends its effect as its time would). Nothing for an effect it does not hold.
@@ -600,6 +622,34 @@ impl StatusEffects {
         for follow in &rule.on_end {
             self.add(rules, *follow, Application::plain(source), now_ms);
         }
+    }
+
+    /// Takes held effect `crc` off `holder` at server time `now_ms` as an action's
+    /// `ModifyStatusEffects` removal asks: with `one_stack` (`OnlyRemoveOneStack`) one stack
+    /// comes off and the effect stays while it has stacks left; with `owned_only`
+    /// (`OnlyRemoveOwnedStatusEffects`) only an effect that `holder` applied comes off. A whole
+    /// removal ends the effect ([`Self::end`]). Nothing for an effect it does not hold.
+    pub(super) fn take_off(
+        &mut self,
+        rules: &StatusEffectRules,
+        crc: u32,
+        holder: u64,
+        (one_stack, owned_only): (bool, bool),
+        now_ms: u64,
+    ) {
+        let Some(index) = self.index(crc) else {
+            return;
+        };
+        let held = &mut self.held[index];
+        if owned_only && held.source != holder {
+            return;
+        }
+        if one_stack && held.stacks > 1 {
+            held.stacks -= 1;
+            self.changed = true;
+            return;
+        }
+        self.end(rules, crc, holder, now_ms);
     }
 
     /// Takes `count` applications of held effect `crc` back: the effect stays while it has
@@ -1522,33 +1572,18 @@ impl SimWorld {
     }
 
     /// The status effects of every player and mob at `now_ms`: deaths and new lives, the
-    /// out-of-combat effect, the equip-load effects, the changes over time and the ends, then
-    /// the owners' states.
+    /// equip-load effects, the changes over time and the ends, then the owners' states.
     pub(super) fn tick_status_effects(&mut self, now_ms: u64) {
         self.add_mutation_effects();
         let server_ms = self.server_ms;
         let content = std::sync::Arc::clone(&self.content);
         let rules = &content.status_effects;
-        let regen = rules.by_id(OUT_OF_COMBAT_REGEN).map(|rule| rule.crc);
         let mut due: Vec<(Entity, u64, Vec<VitalsTick>)> = Vec::new();
         let mut query = self.world.query::<(Entity, &mut Player, &Vitals)>();
         for (entity, mut player, vitals) in query.iter_mut(&mut self.world) {
             let player = &mut *player;
             let dead = vitals.health.is_dead();
             player.status_effects.set_dead(rules, dead, server_ms);
-            if let Some(regen) = regen {
-                let in_combat = player.combat.in_combat();
-                let hurt = vitals.health.current() < vitals.health.max();
-                let holds = player.status_effects.holds(regen);
-                if !dead && !in_combat && hurt && !holds {
-                    let number = player.number;
-                    player
-                        .status_effects
-                        .add(rules, regen, Application::plain(number), server_ms);
-                } else if holds && (in_combat || !hurt) {
-                    player.status_effects.remove(regen);
-                }
-            }
             let load = player.gear.as_ref().and_then(|gear| {
                 content.equip_load(
                     EQUIP_LOAD_SLOTS
@@ -1852,6 +1887,21 @@ mod tests {
             hit_amount: HIT,
             ..Application::plain(source)
         }
+    }
+
+    /// `Sprint_Delay_Timer` (build 25810808, `BaseDuration` 0.85), which the sprint lists test
+    /// (`playeractions_sprint.actionlist`), holds for its time and stops at its end.
+    #[test]
+    fn the_sprint_delay_holds_for_its_time() {
+        const DELAY_MS: u64 = 850;
+        let rules = rules();
+        let sprint = crc(&rules, SPRINT);
+        let mut held = StatusEffects::default();
+        assert!(!held.holds(sprint));
+        assert!(held.add_by_id(&rules, SPRINT, 1.0, PLAYER, START_MS));
+        assert!(held.holds(sprint));
+        held.tick(&rules, START_MS + DELAY_MS, MAX_HEALTH);
+        assert!(!held.holds(sprint), "gone at its end");
     }
 
     /// `Status_Ability_Lifestaff_LightsEmbrace` (build 25810808): `BaseDuration` 1,
@@ -2513,6 +2563,24 @@ mod tests {
     }
 
     #[test]
+    fn an_action_takes_one_stack_or_only_its_own_effect_off() {
+        const OTHER: u64 = PLAYER + 1;
+        let rules = rules();
+        let mut effects = StatusEffects::default();
+        let buff = crc(&rules, BUFF);
+        for _ in 0..2 {
+            effects.add(&rules, buff, Application::plain(PLAYER), START_MS);
+        }
+        effects.take_off(&rules, buff, PLAYER, (true, false), START_MS);
+        assert_eq!(effects.held[0].stacks, 1, "one stack off, the effect stays");
+        effects.take_off(&rules, buff, OTHER, (false, true), START_MS);
+        assert!(effects.holds(buff), "another holder's action leaves it");
+        effects.take_off(&rules, buff, PLAYER, (true, true), START_MS);
+        assert!(!effects.holds(buff), "the last stack off ends it");
+        effects.take_off(&rules, buff, PLAYER, (false, false), START_MS);
+    }
+
+    #[test]
     fn the_out_of_combat_effect_triples_the_food_and_ends_at_a_hit() {
         let rules = rules();
         let mut effects = StatusEffects::default();
@@ -2662,12 +2730,18 @@ mod tests {
 
     /// Retail `newchar-retail-2026-09-18`: `Status_OutOfCombat_PassiveRegen` came at 806.419 s,
     /// healed 40 at 807.435 s and filled the health at 808.436 s, and was gone at 808.469 s; no
-    /// 4298 came for its heals.
+    /// 4298 came for its heals. The effect is the global list's `OutOfCombat_PassiveRegen`
+    /// action's (`playeractions_global`, build 25810808): the script runner applies it at the
+    /// hurt player's record and takes it off at the first record with the health full.
     #[test]
     fn the_out_of_combat_regen_ends_at_the_max_health_and_sends_no_heal_number() {
         use std::sync::Arc;
 
-        use crate::world::tests::{NOW, join, messages_to};
+        use nw_messages::LookDir;
+
+        use crate::world::tests::{
+            NOW, camera_record, connection, join, messages_to, runner_world, standing,
+        };
 
         /// Its heal (`Health` 40).
         const REGEN_HEAL: u32 = 40;
@@ -2675,18 +2749,35 @@ mod tests {
         const HURT: u32 = 50;
         /// The tick after the heal that fills the health.
         const NEXT_TICK_MS: u64 = 33;
-        let mut world = crate::world::tests::world();
+        /// The counter of the record before the first one.
+        const RECORDS_FROM: u16 = 40;
+        let mut world = runner_world();
         Arc::make_mut(&mut world.content).status_effects = rules();
         join(&mut world, PLAYER, 0.0);
         let entity = world.player_by_number(PLAYER).expect("player");
+        let client = connection(PLAYER);
+        let body = world
+            .world
+            .get::<crate::world::Body>(entity)
+            .expect("body")
+            .motion
+            .position();
+        let view = LookDir {
+            yaw: 0.0,
+            pitch: 0.0,
+        };
         let regen = crc(&world.content.status_effects, REGEN);
         let max = {
             let mut vitals = world.world.get_mut::<Vitals>(entity).expect("vitals");
             vitals.health.take(HURT);
             vitals.health.max()
         };
-        let state = |world: &mut SimWorld, at_ms: u64| {
+        let mut counter = RECORDS_FROM;
+        let mut state = |world: &mut SimWorld, at_ms: u64| {
+            counter += 1;
             world.server_ms = at_ms;
+            let record = camera_record(counter, body, view, [0.0; 2], &standing(), &standing());
+            let _ = world.move_from_input(&client, &[record], NOW);
             world.tick_status_effects(NOW);
             let health = world.world.get::<Vitals>(entity).expect("vitals").health;
             let holds = world
@@ -2712,7 +2803,7 @@ mod tests {
         assert_eq!(
             state(&mut world, START_MS + 2 * MS_PER_SECOND + NEXT_TICK_MS),
             (max, false),
-            "gone in the next tick"
+            "gone at the next record"
         );
         assert!(
             !messages_to(&world.take_messages(), PLAYER)

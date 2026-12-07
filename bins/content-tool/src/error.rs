@@ -147,6 +147,15 @@ pub enum ToolError {
     /// The player ability table cannot be written.
     #[error(transparent)]
     PlayerAbilities(#[from] nw_content::player_abilities::PlayerAbilitiesError),
+    /// The player Slayer table cannot be read or written, or the recipes file does not read.
+    #[error(transparent)]
+    PlayerSlayer(#[from] nw_content::player_slayer::PlayerSlayerError),
+    /// The recipes of the player's Slayer sequences cannot be read.
+    #[error(transparent)]
+    SlayerRecipes(#[from] crate::slayer_recipes::SlayerRecipesError),
+    /// The player grid table cannot be written.
+    #[error(transparent)]
+    PlayerCage(#[from] nw_content::player_cage::PlayerCageError),
     /// The tutorial static entity scan failed.
     #[error(transparent)]
     FtueEntities(#[from] FtueEntitiesError),
@@ -192,6 +201,18 @@ pub enum ToolError {
     #[error("content migrate: {path} exists already; nothing was moved")]
     MigrateTargetExists {
         /// The layout path that is taken.
+        path: std::path::PathBuf,
+    },
+    /// `content record` names a file that is no pack file of the registry.
+    #[error("content record: {name} is no pack file (a step records its own files)")]
+    NotAPackFile {
+        /// The name given.
+        name: String,
+    },
+    /// `content record` names a pack file that is not in the content folder.
+    #[error("content record: {path} does not exist; nothing was recorded")]
+    PackFileMissing {
+        /// The layout path of the file.
         path: std::path::PathBuf,
     },
 

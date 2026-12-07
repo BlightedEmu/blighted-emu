@@ -4473,7 +4473,8 @@ mod tests {
                         tool_required: false,
                         by_hand: false,
                         game_event: None,
-                        animation: None,
+                        action: None,
+                        fragment: None,
                     },
                     nw_content::gathering::Gatherable {
                         id: RESCUE_GATHERABLE.to_owned(),
@@ -4485,7 +4486,8 @@ mod tests {
                         tool_required: false,
                         by_hand: true,
                         game_event: Some(RESCUE_EVENT.to_owned()),
-                        animation: None,
+                        action: None,
+                        fragment: None,
                     },
                 ]),
                 ..PlayerContent::default()
@@ -4837,7 +4839,8 @@ mod tests {
                 tool_required: false,
                 by_hand: true,
                 game_event: None,
-                animation: None,
+                action: None,
+                fragment: None,
             }]);
         content.gather_points =
             PlacedPoints::of([(lowercase_crc32(STONE), at(CELL_M / 2.0 + 20.0))]);
@@ -4908,7 +4911,8 @@ mod tests {
                 tool_required: false,
                 by_hand: true,
                 game_event: None,
-                animation: None,
+                action: None,
+                fragment: None,
             }
         }));
         content.gather_points =
@@ -5862,7 +5866,8 @@ mod tests {
             tool_required: false,
             by_hand: true,
             game_event: Some(format!("{id}_Interact")),
-            animation: None,
+            action: None,
+            fragment: None,
         };
         let start_at = Position {
             x: 8732.3,
@@ -5937,7 +5942,8 @@ mod tests {
                 tool_required: false,
                 by_hand: true,
                 game_event: Some(format!("{START}_Interact")),
-                animation: None,
+                action: None,
+                fragment: None,
             }]);
         let interact = Stage {
             spawns: vec![Spawn {
@@ -6094,7 +6100,8 @@ mod tests {
                     tool_required: false,
                     by_hand: true,
                     game_event: Some(format!("{START}_Interact")),
-                    animation: None,
+                    action: None,
+                    fragment: None,
                 }]);
             content.interact_tags = InteractTags::build(&HashMap::new(), [], []).with_gatherables(
                 only_on_quest.then(|| {
@@ -6211,7 +6218,8 @@ mod tests {
                 tool_required: false,
                 by_hand: true,
                 game_event: Some(format!("{SWITCH}_Interact")),
-                animation: None,
+                action: None,
+                fragment: None,
             }]);
         content.gather_points = PlacedPoints::of([(lowercase_crc32(SWITCH), at)]);
         world.content = Arc::new(content);
@@ -6323,7 +6331,8 @@ mod tests {
                 tool_required: false,
                 by_hand: true,
                 game_event: event,
-                animation: None,
+                action: None,
+                fragment: None,
             }
         };
         let mut content = (*world.content).clone();
@@ -6459,7 +6468,8 @@ mod tests {
                 tool_required: false,
                 by_hand: true,
                 game_event: Some(BOARD_EVENT.to_owned()),
-                animation: None,
+                action: None,
+                fragment: None,
             }
         }));
         content.gather_points = PlacedPoints::of(BOARDS.map(|board| (lowercase_crc32(board), at)));
@@ -6547,7 +6557,8 @@ mod tests {
                 tool_required: false,
                 by_hand: true,
                 game_event: Some(format!("{KILL}_Interact")),
-                animation: None,
+                action: None,
+                fragment: None,
             }]);
         content.gather_points = PlacedPoints::of([(lowercase_crc32(KILL), place)]);
         let setup = Stage::default();
@@ -6641,7 +6652,8 @@ mod tests {
             tool_required: false,
             by_hand: true,
             game_event: Some(format!("{id}_Interact")),
-            animation: None,
+            action: None,
+            fragment: None,
         };
         content.gatherables =
             nw_content::gathering::Gatherables::build([quest_object(WAGON), quest_object(RANGER)]);
@@ -6885,7 +6897,8 @@ mod tests {
                 tool_required: false,
                 by_hand: true,
                 game_event: None,
-                animation: None,
+                action: None,
+                fragment: None,
             }]);
         content.gather_points = PlacedPoints::of([(lowercase_crc32(VISTA), at(CELL_M / 2.0))]);
         world.content = Arc::new(content);
@@ -6934,7 +6947,8 @@ mod tests {
                 tool_required: false,
                 by_hand: false,
                 game_event: None,
-                animation: None,
+                action: None,
+                fragment: None,
             }]);
         let prefab = format!(
             r#"[{{"vitals_id":{},"vitals_name":null,"asset":"{}","sub_id":2,
@@ -7048,7 +7062,8 @@ mod tests {
                 tool_required: false,
                 by_hand: true,
                 game_event: None,
-                animation: None,
+                action: None,
+                fragment: None,
             }]);
         content.gather_points = PlacedPoints::of([(lowercase_crc32(FLOWERS), at(CELL_M / 2.0))]);
         world.content = Arc::new(content);
@@ -7413,7 +7428,8 @@ mod tests {
             tool_required: false,
             by_hand: true,
             game_event: None,
-            animation: None,
+            action: None,
+            fragment: None,
         };
         let (mut world, _) = walk_world();
         let mut content = (*world.content).clone();

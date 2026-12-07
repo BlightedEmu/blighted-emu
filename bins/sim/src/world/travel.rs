@@ -19,7 +19,8 @@
 //!   ([`on_floor`]), not one in the air over it. It is denied (2774) while dead, while one runs, on
 //!   cooldown, or without breadcrumbs, with the cooldown left. A failed move ends the cooldown
 //!   (retail asked again 54 s after one and was accepted). The player kneels while it waits and
-//!   may not interact, and stands up at the move ([`super::slayer`]'s unstuck kneel).
+//!   may not interact, and stands up at the move (the lists' `Unstuck_Teleport` reads the wait,
+//!   [`super::cage`]).
 //! - A map marker (2728) comes back as the waypoints state (4321) in the next bundle.
 //! - Binding a respawn camp (interaction 73) demolishes the player's own camp (6760, every one of
 //!   8 retail binds; its entity goes and the save forgets it) and is accepted (3743); checking in
@@ -389,6 +390,16 @@ impl TravelState {
         &mut self.saved.homes
     }
 
+    /// A fast travel channels.
+    pub(super) const fn fast_travel_channels(&self) -> bool {
+        self.channel.is_some()
+    }
+
+    /// An accepted unstuck waits to move the player.
+    pub(super) const fn unstuck_due(&self) -> bool {
+        self.unstuck_due_ms.is_some()
+    }
+
     /// The plot of the house it is in.
     pub(super) const fn inside(&self) -> Option<[u8; RAW_ID_LEN]> {
         self.inside
@@ -727,8 +738,8 @@ impl SimWorld {
     }
 
     /// [`Self::start_channel`] facing `facing` at the end, from `now_ms` to `due_ms`. A fast
-    /// travel (not a teleporter) gets a rider off its mount and starts the kneel
-    /// ([`SlayerTrack::kneel`](super::slayer::SlayerTrack::kneel)) with an unstuck's accept
+    /// travel (not a teleporter) gets a rider off its mount and starts the kneel (the lists'
+    /// `FastTravel` reads the channel, [`super::cage`]) with an unstuck's accept
     /// (3980, the channel's wait): the client plays its kneel for that accept (live 2026-11-08,
     /// before the sim sent any unstuck pose), and not for the channel flag of the housing state,
     /// though the flag reached it (client trace: `FUN_14359ed60` set the fast travel teleporting
@@ -800,8 +811,8 @@ impl SimWorld {
     }
 
     /// The channel of a fast travel (not a teleporter's) of player `number` (`entity`) ended,
-    /// arrived or cancelled: it may interact again and stands still ([`interaction_enabled`],
-    /// [`SlayerTrack::stand`](super::slayer::SlayerTrack::stand)), and its client's unstuck kneel
+    /// arrived or cancelled: it may interact again and stands still ([`interaction_enabled`]; the
+    /// lists end the kneel with the channel, [`super::cage`]), and its client's unstuck kneel
     /// ends (2190). Inferred for a cancel: no retail capture cancels a channel.
     fn end_kneel(&mut self, entity: Entity, number: u64, purpose: Purpose) {
         if purpose != Purpose::Teleporter {
@@ -815,20 +826,17 @@ impl SimWorld {
         }
     }
 
-    /// Player `entity` kneels and may not interact until it stands up
-    /// ([`interaction_enabled`], [`SlayerTrack::kneel`](super::slayer::SlayerTrack::kneel)).
+    /// Player `entity` kneels and may not interact until it stands up ([`interaction_enabled`];
+    /// the lists play the kneel, [`super::cage`]).
     fn kneel_down(&mut self, entity: Entity) {
         if let Some(mut player) = self.world.get_mut::<Player>(entity) {
-            player.slayer.kneel();
             player.extra_members.push(interaction_enabled(false));
         }
     }
 
-    /// Player `entity` stands up from its kneel and may interact again
-    /// ([`interaction_enabled`], [`SlayerTrack::stand`](super::slayer::SlayerTrack::stand)).
+    /// Player `entity` stands up from its kneel and may interact again ([`interaction_enabled`]).
     fn stand_up(&mut self, entity: Entity) {
         if let Some(mut player) = self.world.get_mut::<Player>(entity) {
-            player.slayer.stand();
             player.extra_members.push(interaction_enabled(true));
         }
     }
@@ -1012,7 +1020,6 @@ impl SimWorld {
                 .unstuck_due_ms
                 .is_some_and(|due_ms| due_ms <= now_ms)
             {
-                player.travel.unstuck_due_ms = None;
                 let target = player.travel.breadcrumbs.front().copied();
                 unstucks.push((entity, number, target.filter(|_| !vitals.health.is_dead())));
             }
@@ -1209,6 +1216,11 @@ impl SimWorld {
         target: Option<Position>,
         now_ms: u64,
     ) {
+        // The move, or its failure, ends the wait the lists' `Unstuck_Teleport` kneels in
+        // (`IfUnstuckTeleporting`).
+        if let Some(mut player) = self.world.get_mut::<Player>(entity) {
+            player.travel.unstuck_due_ms = None;
+        }
         let unstuck = header(component::UNSTUCK, number);
         let Some(to) = target else {
             let dead = self
@@ -2460,7 +2472,7 @@ mod tests {
     use nw_content::starter::StarterKits;
     use nw_formats::objectstream::lowercase_crc32;
     use nw_messages::travel::LandmarkRef;
-    use nw_messages::{InputPosition, InputSlots, InteractionValidatedMsg};
+    use nw_messages::{InputPosition, InteractionValidatedMsg};
     use nw_world::travel_slices::{HousingPlot, Teleporter};
 
     use super::*;
@@ -2489,12 +2501,6 @@ mod tests {
     const CHANNEL_MS: u64 = 10_000;
     const UNSTUCK_DELAY_MS: u64 = 10_000;
     const UNSTUCK_COOLDOWN_NS: i64 = 120_000_000_000;
-    /// Slots of a client record and the forward key's slot value and bit (movement study).
-    const SLOT_VALUES: usize = 10;
-    const FORWARD_VALUE: usize = 6;
-    const FORWARD_BIT: u32 = 32;
-    const NEUTRAL_SLOT_BYTE: u8 = 128;
-    const ACTION_SLOTS: u8 = 19;
     /// A plot's raw id (retail form: 8 id bytes, 8 zero bytes).
     const PLOT: [u8; RAW_ID_LEN] = [
         0xc7, 0x37, 0x66, 0xcd, 0xa0, 0x43, 0x41, 0x6a, 0, 0, 0, 0, 0, 0, 0, 0,
@@ -2715,19 +2721,6 @@ mod tests {
             .collect()
     }
 
-    fn forward_record() -> InputRecord {
-        let mut values = vec![0; SLOT_VALUES];
-        values[FORWARD_VALUE] = 1 << FORWARD_BIT;
-        InputRecord {
-            slots: InputSlots {
-                count: ACTION_SLOTS,
-                values,
-                bytes: [NEUTRAL_SLOT_BYTE; 4],
-            },
-            ..InputRecord::default()
-        }
-    }
-
     fn position_record(x: f32) -> InputRecord {
         InputRecord {
             bit_7: InputPosition::from_metres(x, 10.0, 50.0),
@@ -2759,23 +2752,22 @@ mod tests {
             .collect()
     }
 
+    /// The channel is the fact the lists' `FastTravel` reads (`IfFastTravelTeleporting`): it
+    /// holds from the call to the move.
     #[test]
     fn a_fast_travel_channels_then_moves_the_player_after_the_loading_screen() {
-        /// The number of the own state after the call.
-        const KNEEL_STATE_NUMBER: u16 = 0x3fcc;
-        /// `slayerStateId` of the unstuck's kneel (`13=19`), which a fast travel plays too.
-        const KNEEL_STATE: u64 = 0x19;
+        let channels = |world: &SimWorld, entity| {
+            world
+                .world
+                .get::<Player>(entity)
+                .expect("player")
+                .travel
+                .fast_travel_channels()
+        };
         let mut world = world();
         call(&mut world, landmark(SHRINE_TERRITORY), NOW);
         let entity = entity(&mut world);
-        let mut player = world.world.get_mut::<Player>(entity).expect("player");
-        player.slayer.advance(KNEEL_STATE_NUMBER, NOW);
-        let kneel = player.slayer.take_due().state.expect("the kneel");
-        assert_eq!(
-            (kneel.state, kneel.started),
-            (Some(KNEEL_STATE), Some(KNEEL_STATE_NUMBER)),
-            "the channel kneels as an unstuck"
-        );
+        assert!(channels(&world, entity), "the channel kneels as an unstuck");
         assert_eq!(
             travel_answers(&mut world, NOW + CHANNEL_MS - 1),
             [TravelServerMsg::UnstuckAccepted {
@@ -2802,6 +2794,7 @@ mod tests {
         ));
         let at = body(&mut world);
         assert_eq!([at.x, at.y], [SHRINE[0], SHRINE[1]], "at the shrine");
+        assert!(!channels(&world, entity), "the move ends the channel");
         assert!(moved_by_server(
             world.world.get::<Player>(entity).expect("player")
         ));
@@ -2818,6 +2811,7 @@ mod tests {
 
     #[test]
     fn a_movement_key_or_a_cancel_ends_the_channel_with_3042() {
+        use crate::world::tests::{running, standing};
         let mut world = world();
         call(&mut world, landmark(SHRINE_TERRITORY), NOW);
         assert_eq!(
@@ -2825,7 +2819,10 @@ mod tests {
             [false],
             "no interaction while it kneels"
         );
-        world.travel_input(&connection(PLAYER), &[forward_record()]);
+        world.travel_input(
+            &connection(PLAYER),
+            &[InputRecord::of_controls(1, &running(), &standing())],
+        );
         assert_eq!(
             interactions(&mut world),
             [false, true],
@@ -3164,16 +3161,20 @@ mod tests {
         assert!(saved.travel.unstuck_ready_ms > 0, "the cooldown is saved");
     }
 
+    /// The wait is the fact the lists' `Unstuck_Teleport` reads (`IfUnstuckTeleporting`): it
+    /// holds from the accept to the move, and no interaction runs meanwhile.
     #[test]
     fn an_accepted_unstuck_kneels_until_the_move_stands_it_up() {
-        /// Retail's unstuck kneel: `13=19 15=b247`.
-        const UNSTUCK_KNEEL: (u64, u64) = (0x19, 4594);
-        /// `slayerStateId` of standing still (`13=1f`).
-        const IDLE_STATE: u64 = 0x1f;
-        /// The own state number after the call (retail `14=00ef`).
-        const KNEEL_STATE_NUMBER: u16 = 0x00ef;
-        /// After the own card, which starts the slayer track afresh.
+        /// After the own card.
         const AFTER_CARD_MS: u64 = NOW + crate::world::OWN_CARD_DELAY_MS;
+        let waits = |world: &SimWorld, entity| {
+            world
+                .world
+                .get::<Player>(entity)
+                .expect("player")
+                .travel
+                .unstuck_due()
+        };
         let mut world = world();
         let entity = entity(&mut world);
         let first = Position {
@@ -3197,20 +3198,7 @@ mod tests {
             header: header(component::UNSTUCK, PLAYER),
         };
         call(&mut world, unstuck, AFTER_CARD_MS + 2);
-        let kneel = {
-            let mut player = world.world.get_mut::<Player>(entity).expect("player");
-            player.slayer.advance(KNEEL_STATE_NUMBER, AFTER_CARD_MS + 2);
-            player.slayer.take_due().state.expect("the kneel")
-        };
-        assert_eq!(
-            (kneel.state, kneel.sequence, kneel.started),
-            (
-                Some(UNSTUCK_KNEEL.0),
-                UNSTUCK_KNEEL.1,
-                Some(KNEEL_STATE_NUMBER)
-            ),
-            "the wait kneels"
-        );
+        assert!(waits(&world, entity), "the wait kneels");
         assert_eq!(
             interactions(&mut world),
             [false],
@@ -3227,19 +3215,60 @@ mod tests {
             [true],
             "the move lets it interact again"
         );
-        // The tick's own state takes the stand.
-        tick(&mut world, AFTER_CARD_MS + 5);
-        let stand = world
+        assert!(!waits(&world, entity), "the move stands it up");
+    }
+
+    /// The wait is the fact the lists' `Unstuck_Teleport` reads (`IfUnstuckTeleporting`): the
+    /// runner starts its kneel, and the next own state carries the kneel's sequence that retail
+    /// sent for an unstuck (`15=b247`).
+    #[test]
+    fn an_unstuck_wait_starts_the_lists_kneel_in_the_own_state() {
+        use crate::world::tests::{alc_children, camera_record, runner_world, standing, states_of};
+        /// The own `slayerSequenceId` child.
+        const SEQUENCE_CHILD: usize = 15;
+        /// The kneel's sequence on the wire (retail unstuck `15=b247`).
+        const KNEEL_SEQUENCE_BYTES: [u8; 2] = [0xb2, 0x47];
+        const FIRST: u16 = 40;
+        const RECORDS: u16 = 10;
+        const FRAME_MS: u64 = 33;
+        const WAIT_MS: u64 = 10_000;
+        let mut world = runner_world();
+        join(&mut world, 1, 0.0);
+        let a = connection(1);
+        let entity = world.by_connection[&a];
+        let at = world
             .world
-            .get::<Player>(entity)
+            .get::<Body>(entity)
+            .expect("body")
+            .motion
+            .position();
+        let view = nw_messages::LookDir {
+            yaw: 0.0,
+            pitch: 0.3,
+        };
+        world
+            .world
+            .get_mut::<Player>(entity)
             .expect("player")
-            .slayer
-            .remote_action()
-            .expect("a slayer state");
-        assert_eq!(
-            stand.state,
-            Some(IDLE_STATE),
-            "the move stands it up, not in the kneel's pose"
+            .travel
+            .unstuck_due_ms = Some(NOW + WAIT_MS);
+        let mut now = NOW;
+        let mut sequences = Vec::new();
+        for counter in FIRST..FIRST + RECORDS {
+            let record = camera_record(counter, at, view, [0.0; 2], &standing(), &standing());
+            let _ = world.move_from_input(&a, &[record], now);
+            now += FRAME_MS;
+            let out = tick(&mut world, now);
+            sequences.extend(
+                alc_children(&states_of(&world, &out.messages, &a, 1))
+                    .into_iter()
+                    .filter(|(child, _)| *child == SEQUENCE_CHILD)
+                    .map(|(_, bytes)| bytes),
+            );
+        }
+        assert!(
+            sequences.contains(&KNEEL_SEQUENCE_BYTES.to_vec()),
+            "the kneel's sequence: {sequences:?}"
         );
     }
 

@@ -34,6 +34,7 @@ pub mod fill;
 #[rustfmt::skip]
 pub mod generated;
 pub mod fishing;
+pub mod fragment_states;
 pub mod ftue_entities;
 pub mod game_mode_rewards;
 pub mod gameplay_config;
@@ -67,7 +68,9 @@ pub mod perk_effects;
 pub mod perks;
 pub mod player_abilities;
 pub mod player_attacks;
+pub mod player_cage;
 pub mod player_sequences;
+pub mod player_slayer;
 pub mod poi_tags;
 pub mod progression;
 pub mod quick_courses;

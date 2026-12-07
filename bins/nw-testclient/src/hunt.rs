@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use nw_messages::{
-    BodyCodec, ClientInputMsg, FrameKey, RECEIVE_INPUT_FROM_CLIENT_TYPE_INDEX,
+    BodyCodec, ClientInputMsg, ClientKey, InputDevice, RECEIVE_INPUT_FROM_CLIENT_TYPE_INDEX,
     REQUEST_RESPAWN_TYPE_INDEX, RequestRespawnMsg, WorldPosition,
 };
 use nw_reflect::REGISTRATION_STATUS_AUTHORIZED;
@@ -29,7 +29,7 @@ use crate::fleet::{
     FleetSettings, NewBot, NewClient, error_kinds, ratio, run_fleet,
 };
 use crate::pair::{Check, INPUT_CHANNEL, SEND_INTERVAL};
-use crate::record_walk::{InputDevice, Mover, WalkGround};
+use crate::record_walk::{Mover, WalkGround};
 use crate::rep::{RepClient, RepError};
 use crate::udp::RepOutcome;
 use crate::view::CombatView;
@@ -531,9 +531,9 @@ impl HuntReport {
 
 /// A bot looks level.
 const LEVEL_PITCH: f32 = 0.0;
-/// The frames of one light attack: the press, then the release in the next record.
-pub(crate) const ATTACK_FRAMES: [&[FrameKey]; 2] =
-    [&[FrameKey::AttackPress], &[FrameKey::AttackRelease]];
+/// The frames of one light attack: the key down in one record (its press), then up in the next
+/// (its release), so that a second attack queued after it is a press again.
+pub(crate) const ATTACK_FRAMES: [&[ClientKey]; 2] = [&[ClientKey::Attack], &[]];
 
 /// One bot during its run.
 struct HuntBot {

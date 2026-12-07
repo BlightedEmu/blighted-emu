@@ -43,12 +43,14 @@ The world map with every sim, player, bot and mob, live.
 - Click a player, bot or mob on the map (or a row of Players) to select it. Selected then shows it
   and the GM controls for it.
 - Players has two tabs. "In the game" shows the players on the sims now. "All characters" shows
-  every character of the world, in the game or not: type a part of a name to find one. It needs
-  `[staff]` in the configuration. Pick a character that is not in the game to move it: click a
-  place (or type x, y and z), give a reason and press Move. The character starts at that place
-  at its next login. Use it for a player whose game cannot load its place. A character in the
-  game does not move here: use the GM controls. The move needs the game master role and writes
-  an audit row.
+  every character of the world, in the game or not, 25 to a page (Previous and Next under
+  the list): type a part of a name to find one. A search reads up to 500 characters; type more of
+  the name for the rest. It needs `[staff]` in the configuration (the VM's agent config too: a
+  deploy does not copy that file). Pick a character that is not in the game to move it: the move
+  form opens above the list; click a place (or type x, y and z), give a reason and press Move.
+  The character starts at that place at its next login. Use it for a player whose game cannot
+  load its place. A character in the game is selected as on "In the game", with its GM controls.
+  The move needs the game master role and writes an audit row.
 - Right-click the map to put that point in the GM mob spawn fields.
 - Bots (bottom): start test bots in batches of 1, 10, 100 or 1000, or stop them all.
 

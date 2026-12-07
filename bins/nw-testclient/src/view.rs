@@ -35,6 +35,7 @@ use nw_messages::{
 use thiserror::Error;
 
 use crate::achievements::OwnAchievements;
+use crate::own_state_check::OwnUpdate;
 use crate::rep::Received;
 use nw_messages::objective_interactor::MissionParams;
 
@@ -382,6 +383,9 @@ pub struct CombatView {
     /// The bot's own fishing steps seen, by sequence (each listing repeats the steps the client
     /// has not acknowledged yet).
     fishing: Vec<StateTransition>,
+    /// The own updates of the bot's player since the last [`CombatView::take_own_updates`];
+    /// `None` while no own state check reads them ([`CombatView::keep_own_updates`]).
+    own_updates: Option<Vec<OwnUpdate>>,
 }
 
 /// Adds the steps of a fishing listing `listed` that `seen` does not hold yet (a later
@@ -457,6 +461,15 @@ impl CombatView {
                     // The corpse went: no skin is left.
                     self.corpses.retain(|corpse| corpse.entity != gone);
                     release_raw_id(self.own.holder, gone);
+                }
+                if let Some(kept) = &mut self.own_updates {
+                    kept.extend(
+                        bundle
+                            .updates
+                            .iter()
+                            .filter(|update| update.is_local_player())
+                            .map(OwnUpdate::of),
+                    );
                 }
                 for update in bundle
                     .updates
@@ -576,6 +589,14 @@ impl CombatView {
             .find_map(|asset| self.cards.get(asset).copied())
     }
 
+    /// The slice asset of the newest card seen with id `target`.
+    pub fn asset_of(&self, target: &[u8; RAW_ID_LEN]) -> Option<[u8; ASSET_ID_LEN]> {
+        self.cards
+            .iter()
+            .find(|(_, id)| *id == target)
+            .map(|(asset, _)| *asset)
+    }
+
     /// The cards seen since the last call, oldest first: each slice asset and the members
     /// (component, class) of its group.
     pub fn take_new_cards(&mut self) -> Vec<NewCard> {
@@ -642,6 +663,20 @@ impl CombatView {
     /// Whether the bot's own newest vitals say it is dead.
     pub const fn own_dead(&self) -> bool {
         self.own_dead
+    }
+
+    /// From now on the view keeps its own player's updates for [`CombatView::take_own_updates`]
+    /// (the own state check, [`crate::own_state_check`]).
+    pub fn keep_own_updates(&mut self) {
+        self.own_updates.get_or_insert_with(Vec::new);
+    }
+
+    /// The own updates kept since the last call, oldest first.
+    pub fn take_own_updates(&mut self) -> Vec<OwnUpdate> {
+        self.own_updates
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
     }
 
     /// The bot's own achievements.
@@ -757,7 +792,7 @@ fn apply_bag(bag: &mut Vec<ItemRecord>, items: &ReplicatedList<ItemRecord>) {
 
 /// Takes the replicated list `changes` into `list`: a full list is the whole list, a change
 /// sets one element (an index past the end appends, with default elements before it).
-fn apply_list<T: Clone + Default>(list: &mut Vec<T>, changes: &ReplicatedList<T>) {
+pub(crate) fn apply_list<T: Clone + Default>(list: &mut Vec<T>, changes: &ReplicatedList<T>) {
     match changes {
         ReplicatedList::Full(full) => list.clone_from(&full.elements),
         ReplicatedList::Changes(changes) => {

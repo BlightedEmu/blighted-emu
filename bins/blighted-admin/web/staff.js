@@ -130,8 +130,8 @@ export function economyUrl(character) {
 }
 
 /** The address of the character list for a part of a name (every character for an empty text). */
-export function charactersUrl(search) {
-  return withQuery(`${STAFF_PREFIX}characters`, { search });
+export function charactersUrl(search, limit) {
+  return withQuery(`${STAFF_PREFIX}characters`, { search, limit });
 }
 
 /**

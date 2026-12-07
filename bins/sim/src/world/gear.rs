@@ -169,6 +169,8 @@ struct Stack {
     draws_shield: bool,
     /// The kind of an artifact ([`ArtifactKind::of_item_class`]).
     artifact: Option<ArtifactKind>,
+    /// Equipping this item binds it to its wearer (`MasterItemDefinitions.BindOnEquip`).
+    bind_on_equip: bool,
 }
 
 /// Why an equip request was refused.
@@ -189,16 +191,17 @@ pub(super) enum EquipRefusal {
     ArtifactLimit,
 }
 
-/// Why the server put the drawn weapon away while the player does something else, and when it
-/// gives it back (retail, 721 ledgers; see [`Gear::put_away`] and [`Gear::give_back`]).
+/// What the main hand that the player's actions left did to the gear ([`Gear::take_hands`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Stow {
-    /// A gather by hand: given back, in the hand at once, when the interaction ends (1,307 of
-    /// the gathers that put a weapon away, 36 ms after the client's end).
-    Gather,
-    /// The inventory (3970 open): given back, drawn as by its weapon key, when it closes (385,
-    /// 68 ms after the 3970 close).
-    Inventory,
+pub(super) enum HandMove {
+    /// The gear holds that hand already, or the option is empty.
+    Kept,
+    /// A weapon was drawn with every weapon sheathed.
+    Drawn,
+    /// The hand went from one drawn weapon to another: the player's `OnWeaponSwap` passives fire.
+    Swapped,
+    /// The drawn weapon was put away, or another option was selected with every weapon sheathed.
+    Sheathed,
 }
 
 /// What a player wears and carries.
@@ -242,8 +245,9 @@ pub(super) struct Gear {
     /// The hands the own client was last told of: a change of the hands alone goes out as the
     /// children that differ from them ([`Gear::take_change`]).
     told: Hands,
-    /// The option slot the server put away and gives back, and why.
-    stowed: Option<(u32, Stow)>,
+    /// The option slot the server put away while the inventory is open, to give back as it
+    /// closes ([`Gear::put_away_for_inventory`]).
+    stowed: Option<u32>,
     /// The sheathe action puts the drawn weapon away at this time ([`Gear::sheathe`]).
     sheathe_at_ms: Option<u64>,
     /// The tool slot whose tool is in the gather hand ([`Gear::hold_tool`]).
@@ -592,7 +596,7 @@ impl Gear {
 
     /// The main-hand option slot in the hand: the drawn one when it holds a weapon, else the
     /// selected one ([`Gear::draw_to_attack`] draws it), else the lowest one that does.
-    fn held_option(&self) -> Option<u32> {
+    pub(super) fn held_option(&self) -> Option<u32> {
         self.main_hand()
             .find(|(slot_id, _)| Some(*slot_id) == self.drawn)
             .or_else(|| {
@@ -613,6 +617,25 @@ impl Gear {
     /// The main-hand option slot drawn, when one is.
     pub(super) const fn drawn(&self) -> Option<u32> {
         self.drawn
+    }
+
+    /// Whether the weapon of main-hand option slot `slot_id` comes with the shield of its off
+    /// hand: the option's item draws one and the off hand holds one ([`Gear::hands`]).
+    fn shield_with(&self, slot_id: u32) -> bool {
+        self.main_hand()
+            .any(|(own, stack)| own == slot_id && stack.draws_shield)
+            && off_hand_of(slot_id).is_some_and(|off_hand| self.worn_item(off_hand).is_some())
+    }
+
+    /// Whether the weapon in the hand comes with a shield ([`Gear::shield_with`]).
+    pub(super) fn held_shield(&self) -> bool {
+        self.held_option()
+            .is_some_and(|slot_id| self.shield_with(slot_id))
+    }
+
+    /// The sheathe action plays: the drawn weapon goes away at its marker ([`Gear::sheathe`]).
+    pub(super) const fn sheathes(&self) -> bool {
+        self.sheathe_at_ms.is_some()
     }
 
     /// The main-hand option slot selected, kept while every weapon is sheathed.
@@ -645,18 +668,39 @@ impl Gear {
         true
     }
 
-    /// The weapon key ([`Gear::draw`]) of the option a press of the swap weapon key draws: the
-    /// other of the first two main-hand options than the selected one, when it holds an item.
-    /// Inferred from the key's name (`swap_weapon`): the client swaps between its two weapon
-    /// slots, and the hand change after a retail swap press was not measured.
-    pub(super) fn swap_key(&self) -> Option<u32> {
-        let other = if self.active == slot::MAIN_HAND_OPTION_1 {
-            slot::MAIN_HAND_OPTION_2
-        } else {
-            slot::MAIN_HAND_OPTION_1
-        };
-        self.worn_item(other)?;
-        other.checked_sub(slot::MAIN_HAND_OPTION_1)
+    /// The gear takes the main hand that the player's actions left at `now_ms` (server time
+    /// `time_ns`): main-hand option `option` (0 for the first) selected, and drawn or not
+    /// (`nw_sim_core::cage_runner::RunnerState::take_hand_change`). A draw is as by its weapon
+    /// key ([`Gear::draw`]), a sheathe puts the drawn weapon away until the player draws again
+    /// ([`Gear::put_away`]). An empty option draws nothing (Inferred: the weapon keys drew
+    /// nothing from one before the actions led the hand).
+    pub(super) fn take_hands(
+        &mut self,
+        (option, drawn): (u32, bool),
+        now_ms: u64,
+        time_ns: u64,
+    ) -> HandMove {
+        let picked = slot::MAIN_HAND_OPTION_1.saturating_add(option);
+        if picked > slot::MAIN_HAND_OPTION_3 {
+            return HandMove::Kept;
+        }
+        if drawn {
+            let before = self.drawn;
+            if self.worn_item(picked).is_none() || !self.draw(option, now_ms, time_ns) {
+                return HandMove::Kept;
+            }
+            return if before.is_some() {
+                HandMove::Swapped
+            } else {
+                HandMove::Drawn
+            };
+        }
+        let put_away = self.put_away(time_ns);
+        if !put_away && self.active == picked {
+            return HandMove::Kept;
+        }
+        self.active = picked;
+        HandMove::Sheathed
     }
 
     /// The player attacks with every weapon sheathed: the weapon of the selected option is drawn
@@ -676,18 +720,6 @@ impl Gear {
         self.draw_at_once(self.active, time_ns)
     }
 
-    /// The player presses the sheathe key with every weapon sheathed at `now_ms`: the selected
-    /// option is drawn as by its weapon key ([`Gear::draw`]; retail: 85 of 105 such draws were
-    /// attached later with both options stamped). Whether it drew one.
-    pub(super) fn draw_selected(&mut self, now_ms: u64, time_ns: u64) -> bool {
-        if self.drawn.is_some() || self.worn_item(self.active).is_none() {
-            return false;
-        }
-        self.active
-            .checked_sub(slot::MAIN_HAND_OPTION_1)
-            .is_some_and(|key| self.draw(key, now_ms, time_ns))
-    }
-
     /// Draws main-hand option slot `picked` straight into the hand and stamps the other option
     /// at `time_ns`; whether it holds an item to draw.
     fn draw_at_once(&mut self, picked: u32, time_ns: u64) -> bool {
@@ -704,16 +736,16 @@ impl Gear {
         true
     }
 
-    /// The server puts the drawn weapon away at `time_ns`, the option stamped as a sheathe, to
-    /// give it back for `back` ([`Gear::give_back`]; `None`: it stays away until the player
-    /// draws). Retail, 721 ledgers, the own paperdoll 18 to 68 ms (medians) after the client's
+    /// The server puts the drawn weapon away at `time_ns`, the option stamped as a sheathe; it
+    /// stays away until the player draws. Retail, 721 ledgers, the own paperdoll 18 to 68 ms (medians) after the client's
     /// call, only the put-away option stamped (2,494 of 2,496): the inventory opening (3970 on:
     /// 639 of 641 with a weapon drawn), a gather by hand (1,351 of 1,449; with a tool 0 of 827),
     /// a talk (246 of 247), a lore note (115 of 116), a crafting station (6 of 6), a revive (90 of
     /// 92), a trigger (20 of 24), a cutscene request (6703: 43 of 44), the load of a new level
-    /// (5181 after a change: 37 of 37) and a death (161 put-aways at the 4299). Whether a weapon
-    /// was put away.
-    pub(super) fn put_away(&mut self, time_ns: u64, back: Option<Stow>) -> bool {
+    /// (5181 after a change: 37 of 37) and a death (161 put-aways at the 4299). The gather by
+    /// hand, the talk and the lore note put it away through the player's own actions
+    /// ([`Gear::take_hands`]). Whether a weapon was put away.
+    pub(super) fn put_away(&mut self, time_ns: u64) -> bool {
         let Some(sheathed) = self.drawn.take() else {
             return false;
         };
@@ -721,7 +753,19 @@ impl Gear {
         self.attached = false;
         self.attach_at_ms = None;
         self.stamp(sheathed, time_ns);
-        self.stowed = back.map(|reason| (sheathed, reason));
+        self.stowed = None;
+        true
+    }
+
+    /// The inventory opens (3970 on) at `time_ns`: the drawn weapon is put away as by
+    /// [`Gear::put_away`] and comes back as it closes ([`Gear::give_back_after_inventory`]).
+    /// Whether a weapon was put away.
+    pub(super) fn put_away_for_inventory(&mut self, time_ns: u64) -> bool {
+        let option = self.drawn;
+        if !self.put_away(time_ns) {
+            return false;
+        }
+        self.stowed = option;
         true
     }
 
@@ -742,27 +786,19 @@ impl Gear {
         true
     }
 
-    /// The reason `reason` of a put-away ends at `now_ms`: the option comes back when nothing
-    /// was drawn since, after a gather in the hand at once with the other option stamped (as an
-    /// attack's draw: 1,288 of 1,310), after the inventory as by its weapon key (attached
-    /// [`ATTACH_MS`] later, both options stamped: 361 of 369). Whether it came back.
-    pub(super) fn give_back(&mut self, reason: Stow, now_ms: u64, time_ns: u64) -> bool {
-        let Some((option, stowed_for)) = self.stowed else {
+    /// The inventory closes at `now_ms`: the option it put away comes back when nothing was
+    /// drawn since, as by its weapon key (retail, 721 ledgers: attached [`ATTACH_MS`] later,
+    /// both options stamped, 361 of 369; 68 ms after the 3970 close). A change to prone is no
+    /// put-away of the server's: the player's own prone actions put the weapon away and draw it
+    /// again ([`Gear::take_hands`]). Whether it came back.
+    pub(super) fn give_back_after_inventory(&mut self, now_ms: u64, time_ns: u64) -> bool {
+        let Some(option) = self.stowed.take() else {
             return false;
         };
-        if stowed_for != reason {
-            return false;
-        }
-        self.stowed = None;
-        if self.drawn.is_some() {
-            return false;
-        }
-        match reason {
-            Stow::Gather => self.draw_at_once(option, time_ns),
-            Stow::Inventory => option
+        self.drawn.is_none()
+            && option
                 .checked_sub(slot::MAIN_HAND_OPTION_1)
-                .is_some_and(|key| self.draw(key, now_ms, time_ns)),
-        }
+                .is_some_and(|key| self.draw(key, now_ms, time_ns))
     }
 
     /// The weapon of main-hand option slot `slot_id` is in the client's hand already (its attack
@@ -816,6 +852,14 @@ impl Gear {
             .is_some_and(|index| self.ammo[index].max > 0 && self.ammo[index].loaded == 0)
     }
 
+    /// The shots loaded in the weapon in the hand; `None` when the hand holds no main-hand
+    /// option.
+    pub(super) fn held_loaded(&self) -> Option<u8> {
+        self.held_option()
+            .and_then(ammo_index)
+            .map(|index| self.ammo[index].loaded)
+    }
+
     /// Fires one shot of the drawn option at `now_ms`; whether one was loaded. The last shot
     /// starts the reload (retail: loaded again 1.0 to 5 s after the second shot).
     pub(super) fn fire(&mut self, now_ms: u64) -> bool {
@@ -838,7 +882,7 @@ impl Gear {
     /// again.
     pub(super) fn tick_hands(&mut self, now_ms: u64, time_ns: u64) {
         if self.sheathe_at_ms.is_some_and(|at| now_ms >= at) {
-            self.put_away(time_ns, None);
+            self.put_away(time_ns);
         }
         if self.attach_at_ms.is_some_and(|at| now_ms >= at) {
             self.attach_at_ms = None;
@@ -1426,7 +1470,10 @@ impl Gear {
             left.clone()
         };
         put_on.item.quantity = moved;
-        let put_on = self.own_instance(put_on);
+        let mut put_on = self.own_instance(put_on);
+        if put_on.bind_on_equip {
+            put_on.item.bound = true;
+        }
         let item_id = put_on.item_id.clone();
         // The item worn there leaves its place emptied for the new one (retail newchar
         // 2026-09-18: the class kit's chest replaced the wanderer's at its visible index).
@@ -1482,6 +1529,7 @@ fn stack(character: Uuid, item: &KitItem, quantity: u32) -> Stack {
         reason: SYNC_MOVED,
         draws_shield: item.draws_shield,
         artifact: item.artifact,
+        bind_on_equip: item.bind_on_equip,
     }
 }
 
@@ -1517,6 +1565,12 @@ pub(crate) mod tests {
     /// A kit of [`BACKSTORY`]: a chest and the sword at login, the staff in the bag.
     pub(crate) fn kits() -> StarterKits {
         kits_with(&[])
+    }
+
+    /// The gear of [`CHARACTER`] at login with the kit of [`BACKSTORY`] ([`kits`]): what a test
+    /// player wears.
+    pub(crate) fn starter_gear() -> Option<Gear> {
+        Gear::starter(&kits(), CHARACTER, Some(BACKSTORY))
     }
 
     #[test]
@@ -2283,7 +2337,7 @@ pub(crate) mod tests {
     /// The kit gear with its sword a gun of `shots` shots and a reload of `reload_ms`, armed at
     /// `time_ns`.
     fn gun_kit_gear(shots: u8, reload_ms: u64, time_ns: u64) -> Gear {
-        let mut gear = Gear::starter(&kits(), CHARACTER, Some(BACKSTORY)).expect("gear");
+        let mut gear = starter_gear().expect("gear");
         gear.arm(
             |item| (item == SWORD).then_some((shots, reload_ms)),
             time_ns,
@@ -2340,7 +2394,7 @@ pub(crate) mod tests {
             "nothing worn there"
         );
         // The fishing key puts the musket away; the pole comes into the hand.
-        assert!(gear.put_away(TIME_NS, None));
+        assert!(gear.put_away(TIME_NS));
         assert!(gear.hold_tool(Some(FISHING_SLOT)));
         assert!(!gear.hold_tool(Some(FISHING_SLOT)), "once");
         let states = gear.take_change().expect("the client is told");
@@ -2501,26 +2555,12 @@ pub(crate) mod tests {
         );
     }
 
-    /// The swap weapon key draws the other of the two weapon options, and nothing while that
-    /// option is empty.
-    #[test]
-    fn the_swap_key_draws_the_other_weapon_option() {
-        let kits = kits();
-        let alone = Gear::starter(&kits, CHARACTER, Some(BACKSTORY)).expect("gear");
-        assert_eq!(alone.swap_key(), None, "no second weapon");
-        let mut gear = gear_with_staff();
-        assert_eq!(gear.swap_key(), Some(1), "the sword is selected");
-        assert!(gear.draw(1, 0, 0));
-        assert_eq!(gear.main_weapon().map(|(item, _)| item), Some(STAFF));
-        assert_eq!(gear.swap_key(), Some(0), "back to the sword");
-    }
-
     #[test]
     fn a_weapon_key_from_all_sheathed_stamps_the_selected_and_the_other_option() {
         const FIRST_NS: u64 = 3;
         const SECOND_NS: u64 = 4;
         // The selected option picked again (retail: both options stamped, 47 of 49).
-        let mut gear = Gear::starter(&kits(), CHARACTER, Some(BACKSTORY)).expect("gear");
+        let mut gear = starter_gear().expect("gear");
         assert!(gear.draw(0, 0, FIRST_NS));
         let stamps = |gear: &Gear| gear.hands().ammo.map(|ammo| ammo.map(|ammo| ammo.time_ns));
         assert_eq!(stamps(&gear), [Some(FIRST_NS), Some(FIRST_NS)]);
@@ -2531,16 +2571,16 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_gather_puts_the_weapon_away_and_gives_it_back_in_the_hand() {
+    fn a_put_away_sheathes_the_weapon_and_stamps_its_option() {
         const DRAWN_NS: u64 = 1;
         const AWAY_NS: u64 = 2;
         const BACK_NS: u64 = 3;
         const NOW: u64 = 10;
         let stamps = |gear: &Gear| gear.hands().ammo.map(|ammo| ammo.map(|ammo| ammo.time_ns));
-        let mut gear = Gear::starter(&kits(), CHARACTER, Some(BACKSTORY)).expect("gear");
+        let mut gear = starter_gear().expect("gear");
         assert!(gear.draw_to_attack(DRAWN_NS));
         assert!(gear.take_change().is_some());
-        assert!(gear.put_away(AWAY_NS, Some(Stow::Gather)));
+        assert!(gear.put_away(AWAY_NS));
         let away = gear.take_change().expect("the client is told");
         let public = away.paperdoll.public.as_ref().expect("public");
         assert_eq!(public.sheathed, Some(SlotBits([0, 2, 0, 63, 0, 0, 0])));
@@ -2551,18 +2591,37 @@ pub(crate) mod tests {
             "the put-away option"
         );
         assert!(
-            !gear.give_back(Stow::Inventory, NOW, BACK_NS),
-            "not the inventory's"
+            !gear.give_back_after_inventory(NOW, BACK_NS),
+            "away for good"
         );
-        assert!(gear.give_back(Stow::Gather, NOW, BACK_NS));
-        assert_eq!(gear.hands().drawn, Some(slot::MAIN_HAND_OPTION_1));
-        assert!(gear.hands().attached, "in the hand at once");
+        assert_eq!(gear.hands().drawn, None);
+        assert!(!gear.put_away(AWAY_NS), "nothing drawn");
+    }
+
+    /// The main hand the player's actions leave: a draw from all sheathed, a swap, a put-away,
+    /// another option selected while sheathed, and nothing for a hand the gear holds or an
+    /// empty option.
+    #[test]
+    fn the_gear_takes_the_hand_the_actions_leave() {
+        const NOW: u64 = 10;
+        const TIME_NS: u64 = 3;
+        let mut gear = gear_with_staff();
+        let mut take = |option, drawn| gear.take_hands((option, drawn), NOW, TIME_NS);
+        assert_eq!(take(0, false), HandMove::Kept, "sheathed already");
+        assert_eq!(take(0, true), HandMove::Drawn);
+        assert_eq!(take(0, true), HandMove::Kept, "drawn already");
+        assert_eq!(take(1, true), HandMove::Swapped);
+        assert_eq!(take(1, false), HandMove::Sheathed);
+        assert_eq!(take(0, false), HandMove::Sheathed, "the first selected");
+        assert_eq!(take(2, true), HandMove::Kept, "the third option is empty");
+        assert_eq!(gear.drawn(), None);
+        assert_eq!(gear.active(), slot::MAIN_HAND_OPTION_1);
         assert_eq!(
-            stamps(&gear),
-            [Some(AWAY_NS), Some(BACK_NS)],
-            "the other option"
+            gear.take_hands((1, true), NOW, TIME_NS),
+            HandMove::Drawn,
+            "from all sheathed: a draw, no swap"
         );
-        assert!(!gear.give_back(Stow::Gather, NOW, BACK_NS), "once");
+        assert_eq!(gear.main_weapon().map(|(item, _)| item), Some(STAFF));
     }
 
     #[test]
@@ -2570,10 +2629,10 @@ pub(crate) mod tests {
         const AWAY_NS: u64 = 2;
         const BACK_NS: u64 = 3;
         const NOW: u64 = 10;
-        let mut gear = Gear::starter(&kits(), CHARACTER, Some(BACKSTORY)).expect("gear");
+        let mut gear = starter_gear().expect("gear");
         assert!(gear.draw_to_attack(1));
-        assert!(gear.put_away(AWAY_NS, Some(Stow::Inventory)));
-        assert!(gear.give_back(Stow::Inventory, NOW, BACK_NS));
+        assert!(gear.put_away_for_inventory(AWAY_NS));
+        assert!(gear.give_back_after_inventory(NOW, BACK_NS));
         let hands = gear.hands();
         assert_eq!(hands.drawn, Some(slot::MAIN_HAND_OPTION_1));
         assert!(!hands.attached, "attached later");
@@ -2585,19 +2644,15 @@ pub(crate) mod tests {
         gear.tick_hands(NOW + ATTACH_MS, 0);
         assert!(gear.hands().attached);
         // Put away for good, or drawn again by the player meanwhile: nothing comes back.
-        assert!(gear.put_away(AWAY_NS, None));
-        assert!(!gear.give_back(Stow::Inventory, NOW, BACK_NS));
+        assert!(gear.put_away(AWAY_NS));
+        assert!(!gear.give_back_after_inventory(NOW, BACK_NS));
+        assert!(gear.draw(0, NOW, BACK_NS), "the player draws");
+        assert!(gear.put_away_for_inventory(AWAY_NS));
+        assert!(gear.draw(0, NOW, BACK_NS));
         assert!(
-            gear.draw_selected(NOW, BACK_NS),
-            "the sheathe key draws the selected one"
-        );
-        assert!(gear.put_away(AWAY_NS, Some(Stow::Gather)));
-        assert!(gear.draw_selected(NOW, BACK_NS));
-        assert!(
-            !gear.give_back(Stow::Gather, NOW, BACK_NS),
+            !gear.give_back_after_inventory(NOW, BACK_NS),
             "the player drew it"
         );
-        assert!(!gear.draw_selected(NOW, BACK_NS), "already drawn");
     }
 
     #[test]
@@ -2605,7 +2660,7 @@ pub(crate) mod tests {
         const MARKER_MS: u64 = 400;
         const NOW: u64 = 10;
         const AWAY_NS: u64 = 5;
-        let mut gear = Gear::starter(&kits(), CHARACTER, Some(BACKSTORY)).expect("gear");
+        let mut gear = starter_gear().expect("gear");
         assert!(!gear.sheathe(NOW, MARKER_MS), "nothing drawn");
         assert!(gear.draw_to_attack(1));
         assert!(gear.take_change().is_some());
@@ -2662,7 +2717,7 @@ pub(crate) mod tests {
         /// Retail newchar 2026-09-18 at 1792695769648: the draw of the attack press sent the
         /// own paperdoll's `a2`, `sheathed` and `attached`, not the item lists or the bag.
         const DRAW_NS: u64 = 1_792_695_769_624_369_200;
-        let mut gear = Gear::starter(&kits(), CHARACTER, Some(BACKSTORY)).expect("gear");
+        let mut gear = starter_gear().expect("gear");
         let first = gear.first_states();
         assert!(
             first
@@ -2791,6 +2846,70 @@ pub(crate) mod tests {
             ),
             Ok(STAFF.to_owned()),
             "another item class equips"
+        );
+    }
+
+    #[test]
+    fn equipping_a_bind_on_equip_item_binds_it_and_persists_bound_state() {
+        const RAPIER: &str = "1hRapier_EnchantedSabreT2_V2";
+        const STORAGE_RAPIER: &str = "1hRapier_StorageBoeT2";
+        let boe_row = |id: &str| ItemRow {
+            bind_on_pickup: false,
+            bind_on_equip: true,
+            ..gear_row(id, "Weapon+EquippableMainHand+Rapier+Melee")
+        };
+        let kits = kits_with_rows([boe_row(RAPIER), boe_row(STORAGE_RAPIER)]);
+        let mut gear = Gear::starter(&kits, CHARACTER, Some(BACKSTORY)).expect("gear");
+
+        // Bag equip binds BoE item and keeps it bound after unequip.
+        assert!(gear.add(kits.item(RAPIER).expect("rapier"), 1, ItemReason::GmGive));
+        let bag_inst = gear.bag[0].as_ref().expect("in bag").item.instance;
+        assert!(
+            !gear.bag[0].as_ref().expect("in bag").item.bound,
+            "BoE item starts unbound in bag"
+        );
+        assert_eq!(
+            gear.equip(0, slot::MAIN_HAND_OPTION_1, 1, bag_inst, none_disabled),
+            Ok(RAPIER.to_owned())
+        );
+        let worn_rapier = gear
+            .worn
+            .iter()
+            .find_map(|(s, stack)| (*s == slot::MAIN_HAND_OPTION_1).then_some(stack.as_ref()?))
+            .expect("worn rapier");
+        assert!(worn_rapier.item.bound, "equipping BoE item binds it");
+        assert_eq!(worn_rapier.state().bound, Some(true));
+        assert_eq!(gear.unequip(slot::MAIN_HAND_OPTION_1, 0), Ok(()));
+        assert!(
+            gear.bag[0].as_ref().expect("returned to bag").item.bound,
+            "unequipping keeps BoE item bound"
+        );
+
+        // Storage equip also binds BoE item.
+        gear.open_storage([1; RAW_ID_LEN], true);
+        let storage_kit = kits.item(STORAGE_RAPIER).expect("storage rapier");
+        assert!(gear.add(storage_kit, 1, ItemReason::GmGive));
+        let st_inst = gear
+            .bag
+            .iter()
+            .flatten()
+            .find(|s| s.item_id == STORAGE_RAPIER)
+            .expect("in bag")
+            .item
+            .instance;
+        assert_eq!(gear.deposit(st_inst, 1), Ok(()));
+        assert_eq!(
+            gear.equip_from_storage(slot::MAIN_HAND_OPTION_1, st_inst, 1),
+            Ok(STORAGE_RAPIER.to_owned())
+        );
+        let worn_storage = gear
+            .worn
+            .iter()
+            .find_map(|(s, stack)| (*s == slot::MAIN_HAND_OPTION_1).then_some(stack.as_ref()?))
+            .expect("worn storage rapier");
+        assert!(
+            worn_storage.item.bound,
+            "equipping BoE item from storage binds it"
         );
     }
 }

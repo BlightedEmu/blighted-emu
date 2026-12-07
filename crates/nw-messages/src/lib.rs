@@ -19,6 +19,7 @@ pub mod bundle;
 pub mod categorical;
 pub mod client_add_entry;
 pub mod client_input;
+pub mod client_keys;
 pub mod client_options;
 pub mod combat;
 pub mod combat_effects;
@@ -103,8 +104,8 @@ pub mod warboard_stats;
 pub mod wire;
 
 pub use abilities::{
-    ABILITY_COMPONENT, ABILITY_KEYS, ABILITY_TYPE_INDEX, AbilityState, MAX_MAPPED_SLOTS,
-    MappedSlot, MappedTable, MasteryTreeRespecResponseMsg, PersistentAbilities,
+    ABILITY_COMPONENT, ABILITY_HOLD_KEYS, ABILITY_KEYS, ABILITY_TYPE_INDEX, AbilityState,
+    MAX_MAPPED_SLOTS, MappedSlot, MappedTable, MasteryTreeRespecResponseMsg, PersistentAbilities,
 };
 pub use achievements::{
     ACHIEVEMENT_COMPONENT, ACHIEVEMENT_TYPE_INDEX, AchievementBits, AchievementState, ByteChange,
@@ -150,10 +151,11 @@ pub use categorical::{
 };
 pub use client_add_entry::{CLIENT_ADD_ENTRY_MSG_TYPE_INDEX, ClientAddEntryMsg};
 pub use client_input::{
-    AttackKeyBits, Bit8, ClientInputMsg, FrameKey, FrameMove, HeadStep9, INPUT_Z_MAX, INPUT_Z_MIN,
-    InputHead, InputPosition, InputRecord, InputSlots, InteractionAction, InteractionRequest,
-    MoveKeys, QUICK_SLOT_KEYS, RECEIVE_INPUT_FROM_CLIENT_TYPE_INDEX, SlayerInput,
+    AttackKeyBits, Bit8, ClientInputMsg, HeadStep9, INPUT_Z_MAX, INPUT_Z_MIN, InputHead,
+    InputPosition, InputRecord, InputSlots, InteractionAction, InteractionRequest, MoveKeys,
+    QUICK_SLOT_KEYS, RECEIVE_INPUT_FROM_CLIENT_TYPE_INDEX, SlayerInput,
 };
+pub use client_keys::{ClientActivity, ClientControls, ClientKey, InputDevice, KeyPhase, KeySets};
 pub use client_options::{ClientOptionMsg, FULL_CULL_LIMIT_PERCENT};
 pub use combat::{
     DAMAGE_DEALT_TYPE_INDEX, DEATH_RECAP_TYPE_INDEX, DamageDealtMsg, DamageItem, DeathRecapMsg,

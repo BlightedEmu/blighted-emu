@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // The "All characters" tab of the Live page's players drawer: every character of the world, in
 // the game or not, found by a part of its name, and the move of one that is not in the game to
-// another place (a player locked out by its place comes back somewhere else).
+// another place (a player locked out by its place comes back somewhere else). A character in the
+// game is handed to the Live page, which selects it with its GM controls.
 
 import { placeGroups } from './gm.js';
 import { charactersUrl, moveOfflineRequest, sendStaff } from './staff.js';
@@ -12,18 +13,17 @@ const MOVE_PATH = 'move-offline';
 const SEARCH_DELAY_MS = 250;
 const POSITION_DECIMALS = 1;
 const COLUMNS = 6;
+/** The rows of one page of the list. */
+export const PAGE_ROWS = 25;
+/** The most characters one search asks the server for; a narrower name finds the rest. */
+const SEARCH_ROWS = 500;
 const AXES = ['x', 'y', 'z'];
 const MARKUP = `
   <div class="place-filter">
     <input type="search" data-field="search" aria-label="Find a character by a part of its name" placeholder="Character name">
     <span class="status" data-count="characters"></span>
   </div>
-  <div class="table-scroll">
-    <table class="grid">
-      <thead><tr><th>Name</th><th>State</th><th class="num">x</th><th class="num">y</th><th class="num">z</th><th>Saved</th></tr></thead>
-      <tbody data-list="characters"></tbody>
-    </table>
-  </div>
+  <p class="status" data-status role="status"></p>
   <section class="teleport" data-move hidden aria-label="Move a character that is not in the game">
     <form class="gm" data-form="move">
       <strong data-move-name></strong>
@@ -40,8 +40,37 @@ const MARKUP = `
     </div>
     <div class="place-groups" data-list="places"></div>
   </section>
-  <p class="status" data-status role="status"></p>
+  <div class="table-scroll">
+    <table class="grid">
+      <thead><tr><th>Name</th><th>State</th><th class="num">x</th><th class="num">y</th><th class="num">z</th><th>Saved</th></tr></thead>
+      <tbody data-list="characters"></tbody>
+    </table>
+  </div>
+  <div class="place-chips" role="group" aria-label="Pages of the list">
+    <button type="button" class="chip" data-page="previous">Previous</button>
+    <span class="status" data-count="page"></span>
+    <button type="button" class="chip" data-page="next">Next</button>
+  </div>
 `;
+
+/**
+ * Page `page` (from 0) of `rows`, `size` rows a page: its rows, the page it is after the bounds
+ * of the list, the count of pages, and the first and last row numbers it shows (from 1; 0 for an
+ * empty list).
+ */
+export function pageOf(rows, page, size) {
+  const pages = Math.max(1, Math.ceil(rows.length / size));
+  const shown = Math.min(Math.max(page, 0), pages - 1);
+  const start = shown * size;
+  const slice = rows.slice(start, start + size);
+  return {
+    rows: slice,
+    page: shown,
+    pages,
+    first: slice.length === 0 ? 0 : start + 1,
+    last: start + slice.length,
+  };
+}
 
 /** The word of a row's state: in the game, not in the game, or not known (no link to the sims). */
 export function stateWord(online) {
@@ -77,9 +106,10 @@ function element(tag, className, text) {
 
 /**
  * Fills `box` with the character list and its move form. The list is read when `show` runs and
- * at each change of the search text.
+ * at each change of the search text. A character that is in the game goes to `onInGame` (its
+ * name): the Live page selects it there.
  */
-export function mountCharacters(box) {
+export function mountCharacters(box, onInGame) {
   box.innerHTML = MARKUP;
   const list = (name) => box.querySelector(`[data-list="${name}"]`);
   const count = (name) => box.querySelector(`[data-count="${name}"]`);
@@ -88,7 +118,7 @@ export function mountCharacters(box) {
   const moveBox = box.querySelector('[data-move]');
   const moveForm = box.querySelector('[data-form="move"]');
   const status = box.querySelector('[data-status]');
-  const state = { rows: [], picked: null, places: null, timer: null };
+  const state = { rows: [], picked: null, places: null, timer: null, page: 0 };
   const say = (text) => {
     status.textContent = text;
   };
@@ -136,16 +166,27 @@ export function mountCharacters(box) {
       }
       loadPlaces();
       say('');
+      moveBox.scrollIntoView({ block: 'nearest' });
+    } else if (row.online === true) {
+      say(`${row.name} is in the game: it is selected with its GM controls.`);
+      onInGame(row.name);
     } else {
       say(row.online === false
         ? `${row.name} was never in the world: it has no place to move.`
-        : `${row.name} is ${stateWord(row.online)}: move a player in the game with the GM teleport.`);
+        : `${row.name}: the sims do not say if it is in the game.`);
     }
     showRows();
   }
 
   function showRows() {
-    count('characters').textContent = `${state.rows.length}`;
+    const shown = pageOf(state.rows, state.page, PAGE_ROWS);
+    state.page = shown.page;
+    count('characters').textContent = state.rows.length === SEARCH_ROWS
+      ? `first ${SEARCH_ROWS}: type more of the name`
+      : `${state.rows.length}`;
+    count('page').textContent = `${shown.first} to ${shown.last} of ${state.rows.length}`;
+    box.querySelector('[data-page="previous"]').disabled = shown.page === 0;
+    box.querySelector('[data-page="next"]').disabled = shown.page >= shown.pages - 1;
     if (state.rows.length === 0) {
       const row = element('tr', 'empty');
       const cell = element('td', '', 'No character has that name.');
@@ -154,7 +195,7 @@ export function mountCharacters(box) {
       list('characters').replaceChildren(row);
       return;
     }
-    list('characters').replaceChildren(...state.rows.map((row) => {
+    list('characters').replaceChildren(...shown.rows.map((row) => {
       const made = element('tr', 'clickable');
       if (state.picked?.character === row.character) made.setAttribute('aria-selected', 'true');
       characterCells(row).forEach((text, index) => {
@@ -167,7 +208,7 @@ export function mountCharacters(box) {
 
   async function load() {
     try {
-      const response = await fetch(charactersUrl(search.value));
+      const response = await fetch(charactersUrl(search.value, SEARCH_ROWS));
       if (!response.ok) {
         say(await response.text());
         return;
@@ -183,8 +224,15 @@ export function mountCharacters(box) {
 
   search.addEventListener('input', () => {
     clearTimeout(state.timer);
+    state.page = 0;
     state.timer = setTimeout(load, SEARCH_DELAY_MS);
   });
+  for (const [name, step] of [['previous', -1], ['next', 1]]) {
+    box.querySelector(`[data-page="${name}"]`).addEventListener('click', () => {
+      state.page += step;
+      showRows();
+    });
+  }
   placeQuery.addEventListener('input', showPlaces);
   moveForm.addEventListener('submit', async (event) => {
     event.preventDefault();

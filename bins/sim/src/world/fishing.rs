@@ -1125,7 +1125,7 @@ impl SimWorld {
                     if let Some(mut player) = self.world.get_mut::<Player>(entity)
                         && let Some(gear) = player.gear.as_mut()
                     {
-                        gear.put_away(time_ns, None);
+                        gear.put_away(time_ns);
                     }
                 }
                 FishingAction::PoleInHand(in_hand) => {
