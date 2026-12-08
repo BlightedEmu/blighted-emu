@@ -6,9 +6,8 @@
 //! Retail's server runs the client's own character controller, so its own place is where the
 //! client stands. The client corrects its own prediction toward the server's own place when the
 //! two differ by more than its correction threshold, and snaps past the full-correction distance
-//! (the patched client: [`CorrectionLimits::PATCHED`], 0.5 m and 1.0 m; its whole rule is
-//! [`nw_sim_core::take_over::pull_in`]). So the share of compared places past those distances is
-//! how often our server pulls the patched client.
+//! (the patched client: [`CorrectionLimits::PATCHED`], 0.5 m and 1.0 m). So the share of
+//! compared places past those distances is how often our server pulls the patched client.
 //!
 //! Open-loop: a server move of retail (a step of more than [`SERVER_MOVE_M`] between two own
 //! places) puts the body at retail's new place, as the sim does with its own moves.
@@ -23,7 +22,7 @@ use nw_content::mob_prefabs::ASSET_ID_LEN;
 use nw_content::player_attacks::{BasicAttack, Stance};
 use nw_content::player_sequences::PlayerSequences;
 use nw_messages::{BodyCodec, ClientInputMsg, InputRecord, RECEIVE_INPUT_FROM_CLIENT_TYPE_INDEX};
-use nw_sim_core::take_over::CorrectionLimits;
+use nw_sim_core::correction::CorrectionLimits;
 use nw_sim_core::{
     AmongCharacters, CharacterBody, Ground, LevelGround, MountPaces, Position, TrackedBody,
 };

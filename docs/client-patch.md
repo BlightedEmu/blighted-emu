@@ -309,7 +309,7 @@ at once (`FUN_144870090`); it plays no input again. The input replay (a cast, a 
 loot window or the idle pose starting over) comes from another check: a slayer layer of the own
 state that differs from the client's own (`FUN_1421ae2c0`). The retail limits are 0.01 m while
 the player moves and 0.3 m over the ground at rest; retail's server and client agree to the
-centimetre. The server's copy of both rules is `nw_sim_core::take_over`
+centimetre. The server keeps both sets of limits in `nw_sim_core::correction`
 (`CorrectionLimits::RETAIL` and `CorrectionLimits::PATCHED`).
 
 Since 2026-12-01 the server alone places the player body and numbers its own states as retail

@@ -113,9 +113,9 @@ use crate::character::{
     Character, CharacterInput, Intent, MountPaces, Posture, SPRINT_SPEED_MPS, swim_floor_at,
     wall_between, yaw_axes,
 };
+use crate::correction::CorrectionLimits;
 use crate::equip_load::EquipLoad;
 use crate::movement::{Ground, Position};
-use crate::take_over::CorrectionLimits;
 use nw_world::collision_index::MAX_WALKABLE_SLOPE_DEG;
 
 /// How far the server's body may be from the camera's body and stay, m: the own place's step on
@@ -1367,8 +1367,7 @@ impl TrackedBody {
 
 /// How far the server's body may stand from its client's before the server logs a pull of the
 /// client, m: the patched client's correction threshold ([`CorrectionLimits::PATCHED`]). It is
-/// the server's own log limit; the client's own rule is [`crate::take_over::pull_in`] (retail:
-/// [`CorrectionLimits::RETAIL`]).
+/// the server's own log limit (retail: [`CorrectionLimits::RETAIL`]).
 pub const PULL_FROM_M: f32 = CorrectionLimits::PATCHED.threshold_m;
 /// The least time between two pull lines of one player, ms (our choice: one line a second shows
 /// each pull and its length without a line for each of its 30 records).

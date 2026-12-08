@@ -11,6 +11,7 @@ pub mod camera_check;
 pub mod cells;
 pub mod character;
 pub mod combat;
+pub mod correction;
 pub mod equip_load;
 pub mod footing;
 pub mod grid;
@@ -19,7 +20,6 @@ pub mod level_ground;
 pub mod movement;
 pub mod new_player;
 pub mod steering;
-pub mod take_over;
 #[cfg(any(test, feature = "test-util"))]
 pub mod test_support;
 pub mod tick;
