@@ -1203,6 +1203,10 @@
             {
               "check": "Open (live 2026-12-08): a dodge at the end of a life staff cast twitches. The client rolled back (`Dodge_Roll_Fast_BackNav`) with the forward key, the server rolled plain, and the server also kept the cast on the upper body during the roll. Why the client chose the back roll is not known yet.",
               "proof": "none"
+            },
+            {
+              "check": "A recorded retail play is sent to our server byte for byte, and our answers are set against retail's field by field, with no server code in the judge (2026-12-08, tests: five retail recordings rebuild byte for byte). Open: the first live run could not be judged, because the slayer layers differ at the start.",
+              "proof": "tests"
             }
           ]
         },
@@ -5642,7 +5646,7 @@
   ],
   "nextSteps": [
     "**Live check of the town wall climb (2026-12-08, tests only):** sprint into the town wall that pulled the player back. The climb must start with no jump, the hands must not reach too high, and after the landing the sprint must go on with W held (no stuck run start).",
-    "**Run the retail replay bot once** on a recorded retail play (`nw-testclient play --activities moves --retail-play <folder> --game-master`) and read its take-over and pull-in list.",
+    "**Retail bot: a window it can judge.** The retail bot (`retail-bot run`) sends a recorded retail play as it was sent and sets our server's answers against retail's. Its first live run (2026-12-08) could not be judged: the slayer layers differ at the start and no game master command sets them. Next: pick a retail window that starts idle, or add a game master command that sets the start state, then run it and read the first difference.",
     "**Live check of the 2026-12-08 fixes (tests only):** enter the Lost Legacy trial at its door (no boss outside it), a GM teleport to Prydwen, a recall with voice on (no channel failure). The recall kneel (tests only).",
     "**Live play check after the 2026-12-04 animation and walk-speed fixes (tests and offline replay only).** Play with the fire staff (held heavy through blinks, walking casts, block, Flame Thrower moving and idle, Burnout), ice gauntlet (walking casts, block inside a cast, held heavies, R ability), void gauntlet (block), hatchet (aimed throw with the Aimed Throw passive unlocked, R into F), and great sword (standing swing distance) with the client trace on. Confirm no snap-backs and re-measure steady fire staff body gap.",
     "**Rubber banding fixes (2026-12-03, tests only).** Play with a great sword and hold the attack key through several swings: the body must lunge with each heavy and not snap back. Dodge back right after a few light attacks: the roll must go back. Dodge until the stamina is empty: no roll until it is full again, on both screens. Loot a crate and open a campfire with a weapon drawn: one gather, one window. Open: the height gap at a crate, a regression of the server-led body (the committed code loots crates; put back what made it work).",
@@ -5745,6 +5749,7 @@
     "**Anti-cheat, next steps.**\n\n- Deploy order: global migration 0011 and world migrations 0050 to 0052, then the sims, director and social service, then the admin site, then its `[staff]` config section.\n- Live check: use a teleporter, check in at an inn, open town storage and move items, respawn at a shrine, and fight as normal; each must still work.\n- Send a player report from the game client and look at it on the admin site staff page.\n- Test the flag score with bots on a bad connection."
   ],
   "done": [
+    "Retail bot (2026-12-08, tests and one live run): `retail-bot` sends a recorded retail play to our server as it was sent and judges our answers against retail's. The old test bot parts that followed the server's own movement, and the `sim live-replay` tool, are removed. Their scores are not proof.",
     "Game pad strafe (2026-12-08, tests): with the pad's strafe camera option on and a drawn weapon, the stick now strafes as the keys do, so a side sprint reversed after a short stop plays the sprint 180 turn.",
     "Chat wait setting (2026-12-08, tests): the 72 hour chat wait for new accounts is now `chat_probation_hours` in `config/world-director.toml`, with a comment that says what it does. The default 0 turns it off; 72 gives the retail wait. Staff never wait.",
     "Recheck of the night's server changes from the test bot runs (2026-12-08, tests): each one was checked again against the retail client's traces, its own functions and the game data. The changes with retail proof stay; the bot parts that copied the server's rules were removed, and the bot now replays the retail client's own records.",
@@ -6053,5 +6058,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-08",
-  "lastCommit": "76baa6a6"
+  "lastCommit": "984900bb"
 }
