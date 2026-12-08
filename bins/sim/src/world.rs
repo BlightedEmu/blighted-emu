@@ -2814,18 +2814,18 @@ impl SimWorld {
                 .runs(player.slayer.cage_state(), IDLE_ACTION);
             player.tracked.set_base_idle(base_idle);
             // The runner's traversal action (`Vault`, `Mantle`, `StepUp`) climbs the body over the
-            // obstacle its `IfTraversal` read, with the vault clip it plays: the body follows the
+            // obstacle its `IfTraversal` read, with the clip it plays: the body follows the
             // action, as the client's own does (client trace `test-20261208f` record 61454: the
             // client played `Mantle_Low` where ours ran `Jump`, its `IfTraversal` unanswered).
             let traversal = TRAVERSAL_ACTIONS
                 .iter()
                 .find(|(action, _)| self.cage_runner.runs(player.slayer.cage_state(), action))
                 .map(|&(_, traversal)| traversal);
-            let vault_clip = plays
+            let clip = plays
                 .iter()
-                .find_map(|play| nw_sim_core::VaultClip::of(&play.fragment))
+                .find_map(|play| nw_sim_core::TraversalClip::of(&play.fragment))
                 .unwrap_or_default();
-            player.tracked.set_traversal(traversal, vault_clip);
+            player.tracked.set_traversal(traversal, clip);
             // The running fragments' `ForceStrafeNav`, `ForceWalk` and ability aim view hold the
             // body in the strafe, with no sprint, as the client's own ([`abilities::AbilityRun`]).
             // An ability's aim view holds the strafe as `ForceStrafeNav` does: the game's

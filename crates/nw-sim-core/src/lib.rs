@@ -33,7 +33,9 @@ pub use camera_check::{CameraBody, CameraCheck, CameraView};
 pub use cells::{
     CellGrid, CellGridError, CellId, CellOwners, MAX_CELLS, assign_columns, level_bounds,
 };
-pub use character::{Character, CharacterInput, Intent, MountPace, MountPaces, Posture, VaultClip};
+pub use character::{
+    Character, CharacterInput, Intent, MountPace, MountPaces, Posture, TraversalClip,
+};
 pub use combat::{
     Damage, Dice, Health, Hit, MIN_HIT, MobAttack, PlayerAttack, Threat, armor_rating, armor_share,
     mob_base_hit, mob_hit, mob_max_health, player_hit, player_max_health, weapon_damage_scale,

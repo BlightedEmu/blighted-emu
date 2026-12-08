@@ -914,14 +914,14 @@ impl TrackedBody {
         self.character.set_base_idle(base_idle);
     }
 
-    /// The traversal action the player's runner runs, with its vault clip
+    /// The traversal action the player's runner runs, with its clip
     /// ([`Character::set_traversal`]).
     pub fn set_traversal(
         &mut self,
         traversal: Option<nw_formats::mannequin_motion::Traversal>,
-        vault_clip: crate::character::VaultClip,
+        clip: crate::character::TraversalClip,
     ) {
-        self.character.set_traversal(traversal, vault_clip);
+        self.character.set_traversal(traversal, clip);
     }
 
     /// The direction of the body's motion (a unit vector in the ground plane): the way its
