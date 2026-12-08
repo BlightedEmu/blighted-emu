@@ -928,6 +928,7 @@ mod tests {
             grid: Vec::new(),
             grid_aliases: Vec::new(),
             grid_rules: Vec::new(),
+            virtual_input_lists: Vec::new(),
             controller: nw_formats::mannequin::ControllerDef::default(),
             tags: nw_formats::mannequin::TagDefinition::default(),
             sheathe: None,

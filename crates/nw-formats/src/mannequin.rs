@@ -45,6 +45,7 @@ const ACTION_ELEMENT: &str = "Action";
 const ACTION_NAME_ATTRIBUTE: &str = "ActionName";
 const ALIAS_ATTRIBUTE: &str = "Alias";
 const ACTION_LISTS_ELEMENT: &str = "ActionLists";
+const VIRTUAL_INPUT_LISTS_ELEMENT: &str = "VirtualInputLists";
 const IGNORED_BY_GRID_ATTRIBUTE: &str = "IsIgnoredByGrid";
 const INPUT_REQUIREMENTS_ATTRIBUTE: &str = "InputRequirements";
 const INPUT_BACK_TICKS_ATTRIBUTE: &str = "InputRequirementsBackTicks";
@@ -1115,6 +1116,26 @@ impl CageGrid {
             .flat_map(|aliases| &aliases.children)
             .filter(|alias| alias.name == ALIAS_ELEMENT)
             .filter_map(|alias| alias.attribute(ALIAS_NAME_ATTRIBUTE).map(str::to_owned))
+            .collect())
+    }
+
+    /// The pak paths ([`pak_path`]) of the virtual input lists of `*.grid`, in file order
+    /// (`<VirtualInputLists>`): each named condition of these lists is the virtual input of its
+    /// name, which `<IfInput>` tests read (`playerinput_combat.actionlist` names
+    /// `attack_primary_virtual`, `ForwardNav`, `attack_success`, ...).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MannequinError`] when the XML is not well formed.
+    pub fn virtual_input_lists(text: &str) -> Result<Vec<String>, MannequinError> {
+        let root = parse_tree(text)?;
+        Ok(root
+            .children
+            .iter()
+            .filter(|child| child.name == VIRTUAL_INPUT_LISTS_ELEMENT)
+            .flat_map(|lists| &lists.children)
+            .filter(|list| list.name == ACTION_LIST_ELEMENT)
+            .filter_map(|list| list.attribute(PATH_ATTRIBUTE).map(pak_path))
             .collect())
     }
 
@@ -2241,6 +2262,12 @@ pub trait CageWorld {
     fn input_test(&self, test: &InputTest) -> bool {
         self.input(&test.name)
     }
+    /// Input `input` can be on now for some keys of the player: a virtual input whose
+    /// condition the state rules out cannot (`attack_primary_virtual` with the tag `Aim`). A
+    /// world with no virtual inputs lets every input be on.
+    fn input_may_hold(&self, _input: &str) -> bool {
+        true
+    }
     /// Action `action` is in `status`, for a time that passes `time` when the test names one.
     fn action_status(&self, _action: &str, _status: ActionPhase, _time: Option<TimeTest>) -> bool {
         false
@@ -2623,6 +2650,46 @@ impl Condition {
             Self::RequiredEquipment(classes) => world.required_equipment(classes),
             Self::TargetLock => world.target_lock(),
             Self::Other(test) => world.other(test),
+        }
+    }
+
+    /// Whether it can hold in `world` for some inputs of the player: `false` only when its parts
+    /// that read no input rule it out (an input that can be on, [`CageWorld::input_may_hold`],
+    /// a move stick, an ability key, a named condition left open and an engine test count as
+    /// either way). `attack_primary_virtual` with the tag `Aim` on cannot hold for any input.
+    pub fn may_hold_in(&self, world: &dyn CageWorld) -> bool {
+        self.known_in(world) != Some(false)
+    }
+
+    /// Whether it holds in `world` whatever the player's inputs are; `None` when that hangs on
+    /// an input ([`Self::may_hold_in`]).
+    fn known_in(&self, world: &dyn CageWorld) -> Option<bool> {
+        match self {
+            Self::All(parts) => {
+                let known: Vec<Option<bool>> =
+                    parts.iter().map(|part| part.known_in(world)).collect();
+                if known.contains(&Some(false)) {
+                    Some(false)
+                } else {
+                    known.iter().all(Option::is_some).then_some(true)
+                }
+            }
+            Self::Any(parts) => {
+                let known: Vec<Option<bool>> =
+                    parts.iter().map(|part| part.known_in(world)).collect();
+                if known.contains(&Some(true)) {
+                    Some(true)
+                } else {
+                    known.iter().all(Option::is_some).then_some(false)
+                }
+            }
+            Self::Not(part) => part.known_in(world).map(|holds| !holds),
+            Self::Input(test) => (!world.input_may_hold(&test.name)).then_some(false),
+            Self::AnalogInput(_)
+            | Self::AbilityMove { .. }
+            | Self::External(_)
+            | Self::Other(_) => None,
+            known => Some(known.holds_in(world)),
         }
     }
 
@@ -4490,6 +4557,72 @@ mod tests {
             lists[1].weapon_classes.is_empty(),
             "a list for every weapon"
         );
+    }
+
+    /// The grid's virtual input lists come in file order as pak paths; its reaction tables are
+    /// no virtual input lists.
+    #[test]
+    fn a_player_grid_gives_its_virtual_input_lists_as_pak_paths() {
+        let grid = r#"<Grid>
+<VirtualInputLists>
+  <ActionList Path="SharedAssets/SpringboardEntitites/PlayerData/CAGE/PlayerInput_Combat.actionlist"/>
+  <ActionList Path="SharedAssets\SpringboardEntitites\PlayerData\CAGE\PlayerInput_Mount.actionlist"/>
+</VirtualInputLists>
+<ReactionTables>
+  <ActionList Path="SharedAssets/SpringboardEntitites/PlayerData/CAGE/PlayerReactionTableHarness.actionlist"/>
+</ReactionTables>
+</Grid>"#;
+        assert_eq!(
+            CageGrid::virtual_input_lists(grid).expect("grid"),
+            [
+                "sharedassets/springboardentitites/playerdata/cage/playerinput_combat.actionlist",
+                "sharedassets/springboardentitites/playerdata/cage/playerinput_mount.actionlist",
+            ]
+        );
+    }
+
+    /// A condition may hold unless its parts that read no input rule it out: the attack key's
+    /// virtual input with `Aim` on cannot hold for any key; an `Or` with an input part can; an
+    /// input the world rules out counts as off.
+    #[test]
+    fn a_condition_may_hold_unless_the_state_rules_it_out_for_every_input() {
+        struct NoAttackKey<'a>(CageState<'a>);
+        impl CageWorld for NoAttackKey<'_> {
+            fn tag(&self, tag: &str) -> bool {
+                self.0.tag(tag)
+            }
+            fn marker(&self, marker: &str) -> bool {
+                self.0.marker(marker)
+            }
+            fn input(&self, input: &str) -> bool {
+                self.0.input(input)
+            }
+            fn input_may_hold(&self, input: &str) -> bool {
+                input != "attack_primary_virtual"
+            }
+        }
+        let not_aim = Condition::Not(Box::new(Condition::Tag("Aim".to_owned())));
+        let attack = Condition::All(vec![
+            Condition::Input(InputTest::named("attack_primary")),
+            not_aim.clone(),
+        ]);
+        let forward = Condition::Any(vec![
+            Condition::Input(InputTest::named("moveforward")),
+            Condition::Tag("AutoRun".to_owned()),
+        ]);
+        let aiming = CageState {
+            tags: &["Aim"],
+            ..CageState::default()
+        };
+        let standing = CageState::default();
+        assert!(!attack.may_hold_in(&aiming), "in a throw aim");
+        assert!(attack.may_hold_in(&standing), "the key decides");
+        assert!(!attack.holds_in(&standing), "no key on");
+        assert!(forward.may_hold_in(&standing), "the key decides");
+        assert!(not_aim.may_hold_in(&standing) && !not_aim.may_hold_in(&aiming));
+        let virtual_input = Condition::Input(InputTest::named("attack_primary_virtual"));
+        assert!(!virtual_input.may_hold_in(&NoAttackKey(standing)));
+        assert!(virtual_input.may_hold_in(&standing));
     }
 
     #[test]

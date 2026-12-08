@@ -16,7 +16,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use nw_formats::mannequin::{GridAction, GridRule, ReactionRow, TagGroup};
+use nw_formats::mannequin::{Condition, GridAction, GridRule, ReactionRow, TagGroup};
 use serde::{Deserialize, Serialize};
 
 use crate::layout::{ContentLayout, PLAYER_CAGE, write_atomic};
@@ -114,6 +114,11 @@ pub struct PlayerCage {
     /// class registered at `FUN_142e873a0`); a station whose row has no tag is left out.
     #[serde(default)]
     pub station_tags: BTreeMap<String, String>,
+    /// The virtual inputs of the grid's virtual input lists (`<VirtualInputLists>`,
+    /// `playerinput_*.actionlist`), each by its name with its condition (the other lists'
+    /// named conditions put in place), in list order then file order.
+    #[serde(default)]
+    pub virtual_inputs: Vec<(String, Condition)>,
 }
 
 impl PlayerCage {
@@ -222,6 +227,13 @@ mod tests {
                 "Chopping_Vertical".to_owned(),
             )]),
             station_tags: BTreeMap::from([("Smelting3".to_owned(), "Smelting_Craft".to_owned())]),
+            virtual_inputs: vec![(
+                "ForwardNav".to_owned(),
+                Condition::Any(vec![
+                    Condition::Input(nw_formats::mannequin::InputTest::named("moveforward")),
+                    Condition::Tag("AutoRun".to_owned()),
+                ]),
+            )],
         };
         let text = serde_json::to_string(&table).expect("json");
         assert_eq!(

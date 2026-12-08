@@ -26,7 +26,7 @@
 use nw_content::player_sequences::CLIENT_SEQUENCE_OFFSET;
 use nw_messages::{
     AlcPosture, RemoteUpper, RemoteUpperClocks, SPAWN_MOVEMENT, SequenceClock, SequenceTime,
-    SlayerState, SlotChange, UPPER_SLOTS, UpperSequenceTimes, UpperSlots,
+    SlayerInput, SlayerState, SlotChange, UPPER_SLOTS, UpperSequenceTimes, UpperSlots,
 };
 use nw_sim_core::cage_body::Damage;
 use nw_sim_core::cage_runner::{
@@ -178,6 +178,14 @@ fn wire_sequence(sequence: Option<u32>) -> u64 {
     sequence.map_or(CLEARED_SLOT, |sequence| {
         u64::from(sequence) + CLIENT_SEQUENCE_OFFSET
     })
+}
+
+/// The runner's sequence of wire sequence `sequence` ([`wire_sequence`]); `None` for the
+/// cleared slot or a number out of range.
+fn runner_sequence(sequence: u64) -> Option<u32> {
+    sequence
+        .checked_sub(CLIENT_SEQUENCE_OFFSET)
+        .and_then(|sequence| u32::try_from(sequence).ok())
 }
 
 /// Whether `tags` hold `tag` (any case).
@@ -367,9 +375,20 @@ impl SlayerTrack {
         &mut self,
         runner: &CageRunner,
         frame: &CageFrame<'_>,
+        proposal: Option<SlayerInput>,
         (counter, frame_s): (u16, f32),
     ) -> Vec<LayerPlay> {
-        let plays = runner.step(&mut self.cage.state, frame);
+        let mut plays = runner.step(&mut self.cage.state, frame);
+        let proposed = proposal
+            .into_iter()
+            .flat_map(|input| [input.sequence, input.second_sequence])
+            .filter_map(runner_sequence);
+        for sequence in proposed {
+            if let Some(taken) = runner.follow_proposal(&mut self.cage.state, frame, sequence) {
+                tracing::debug!(counter, sequence, "client proposal taken");
+                plays = taken;
+            }
+        }
         self.took(&plays, counter, frame_s);
         plays
     }
@@ -1022,12 +1041,12 @@ mod tests {
         let frame = standing_frame(&engine);
         let mut track = spawned();
         for counter in FIRST..FIRST + 2 {
-            let _ = track.cage_step(runner, &frame, (counter, FRAME_S));
+            let _ = track.cage_step(runner, &frame, None, (counter, FRAME_S));
             track.advance(counter, NOW_MS);
             let _ = track.take_due();
         }
         track.pulled();
-        let plays = track.cage_step(runner, &frame, (FIRST + 2, FRAME_S));
+        let plays = track.cage_step(runner, &frame, None, (FIRST + 2, FRAME_S));
         let body = layer_play(&plays, BODY_LAYER).expect("the body layer");
         assert_eq!(body.fragment, PULLED_FRAGMENT, "{plays:?}");
         track.advance(FIRST + 2, NOW_MS);

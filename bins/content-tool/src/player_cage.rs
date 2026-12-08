@@ -284,6 +284,28 @@ pub fn build_cage(
             })
         })
         .collect();
+    // The client runs the grid's virtual input lists for the inputs `<IfInput>` reads by the
+    // names of their conditions ([`CageGrid::virtual_input_lists`]).
+    let virtual_inputs = sources
+        .virtual_input_lists
+        .iter()
+        .filter_map(|path| {
+            let Some(index) = sources.action_paths.iter().position(|own| own == path) else {
+                report.skipped.push((
+                    path.clone(),
+                    "the virtual input list is not in the paks".to_owned(),
+                ));
+                return None;
+            };
+            Some(
+                sources.actions[index]
+                    .clone()
+                    .resolved_with(&shared)
+                    .conditions,
+            )
+        })
+        .flatten()
+        .collect();
     report.lists = lists.len();
     report.actions = lists.iter().map(|cage| cage.list.actions.len()).sum();
     report.fragments = lists.iter().map(|cage| cage.list.fragments.len()).sum();
@@ -319,6 +341,7 @@ pub fn build_cage(
             reaction_table: PLAYER_REACTION_TABLE.to_owned(),
             gather_tags: source_tags.gather,
             station_tags: source_tags.station,
+            virtual_inputs,
         },
         report,
     )
@@ -328,13 +351,37 @@ pub fn build_cage(
 mod tests {
     use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-    use nw_formats::mannequin::{ActionList, Condition, GridAction, GridRule, ReactionRow};
+    use nw_formats::mannequin::{
+        ActionList, Condition, GridAction, GridRule, InputTest, ReactionRow,
+    };
 
     use super::*;
 
     const CAGE: &str = "sharedassets/springboardentitites/playerdata/cage/";
     const NAV: &str = "playeractions_nav.actionlist";
     const STAFF: &str = "playeractions_ability_lifemagic.actionlist";
+
+    fn empty_sources() -> AnimationSources {
+        AnimationSources {
+            player: Vec::new(),
+            attach: HashMap::new(),
+            actions: Vec::new(),
+            action_paths: Vec::new(),
+            grid: Vec::new(),
+            grid_aliases: Vec::new(),
+            grid_rules: Vec::new(),
+            virtual_input_lists: Vec::new(),
+            controller: nw_formats::mannequin::ControllerDef::default(),
+            tags: nw_formats::mannequin::TagDefinition::default(),
+            sheathe: None,
+            reactions: Vec::new(),
+            ranged: HashMap::new(),
+            flights: HashMap::new(),
+            input_files: HashMap::new(),
+            bodies: crate::melee_shapes::test_support::bodies(),
+            player_settings: Vec::new(),
+        }
+    }
 
     fn grid_list(file: &str, classes: &[&str]) -> GridList {
         GridList {
@@ -368,8 +415,6 @@ mod tests {
             ..GridRule::default()
         };
         let sources = AnimationSources {
-            player: Vec::new(),
-            attach: HashMap::new(),
             actions: vec![list.clone(), list],
             action_paths: vec![format!("{CAGE}{NAV}"), format!("{CAGE}{STAFF}")],
             grid: vec![
@@ -379,15 +424,9 @@ mod tests {
             ],
             grid_aliases: vec!["Alias".to_owned()],
             grid_rules: vec![rule.clone()],
-            controller: nw_formats::mannequin::ControllerDef::default(),
-            tags: nw_formats::mannequin::TagDefinition::default(),
-            sheathe: None,
             reactions: vec![reaction.clone()],
-            ranged: HashMap::new(),
-            flights: HashMap::new(),
-            input_files: HashMap::new(),
-            bodies: crate::melee_shapes::test_support::bodies(),
             player_settings: vec!["LockedStrafeMovement".to_owned()],
+            ..empty_sources()
         };
         let rows = BundleRows::with_weapon_classes(BTreeMap::from([(
             "MagicStaff,Heal".to_owned(),
@@ -437,6 +476,62 @@ mod tests {
                 )
             ]
         );
+    }
+
+    /// Each named condition of a virtual input list in the paks is a virtual input of the table,
+    /// with the names it reads put in place; a virtual input list that is not in the paks is a
+    /// gap of the report.
+    #[test]
+    fn the_virtual_input_lists_give_their_named_conditions() {
+        const INPUTS: &str = "playerinput_combat.actionlist";
+        const MISSING: &str = "playerinput_missing.actionlist";
+        const INPUT_LIST: &str = r#"<ActionList><Conditions>
+            <And Name="attack_primary_virtual">
+              <IfInput InputName="attack_primary"/>
+              <Not><IfExternalCondition ConditionName="Aiming"/></Not>
+            </And>
+        </Conditions></ActionList>"#;
+        const OTHER_LIST: &str = r#"<ActionList><Conditions>
+            <IfMannequinTag Name="Aiming" TagName="Aim"/>
+        </Conditions></ActionList>"#;
+        let sources = AnimationSources {
+            actions: vec![
+                ActionList::parse(INPUT_LIST).expect("inputs"),
+                ActionList::parse(OTHER_LIST).expect("other"),
+            ],
+            action_paths: vec![
+                format!("{CAGE}{INPUTS}"),
+                format!("{CAGE}playeractions_aim.actionlist"),
+            ],
+            virtual_input_lists: vec![format!("{CAGE}{INPUTS}"), format!("{CAGE}{MISSING}")],
+            ..empty_sources()
+        };
+        let source_tags = SourceTags {
+            gather: BTreeMap::new(),
+            station: BTreeMap::new(),
+        };
+        let (table, report) = build_cage(
+            &sources,
+            &BundleRows::with_weapon_classes(BTreeMap::new()),
+            &Tables::default(),
+            source_tags,
+        );
+        assert_eq!(
+            table.virtual_inputs,
+            [(
+                "attack_primary_virtual".to_owned(),
+                Condition::All(vec![
+                    Condition::Input(InputTest::named("attack_primary")),
+                    Condition::Not(Box::new(Condition::All(vec![Condition::Tag(
+                        "Aim".to_owned()
+                    )]))),
+                ])
+            )]
+        );
+        assert!(report.skipped.contains(&(
+            format!("{CAGE}{MISSING}"),
+            "the virtual input list is not in the paks".to_owned()
+        )));
     }
 
     /// An action that plays a reaction (`SetReactionFragment`) takes each fragment of the reaction

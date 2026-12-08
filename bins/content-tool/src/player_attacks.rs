@@ -254,6 +254,9 @@ pub struct AnimationSources {
     pub grid_aliases: Vec<String>,
     /// The player grid's transition rules, in file order.
     pub grid_rules: Vec<GridRule>,
+    /// The pak paths of the player grid's virtual input lists, in file order
+    /// ([`CageGrid::virtual_input_lists`]).
+    pub virtual_input_lists: Vec<String>,
     /// The player's controller definitions.
     pub controller: ControllerDef,
     /// The player's tag definition ([`PLAYER_TAGS`]).
@@ -1682,6 +1685,7 @@ pub fn read_sources(source: &GameSource, rows: &BundleRows) -> Result<AnimationS
         grid: Vec::new(),
         grid_aliases: Vec::new(),
         grid_rules: Vec::new(),
+        virtual_input_lists: Vec::new(),
         controller: ControllerDef::default(),
         tags: TagDefinition::default(),
         sheathe: None,
@@ -1756,6 +1760,8 @@ pub fn read_sources(source: &GameSource, rows: &BundleRows) -> Result<AnimationS
                     sources.grid = CageGrid::lists(text).unwrap_or_default();
                     sources.grid_aliases = CageGrid::aliases(text).unwrap_or_default();
                     sources.grid_rules = CageGrid::rules(text).unwrap_or_default();
+                    sources.virtual_input_lists =
+                        CageGrid::virtual_input_lists(text).unwrap_or_default();
                 }
             } else if path == PLAYER_CONTROLLER {
                 if let Some(controller) = text().and_then(|text| ControllerDef::parse(text).ok()) {
@@ -2009,6 +2015,7 @@ mod tests {
             grid: Vec::new(),
             grid_aliases: Vec::new(),
             grid_rules: Vec::new(),
+            virtual_input_lists: Vec::new(),
             controller: ControllerDef::default(),
             tags: TagDefinition::default(),
             sheathe: SheatheAction::parse(ACTIONS, SHEATHE_ACTION).expect("actions"),
@@ -2399,6 +2406,7 @@ mod tests {
             grid: Vec::new(),
             grid_aliases: Vec::new(),
             grid_rules: Vec::new(),
+            virtual_input_lists: Vec::new(),
             controller: ControllerDef::default(),
             tags: TagDefinition::default(),
             sheathe: None,

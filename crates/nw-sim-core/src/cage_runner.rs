@@ -202,6 +202,17 @@ const NEXT_MAIN_HAND_SLOT: &str = "NEXT_MAIN_HAND_WEAPON";
 const PREV_MAIN_HAND_SLOT: &str = "PREV_MAIN_HAND_WEAPON";
 /// The input records of input history kept for the input requirements' back ticks.
 const INPUT_HISTORY_RECORDS: usize = 64;
+/// The attack key's virtual input, its held input and the held block ([`list_inputs`]).
+const ATTACK_VIRTUAL_INPUT: &str = "attack_primary_virtual";
+const ATTACK_HOLD_INPUT: &str = "attack_primary_hold";
+const BLOCK_HOLD_INPUT: &str = "block_depressed";
+
+/// The mark of an ability step in [`CageRunner::running`].
+const STEP_MARK: &str = "*";
+/// How long before a transition clip starts the runner takes the client's proposal of the
+/// step it leads to, ms: two input records at 30 Hz (our choice; the client's walk and the
+/// server's part by one or two frames: [`CageRunner::follow_proposal`]).
+const PROPOSAL_LEAD_MS: u64 = 67;
 /// Microseconds in one millisecond.
 const US_PER_MS: u64 = 1_000;
 /// Microseconds in half a millisecond: the runner's whole milliseconds are the nearest ones
@@ -617,14 +628,16 @@ pub struct RunnerState {
     /// (`SetMannequinTagFromSource` [`PAPERDOLL_SOURCE`]): the weapon tags of the draws
     /// ([`CageRunner::drop_earlier_weapon_tags`]).
     hand_source_tags: Vec<String>,
-    /// The inputs on in the newest records, newest first.
+    /// The inputs the lists read in the newest records ([`list_inputs`]), newest first. An input
+    /// an action clears (`ClearInput`, `SetToggleInput`) reads off for the rest of the record and
+    /// leaves the history; the next record reads it as it comes (Observed in the lists: the great
+    /// axe's press start clears `attack_primary_hold` as it starts, and its light transition
+    /// waits for `attack_primary_hold` to be off; the client plays the heavy while the key stays
+    /// held, so the hold reads on again).
     history: VecDeque<Vec<String>>,
-    /// The inputs an action cleared in this record (`ClearInput`, `SetToggleInput`): each reads
-    /// off for the rest of the record and leaves the input history; the next record reads it as
-    /// it comes (Observed in the lists: the great axe's press start clears `attack_primary_hold`
-    /// as it starts, and its light transition waits for `attack_primary_hold` to be off; the
-    /// client plays the heavy while the key stays held, so the hold reads on again).
-    cleared: Vec<String>,
+    /// For each record of `history`, whether its `attack_primary_virtual` is the held attack
+    /// key's ([`list_inputs`]) and not the record's own press.
+    held_virtual: VecDeque<bool>,
     /// The cooldowns the actions that started in this record started (`SetCooldownTimer`): the
     /// engine takes them after the record, and the record's later walks read them as running
     /// (`IfCooldownTimer`), as the client's own timer runs from the activity on
@@ -740,6 +753,20 @@ impl RunnerState {
             tags: vec![STAND_TAG.to_owned()],
             ..Self::default()
         }
+    }
+
+    /// Input `input` reads on in the record `back` records before the newest
+    /// ([`Self::history`]); with `presses_only` the held attack key's `attack_primary_virtual`
+    /// ([`list_inputs`]) reads off.
+    fn input_in(&self, back: usize, input: &str, presses_only: bool) -> bool {
+        let held = presses_only
+            && input.eq_ignore_ascii_case(ATTACK_VIRTUAL_INPUT)
+            && self.held_virtual.get(back).copied().unwrap_or(false);
+        !held
+            && self
+                .history
+                .get(back)
+                .is_some_and(|record| record.iter().any(|own| own.eq_ignore_ascii_case(input)))
     }
 
     /// The runner time: the frame times of the records read, ms ([`clock_ms`]).
@@ -859,6 +886,26 @@ const fn span_ms(since_us: u64, now_us: u64) -> u64 {
     clock_ms(now_us.saturating_sub(since_us))
 }
 
+/// The inputs the lists read in a record whose inputs are `inputs`: those, and
+/// `attack_primary_virtual` while the attack key is held without block, on a keyboard and on a
+/// pad (both hold sets have `attack_primary_hold`). The record carries the virtual only in the
+/// press record (input 203), but the client's lists read it on while the key is held (Observed,
+/// traced live try 2026-12-07 22:57 UTC, findings `2026-12-07-runner-live-test.md`: the
+/// greatsword's `Attack_Heavy_Charged`, which clears the virtual as it starts, went on to
+/// `Attack_Start_Charge_C2` by it 764 ms later with the key held; the fire staff started its
+/// charge again by it after `Magic_Staff_Cast_Primary_C2` ended, the key held). Without block as
+/// the press's virtual (Inferred).
+/// Also whether that virtual is the held key's (`true`) and not the record's own.
+fn list_inputs(inputs: &[String]) -> (Vec<String>, bool) {
+    let on = |input: &str| inputs.iter().any(|own| own.eq_ignore_ascii_case(input));
+    let mut read = inputs.to_vec();
+    let held = on(ATTACK_HOLD_INPUT) && !on(BLOCK_HOLD_INPUT) && !on(ATTACK_VIRTUAL_INPUT);
+    if held {
+        read.push(ATTACK_VIRTUAL_INPUT.to_owned());
+    }
+    (read, held)
+}
+
 /// A time of the lists, `seconds`, in whole milliseconds: the nearest. The content builder writes
 /// every list time so, and the runner compares it with a span rounded the same way
 /// ([`span_ms`]).
@@ -938,6 +985,24 @@ pub struct LayerPlay {
     pub started_ms: u64,
 }
 
+/// The step a client's proposal takes ([`CageRunner::follow_proposal`]).
+enum ProposedStep {
+    /// The running action at `index` goes on with the fragment, on `scopes`.
+    Fragment {
+        /// The running action.
+        index: usize,
+        /// The fragment's scopes.
+        scopes: Vec<String>,
+    },
+    /// `entry` starts; the running action at `stops` (its transition clip's) stops.
+    Action {
+        /// The running action whose transition clip leads to `entry`.
+        stops: Option<usize>,
+        /// The action that starts.
+        entry: usize,
+    },
+}
+
 /// The runner over one grid table.
 #[derive(Debug)]
 pub struct CageRunner {
@@ -951,6 +1016,8 @@ pub struct CageRunner {
     /// The rule of each alias pair (`from * aliases + to`): the last rule of the file that names
     /// both.
     cells: Vec<Option<usize>>,
+    /// The place in `cage.virtual_inputs` of each virtual input, by its lowercase name.
+    virtual_inputs: HashMap<String, usize>,
     /// The side it runs on.
     side: RunnerSide,
 }
@@ -1007,6 +1074,12 @@ impl CageRunner {
                 }
             }
         }
+        let virtual_inputs = cage
+            .virtual_inputs
+            .iter()
+            .enumerate()
+            .map(|(index, (name, _))| (name.to_ascii_lowercase(), index))
+            .collect();
         Self {
             cage,
             slayer,
@@ -1014,8 +1087,17 @@ impl CageRunner {
             order,
             alias_of,
             cells,
+            virtual_inputs,
             side,
         }
+    }
+
+    /// The condition of virtual input `input` (any case); `None` for an input that no virtual
+    /// input list names.
+    fn virtual_input(&self, input: &str) -> Option<&Condition> {
+        self.virtual_inputs
+            .get(&input.to_ascii_lowercase())
+            .map(|index| &self.cage.virtual_inputs[*index].1)
     }
 
     fn action(&self, entry: usize) -> &ListAction {
@@ -1186,7 +1268,8 @@ impl CageRunner {
     }
 
     /// The names of the actions that run in `state`, with their fragments, scopes and the
-    /// runner time their fragments started, in start order (for logs and checks).
+    /// runner time their fragments started, in start order (for logs and checks); an ability
+    /// step ([`Running::is_step`]) has the mark [`STEP_MARK`] before its name.
     #[must_use]
     pub fn running(&self, state: &RunnerState) -> Vec<String> {
         state
@@ -1194,7 +1277,8 @@ impl CageRunner {
             .iter()
             .map(|running| {
                 format!(
-                    "{}:{}[{}]@{}",
+                    "{}{}:{}[{}]@{}",
+                    if running.is_step() { STEP_MARK } else { "" },
                     self.action(running.entry).name,
                     running.fragment,
                     running.scopes.join(","),
@@ -1271,6 +1355,14 @@ impl CageRunner {
         }) else {
             return false;
         };
+        self.force_start(state, frame, entry);
+        true
+    }
+
+    /// Starts `entry` at once: the running actions on its fragment's scopes (every action for a
+    /// fragment on no scope) and a running `entry` stop, it is installed and the activities
+    /// come on. The index of its running action.
+    fn force_start(&self, state: &mut RunnerState, frame: &CageFrame<'_>, entry: usize) -> usize {
         let tags = self.tag_state(&state.tags, &state.frame_tags_out, frame);
         let fragment = self.start_fragment(entry, &RunnerWorld::of(self, state, frame));
         let scopes = self
@@ -1292,8 +1384,138 @@ impl CageRunner {
             self.stop(state, frame, index);
         }
         self.install(state, frame, entry, fragment, scopes);
+        let index = state.running.len() - 1;
         self.activities(state, frame);
-        true
+        index
+    }
+
+    /// Takes the client's proposal of sequence `sequence` (counted from 0; the record's row 1)
+    /// where the grid's own rules allow it, and gives the layers that play then; `None` when a
+    /// running action plays its fragment already or the rules refuse it. The client runs its
+    /// own walk of the action lists each frame, with the exact frame times and its own input
+    /// clears; a walk the server runs alone misses it by a frame or two at times, and each miss
+    /// pulls the client back (an outside note, 2026-12-07: a server that takes the client's
+    /// action when the rules allow it; live 2026-12-08, the user saw restarts and rubber bands).
+    /// The rules ([`Condition::may_hold_in`]): the client's input and frame time count as the
+    /// client sent them; the tags, the cooldowns, the mana, the weapon's lists and the grid's
+    /// transition rules must allow the step. Two ways, in order:
+    /// - a step of a running action: a transition clip of its fragment leads to the fragment,
+    ///   on now or within [`PROPOSAL_LEAD_MS`], and its condition can hold;
+    /// - a new action of a list on for the weapon: it plays the fragment (its own or a fragment
+    ///   case), its activation can hold and the grid lets it start.
+    pub fn follow_proposal(
+        &self,
+        state: &mut RunnerState,
+        frame: &CageFrame<'_>,
+        sequence: u32,
+    ) -> Option<Vec<LayerPlay>> {
+        let fragment = self.slayer.fragment_name(sequence)?;
+        if state
+            .running
+            .iter()
+            .any(|running| running.fragment.eq_ignore_ascii_case(fragment))
+        {
+            return None;
+        }
+        let index = match self.proposed_step(state, frame, fragment)? {
+            ProposedStep::Fragment { index, scopes } => {
+                self.switch_fragment(state, index, fragment.to_owned(), scopes);
+                index
+            }
+            ProposedStep::Action { stops, entry } => {
+                if let Some(index) = stops {
+                    self.stop(state, frame, index);
+                }
+                self.force_start(state, frame, entry)
+            }
+        };
+        if !state.running[index].fragment.eq_ignore_ascii_case(fragment) {
+            self.apply_fragment_case(state, index, fragment.to_owned());
+        }
+        self.activities(state, frame);
+        Some(self.layers(state, frame))
+    }
+
+    /// The step that plays proposed fragment `fragment` where the rules allow it
+    /// ([`Self::follow_proposal`]); `None` when they allow none.
+    fn proposed_step(
+        &self,
+        state: &RunnerState,
+        frame: &CageFrame<'_>,
+        fragment: &str,
+    ) -> Option<ProposedStep> {
+        let tags = self.tag_state(&state.tags, &state.frame_tags_out, frame);
+        for (index, running) in state.running.iter().enumerate() {
+            let Some(row) = self.row(running.entry, &running.fragment, &tags, running.row) else {
+                continue;
+            };
+            let elapsed = running.fragment_elapsed_ms(state.clock_us);
+            let world = RunnerWorld::of(self, state, frame).of_running(index);
+            for transition in &row.transitions {
+                let near = transition.on_at(elapsed)
+                    || transition.on_at(elapsed.saturating_add(PROPOSAL_LEAD_MS));
+                let allowed = near
+                    && transition
+                        .input
+                        .as_ref()
+                        .is_none_or(|input| world.input_may_hold(input))
+                    && transition
+                        .condition
+                        .as_ref()
+                        .is_none_or(|condition| condition.may_hold_in(&world));
+                if !allowed {
+                    continue;
+                }
+                match &transition.to {
+                    TransitionTo::Fragment(to) if to.eq_ignore_ascii_case(fragment) => {
+                        return Some(ProposedStep::Fragment {
+                            index,
+                            scopes: self
+                                .row(running.entry, to, &tags, None)
+                                .map_or_else(|| running.scopes.clone(), |row| row.scopes.clone()),
+                        });
+                    }
+                    TransitionTo::Action(name) => {
+                        let target =
+                            self.transition_target(running.entry, name, &frame.weapon_classes);
+                        if let Some(entry) =
+                            target.filter(|entry| self.plays_fragment(*entry, fragment))
+                        {
+                            return Some(ProposedStep::Action {
+                                stops: Some(index),
+                                entry,
+                            });
+                        }
+                    }
+                    TransitionTo::Fragment(_) => {}
+                }
+            }
+        }
+        let world = RunnerWorld::of(self, state, frame);
+        (0..self.order.len())
+            .find(|entry| {
+                self.plays_fragment(*entry, fragment)
+                    && self.list_on(self.order[*entry].list, &frame.weapon_classes)
+                    && !state.running.iter().any(|running| running.entry == *entry)
+                    && self
+                        .action(*entry)
+                        .activation
+                        .as_ref()
+                        .is_some_and(|condition| condition.may_hold_in(&world))
+                    && self.grid_lets(state, frame, *entry)
+            })
+            .map(|entry| ProposedStep::Action { stops: None, entry })
+    }
+
+    /// Whether `entry` plays fragment `fragment` (any case): its own or one of its fragment
+    /// cases.
+    fn plays_fragment(&self, entry: usize, fragment: &str) -> bool {
+        let action = self.action(entry);
+        action.fragment.eq_ignore_ascii_case(fragment)
+            || action
+                .fragment_cases
+                .iter()
+                .any(|case| case.fragment.eq_ignore_ascii_case(fragment))
     }
 
     /// The fragment `entry` starts with in `world`: its own fragment, or the fragment a tag
@@ -1407,6 +1629,13 @@ impl CageRunner {
         else {
             return;
         };
+        self.apply_fragment_case(state, index, fragment);
+    }
+
+    /// The running action at `index` plays its fragment case `fragment`, in that fragment's
+    /// slayer state; a tag source's fragment plays on ([`CageRunner::start_fragment`]).
+    fn apply_fragment_case(&self, state: &mut RunnerState, index: usize, fragment: String) {
+        let action = self.action(state.running[index].entry);
         let running = &mut state.running[index];
         if running.fragment == running.state_fragment {
             running.fragment_step = Self::fragment_cooldowns(action, &fragment).next().is_some();
@@ -1583,8 +1812,11 @@ impl CageRunner {
     pub fn step(&self, state: &mut RunnerState, frame: &CageFrame<'_>) -> Vec<LayerPlay> {
         state.record_start_us = state.clock_us;
         state.clock_us = state.clock_us.saturating_add(frame.frame_us);
-        state.history.push_front(frame.inputs.clone());
+        let (inputs, held_virtual) = list_inputs(&frame.inputs);
+        state.history.push_front(inputs);
         state.history.truncate(INPUT_HISTORY_RECORDS);
+        state.held_virtual.push_front(held_virtual);
+        state.held_virtual.truncate(INPUT_HISTORY_RECORDS);
         state.records = state.records.saturating_add(1);
         state.handed_on.clear();
         self.read_ability_keys(state, frame);
@@ -1615,7 +1847,6 @@ impl CageRunner {
                 state.sheathed.push(OFF_HAND.to_owned());
             }
         }
-        state.cleared.clear();
         state.cooldowns_started.clear();
         Self::drop_earlier_weapon_tags(state, frame);
         state.frame_tags_out.follow(&frame.tags);
@@ -1778,20 +2009,29 @@ impl CageRunner {
                 }
                 continue;
             };
-            let holds = |transition: &FragmentTransition| {
-                transition.input.as_ref().is_none_or(|input| {
-                    frame
-                        .inputs
-                        .iter()
-                        .any(|own| own.eq_ignore_ascii_case(input))
-                }) && transition
-                    .condition
+            let holds = |transition: &FragmentTransition, world: &RunnerWorld<'_>| {
+                transition
+                    .input
                     .as_ref()
-                    .is_none_or(|condition| condition.holds_in(&world))
+                    .is_none_or(|input| world.input(input))
+                    && transition
+                        .condition
+                        .as_ref()
+                        .is_none_or(|condition| condition.holds_in(world))
             };
             // A transition whose input and condition hold while its buffered clip plays is kept
             // until its instant clip starts (`CAGE-TransitionBuffered`, [`FragmentTransition`]):
             // the flail's abilities chain from presses in the buffer window of the one before.
+            // In the buffer window only a press of the attack key counts, not the held key
+            // (Observed, traced live tries 2026-12-07 and 2026-12-08: the great sword with the
+            // key held took `Attack_Heavy_Charged`'s step about 764 ms in, not at the buffered
+            // clip's end at 700 ms; the great sword and the flail with the key let go inside the
+            // window took no step, findings `2026-12-07-runner-live-test.md`; the client's
+            // buffered clip starts the step at its end when it fired in the window,
+            // `FUN_14257e550`).
+            let press_world = RunnerWorld::of(self, state, frame)
+                .of_running(index)
+                .of_presses();
             let newly_buffered: Vec<usize> =
                 row.transitions
                     .iter()
@@ -1800,7 +2040,7 @@ impl CageRunner {
                         transition.buffer_start_ms.is_some_and(|start_ms| {
                             (start_ms..transition.start_ms).contains(&elapsed)
                         }) && !running.buffered.contains(at)
-                            && holds(transition)
+                            && holds(transition, &press_world)
                     })
                     .map(|(at, _)| at)
                     .collect();
@@ -1812,7 +2052,7 @@ impl CageRunner {
                     transition.on_at(elapsed)
                         && (running.buffered.contains(at)
                             || newly_buffered.contains(at)
-                            || holds(transition))
+                            || holds(transition, &world))
                 })
                 .map(|(_, transition)| &transition.to);
             let next_fragment = match switch {
@@ -2613,9 +2853,8 @@ impl CageRunner {
     }
 
     /// Input `input` reads off for the rest of the record and leaves the input history
-    /// ([`RunnerState::cleared`]).
+    /// ([`RunnerState::history`]).
     fn clear_input(state: &mut RunnerState, input: &str) {
-        state.cleared.push(input.to_owned());
         for record in &mut state.history {
             record.retain(|own| !own.eq_ignore_ascii_case(input));
         }
@@ -2727,6 +2966,8 @@ struct RunnerWorld<'r> {
     /// The running action whose condition is tested (its place in the running list): a test
     /// with `UseHostActionFragment` reads its fragment.
     own: Option<usize>,
+    /// The held attack key's `attack_primary_virtual` reads off ([`RunnerState::input_in`]).
+    presses_only: bool,
 }
 
 impl<'r> RunnerWorld<'r> {
@@ -2736,6 +2977,16 @@ impl<'r> RunnerWorld<'r> {
             state,
             frame,
             own: None,
+            presses_only: false,
+        }
+    }
+
+    /// The same world, where only a record's own press of the attack key gives
+    /// `attack_primary_virtual` ([`RunnerWorld::presses_only`]).
+    const fn of_presses(self) -> Self {
+        Self {
+            presses_only: true,
+            ..self
         }
     }
 
@@ -2874,44 +3125,41 @@ impl CageWorld for RunnerWorld<'_> {
     }
 
     fn input(&self, input: &str) -> bool {
-        self.frame
-            .inputs
-            .iter()
-            .any(|own| own.eq_ignore_ascii_case(input))
-            && !self
-                .state
-                .cleared
-                .iter()
-                .any(|own| own.eq_ignore_ascii_case(input))
+        self.state.input_in(0, input, self.presses_only) && self.input_may_hold(input)
+    }
+
+    /// Whether the condition of virtual input `input` ([`PlayerCage::virtual_inputs`]) can hold
+    /// now for some inputs ([`Condition::may_hold_in`]); an input with no virtual input list
+    /// can. The record's bit of a virtual input is not its condition: a hatchet's throw aim
+    /// (tag `Aim`) had `attack_primary_virtual` in the press record, and the client started no
+    /// attack (live 2026-12-08, records 5249 to 5326: the client's lower body stayed `Idle`
+    /// while the server ran `Attack_Start_Charge` to `Attack_Primary_Strike3`). The record's bit
+    /// still counts where the condition hangs on an input, as the client's own input of a
+    /// virtual input is Unknown. The tags are this record's, for a record before it too.
+    fn input_may_hold(&self, input: &str) -> bool {
+        self.runner
+            .virtual_input(input)
+            .is_none_or(|condition| condition.may_hold_in(self))
     }
 
     /// The input is on in this record or in one of the `BackTicks` records before it (the input
-    /// history; a cleared input left it), and its cancel input is on in no newer record (Inferred
-    /// from the 8 uses of `BackTickCancelInput`: the newer of two weapon slot keys wins).
+    /// history; a cleared input left it) while its virtual input can hold
+    /// ([`CageWorld::input_may_hold`]), and its cancel input is on in no newer record
+    /// (Inferred from the 8 uses of `BackTickCancelInput`: the newer of two weapon slot keys
+    /// wins).
     fn input_test(&self, test: &InputTest) -> bool {
-        let on = |record: &Vec<String>, input: &str| {
-            record.iter().any(|own| own.eq_ignore_ascii_case(input))
-        };
+        let on = |back: usize, input: &str| self.state.input_in(back, input, self.presses_only);
         let records = usize::try_from(test.back_ticks)
             .unwrap_or(usize::MAX)
-            .saturating_add(1);
-        let Some(found) = self
-            .state
-            .history
-            .iter()
-            .take(records)
-            .position(|record| on(record, &test.name))
-        else {
+            .saturating_add(1)
+            .min(self.state.history.len());
+        let Some(found) = (0..records).find(|back| on(*back, &test.name)) else {
             return false;
         };
-        test.cancel.as_ref().is_none_or(|cancel| {
-            !self
-                .state
-                .history
-                .iter()
-                .take(found)
-                .any(|record| on(record, cancel))
-        })
+        self.input_may_hold(&test.name)
+            && test.cancel.as_ref().is_none_or(|cancel| {
+                !self.input_may_hold(cancel) || !(0..found).any(|back| on(back, cancel))
+            })
     }
 
     /// An action of that name (in any list) is in `status`, for the time ([`Self::status_of`]).
@@ -4079,7 +4327,10 @@ mod tests {
         runner
             .running(state)
             .iter()
-            .map(|text| text.split(':').next().unwrap_or_default().to_owned())
+            .map(|text| {
+                let name = text.split(':').next().unwrap_or_default();
+                name.strip_prefix(STEP_MARK).unwrap_or(name).to_owned()
+            })
             .collect()
     }
 
@@ -4550,6 +4801,411 @@ mod tests {
             [LIGHT],
             "let go at once: the light"
         );
+    }
+
+    /// The records of a held attack key by name: a keyboard's hold set
+    /// (`nw_messages::client_keys::ATTACK_KEYS`) and a pad's (`PAD_ATTACK_KEYS`).
+    const KEYBOARD_ATTACK_HOLD: [&str; 4] = [
+        "attack_primary_hold",
+        "aim_shoot_hold",
+        "aim_shoot_depressed",
+        "fishing_primary_hold",
+    ];
+    const PAD_ATTACK_HOLD: [&str; 8] = [
+        "attack_alternate_hold",
+        "flycam_moveup",
+        "attack_primary_hold",
+        "aim_shoot_hold",
+        "aim_shoot_depressed",
+        "mount_dash_depressed",
+        "fishing_primary_hold",
+        "aim_shoot_depressed_pad",
+    ];
+    const ATTACK_PRESS_KEY: &str = "attack_primary";
+
+    /// An action state that clears the attack key's virtual and held inputs as it starts, as
+    /// every attack of the player lists does.
+    fn clears_attack_inputs() -> Vec<StateActivity> {
+        [ATTACK_VIRTUAL_INPUT, ATTACK_HOLD_INPUT]
+            .into_iter()
+            .map(|input| StateActivity {
+                condition: Condition::True,
+                resets: false,
+                cases: Vec::new(),
+                default: Some(StateCase::ClearInput {
+                    input: input.to_owned(),
+                    on_enter: true,
+                    on_exit: false,
+                }),
+            })
+            .collect()
+    }
+
+    /// The greatsword's charged heavy (`player-cage.json` list 2, fragment 189, transition 6):
+    /// it goes on to the next charge on `attack_primary_virtual` from [`NEXT_CHARGE_FROM_MS`],
+    /// buffered from [`NEXT_CHARGE_BUFFER_MS`].
+    const CHARGED_HEAVY: &str = "Attack_Heavy_Charged";
+    /// See [`CHARGED_HEAVY`].
+    const NEXT_CHARGE: &str = "Attack_Start_Charge_C2";
+    /// See [`CHARGED_HEAVY`].
+    const CHARGED_HEAVY_MS: u64 = 2_697;
+    /// See [`CHARGED_HEAVY`].
+    const NEXT_CHARGE_FROM_MS: u64 = 700;
+    /// See [`CHARGED_HEAVY`].
+    const NEXT_CHARGE_BUFFER_MS: u64 = 100;
+
+    /// A runner of the [`CHARGED_HEAVY`] list.
+    fn charged_heavy_runner() -> CageRunner {
+        let heavy = ListAction {
+            state_activities: clears_attack_inputs(),
+            ..action(
+                CHARGED_HEAVY,
+                CHARGED_HEAVY,
+                Condition::Input(InputTest::named(ATTACK_PRESS_KEY)),
+            )
+        };
+        let heavy_row = FragmentRow {
+            transitions: vec![FragmentTransition {
+                to: TransitionTo::Action(NEXT_CHARGE.to_owned()),
+                input: None,
+                condition: Some(Condition::Input(InputTest::named(ATTACK_VIRTUAL_INPUT))),
+                start_ms: NEXT_CHARGE_FROM_MS,
+                end_ms: None,
+                buffer_start_ms: Some(NEXT_CHARGE_BUFFER_MS),
+            }],
+            ..row(CHARGED_HEAVY, CHARGED_HEAVY_MS, false)
+        };
+        let cage = one_list(
+            vec![
+                heavy,
+                action(
+                    NEXT_CHARGE,
+                    NEXT_CHARGE,
+                    Condition::Not(Box::new(Condition::True)),
+                ),
+            ],
+            &["Attack", "Attack"],
+            vec![heavy_row, row(NEXT_CHARGE, CHARGED_HEAVY_MS, false)],
+            Vec::new(),
+        );
+        runner_of(cage, RunnerSide::Server)
+    }
+
+    /// The charged heavy goes on to the next charge while the key stays held, as the client's
+    /// walk did live (2026-12-07 22:58 UTC, 764 ms), with a keyboard and with a pad; a key let
+    /// go or a held block gives no next charge.
+    #[test]
+    fn a_held_attack_key_goes_on_to_the_next_charge_with_keyboard_and_controller() {
+        let runner = charged_heavy_runner();
+        let engine = NoEngine;
+        let blocking: Vec<&str> = KEYBOARD_ATTACK_HOLD
+            .into_iter()
+            .chain([BLOCK_HOLD_INPUT])
+            .collect();
+        let cases: [(&[&str], &[&str]); 4] = [
+            (&KEYBOARD_ATTACK_HOLD, &[NEXT_CHARGE]),
+            (&PAD_ATTACK_HOLD, &[NEXT_CHARGE]),
+            (&[], &[CHARGED_HEAVY]),
+            (&blocking, &[CHARGED_HEAVY]),
+        ];
+        for (held, after) in cases {
+            let mut state = RunnerState::default();
+            runner.step(&mut state, &frame(&[ATTACK_PRESS_KEY], &[], &engine));
+            while state.now_ms() + FRAME_MS < NEXT_CHARGE_FROM_MS {
+                runner.step(&mut state, &frame(held, &[], &engine));
+                assert_eq!(
+                    running_names(&runner, &state),
+                    [CHARGED_HEAVY],
+                    "{held:?}: before the window"
+                );
+            }
+            for _ in 0..3 {
+                runner.step(&mut state, &frame(held, &[], &engine));
+            }
+            assert_eq!(running_names(&runner, &state), after, "{held:?}");
+        }
+    }
+
+    /// A key held in the buffer window and let go before the step's time gives no step, with a
+    /// keyboard and with a pad: only a press is kept (Observed, traced live try 2026-12-08
+    /// 00:19 UTC: the great sword and the flail started no light attack after a heavy let go
+    /// there; the server did, and the player's next press swung twice). A press in the window
+    /// is kept to the step's time.
+    #[test]
+    fn a_key_let_go_in_the_buffer_window_gives_no_step_and_a_press_there_does() {
+        const LET_GO_MS: u64 = 400;
+        let runner = charged_heavy_runner();
+        let engine = NoEngine;
+        // The press's own virtual (input 203); the test list's heavy starts on the key itself.
+        let press = [ATTACK_VIRTUAL_INPUT];
+        let after = |window: &dyn Fn(u64) -> Vec<&'static str>| {
+            let mut state = RunnerState::default();
+            runner.step(&mut state, &frame(&[ATTACK_PRESS_KEY], &[], &engine));
+            while state.now_ms() < NEXT_CHARGE_FROM_MS + 3 * FRAME_MS {
+                let record = window(state.now_ms());
+                runner.step(&mut state, &frame(&record, &[], &engine));
+            }
+            running_names(&runner, &state)
+        };
+        for (device, held) in [
+            ("keyboard", KEYBOARD_ATTACK_HOLD.as_slice()),
+            ("pad", PAD_ATTACK_HOLD.as_slice()),
+        ] {
+            let held_then_let_go = after(&|now_ms| {
+                if now_ms < LET_GO_MS {
+                    held.to_vec()
+                } else {
+                    Vec::new()
+                }
+            });
+            assert_eq!(held_then_let_go, [CHARGED_HEAVY], "{device}: let go");
+        }
+        let pressed = after(&|now_ms| {
+            if (LET_GO_MS..LET_GO_MS + FRAME_MS).contains(&now_ms) {
+                press.to_vec()
+            } else {
+                Vec::new()
+            }
+        });
+        assert_eq!(pressed, [NEXT_CHARGE], "a press in the window is kept");
+    }
+
+    /// The tag of a throw aim (`Hatchet_AimThrow_FullBody` sets it).
+    const AIM_TAG: &str = "Aim";
+    /// The pad's attack press input.
+    const PAD_PRESS_KEY: &str = "attack_primary_pad";
+    /// The sequences of [`slayer`], counted from 0.
+    const IDLE_SEQUENCE: u32 = 0;
+    const STRAFE_SEQUENCE: u32 = 1;
+    const ATTACK_SEQUENCE: u32 = 2;
+    /// When the attack's transition clip to [`STRAFE`] starts ([`proposal_runner`]).
+    const STEP_FROM_MS: u64 = 300;
+
+    /// `attack_primary_virtual` as `playerinput_combat.actionlist` has it, its weapon tags left
+    /// out: a press of either device with no [`AIM_TAG`].
+    fn attack_virtual_input() -> (String, Condition) {
+        let press = |key: &str| {
+            Condition::All(vec![
+                Condition::Input(InputTest::named(key)),
+                Condition::Not(Box::new(Condition::Tag(AIM_TAG.to_owned()))),
+            ])
+        };
+        (
+            ATTACK_VIRTUAL_INPUT.to_owned(),
+            Condition::Any(vec![press(ATTACK_PRESS_KEY), press(PAD_PRESS_KEY)]),
+        )
+    }
+
+    /// A record of `inputs`, with the tag [`AIM_TAG`] when `aim`.
+    fn aim_frame<'a>(inputs: &[&str], aim: bool, engine: &'a NoEngine) -> CageFrame<'a> {
+        CageFrame {
+            tags: if aim {
+                vec![AIM_TAG.to_owned()]
+            } else {
+                Vec::new()
+            },
+            ..frame(inputs, &[], engine)
+        }
+    }
+
+    /// The attack key's virtual input is off in a throw aim, with a keyboard and with a pad,
+    /// pressed or held: its condition rules it out, though the record holds it (live 2026-12-08,
+    /// records 5249 to 5326: a hatchet's throw press held `attack_primary_virtual`, the client
+    /// started no attack and the server ran its swings, which pulled the client's body).
+    #[test]
+    fn the_attack_key_s_virtual_input_is_off_in_a_throw_aim_with_keyboard_and_controller() {
+        let mut cage = one_list(
+            vec![action(
+                "Attack",
+                ATTACK,
+                Condition::Input(InputTest::named(ATTACK_VIRTUAL_INPUT)),
+            )],
+            &["Attack"],
+            vec![row(ATTACK, ATTACK_MS, false)],
+            Vec::new(),
+        );
+        cage.virtual_inputs = vec![attack_virtual_input()];
+        let runner = runner_of(cage, RunnerSide::Server);
+        let engine = NoEngine;
+        let keyboard = [ATTACK_PRESS_KEY, ATTACK_VIRTUAL_INPUT];
+        let pad = [PAD_PRESS_KEY, ATTACK_VIRTUAL_INPUT];
+        let cases: [(&[&str], bool, &[&str]); 8] = [
+            (&keyboard, false, &["Attack"]),
+            (&keyboard, true, &[]),
+            (&pad, false, &["Attack"]),
+            (&pad, true, &[]),
+            (&KEYBOARD_ATTACK_HOLD, false, &["Attack"]),
+            (&KEYBOARD_ATTACK_HOLD, true, &[]),
+            (&PAD_ATTACK_HOLD, false, &["Attack"]),
+            (&PAD_ATTACK_HOLD, true, &[]),
+        ];
+        for (inputs, aim, after) in cases {
+            let mut state = RunnerState::default();
+            runner.step(&mut state, &aim_frame(inputs, aim, &engine));
+            assert_eq!(
+                running_names(&runner, &state),
+                after,
+                "{inputs:?} aim {aim}"
+            );
+        }
+    }
+
+    /// A stand, and an attack on the attack key whose transition clip leads to [`STRAFE`] from
+    /// [`STEP_FROM_MS`] on the attack key's virtual input ([`attack_virtual_input`]); the attack
+    /// lets the stand take over never, and the grid's other rules are `rules`.
+    fn proposal_runner(rules: Vec<GridRule>) -> CageRunner {
+        let attack_row = FragmentRow {
+            transitions: vec![FragmentTransition {
+                to: TransitionTo::Fragment(STRAFE.to_owned()),
+                input: Some(ATTACK_VIRTUAL_INPUT.to_owned()),
+                condition: None,
+                start_ms: STEP_FROM_MS,
+                end_ms: None,
+                buffer_start_ms: None,
+            }],
+            ..row(ATTACK, ATTACK_MS, false)
+        };
+        let mut cage = one_list(
+            vec![
+                action(IDLE, IDLE, Condition::True),
+                action(
+                    "Attack",
+                    ATTACK,
+                    Condition::Input(InputTest::named(ATTACK_KEY)),
+                ),
+            ],
+            &["Idle", "Attack"],
+            vec![row(IDLE, 0, true), attack_row, row(STRAFE, 0, true)],
+            [rule("Attack", "Idle", RuleTransition::Never)]
+                .into_iter()
+                .chain(rules)
+                .collect(),
+        );
+        cage.virtual_inputs = vec![attack_virtual_input()];
+        runner_of(cage, RunnerSide::Server)
+    }
+
+    /// The body layer's fragment of `plays`.
+    fn body_fragment(plays: &[LayerPlay]) -> Option<&str> {
+        plays
+            .iter()
+            .find(|play| play.layer == 0)
+            .map(|play| play.fragment.as_str())
+    }
+
+    /// The client's proposal of an attack's next step a record before the server's walk reaches
+    /// it is taken, with a keyboard and with a pad (an outside note, 2026-12-07: the server
+    /// follows the client's proposal where the rules allow it); a proposal long before the
+    /// step's clip, or in a throw aim that rules the step's input out, is not.
+    #[test]
+    fn a_proposed_step_near_its_clip_is_taken_and_one_the_rules_rule_out_is_not() {
+        let runner = proposal_runner(Vec::new());
+        let engine = NoEngine;
+        for press in [ATTACK_PRESS_KEY, PAD_PRESS_KEY] {
+            for aim in [false, true] {
+                let mut state = RunnerState::default();
+                runner.step(&mut state, &frame(&[ATTACK_KEY, press], &[], &engine));
+                let early = runner.follow_proposal(
+                    &mut state,
+                    &aim_frame(&[], aim, &engine),
+                    STRAFE_SEQUENCE,
+                );
+                assert_eq!(early, None, "{press}: long before the clip");
+                while state.now_ms() + FRAME_MS < STEP_FROM_MS {
+                    runner.step(&mut state, &aim_frame(&[], aim, &engine));
+                }
+                let near = runner.follow_proposal(
+                    &mut state,
+                    &aim_frame(&[], aim, &engine),
+                    STRAFE_SEQUENCE,
+                );
+                let taken = near.as_deref().and_then(body_fragment);
+                assert_eq!(taken, (!aim).then_some(STRAFE), "{press} aim {aim}");
+            }
+        }
+    }
+
+    /// A proposed new action starts where the grid lets it and its activation can hold, without
+    /// its key in the record; a grid rule that never lets it, or a fragment that plays already,
+    /// takes nothing.
+    #[test]
+    fn a_proposed_action_starts_only_where_the_grid_lets_it() {
+        let engine = NoEngine;
+        let stand = frame(&[], &[], &engine);
+        let open = proposal_runner(Vec::new());
+        let mut state = RunnerState::default();
+        open.step(&mut state, &stand);
+        assert_eq!(
+            open.follow_proposal(&mut state, &stand, IDLE_SEQUENCE),
+            None,
+            "the stand plays already"
+        );
+        let taken = open.follow_proposal(&mut state, &stand, ATTACK_SEQUENCE);
+        assert_eq!(taken.as_deref().and_then(body_fragment), Some(ATTACK));
+        assert_eq!(running_names(&open, &state), ["Attack"]);
+        let closed = proposal_runner(vec![rule("Idle", "Attack", RuleTransition::Never)]);
+        let mut state = RunnerState::default();
+        closed.step(&mut state, &stand);
+        assert_eq!(
+            closed.follow_proposal(&mut state, &stand, ATTACK_SEQUENCE),
+            None
+        );
+        assert_eq!(running_names(&closed, &state), [IDLE]);
+    }
+
+    /// An attack whose start reads `attack_primary_virtual` starts again by the held key once
+    /// it ended, as the fire staff's charge did live after its cast (2026-12-07 22:58 UTC), with
+    /// a keyboard and with a pad; a key let go starts nothing.
+    #[test]
+    fn a_held_attack_key_starts_the_attack_again_after_it_ends_with_keyboard_and_controller() {
+        const CHARGE: &str = "Attack_Start_Charge_UpperBody";
+        const CHARGE_MS: u64 = 300;
+        const HELD_MS: u64 = 1_000;
+        let charge = ListAction {
+            state_activities: clears_attack_inputs(),
+            ..action(
+                CHARGE,
+                CHARGE,
+                Condition::Input(InputTest::named(ATTACK_VIRTUAL_INPUT)),
+            )
+        };
+        let cage = one_list(
+            vec![charge],
+            &["Attack"],
+            vec![row(CHARGE, CHARGE_MS, false)],
+            Vec::new(),
+        );
+        let runner = runner_of(cage, RunnerSide::Server);
+        let engine = NoEngine;
+        // The press record holds the virtual (input 203) as the client sends it.
+        let press = [ATTACK_PRESS_KEY, ATTACK_VIRTUAL_INPUT];
+        let starts_of = |held: &[&str]| {
+            let mut state = RunnerState::default();
+            let mut starts: Vec<u64> = Vec::new();
+            let mut record: &[&str] = &press;
+            while state.now_ms() < HELD_MS {
+                runner.step(&mut state, &frame(record, &[], &engine));
+                for running in &state.running {
+                    if running.fragment == CHARGE && !starts.contains(&running.installed_us) {
+                        starts.push(running.installed_us);
+                    }
+                }
+                record = held;
+            }
+            starts.len()
+        };
+        let charges_held = usize::try_from(HELD_MS / CHARGE_MS).unwrap_or(usize::MAX);
+        for (device, held) in [
+            ("keyboard", KEYBOARD_ATTACK_HOLD.as_slice()),
+            ("pad", PAD_ATTACK_HOLD.as_slice()),
+        ] {
+            let starts = starts_of(held);
+            assert!(
+                starts >= charges_held,
+                "{device}: the held key starts the charge again ({starts} starts)"
+            );
+        }
+        assert_eq!(starts_of(&[]), 1, "let go: only the press starts it");
     }
 
     #[test]

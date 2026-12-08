@@ -2741,8 +2741,10 @@ impl SimWorld {
             if hand_move == HandMove::Swapped {
                 swaps += 1;
             }
-            // One line per record: the layers the runner plays and weapon state, so a replay
-            // of a live try sets them against the client's own plays (`slayer-replay`).
+            // One line per record: the layers the runner plays, the actions it runs (an ability
+            // step marked: an action with no layer, such as the void blade's `Blade_Active`, shows
+            // only here) and weapon state, so a replay of a live try sets them against the
+            // client's own plays (`slayer-replay`).
             tracing::debug!(
                 player = player.number,
                 counter,
@@ -2753,6 +2755,7 @@ impl SimWorld {
                     .map(|(item, _)| item),
                 weapon_drawn = weapon.is_some_and(|w| w.drawn),
                 tags = ?player.slayer.cage_tags(),
+                running = ?self.cage_runner.running(player.slayer.cage_state()),
                 plays = ?plays
                     .iter()
                     .map(|play| (play.layer, play.state, play.sequence, play.fragment.as_str()))

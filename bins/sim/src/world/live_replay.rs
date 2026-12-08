@@ -494,10 +494,14 @@ mod tests {
         const PLAYER: u64 = 1;
         /// A record whose client names an action (row 1: sequence, state, second state, second
         /// sequence, wire numbers), with a pause after it in which the ticks run. The server
-        /// plays its own actions (the player script runner) and reads no client row 1: no own
-        /// state goes out for it, and none carries the client's sequence.
+        /// takes the client's proposal where the grid's rules allow it
+        /// ([`nw_sim_core::cage_runner::CageRunner::follow_proposal`]): its own state of that
+        /// record plays the named fragment (`Strafe`), in the sequence of the server's own tags,
+        /// and none carries the client's sequence (`Strafe_Bow_Crouch_Aim`).
         const NAMED_AT: u16 = 15;
         const NAMED: [u64; 4] = [1082, 32, 0, 0];
+        /// The wire sequence of `Strafe` with no tag.
+        const STRAFE: u64 = 2422;
         let mut world = world();
         let at = Position {
             x: 10.0,
@@ -517,12 +521,20 @@ mod tests {
             )
             .expect("the replay");
         let first = sent.sent.first().expect("the runner's stand goes out");
+        let body_sequence =
+            |state: &SentState| state.layer(0).and_then(|(_, _, sequence)| sequence);
         assert!(
-            sent.sent.iter().all(|state| {
-                state.after_counter != NAMED_AT
-                    && state.layer(0).and_then(|(_, _, sequence)| sequence) != Some(NAMED[0])
+            sent.sent
+                .iter()
+                .all(|state| body_sequence(state) != Some(NAMED[0])),
+            "the client's sequence is not the server's: {:?}",
+            sent.sent
+        );
+        assert!(
+            sent.sent.iter().any(|state| {
+                state.after_counter == NAMED_AT && body_sequence(state) == Some(STRAFE)
             }),
-            "the client's action is not the server's: {:?}",
+            "the named fragment plays in the server's sequence: {:?}",
             sent.sent
         );
         assert_eq!(

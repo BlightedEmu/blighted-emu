@@ -328,7 +328,10 @@ pub(super) fn step(
                 .collect(),
             engine: &engine,
         };
-        let plays = player.slayer.cage_step(runner, &frame, (counter, frame_s));
+        let plays =
+            player
+                .slayer
+                .cage_step(runner, &frame, record.slayer_input(), (counter, frame_s));
         let markers =
             MoveMarkers::read(|marker| runner.marker(player.slayer.cage_state(), &frame, marker));
         (plays, markers)

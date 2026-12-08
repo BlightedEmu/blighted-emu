@@ -2191,6 +2191,15 @@ impl SimWorld {
             let loss = row.block_stamina(&weapon, NO_BLOCK_STABILITY) as f32;
             self.mobs.guard_hit(target, loss, now_ms)
         });
+        if let Some(blocked) = block {
+            tracing::debug!(
+                mob = target,
+                attacker = number,
+                mitigation = blocked.mitigation,
+                guard = ?guard,
+                "mob block takes the hit"
+            );
+        }
         // A hit the block did not take lowers the stamina of a mob whose grit is on; a mob of
         // another sim takes it there ([`Hit::stagger_milli`]).
         // Stagger of about a hundred points.
