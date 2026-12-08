@@ -1207,6 +1207,30 @@
             {
               "check": "A recorded retail play is sent to our server byte for byte, and our answers are set against retail's field by field, with no server code in the judge (2026-12-08, tests: five retail recordings rebuild byte for byte). Open: the first live run could not be judged, because the slayer layers differ at the start.",
               "proof": "tests"
+            },
+            {
+              "check": "An animation mark inside a record (such as the dodge roll's `CanTransition` at 500 ms) moves the next action on one record later, as the client's frame order does: its action update reads the clips of the controller update before (2026-12-08, tests with keyboard and controller). Live 2026-12-08, client trace: the client ended 40 of 41 dodge rolls one record after the server, into a sprint or a strafe; the sprint landing to the strafe 5 of 5.",
+              "proof": "tests"
+            },
+            {
+              "check": "The upper-body slot is empty while the body plays death, swimming, mounting up or a station, and in a stun loop, and its rest comes back after (2026-12-08, tests). Live 2026-12-08, client trace: the client had the slot empty in 169 of 169 records at a crafting station, and the server's rest there pulled it back; a census of retail own states shows the same states.",
+              "proof": "tests"
+            },
+            {
+              "check": "A mantle climbs in the time of the clip that the action lists play (`Mantle_Low` or `Mantle_High`), not by the body's own height rule (2026-12-08, tests with keyboard and controller). Live 2026-12-08: the client and the action lists climbed a 2.37 m town wall with the low clip, the body in the high clip's time.",
+              "proof": "tests"
+            },
+            {
+              "check": "Open (live 2026-12-08, client trace): the server's mantle moves the body evenly over half a second and the client's clip climbs for about a second, so after a town wall the server is about 1 m ahead and falls where the client stands. Next: read the mantle clips' own root motion.",
+              "proof": "none"
+            },
+            {
+              "check": "Open (live 2026-12-08, client trace): in the town, some server jumps do not rise at all while the client jumps 0.5 to 0.8 m, and some go lower than the client's. Cause Unknown; the town's collision is the first place to look.",
+              "proof": "none"
+            },
+            {
+              "check": "Open (live 2026-12-08, client trace): after a short sprint the walk stop picks another animation than the client, and some dodges play on the server while the client stands. Causes not read yet.",
+              "proof": "none"
             }
           ]
         },
@@ -5645,6 +5669,7 @@
     }
   ],
   "nextSteps": [
+    "**Live check of the 2026-12-08 evening movement fixes (tests only):** in town, sprint, jump, dodge and use abilities with the client trace on. Dodge out of a sprint (the sprint must come back with no snap), stand at a crafting station and walk away, and climb the town wall. Then count the take-overs again against the 777 of the 2026-12-08 play.",
     "**Live check of the town wall climb (2026-12-08, tests only):** sprint into the town wall that pulled the player back. The climb must start with no jump, the hands must not reach too high, and after the landing the sprint must go on with W held (no stuck run start).",
     "**Retail bot: a window it can judge.** The retail bot (`retail-bot run`) sends a recorded retail play as it was sent and sets our server's answers against retail's. Its first live run (2026-12-08) could not be judged: the slayer layers differ at the start and no game master command sets them. Next: pick a retail window that starts idle, or add a game master command that sets the start state, then run it and read the first difference.",
     "**Live check of the 2026-12-08 fixes (tests only):** enter the Lost Legacy trial at its door (no boss outside it), a GM teleport to Prydwen, a recall with voice on (no channel failure). The recall kneel (tests only).",
@@ -6058,5 +6083,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-08",
-  "lastCommit": "984900bb"
+  "lastCommit": "27001559"
 }
