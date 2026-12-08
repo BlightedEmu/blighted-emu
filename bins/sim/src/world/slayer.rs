@@ -301,8 +301,9 @@ pub(super) struct SlayerDue {
 /// One player's slayer state.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(super) struct SlayerTrack {
-    /// The own states handed out for sending, kept for an offline replay of a live play
-    /// (`sim live-replay`, [`SlayerTrack::keep_sent`]); `None`: none kept.
+    /// The own states handed out for sending, kept for a test ([`SlayerTrack::keep_sent`]);
+    /// `None`: none kept.
+    #[cfg(test)]
     sent: Option<Vec<SlayerDue>>,
     /// The player's script runner.
     cage: CageDrive,
@@ -494,7 +495,7 @@ impl SlayerTrack {
 
     /// The layers the script runner played after the newest record, for the tests that read
     /// their sequences.
-    #[cfg(all(test, feature = "local-data"))]
+    #[cfg(test)]
     pub(super) fn cage_plays(&self) -> &[LayerPlay] {
         &self.cage.plays
     }
@@ -684,6 +685,7 @@ impl SlayerTrack {
     /// What this tick's own state carries, once.
     pub(super) fn take_due(&mut self) -> SlayerDue {
         let due = std::mem::take(&mut self.due);
+        #[cfg(test)]
         if let Some(sent) = self.sent.as_mut()
             && (due.state.is_some() || due.slots.is_some())
         {
@@ -693,11 +695,13 @@ impl SlayerTrack {
     }
 
     /// Keeps a copy of every own state handed out from now on ([`SlayerTrack::take_sent`]).
+    #[cfg(test)]
     pub(super) fn keep_sent(&mut self) {
         self.sent = Some(Vec::new());
     }
 
     /// The own states handed out since the last call ([`SlayerTrack::keep_sent`]).
+    #[cfg(test)]
     pub(super) fn take_sent(&mut self) -> Vec<SlayerDue> {
         self.sent.as_mut().map(std::mem::take).unwrap_or_default()
     }

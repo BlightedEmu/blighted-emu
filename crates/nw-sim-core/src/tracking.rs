@@ -1020,11 +1020,6 @@ impl TrackedBody {
         self.camera.boom_m()
     }
 
-    /// Moves it to `at` keeping all of its motion and its attack ([`Character::shift_to`]).
-    pub const fn shift_to(&mut self, at: Position) {
-        self.character.shift_to(at);
-    }
-
     /// The server puts it at `at` (a spawn, a teleport, a push): it stands there, and the camera
     /// that follows it starts again.
     pub fn stand_at(&mut self, at: Position) {

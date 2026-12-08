@@ -13,7 +13,6 @@ pub mod gameplay;
 pub mod gateways;
 pub mod instance_link;
 pub mod invite_rules;
-pub mod live_replay;
 pub mod login;
 pub mod mob_ai;
 pub mod mob_homing;

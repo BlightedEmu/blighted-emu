@@ -126,7 +126,6 @@ mod level_boards;
 mod level_doors;
 mod level_flow;
 mod linked_bosses;
-mod live_replay;
 pub mod locked_doors;
 mod loot_bag;
 mod members;
@@ -212,8 +211,6 @@ use gathering::{GATHERABLE_ENTITY_BASE, KeptGathers, Nodes, OpenGather};
 use gear::{Gear, HandMove, ItemReason, unix_ns};
 use level_assets::{ASSET_ENTITY_BASE, AssetViews, asset_gde_ref, spell_gde_ref};
 use level_flow::{AchievementRules, LevelFlow};
-pub(crate) use live_replay::{ANCHOR_FROM_M, SentState};
-pub use live_replay::{ReplayCharacter, ReplayRecord};
 use members::{
     CARD_REFRESH_BUNDLES, EntityKind, MobCard, OwnCard, OwnClock, OwnPlaces, OwnTeleport, OwnTick,
     StateNumber, bundles, card_of, log_mob_group, log_player_card, log_player_state, mob_group,
@@ -2465,11 +2462,10 @@ impl SimWorld {
     /// keys, the mount keys (a dash or a ride changes the speeds the move takes), the move
     /// ([`Self::move_from_input`]), the interaction, the swings at quest objects, the fishing
     /// pole, and the attacks once per rising edge of the attack bits (M6-B spec section 6) unless
-    /// a fishing pole or a song holds the attack key. The server and `sim live-replay` read the
-    /// records with this one step. Each record holds the fields it leaves out as the record
-    /// before it in the input ([`ClientInputMsg::filled_records`]): an older record that is new
-    /// to the server (a lost input before) reads the newer one's flags, view and camera, as the
-    /// client's own record held them.
+    /// a fishing pole or a song holds the attack key. Each record holds the fields it leaves out
+    /// as the record before it in the input ([`ClientInputMsg::filled_records`]): an older record
+    /// that is new to the server (a lost input before) reads the newer one's flags, view and
+    /// camera, as the client's own record held them.
     pub fn client_input(
         &mut self,
         connection: &ConnectionRef,
@@ -2751,8 +2747,8 @@ impl SimWorld {
             }
             // One line per record: the layers the runner plays, the actions it runs (an ability
             // step marked: an action with no layer, such as the void blade's `Blade_Active`, shows
-            // only here) and weapon state, so a replay of a live try sets them against the
-            // client's own plays (`slayer-replay`).
+            // only here) and weapon state, so a live try's log sets them against the client's
+            // own plays.
             tracing::debug!(
                 player = player.number,
                 counter,
@@ -2888,8 +2884,8 @@ impl SimWorld {
             // runner knows them (design note `2026-12-01-server-led-movement-rules.md`, section 35),
             // and its record flags (the runner's game pad and camera lock tests read them).
             // The camera and the view are the record's own, also while the aim holds the camera
-            // (`camera_held`): `sim live-replay` read no view in the 906 aimed records of a live
-            // play (2026-12-03, a bow) and skipped them, so its bow never aimed.
+            // (`camera_held`): a log without the view in aimed records holds no aim (2026-12-03:
+            // 906 aimed records of a live play with a bow).
             tracing::debug!(
                 player = player.number,
                 counter,

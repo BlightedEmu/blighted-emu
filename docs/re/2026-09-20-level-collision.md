@@ -193,6 +193,9 @@ Query speed (one thread, 1,000,000 random queries near bodies, phase-1 file): op
   players and mobs on `LevelGround` (`crates/nw-sim-core/src/level_ground.rs`): the higher of
   the terrain and the structure floor; `Ground::blocked` is the terrain's or a solid on a line,
   too steep to stand on.
+- (History: the camera body is off since 2026-12-01; the player body comes from the slayer
+  engine, `crates/nw-sim-core/src/cage_runner.rs`. The camera rule below is no longer used for
+  players.)
 - `crates/nw-sim-core/src/tracking.rs`: the height is the level's floor; the camera's height
   only picks which floor at the body's place (the highest one at most 1.3 m above the camera's
   body), and is the height only where the level has neither height data nor a structure. In a

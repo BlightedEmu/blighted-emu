@@ -121,8 +121,8 @@ fn instance_spawns(
 }
 
 /// A world of `level` under `config` that runs offline: a sim of its own, with no database and
-/// no bus (the quest walk's, and `sim live-replay`'s, [`crate::live_replay`]).
-pub(crate) fn offline_world(config: &SimConfig, level: &LoadedLevel) -> Result<SimWorld, RunError> {
+/// no bus (the quest walk's).
+fn offline_world(config: &SimConfig, level: &LoadedLevel) -> Result<SimWorld, RunError> {
     let (settings, combat, spawn_ai) = world_parts(config, level)?;
     let me = SimSlot {
         id: BusId::try_from(WALK_SIM.to_owned()).map_err(RunError::WalkId)?,

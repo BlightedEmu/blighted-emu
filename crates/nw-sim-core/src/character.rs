@@ -1770,7 +1770,7 @@ impl Character {
     }
 
     /// The player's runner plays `Idle` on its base layer: with no movement key the body stands
-    /// from that record on. Observed (client records of two live replays, 2026-12-08
+    /// from that record on. Observed (client records of two live plays, 2026-12-08
     /// `test-20261208b` and `test-20261208c`): with `Idle` (`30`) on the client's base layer and no
     /// movement key the client's body stood in 7,491 of 7,542 records; each of the other 51 was
     /// one record's jump, a pull-in of the live server. A right-click aim cut a sprint's
@@ -1858,13 +1858,6 @@ impl Character {
         self.dodge = None;
         self.landing = None;
         self.step_up = None;
-    }
-
-    /// Moves it to `at` keeping all of its motion (its speed, its ground state, its dodge, its
-    /// landing and its step): a place check that is no server move (`sim live-replay` holds its
-    /// body on the live sim's path).
-    pub const fn shift_to(&mut self, at: Position) {
-        self.position = at;
     }
 
     /// Puts it at `at` falling, keeping its speed (the camera check found it past an edge).
@@ -4674,25 +4667,6 @@ mod tests {
     }
 
     #[test]
-    fn a_shift_moves_the_body_and_keeps_its_speed() {
-        const SHIFT_M: f32 = 4.0;
-        let mut character = Character::new(origin());
-        let running = settle(&mut character, input(1, 0));
-        let at = Position {
-            x: SHIFT_M,
-            y: SHIFT_M,
-            z: 0.0,
-        };
-        character.shift_to(at);
-        assert_eq!(character.position(), at);
-        assert!(
-            (speed(&character) - running).abs() < CLOSE,
-            "{}",
-            speed(&character)
-        );
-    }
-
-    #[test]
     fn the_crouch_and_prone_toggles_pick_the_posture_speeds() {
         let mut character = Character::new(origin());
         character.step(keyed(0, 0, |keys| keys.crouch_toggle = true), &Flat, SEA);
@@ -6074,7 +6048,7 @@ mod tests {
 
     #[test]
     fn the_base_layers_idle_stands_a_stopping_body_with_keyboard_and_controller() {
-        // Live replay `test-20261208c` records 4712..4716: a drawn sprint released at 4713 slid
+        // Live play `test-20261208c` records 4712..4716: a drawn sprint released at 4713 slid
         // in `Nav_Stop`, the aim key cut it to `Idle` at 4716 and the client stood from there.
         let moving = |pad: bool| {
             let intent = if pad {

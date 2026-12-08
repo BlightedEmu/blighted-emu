@@ -96,12 +96,9 @@ pub enum RunError {
     /// Logging could not start.
     #[error(transparent)]
     Logging(#[from] LoggingError),
-    /// The quest walk or live replay report cannot be written.
+    /// The quest walk report cannot be written.
     #[error("report: {0}")]
     Report(#[source] std::io::Error),
-    /// A live replay's input file cannot be read or is not valid.
-    #[error("live replay input {0}: {1}")]
-    ReplayInput(std::path::PathBuf, String),
     /// The quest walk's bus id is not valid.
     #[error("quest walk id: {0}")]
     WalkId(#[source] nw_bus::BusIdError),

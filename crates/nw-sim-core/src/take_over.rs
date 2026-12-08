@@ -3,8 +3,7 @@
 //! `2026-12-06-client-take-over-check.md` of the research repository, read again in the
 //! decompile of `local-data/re-sweep/`): the one home of the rule that says when the real client
 //! takes over its own player (replays its inputs from the server's state, the `REPL` line of the
-//! client trace) and when it pulls its body in. The live replay (`sim live-replay`) and the test
-//! bot's own state check use it, so that no test passes a state the client would refuse.
+//! client trace) and when it pulls its body in.
 //!
 //! **Take-over** (Observed, `FUN_14486e790` → `FUN_14485c910` → event `0x49e034ee` →
 //! `FUN_141ff9f40` → `FUN_1421ae2c0`): the client finds its own record of the input counter the
