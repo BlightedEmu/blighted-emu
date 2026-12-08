@@ -164,10 +164,12 @@ impl TraversalFacts {
     ///   [`VAULT_MAX_LENGTH_M`] long, and a landing past it within [`VAULT_MAX_LANDING_DIFF_M`]
     ///   of the feet's height;
     /// - a mantle: [`MANTLE_MIN_HEIGHT_M`] to [`MANTLE_MAX_HEIGHT_M`] within
-    ///   [`MANTLE_DETECTION_RANGE_M`], the top holds the body (`m_checkMantleStandingSpace`).
+    ///   [`MANTLE_DETECTION_RANGE_M`], the top holds a body that moves into the face
+    ///   (`m_checkMantleStandingSpace`; Observed: `FUN_14415f540` gives the standing space
+    ///   `FUN_144168a60` the face's normal, negated, as its way).
     #[must_use]
     pub fn ahead(ground: &(impl Ground + ?Sized), feet: Position, way: [f32; 2]) -> Self {
-        let Some((edge, rise_m)) = face_ahead(ground, feet, way) else {
+        let Some((edge, rise_m, into_face)) = face_ahead(ground, feet, way) else {
             return Self::default();
         };
         let face_m = (edge.x - feet.x).hypot(edge.y - feet.y);
@@ -191,7 +193,7 @@ impl TraversalFacts {
             });
         let mantle = ((MANTLE_MIN_HEIGHT_M..=MANTLE_MAX_HEIGHT_M).contains(&rise_m)
             && within(MANTLE_DETECTION_RANGE_M)
-            && top_holds_body(ground, edge, way, top_m))
+            && top_holds_body(ground, edge, into_face, top_m))
         .then_some(ledge);
         Self {
             step_up,
@@ -284,12 +286,13 @@ pub(crate) fn edge_between(
 }
 
 /// The face of the first obstacle along `way` from `feet` within the mantle's detection range
-/// and the sphere's radius: its edge (at the feet's height) and its top's rise over the feet.
+/// and the sphere's radius: its edge (at the feet's height), its top's rise over the feet and
+/// the way into it (its normal in the ground plane, negated).
 fn face_ahead(
     ground: &(impl Ground + ?Sized),
     feet: Position,
     way: [f32; 2],
-) -> Option<(Position, f32)> {
+) -> Option<(Position, f32, [f32; 2])> {
     if way == [0.0, 0.0] {
         return None;
     }
@@ -310,8 +313,9 @@ fn face_ahead(
                 z: feet.z + rise_m / 2.0,
                 ..position
             };
-            if ground.wall(face(feet), face(at)).is_some() {
-                return Some((edge_between(before, at, rises), rise_m));
+            if let Some([normal_x, normal_y]) = ground.wall(face(feet), face(at)) {
+                let into_face = [-normal_x, -normal_y];
+                return Some((edge_between(before, at, rises), rise_m, into_face));
             }
         }
         before = at;

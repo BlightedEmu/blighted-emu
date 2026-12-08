@@ -595,4 +595,36 @@ mod tests {
             );
         }
     }
+
+    /// A player climbed the town wall of Monarch's Bluffs live (2026-12-08 18:32:05 UTC, record
+    /// 2138): the client played `Mantle_High` (2264) from the ground. The top's standing space
+    /// moves into the wall's face (Observed: `FUN_14415f540` gives `FUN_144168a60` the face's
+    /// normal, negated); along the body's own way one side sample fell in a 3.5 cm crack of the
+    /// top, ours found no mantle and jumped (1207), then climbed a record late from the jump.
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn the_town_wall_a_player_climbed_live_holds_a_mantle() {
+        use nw_sim_core::movement::Position;
+        use nw_sim_core::traversal::TraversalFacts;
+        const FEET: Position = Position {
+            x: 7_294.401,
+            y: 3_757.996_6,
+            z: 123.311_07,
+        };
+        const YAW: f32 = 3.124;
+        const WALL_TOP_M: f32 = 125.55;
+        const TOP_TOLERANCE_M: f32 = 0.05;
+        let layout = nw_content::layout::repo_layout();
+        let (ground, _) =
+            nw_sim_core::player_level_ground(&layout, nw_world::dungeon_scripts::OPEN_WORLD_LEVEL)
+                .expect("the open world");
+        let way = [-YAW.sin(), YAW.cos()];
+        let mantle = TraversalFacts::ahead(&ground, FEET, way)
+            .mantle
+            .expect("the wall holds a mantle");
+        assert!(
+            (FEET.z + mantle.rise_m - WALL_TOP_M).abs() <= TOP_TOLERANCE_M,
+            "the mantle's top is the wall's: {mantle:?}"
+        );
+    }
 }

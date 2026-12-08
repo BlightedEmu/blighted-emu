@@ -1197,8 +1197,8 @@
               "proof": "tests"
             },
             {
-              "check": "Open (live 2026-12-08): a climb onto a town wall pulls the player back. The client climbed; the server found no climb, because one point of its check for room on the wall's top fell in a thin crack of the level collision. Checking along the wall's face, as the client's code does, climbed that wall but also climbed a wall where the client only stepped up, so that change was not kept.",
-              "proof": "none"
+              "check": "A climb onto a town wall starts from the ground as on the client (2026-12-08, tests only). Bug, live 2026-12-08: one point of the server's check for room on the wall's top fell in a thin crack of the level collision, so the server jumped first and climbed one step late from the jump: the hands reached too high. That wrong jump also left a forward-move mark on the body, so after the landing at sprint speed the server could start no sprint and held the player in the run start until W was released. Fix: the room check looks along the wall's face into the wall, as the client's code does. Open: a live check.",
+              "proof": "tests"
             },
             {
               "check": "Open (live 2026-12-08): a dodge at the end of a life staff cast twitches. The client rolled back (`Dodge_Roll_Fast_BackNav`) with the forward key, the server rolled plain, and the server also kept the cast on the upper body during the roll. Why the client chose the back roll is not known yet.",
@@ -5641,6 +5641,7 @@
     }
   ],
   "nextSteps": [
+    "**Live check of the town wall climb (2026-12-08, tests only):** sprint into the town wall that pulled the player back. The climb must start with no jump, the hands must not reach too high, and after the landing the sprint must go on with W held (no stuck run start).",
     "**Run the retail replay bot once** on a recorded retail play (`nw-testclient play --activities moves --retail-play <folder> --game-master`) and read its take-over and pull-in list.",
     "**Live check of the 2026-12-08 fixes (tests only):** enter the Lost Legacy trial at its door (no boss outside it), a GM teleport to Prydwen, a recall with voice on (no channel failure). The recall kneel (tests only).",
     "**Live play check after the 2026-12-04 animation and walk-speed fixes (tests and offline replay only).** Play with the fire staff (held heavy through blinks, walking casts, block, Flame Thrower moving and idle, Burnout), ice gauntlet (walking casts, block inside a cast, held heavies, R ability), void gauntlet (block), hatchet (aimed throw with the Aimed Throw passive unlocked, R into F), and great sword (standing swing distance) with the client trace on. Confirm no snap-backs and re-measure steady fire staff body gap.",
