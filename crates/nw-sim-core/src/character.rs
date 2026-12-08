@@ -5926,8 +5926,7 @@ mod tests {
     }
 
     #[test]
-    fn a_sprint_pressed_with_the_body_turned_from_the_view_speeds_up_at_the_pace_rate_with_a_pad()
-    {
+    fn a_sprint_pressed_with_the_body_turned_from_the_view_speeds_up_at_the_pace_rate_with_a_pad() {
         const VIEW_YAW: f32 = 0.35;
         let steps = sprint_steps_from_a_turned_idle(
             Intent::default().with_stick(Some([0.0, 1.0])),

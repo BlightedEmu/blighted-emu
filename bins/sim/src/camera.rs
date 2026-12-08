@@ -192,7 +192,10 @@ mod tests {
             camera: None,
             ..seen
         };
-        assert_eq!(track_input(&record, no_camera, false).expect("a view").view, None);
+        assert_eq!(
+            track_input(&record, no_camera, false).expect("a view").view,
+            None
+        );
         let point_only = RecordView { view: None, ..seen };
         assert_eq!(track_input(&record, point_only, false), None);
     }
@@ -209,7 +212,10 @@ mod tests {
             }),
             camera: None,
         };
-        let intent = track_input(&record, seen, false).expect("a view").character.intent;
+        let intent = track_input(&record, seen, false)
+            .expect("a view")
+            .character
+            .intent;
         assert!(intent.block && intent.dodge, "{intent:?}");
     }
 
@@ -256,7 +262,9 @@ mod tests {
             let record = keys_record(&[key], &[]);
             assert!(record.ability_key().is_some(), "{key:?}");
             assert!(
-                track_input(&record, seen, false).expect("a view").action_started,
+                track_input(&record, seen, false)
+                    .expect("a view")
+                    .action_started,
                 "{key:?}"
             );
         }
@@ -275,7 +283,10 @@ mod tests {
             }),
             camera: None,
         };
-        let intent = track_input(&record, seen, false).expect("a view").character.intent;
+        let intent = track_input(&record, seen, false)
+            .expect("a view")
+            .character
+            .intent;
         assert!(
             intent.crouch_toggle && intent.prone_toggle && intent.walk,
             "{intent:?}"
@@ -295,7 +306,10 @@ mod tests {
             }),
             camera: None,
         };
-        let intent = track_input(&record, seen, false).expect("a view").character.intent;
+        let intent = track_input(&record, seen, false)
+            .expect("a view")
+            .character
+            .intent;
         let [right, forward] = intent.stick.expect("a tilted stick");
         assert!(right.abs() < CLOSE && forward > 0.99, "{intent:?}");
         assert_eq!((intent.forward, intent.right), (1, 0));

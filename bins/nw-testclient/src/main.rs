@@ -963,7 +963,10 @@ async fn play(
         war_forts: &content.war_forts,
         door_frames: &content.door_frames,
     };
-    let activities: Vec<Activity> = kinds.iter().map(|kind| Activity::of(*kind, &data)).collect();
+    let activities: Vec<Activity> = kinds
+        .iter()
+        .map(|kind| Activity::of(*kind, &data))
+        .collect();
     let played_activities = activities.len();
     let data = content.play_data(activities, None);
     let report = run_play(
@@ -979,8 +982,10 @@ async fn play(
         println!("{}: {:?}", play.quest, play.verdict);
     }
     println!("report in {}", report_path.display());
-    Ok(report.quests.len() == settings.quests.len()
-        && report.activities.len() == played_activities)
+    Ok(
+        report.quests.len() == settings.quests.len()
+            && report.activities.len() == played_activities,
+    )
 }
 
 /// The ids of a comma-separated option without the blank ones: `--quests ''` names no quest.

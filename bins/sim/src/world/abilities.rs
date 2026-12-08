@@ -33,11 +33,11 @@ use nw_sim_core::cage_sources::{self, MAIN_HAND_OPTIONS, SlotTags};
 use nw_sim_core::{Ground, Position, weapon_damage_scale};
 
 use super::ability_instances::AbilityInstances;
+use super::attack::Aim;
 use super::gear::Gear;
 use super::hit_shape::PLAYER_CAPSULE;
 use super::points::Attributes;
 use super::progression::Masteries;
-use super::attack::Aim;
 use super::projectile::{
     AimLine, Shot, ShotEnd, ShotHit, first_on_line, flight_ms, look_meets_level, meets_head,
 };
@@ -6500,25 +6500,35 @@ mod tests {
                     self.times.iter().position(|time| *time >= at_ms)
                 }
 
-                /// The time of the first record in which a fragment that started in the record at
-                /// `start_ms` has played `fragment_ms`: its time counts from the start of its
+                /// The place of the first record in which a fragment that started in the record
+                /// at `start_ms` has played `fragment_ms`: its time counts from the start of its
                 /// start record's frame, the time of the record before ([`fragment_start_ms`]
                 /// for live frames of any length).
-                fn fragment_reaches(&self, start_ms: u64, fragment_ms: u64) -> Option<u64> {
+                fn record_reaching(&self, start_ms: u64, fragment_ms: u64) -> Option<usize> {
                     let start = self.record_from(start_ms)?;
                     let frame_start_ms =
                         start.checked_sub(1).map_or(0, |before| self.times[before]);
                     self.record_from(frame_start_ms + fragment_ms)
+                }
+
+                /// The time of the first record in which a fragment that started in the record at
+                /// `start_ms` has played `fragment_ms` ([`LiveRun::record_reaching`]).
+                fn fragment_reaches(&self, start_ms: u64, fragment_ms: u64) -> Option<u64> {
+                    self.record_reaching(start_ms, fragment_ms)
                         .map(|record| self.times[record])
                 }
 
                 /// The casts of the rain that the shots make: for each start of the rain's
-                /// cooldown (its shot starts it), one plain cast in the record that reaches the
-                /// shot's [`RAIN_CAST_MARKER`].
+                /// cooldown (its shot starts it), one plain cast in the record after the one that
+                /// reaches the shot's [`RAIN_CAST_MARKER`]. The cast's marker test
+                /// (`IfMannequinMarker`) runs in the action update, which reads the clips that
+                /// the controller updates of the records before installed (the runner's
+                /// `RunnerWorld::clips_us`).
                 fn rain_casts_of_the_shots(&self) -> Vec<(u64, CastKind)> {
                     self.cooldowns_of(RAIN_OF_ARROWS)
                         .into_iter()
-                        .filter_map(|shot| self.fragment_reaches(shot, self.rain_cast_ms))
+                        .filter_map(|shot| self.record_reaching(shot, self.rain_cast_ms))
+                        .filter_map(|record| self.times.get(record + 1).copied())
                         .map(|at| (at, CastKind::Plain))
                         .collect()
                 }

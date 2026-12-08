@@ -76,11 +76,11 @@ use crate::retail_compare::{ActionKind, Compare, OWN_MOVE, RetailCards};
 use crate::udp::RepOutcome;
 use crate::view::{CombatView, InteractionAnswer, WorldView};
 use crate::walk::{WalkSettings, login_token, walk};
+use nw_messages::GameModeClientMsg;
 use nw_messages::facet::SET_CRAFTING_DETAILS_TYPE_INDEX;
 use nw_messages::facet::component::GAME_MODE_PARTICIPANT;
 use nw_messages::game_mode::MATCHMAKING_LOGIN_REQUESTED_TYPE_INDEX;
 use nw_messages::social::groups::SIEGE_WARFARE_ENDED_TYPE_INDEX;
-use nw_messages::GameModeClientMsg;
 use sim::world::GATHER_REACH_M;
 use sim::world::door_frames::DOOR_PASS_KIND;
 

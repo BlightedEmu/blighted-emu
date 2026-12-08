@@ -1015,7 +1015,10 @@ mod tests {
         assert!(in_probation(None, hours_ago(HOURS - 1), HOURS, NOW));
         assert!(!in_probation(None, hours_ago(HOURS), HOURS, NOW));
         for rank in [AdminRank::Csr, AdminRank::GameMaster, AdminRank::HeadAdmin] {
-            assert!(!in_probation(Some(rank), hours_ago(1), HOURS, NOW), "{rank:?}");
+            assert!(
+                !in_probation(Some(rank), hours_ago(1), HOURS, NOW),
+                "{rank:?}"
+            );
         }
         assert!(!in_probation(None, None, HOURS, NOW), "age not known");
     }

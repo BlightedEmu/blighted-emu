@@ -400,7 +400,10 @@ mod tests {
         assert_eq!(starts[0].x, config.start_positions[0].x);
         assert!(config.starts(&Nothing).is_err());
         assert!(config.admit_timeout_ms > 0);
-        assert_eq!(config.chat_probation_hours, 0, "the chat wait is off by default");
+        assert_eq!(
+            config.chat_probation_hours, 0,
+            "the chat wait is off by default"
+        );
     }
 
     #[test]
