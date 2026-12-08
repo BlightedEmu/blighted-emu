@@ -6010,9 +6010,12 @@ mod tests {
 
             /// A dodge out of a sprint with the forward way held goes back to `Sprint` in the
             /// record after the roll's `CanTransition` mark, which starts at 500 ms: a whole 15
-            /// frames. Observed (live 2026-12-08 10:43:56 to 10:48:15 UTC, 9 light and medium
-            /// dodges of `Dodge_Roll`, sequences 4840 and 4888): each time the client started
-            /// `Sprint` 15 records after the dodge's record; ours, 14.
+            /// client frames. Observed (live 2026-12-08 10:43:56 to 10:48:15 UTC, 9 light and
+            /// medium dodges of `Dodge_Roll`, sequences 4840 and 4888; live 19:42 to 21:22 UTC,
+            /// 40 of 41 dodges of 8 sequences into `Sprint` or `Strafe`): each time the client
+            /// started the move 15 records after the dodge's record; ours, 14. The mark is read
+            /// with the clips of the record before ([`nw_sim_core::cage_runner`] marker timing),
+            /// in the client's own frame time.
             #[test]
             fn a_sprint_after_a_dodge_starts_fifteen_records_after_it_with_keyboard_and_controller()
             {
@@ -6025,6 +6028,7 @@ mod tests {
                 for device in [InputDevice::Keys, InputDevice::Pad] {
                     let mut driven = Driven::new(RETAIL, &[Armed::of(SWORD, &[])]);
                     driven.device = device;
+                    driven.frame_s = CLIENT_FRAME_S;
                     match device {
                         InputDevice::Keys => driven.hold(ClientKey::Forward),
                         _ => driven.tilt(FORWARD_STICK),

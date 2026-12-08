@@ -130,6 +130,21 @@ const UPPER_LAYER: u8 = 1;
 const AIM_LAYER: u8 = 2;
 /// The upper-body layer's state with no action: it plays no sequence.
 const UPPER_REST_STATE: u8 = 44;
+/// The full-body layer.
+const BODY_LAYER: u8 = 0;
+/// The full-body states in which the upper-body layer with no action plays no state at all,
+/// not [`UPPER_REST_STATE`]: death (0), swim (5), mount up (19) and the station and other
+/// interactions (23). Observed (retail census of the own states, 725 ledgers of
+/// `seqmine-2026-11-17/attackseq3`): the second slot was cleared in 757 of 757 own states in
+/// state 0, 519 of 519 in 5, 1,256 of 1,264 in 19 and 2,651 of 2,676 in 23, and in at most 1.3 %
+/// in every other state but 3 and 7. Observed (patched client trace, live play 2026-12-08): the
+/// client's own upper layer was cleared in 169 of 169 own records in state 23, and the server's
+/// state 44 there made take-overs.
+const UPPER_CLEARED_BODY_STATES: [u8; 4] = [0, 5, 19, 23];
+/// The hit reaction fragment in which the upper-body layer with no action plays no state
+/// (Observed, the same census: the stun loop sequences of state 3 had the second slot cleared in
+/// 269 of 269 own states; the other reactions of state 3 in about 60 %, with no rule found).
+const UPPER_CLEARED_BODY_FRAGMENT: &str = "r_Stun_Loop";
 /// The posture tag of a standing character.
 const STAND_TAG: &str = "Stand";
 /// The weapon class tag the tag state holds while no weapon is out in the hand. Observed (live
@@ -1350,10 +1365,13 @@ impl CageRunner {
     }
 
     /// Whether a running action's fragment sets marker `marker` after the record `frame` read
-    /// into `state` (the ability aim view, `ForceStrafeNav`, `ForceWalk`, `CanTransition`).
+    /// into `state` (the ability aim view, `ForceStrafeNav`, `ForceWalk`, `CanTransition`): the
+    /// clips of the record's controller update count ([`RunnerWorld::with_clips_now`]).
     #[must_use]
     pub fn marker(&self, state: &RunnerState, frame: &CageFrame<'_>, marker: &str) -> bool {
-        RunnerWorld::of(self, state, frame).marker(marker)
+        RunnerWorld::of(self, state, frame)
+            .with_clips_now()
+            .marker(marker)
     }
 
     /// Whether player setting `name` is on in settings mask `settings`: the bit of its place in
@@ -1542,7 +1560,10 @@ impl CageRunner {
                 continue;
             };
             let elapsed = running.fragment_elapsed_ms(state.clock_us);
-            let world = RunnerWorld::of(self, state, frame).of_running(index);
+            // A transition clip's condition sees this record's clips ([`RunnerWorld::clips_us`]).
+            let world = RunnerWorld::of(self, state, frame)
+                .of_running(index)
+                .with_clips_now();
             for transition in &row.transitions {
                 let near = transition.on_at(elapsed)
                     || transition.on_at(elapsed.saturating_add(PROPOSAL_LEAD_MS));
@@ -2171,8 +2192,15 @@ impl CageRunner {
             // window took no step, findings `2026-12-07-runner-live-test.md`; the client's
             // buffered clip starts the step at its end when it fired in the window,
             // `FUN_14257e550`).
+            // A transition clip acts in the controller update that installs it, after the
+            // action update: its condition sees the clips of this record
+            // ([`RunnerWorld::clips_us`]).
+            let clip_world = RunnerWorld::of(self, state, frame)
+                .of_running(index)
+                .with_clips_now();
             let press_world = RunnerWorld::of(self, state, frame)
                 .of_running(index)
+                .with_clips_now()
                 .of_presses();
             let newly_buffered: Vec<usize> =
                 row.transitions
@@ -2194,7 +2222,7 @@ impl CageRunner {
                     transition.on_at(elapsed)
                         && (running.buffered.contains(at)
                             || newly_buffered.contains(at)
-                            || holds(transition, &world))
+                            || holds(transition, &clip_world))
                 })
                 .map(|(_, transition)| &transition.to);
             let next_fragment = match switch {
@@ -2218,6 +2246,12 @@ impl CageRunner {
                     .slayer_state(&running)
                     .is_none_or(|(layer, _)| layer != AIM_LAYER);
             state.running[index].buffered.extend(newly_buffered);
+            // The action update of the record comes before its controller update, where the
+            // transition clip acts: the action that its transition moves on runs its activities
+            // of the record first ([`CageRunner::activities_of`]).
+            if switch.is_some() {
+                self.activities_of(state, frame, index);
+            }
             if let Some((fragment, scopes)) = next_fragment {
                 let leaves_its_scopes = !running.scopes.is_empty()
                     && !scopes.is_empty()
@@ -2557,79 +2591,83 @@ impl CageRunner {
     /// with none (`Dodge_Roll_Fast`, `4844`).
     fn activities(&self, state: &mut RunnerState, frame: &CageFrame<'_>) {
         for index in 0..state.running.len() {
-            let action = self.action(state.running[index].entry);
-            let (mut tags_now, mut states_now, clears_now) = {
-                let world = RunnerWorld::of(self, state, frame).of_running(index);
-                let running = &state.running[index];
-                (
-                    On::next(
-                        &action.tag_activities,
-                        &running.tags_on,
-                        state.clock_us,
-                        |activity| activity.condition.holds_in(&world),
-                        |activity| activity.case_in(&world).cloned(),
-                        |case| u64::from(case.delay_ms),
-                    ),
-                    On::next(
-                        &action.state_activities,
-                        &running.states_on,
-                        state.clock_us,
-                        |activity| activity.condition.holds_in(&world),
-                        |activity| activity.case_in(&world).cloned(),
-                        |_| 0,
-                    ),
-                    action
-                        .group_clears
-                        .iter()
-                        .map(|clear| clear.condition.holds_in(&world))
-                        .collect::<Vec<bool>>(),
-                )
-            };
-            let clears_before =
-                std::mem::replace(&mut state.running[index].clears_on, clears_now.clone());
-            for ((clear, was), now) in action
-                .group_clears
-                .iter()
-                .zip(&clears_before)
-                .zip(&clears_now)
-            {
-                match (was, now) {
-                    (false, true) if clear.on_enter => self.clear_group(state, &clear.group),
-                    (true, false) if clear.on_exit => self.clear_group(state, &clear.group),
-                    _ => {}
-                }
+            self.activities_of(state, frame, index);
+        }
+    }
+
+    /// The activities pass ([`CageRunner::activities`]) of the running action at `index`.
+    fn activities_of(&self, state: &mut RunnerState, frame: &CageFrame<'_>, index: usize) {
+        let action = self.action(state.running[index].entry);
+        let (mut tags_now, mut states_now, clears_now) = {
+            let world = RunnerWorld::of(self, state, frame).of_running(index);
+            let running = &state.running[index];
+            (
+                On::next(
+                    &action.tag_activities,
+                    &running.tags_on,
+                    state.clock_us,
+                    |activity| activity.condition.holds_in(&world),
+                    |activity| activity.case_in(&world).cloned(),
+                    |case| u64::from(case.delay_ms),
+                ),
+                On::next(
+                    &action.state_activities,
+                    &running.states_on,
+                    state.clock_us,
+                    |activity| activity.condition.holds_in(&world),
+                    |activity| activity.case_in(&world).cloned(),
+                    |_| 0,
+                ),
+                action
+                    .group_clears
+                    .iter()
+                    .map(|clear| clear.condition.holds_in(&world))
+                    .collect::<Vec<bool>>(),
+            )
+        };
+        let clears_before =
+            std::mem::replace(&mut state.running[index].clears_on, clears_now.clone());
+        for ((clear, was), now) in action
+            .group_clears
+            .iter()
+            .zip(&clears_before)
+            .zip(&clears_now)
+        {
+            match (was, now) {
+                (false, true) if clear.on_enter => self.clear_group(state, &clear.group),
+                (true, false) if clear.on_exit => self.clear_group(state, &clear.group),
+                _ => {}
             }
-            let tag_changes =
-                On::changes(&state.running[index].tags_on, &mut tags_now, state.clock_us);
-            let mut tags_after = state.tags.clone();
-            for (case, enter) in tag_changes {
-                let change = if enter { case.on_enter } else { case.on_exit };
-                self.change_tag(&mut tags_after, &case.tag, change);
-            }
-            let clips = {
-                let world = RunnerWorld::of(self, state, frame).of_running(index);
-                let running = &state.running[index];
-                let row = self.row(
-                    running.entry,
-                    &running.fragment,
-                    &self.tag_state(&tags_after, &state.frame_tags_out, frame),
-                    running.row,
-                );
-                self.ability_clips(&world, running, row)
-            };
-            let running = &mut state.running[index];
-            running.casts_on = clips.casts_on;
-            running.clips_ms = Some(clips.clips_ms);
-            running.charge_taken = clips.charge_taken;
-            let state_changes = On::changes(&running.states_on, &mut states_now, state.clock_us);
-            running.tags_on = tags_now;
-            running.states_on = states_now;
-            state.cooldowns_started.extend(clips.cooldowns);
-            state.ability_effects.extend(clips.effects);
-            state.tags = tags_after;
-            for (case, enter) in state_changes {
-                self.change_state(state, frame, (&case, Some(index)), enter);
-            }
+        }
+        let tag_changes = On::changes(&state.running[index].tags_on, &mut tags_now, state.clock_us);
+        let mut tags_after = state.tags.clone();
+        for (case, enter) in tag_changes {
+            let change = if enter { case.on_enter } else { case.on_exit };
+            self.change_tag(&mut tags_after, &case.tag, change);
+        }
+        let clips = {
+            let world = RunnerWorld::of(self, state, frame).of_running(index);
+            let running = &state.running[index];
+            let row = self.row(
+                running.entry,
+                &running.fragment,
+                &self.tag_state(&tags_after, &state.frame_tags_out, frame),
+                running.row,
+            );
+            self.ability_clips(&world, running, row)
+        };
+        let running = &mut state.running[index];
+        running.casts_on = clips.casts_on;
+        running.clips_ms = Some(clips.clips_ms);
+        running.charge_taken = clips.charge_taken;
+        let state_changes = On::changes(&running.states_on, &mut states_now, state.clock_us);
+        running.tags_on = tags_now;
+        running.states_on = states_now;
+        state.cooldowns_started.extend(clips.cooldowns);
+        state.ability_effects.extend(clips.effects);
+        state.tags = tags_after;
+        for (case, enter) in state_changes {
+            self.change_state(state, frame, (&case, Some(index)), enter);
         }
     }
 
@@ -3075,7 +3113,14 @@ impl CageRunner {
                 None => plays.push(play),
             }
         }
-        if !plays.iter().any(|play| play.layer == UPPER_LAYER) {
+        let upper_cleared = plays.iter().any(|play| {
+            play.layer == BODY_LAYER
+                && (UPPER_CLEARED_BODY_STATES.contains(&play.state)
+                    || play
+                        .fragment
+                        .eq_ignore_ascii_case(UPPER_CLEARED_BODY_FRAGMENT))
+        });
+        if !upper_cleared && !plays.iter().any(|play| play.layer == UPPER_LAYER) {
             plays.push(LayerPlay {
                 layer: UPPER_LAYER,
                 state: UPPER_REST_STATE,
@@ -3141,6 +3186,23 @@ struct RunnerWorld<'r> {
     own: Option<usize>,
     /// The held attack key's `attack_primary_virtual` reads off ([`RunnerState::input_in`]).
     presses_only: bool,
+    /// The runner clock whose clips the marker tests see, microseconds. `IfMannequinMarker`
+    /// (`FUN_142c36370`, Observed) reads a count per character of the running clips of the
+    /// marker's name (ALC vfunc `0x578`), and the clips install in the controller update of each
+    /// client frame (`FUN_144849240`), after its action update (`FUN_14484c2d0`: the queue, the
+    /// grid rules, and `FUN_14484d5f0` for each installed action: its deactivation and
+    /// activities). Observed (`FUN_146dea220`): a clip installs in the update whose summed frame
+    /// time reaches its start, with no look-ahead (findings 6.27 of `2026-12-03-cage-engine.md`).
+    /// So an activation, a deactivation, a grid rule, an activity or a cast sees the clips
+    /// installed by the start of the record ([`RunnerState::record_start_us`]); a fragment that
+    /// starts in the record shows its markers of 0 ms; a transition clip's condition and the
+    /// readers after the record see this record's clips ([`RunnerWorld::with_clips_now`]).
+    /// Observed (retail own rifle ledgers, findings 6.12): the musket's reload starts 8 records
+    /// after the shot's start record on the shot's `ForceReload` marker at 8/30 s. Observed
+    /// (patched client trace, live play 2026-12-08 19:42 to 21:22 UTC): the client left
+    /// `Land_Sprint_Diagonal` on its `CanTransition` marker (100 ms, grid rule `Land` to `Nav`)
+    /// one record after the server in 5 of 5 landings, and each of those made a take-over.
+    clips_us: u64,
 }
 
 impl<'r> RunnerWorld<'r> {
@@ -3151,6 +3213,16 @@ impl<'r> RunnerWorld<'r> {
             frame,
             own: None,
             presses_only: false,
+            clips_us: state.record_start_us,
+        }
+    }
+
+    /// The world of the controller update and of the readers after the record: its marker
+    /// tests see the clips installed in this record ([`RunnerWorld::clips_us`]).
+    const fn with_clips_now(self) -> Self {
+        Self {
+            clips_us: self.state.clock_us,
+            ..self
         }
     }
 
@@ -3289,9 +3361,10 @@ impl CageWorld for RunnerWorld<'_> {
             || self.frame.engine.tag(tag)
     }
 
+    /// A clip of a running fragment sets the marker by the clock [`RunnerWorld::clips_us`].
     fn marker(&self, marker: &str) -> bool {
         self.rows().any(|(running, row)| {
-            let elapsed = running.fragment_elapsed_ms(self.state.clock_us);
+            let elapsed = running.fragment_elapsed_ms(self.clips_us);
             row.is_some_and(|row| {
                 row.markers.iter().any(|own| {
                     own.name.eq_ignore_ascii_case(marker)
@@ -4636,10 +4709,11 @@ mod tests {
         }
         // The fragment's time counts the record that started it
         // ([`RunnerState::record_start_us`]): the settle is over in the record whose time
-        // reaches its end.
+        // reaches its end, and the clear's marker test reads that record's clips in the record
+        // after ([`RunnerWorld::clips_us`]).
         assert_eq!(
             records,
-            usize::try_from(SETTLE_MS.div_ceil(FRAME_MS)).expect("records"),
+            usize::try_from(SETTLE_MS.div_ceil(FRAME_MS) + 1).expect("records"),
             "the clear comes once the settle marker is over"
         );
         assert_eq!(running_names(&runner, &state), [STOP]);
@@ -4647,7 +4721,7 @@ mod tests {
             runner.step(&mut state, &frame(&[], &[], &engine));
         }
         // Its time counts its start record ([`RunnerState::record_start_us`]): it ends in the
-        // record whose time reaches the exit marker.
+        // record after the one whose time reaches the exit marker ([`RunnerWorld::clips_us`]).
         assert!(
             state.now_ms() >= EXIT_MS && state.now_ms() < EXIT_MS + 2 * FRAME_MS,
             "it ends on its exit marker, long before its 4 s fragment: {}",
@@ -7078,5 +7152,164 @@ mod tests {
             );
             assert_eq!(running_names(&runner, &state), [HEAVY]);
         }
+    }
+
+    /// The action update reads a marker one record after the controller update that installs its
+    /// clip; a transition clip of the same time acts in that controller update
+    /// ([`RunnerWorld::clips_us`]). Observed (retail own rifle ledgers, findings 6.12 of
+    /// `2026-12-03-cage-engine.md`): the musket's reload starts 8 records after the shot's start
+    /// record on its `ForceReload` marker at 8/30 s, where a transition of k/30 s moves on k - 1
+    /// records after its start record. Observed (patched client trace, live play 2026-12-08):
+    /// the client left `Land_Sprint_Diagonal` on its 100 ms `CanTransition` marker one record
+    /// after the server in 5 of 5 landings.
+    #[test]
+    fn a_marker_starts_its_action_one_record_after_a_transition_of_its_time() {
+        const SHOOT: &str = "Shoot";
+        const RELOAD: &str = "Reload";
+        const FORCE_RELOAD: &str = "ForceReload";
+        /// 8/30 s, the musket shot's `ForceReload`, to the nearest millisecond.
+        const FORCE_RELOAD_MS: u64 = 267;
+        const MARKER_RECORDS: u32 = 8;
+        const TRANSITION_RECORDS: u32 = 7;
+        const LONG_MS: u64 = 2_000;
+        const CLIENT_FRAME_S: f32 = 1.0 / 30.0;
+        let by_marker = FragmentRow {
+            markers: vec![FragmentMarker {
+                name: FORCE_RELOAD.to_owned(),
+                start_ms: FORCE_RELOAD_MS,
+                end_ms: None,
+            }],
+            ..row(SHOOT, LONG_MS, false)
+        };
+        let by_transition = FragmentRow {
+            transitions: vec![FragmentTransition {
+                to: TransitionTo::Action(RELOAD.to_owned()),
+                input: None,
+                condition: None,
+                start_ms: FORCE_RELOAD_MS,
+                end_ms: None,
+                buffer_start_ms: None,
+            }],
+            ..row(SHOOT, LONG_MS, false)
+        };
+        let engine = NoEngine;
+        let client_frame = |inputs: &[&str]| CageFrame {
+            frame_us: frame_us(CLIENT_FRAME_S),
+            ..frame(inputs, &[], &engine)
+        };
+        for (shot, reload_activation, records, by) in [
+            (
+                by_marker,
+                Condition::Marker(FORCE_RELOAD.to_owned()),
+                MARKER_RECORDS,
+                "marker",
+            ),
+            (
+                by_transition,
+                Condition::Not(Box::new(Condition::True)),
+                TRANSITION_RECORDS,
+                "transition",
+            ),
+        ] {
+            let cage = one_list(
+                vec![
+                    action(SHOOT, SHOOT, Condition::Input(InputTest::named(GO_KEY))),
+                    action(RELOAD, RELOAD, reload_activation),
+                ],
+                &[SHOOT, RELOAD],
+                vec![shot, row(RELOAD, LONG_MS, false)],
+                Vec::new(),
+            );
+            let runner = runner_of(cage);
+            let mut state = RunnerState::default();
+            runner.step(&mut state, &client_frame(&[GO_KEY]));
+            let mut after = 0;
+            while running_names(&runner, &state) == [SHOOT] {
+                runner.step(&mut state, &client_frame(&[]));
+                after += 1;
+            }
+            assert_eq!(after, records, "the reload by the {by}");
+            assert_eq!(running_names(&runner, &state), [RELOAD], "by the {by}");
+        }
+    }
+
+    /// The action update of a record runs before its controller update, where a transition clip
+    /// acts: an action reads its markers of the record before its transition moves it on
+    /// ([`CageRunner::activities_of`]). The musket's `Firearm_Reload_Finish_UpperBody`
+    /// (`playeractions_firearms.actionlist`, build 25810808) sets `WeaponReloaded` at 600 ms
+    /// (18/30 s), which clears `ReloadRequired`, and goes on to the ready at 633 ms (19/30 s): the
+    /// action update reads the marker in the record whose controller update takes the
+    /// transition. Retail (findings 6.12): the next aimed shot comes 1,733 ms after the one
+    /// before, so the tag was clear when the ready's shot transition read it.
+    #[test]
+    fn an_action_reads_its_markers_of_the_record_before_its_transition_moves_it_on() {
+        const FINISH: &str = "Finish";
+        const READY: &str = "Ready";
+        const RELOADED: &str = "WeaponReloaded";
+        const RELOAD_REQUIRED: &str = "ReloadRequired";
+        /// 18/30 s and 19/30 s, to the nearest millisecond.
+        const RELOADED_MS: u64 = 600;
+        const READY_MS: u64 = 633;
+        const LONG_MS: u64 = 2_000;
+        const CLIENT_FRAME_S: f32 = 1.0 / 30.0;
+        let finish = FragmentRow {
+            markers: vec![FragmentMarker {
+                name: RELOADED.to_owned(),
+                start_ms: RELOADED_MS,
+                end_ms: None,
+            }],
+            transitions: vec![FragmentTransition {
+                to: TransitionTo::Action(READY.to_owned()),
+                input: None,
+                condition: None,
+                start_ms: READY_MS,
+                end_ms: None,
+                buffer_start_ms: None,
+            }],
+            ..row(FINISH, LONG_MS, false)
+        };
+        let clears = ListAction {
+            tag_activities: vec![TagActivity {
+                condition: Condition::Marker(RELOADED.to_owned()),
+                resets: false,
+                cases: Vec::new(),
+                default: Some(TagCase {
+                    tag: RELOAD_REQUIRED.to_owned(),
+                    on_enter: TagChange::Unset,
+                    on_exit: TagChange::Keep,
+                    delay_ms: 0,
+                }),
+            }],
+            ..action(FINISH, FINISH, Condition::Input(InputTest::named(GO_KEY)))
+        };
+        let cage = one_list(
+            vec![
+                clears,
+                action(READY, READY, Condition::Not(Box::new(Condition::True))),
+            ],
+            &[FINISH, READY],
+            vec![finish, row(READY, LONG_MS, false)],
+            Vec::new(),
+        );
+        let runner = runner_of(cage);
+        let engine = NoEngine;
+        let client_frame = |inputs: &[&str]| CageFrame {
+            frame_us: frame_us(CLIENT_FRAME_S),
+            ..frame(inputs, &[], &engine)
+        };
+        let mut state = RunnerState {
+            tags: vec![RELOAD_REQUIRED.to_owned()],
+            ..RunnerState::default()
+        };
+        runner.step(&mut state, &client_frame(&[GO_KEY]));
+        while running_names(&runner, &state) == [FINISH] {
+            runner.step(&mut state, &client_frame(&[]));
+        }
+        assert_eq!(running_names(&runner, &state), [READY]);
+        assert!(
+            !state.tags.iter().any(|tag| tag == RELOAD_REQUIRED),
+            "the marker cleared the tag before the transition: {:?}",
+            state.tags
+        );
     }
 }

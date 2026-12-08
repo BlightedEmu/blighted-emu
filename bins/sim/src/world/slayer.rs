@@ -141,6 +141,9 @@ struct CageDrive {
     started: [u16; CAGE_LAYERS],
     /// What the own states sent of each layer; `None` for nothing sent.
     sent: [Option<LayerPlay>; CAGE_LAYERS],
+    /// Whether the own states cleared each layer's slot last: the client shows no upper action
+    /// there, not the rest the spawn state gave it, so the rest starts again when it comes back.
+    cleared: [bool; CAGE_LAYERS],
     /// Seconds into the first slot's sequence, the start record's frame included; `None` before
     /// the runner played one.
     body_s: Option<f32>,
@@ -157,6 +160,7 @@ impl Default for CageDrive {
             plays: Vec::new(),
             started: [0; CAGE_LAYERS],
             sent: Default::default(),
+            cleared: [false; CAGE_LAYERS],
             body_s: None,
             body_start_s: 0.0,
             settings: UNCHANGED_CLIENT_SETTINGS,
@@ -367,6 +371,7 @@ impl SlayerTrack {
         };
         self.cage = CageDrive {
             sent,
+            cleared: [false; CAGE_LAYERS],
             body_s,
             ..cage
         };
@@ -537,11 +542,15 @@ impl SlayerTrack {
         let mut changed = false;
         for (slot, layer) in slots.iter_mut().zip(BODY_LAYER + 1..CAGE_LAYERS) {
             let sent = self.cage.sent[layer].as_ref();
+            let cleared = self.cage.cleared[layer];
+            let now = layer_play(plays, layer);
             // Nothing sent yet: the first own state shows each upper slot at rest
-            // ([`spawn_plays`]), so the rest is no change.
-            let change = match layer_play(plays, layer) {
+            // ([`spawn_plays`]), so the rest is no change. After a cleared slot the rest starts
+            // again (retail `16=2d 18=00`).
+            let change = match now {
                 Some(now)
-                    if sent.map_or(!spawn_plays(now, layer), |sent| now.starts_after(sent)) =>
+                    if cleared
+                        || sent.map_or(!spawn_plays(now, layer), |sent| now.starts_after(sent)) =>
                 {
                     Some(SlotChange {
                         state: Some(wire_state(now.state)),
@@ -562,6 +571,7 @@ impl SlayerTrack {
                 }),
                 _ => None,
             };
+            self.cage.cleared[layer] = now.is_none() && (cleared || sent.is_some());
             if let Some(change) = change {
                 *slot = change;
                 changed = true;
@@ -808,6 +818,9 @@ mod tests {
     const UPPER_REST: u8 = 44;
     const AIM: u8 = 45;
     const AIM_SEQUENCE: u32 = 448;
+    /// A body state with no upper layer (the runner's swim).
+    const SWIM: u8 = 5;
+    const SWIM_SEQUENCE: u32 = 1201;
 
     fn play(layer: u8, state: u8, sequence: Option<u32>, started_ms: u64) -> LayerPlay {
         LayerPlay {
@@ -967,6 +980,56 @@ mod tests {
                 started: Some(FIRST + 7),
                 sequence: Some(CLEARED_SLOT),
             }
+        );
+    }
+
+    #[test]
+    fn the_rest_starts_again_after_a_cleared_upper_slot() {
+        let mut track = spawned();
+        let stand = play(0, STAND, Some(STAND_SEQUENCE), 0);
+        let rest = [stand.clone(), play(1, UPPER_REST, None, 0)];
+        let _ = tick(&mut track, &rest, FIRST);
+        assert_eq!(
+            tick(&mut track, &rest, FIRST + 1).slots,
+            None,
+            "the spawn's rest"
+        );
+        let swim = [play(0, SWIM, Some(SWIM_SEQUENCE), 2 * FRAME_MS)];
+        let cleared = tick(&mut track, &swim, FIRST + 2)
+            .slots
+            .expect("the cleared slot");
+        assert_eq!(
+            cleared.second,
+            SlotChange {
+                state: Some(CLEARED_SLOT),
+                started: Some(FIRST + 2),
+                sequence: Some(CLEARED_SLOT),
+            }
+        );
+        let _ = tick(&mut track, &swim, FIRST + 3);
+        assert_eq!(
+            tick(&mut track, &swim, FIRST + 4).slots,
+            None,
+            "the slot stays cleared"
+        );
+        let back = [stand.clone(), play(1, UPPER_REST, None, 5 * FRAME_MS)];
+        let rested = tick(&mut track, &back, FIRST + 5)
+            .slots
+            .expect("the rest again");
+        assert_eq!(
+            rested.second,
+            SlotChange {
+                state: Some(u64::from(UPPER_REST) + CLIENT_STATE_OFFSET),
+                started: Some(FIRST + 5),
+                sequence: Some(CLEARED_SLOT),
+            }
+        );
+        let rest_later = [stand, play(1, UPPER_REST, None, 6 * FRAME_MS)];
+        let _ = tick(&mut track, &rest_later, FIRST + 6);
+        assert_eq!(
+            tick(&mut track, &rest_later, FIRST + 7).slots,
+            None,
+            "the rest that goes on starts nothing"
         );
     }
 
