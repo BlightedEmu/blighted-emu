@@ -2951,7 +2951,7 @@ impl SimWorld {
         let ability_owns_attack = self
             .world
             .get::<Player>(entity)
-            .is_some_and(|player| player.slayer.cage_state().runs_ability_step());
+            .is_some_and(|player| player.slayer.cage_state().plays_ability_step());
         let Some(mut vitals) = self.world.get_mut::<Vitals>(entity) else {
             return Vec::new();
         };
@@ -11662,6 +11662,45 @@ mod tests {
                 world.cage_runner.runs(player.slayer.cage_state(), ACTION),
                 "kind {kind}"
             );
+        }
+    }
+
+    /// A talk plays `CommittedInteraction`'s case `Idle` in the action's own state 23, not in
+    /// `Idle`'s own state 30, with keyboard and controller. Live 2026-12-08 (quest talk): the
+    /// client held state 23 with `Idle`'s sequence while the server sent 30, and each E press
+    /// of the talk was a take-over that replayed it (the talk line played again).
+    #[test]
+    fn a_talk_plays_its_idle_case_in_the_interaction_state() {
+        const ACTION: &str = "CommittedInteraction";
+        const CASE_FRAGMENT: &str = "Idle";
+        const INTERACTION_STATE: u8 = 23;
+        const TALK_RECORDS: u16 = 4;
+        for device in [InputDevice::Keys, InputDevice::Pad] {
+            let (mut world, entity, _) = drawn_sword();
+            world
+                .world
+                .get_mut::<Player>(entity)
+                .expect("player")
+                .interaction = Some(nw_messages::client_input::TALK_KIND);
+            for counter in 1..=TALK_RECORDS {
+                read_key(&mut world, (device, ClientKey::Attack), counter, Key::Hold);
+                let player = world.world.get::<Player>(entity).expect("player");
+                assert!(
+                    world.cage_runner.runs(player.slayer.cage_state(), ACTION),
+                    "{device:?} record {counter}"
+                );
+                let base = player
+                    .slayer
+                    .cage_plays()
+                    .iter()
+                    .find(|play| play.layer == 0)
+                    .expect("base layer");
+                assert_eq!(
+                    (base.fragment.as_str(), base.state),
+                    (CASE_FRAGMENT, INTERACTION_STATE),
+                    "{device:?} record {counter}"
+                );
+            }
         }
     }
 

@@ -50,6 +50,14 @@ metrics_listen = "127.0.0.1:9103"
 # How much the director logs: "error", "warn", "info", "debug" or "trace", or a filter per
 # module, for example "info,world_director=debug".
 log_filter = "info"
+# Chat wait for new accounts, in hours. Retail did not let an account use global chat and trade
+# chat until the account was 72 hours old. Staff accounts (CSR, game master, head admin) never
+# wait. The wait needs [global_database], which holds the account ages.
+# 0 turns the wait off: every account can chat at once. This is the default.
+# Set 72 for the retail wait, or any other number of hours. When a player in the wait tries to
+# chat, the client says "...until your account is older than 72 hours". The client takes the
+# hours of that text from its own setting, not from this value.
+chat_probation_hours = 0
 
 # The world database: characters and the saved world. Write the address without the password.
 # max_connections is the size of the connection pool.

@@ -32,6 +32,10 @@ pub struct DirectorConfig {
     /// Without it no account gets GM rights and none is in probation.
     #[serde(default)]
     pub global_database: Option<GlobalDatabase>,
+    /// How many hours a new account waits before its client lets it use global and trade chat
+    /// (the account probation of retail, 72 hours). 0, the default, turns the wait off.
+    #[serde(default)]
+    pub chat_probation_hours: u32,
     /// The pinned client build file.
     pub client_build_config: PathBuf,
     /// The open map level.
@@ -396,6 +400,7 @@ mod tests {
         assert_eq!(starts[0].x, config.start_positions[0].x);
         assert!(config.starts(&Nothing).is_err());
         assert!(config.admit_timeout_ms > 0);
+        assert_eq!(config.chat_probation_hours, 0, "the chat wait is off by default");
     }
 
     #[test]

@@ -1074,7 +1074,6 @@ mod tests {
 
         use nw_content::player_abilities::AbilityList;
         use nw_content::player_cage::{CageList, PlayerCage};
-        use nw_sim_core::cage_runner::RunnerSide;
         const SWORD_CLASS: &str = "Sword";
         const OTHER_CLASS: &str = "Bow";
         const SWORD_ABILITY: &str = "Sword_Ability";
@@ -1095,7 +1094,6 @@ mod tests {
             }),
             Arc::default(),
             Arc::default(),
-            RunnerSide::Server,
         );
         assert_eq!(
             weapon_cooldowns(&runner, &[SWORD_CLASS.to_owned()]),

@@ -151,7 +151,10 @@ default is 1. It changes the default to 0 (build 25810808: file offset `0x616E0D
 `0x14616EAD4`). The same change, at another place, turns typed chat on in another build of the
 client (Inferred: the same check).
 
-The account-age chat restriction stays on. The server answers it with `accountInProbation`.
+The patch leaves the client's account-age chat restriction on. The server answers it with
+`accountInProbation`: an account is in probation while it is younger than `chat_probation_hours`
+of `config/world-director.toml`. The default 0 puts no account in probation, so every account can
+chat at once.
 
 ## Fifth change: Amazon account link
 

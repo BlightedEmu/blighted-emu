@@ -5,6 +5,7 @@
 use crate::character::{CapsuleShape, capsule_fits};
 use crate::equip_load::EquipLoad;
 use crate::movement::{Ground, Position};
+use crate::traversal::{TRAVERSAL_TEST, TraversalFacts};
 use nw_content::status_effects::Control;
 use nw_formats::mannequin::{EngineTest, ValueCompare};
 use nw_formats::objectstream::lowercase_crc32;
@@ -22,7 +23,7 @@ use nw_formats::objectstream::lowercase_crc32;
 /// effects and the hit reactions) into the allowed bits for it.
 const CAN_NAV_TEST: &str = "IfCanNav";
 const CAN_RUN_TEST: &str = "IfCanRun";
-const CAN_SPRINT_TEST: &str = "IfCanSprint";
+pub(crate) const CAN_SPRINT_TEST: &str = "IfCanSprint";
 const CAN_DODGE_TEST: &str = "IfCanDodge";
 const STUNNED_TEST: &str = "IsStunned";
 const SILENCED_TEST: &str = "IsSilenced";
@@ -110,7 +111,14 @@ const LOCAL_PLAYER_TESTS: [&str; 6] = [
 /// here sets one.
 const GAME_MODE_FLAG_TEST: &str = "IfGameModeFlag";
 const ENCUMBERED_TEST: &str = "IfEncumbered";
+/// `HeightToGround ActivationHeight`: the feet are more than `ActivationHeight` metres over the
+/// floor under them. Inferred from the attribute's name and the values the lists give it (`Fall`
+/// starts past 0.60 and ends at 0.01; 2,784 tests of 0.5 keep abilities on the floor); the
+/// client function is Unknown. Observed (live 2026-12-08 10:44:12 UTC, records 720 to 731): the
+/// body stepped 0.28 m up onto a ledge and dropped about 0.45 m; the client sprinted on with no
+/// `Fall`, ours played `Fall` (2582) for nine records because it answered "off the floor" alone.
 const HEIGHT_TO_GROUND_TEST: &str = "HeightToGround";
+const ACTIVATION_HEIGHT_ATTRIBUTE: &str = "ActivationHeight";
 /// `IfWaterDepth WaterDepth Comparison`: the water's depth at the body against a depth class.
 const WATER_DEPTH_TEST: &str = "IfWaterDepth";
 const WATER_DEPTH_ATTRIBUTE: &str = "WaterDepth";
@@ -292,6 +300,19 @@ const INTERACTION_UI_ACTIONS: [(&str, u8); 86] = [
 const SPELL_SPAWN_STATE_TEST: &str = "SpellSpawnLocationState";
 /// `IfVelocity`: compares the body's `(x, y, z)` velocity components.
 const VELOCITY_TEST: &str = "IfVelocity";
+/// `IfVelocityDirection CompareToCharacterFacing Angle AngleTolerance`: the body moves within
+/// `AngleTolerance` degrees of `Angle`, degrees clockwise from the way it faces (else from the
+/// camera); false at rest. The player lists use it for the sprint 180 turns (`Angle` 90 with the
+/// left key, 270 with the right key) and the mount's moves (`Angle` 0). Inferred from those
+/// names and values and the clockwise angles of `IfAnalogInput`: a client function that answers
+/// it is Unknown (no function text of the sweep names its attributes). Observed (live
+/// 2026-12-08 10:41:54 UTC, a great sword sheathed, strafe lock on, records 371 to 379): with
+/// the right key let go and the left key down, the client played `Sprint_RightToLeft_180` while
+/// the body still slid right; ours, with no answer, played `Sprint_Start` three records late.
+const VELOCITY_DIRECTION_TEST: &str = "IfVelocityDirection";
+const COMPARE_TO_FACING_ATTRIBUTE: &str = "CompareToCharacterFacing";
+const ANGLE_ATTRIBUTE: &str = "Angle";
+const ANGLE_TOLERANCE_ATTRIBUTE: &str = "AngleTolerance";
 /// `IfMusicalPerformanceState StateToCheck`: musical performance state (`Unknown` when idle).
 const MUSICAL_STATE_TEST: &str = "IfMusicalPerformanceState";
 const STATE_TO_CHECK_ATTRIBUTE: &str = "StateToCheck";
@@ -326,8 +347,9 @@ pub struct BodyFacts {
     pub mounted: bool,
     /// Its gear is past its heaviest load.
     pub overburdened: bool,
-    /// It is off the floor and does not swim.
-    pub airborne: bool,
+    /// How far its feet are over the floor under them while it is off the floor and does not
+    /// swim, metres; 0 on the floor ([`HEIGHT_TO_GROUND_TEST`]).
+    pub height_to_ground_m: f32,
     /// It swims.
     pub swimming: bool,
     /// Its health as a share of its max (0 to 1).
@@ -364,8 +386,11 @@ pub struct BodyFacts {
     pub loadout_open: bool,
     /// Its grit (`IfGritValue`).
     pub grit: GritLevel,
-    /// Current velocity vector `[x, y, z]` in m/s (`IfVelocity`).
+    /// Current velocity vector `[x, y, z]` in m/s (`IfVelocity`, `IfVelocityDirection`).
     pub velocity: [f64; 3],
+    /// The yaw of the way it faces, radians, in the camera's yaw frame
+    /// ([`crate::character::yaw_axes`]; `IfVelocityDirection`).
+    pub facing_yaw: f32,
     /// Its mount.
     pub mount: MountFacts,
     /// Its group, wars, arena and game mode.
@@ -382,6 +407,8 @@ pub struct BodyFacts {
     pub spell_spawn: SpellSpawnState,
     /// The capsule sizes that fit where it stands (`IfCanResizeCharacterController`).
     pub controller_fits: ControllerFits,
+    /// The obstacles ahead of it that it may climb (`IfTraversal`).
+    pub traversal: TraversalFacts,
     /// The `InteractionUIActions` kind of the interaction request in its newest input; `None`
     /// with no request (`IsRequestingInteraction`).
     pub interaction_request: Option<u8>,
@@ -557,7 +584,10 @@ impl BodyFacts {
             SILENCED_TEST => control.silenced,
             MOUNTED_TEST => self.mounted,
             ENCUMBERED_TEST => self.overburdened,
-            HEIGHT_TO_GROUND_TEST => self.airborne,
+            HEIGHT_TO_GROUND_TEST => test
+                .attribute(ACTIVATION_HEIGHT_ATTRIBUTE)
+                .and_then(|value| value.trim().parse::<f32>().ok())
+                .is_some_and(|height| self.height_to_ground_m > height),
             WATER_DEPTH_TEST => water_depth_holds(test, self.swimming),
             EQUIP_LOAD_TEST => equip_load_matches(test, self.equip_load),
             CAMERA_ANGLE_TEST => camera_angle_holds(test, self.body_turn_deg),
@@ -590,7 +620,11 @@ impl BodyFacts {
             LOADOUT_OPEN_TEST => self.loadout_open,
             GRIT_TEST => self.grit.holds(test),
             VELOCITY_TEST => velocity_holds(test, self.velocity),
+            VELOCITY_DIRECTION_TEST => {
+                velocity_direction_holds(test, self.velocity, self.facing_yaw, self.body_turn_deg)
+            }
             CAN_RESIZE_TEST => self.controller_fits.holds(test),
+            TRAVERSAL_TEST => self.traversal.holds(test),
             REQUESTING_INTERACTION_TEST => self.requests_listed_interaction(test),
             SPELL_SPAWN_STATE_TEST => self.spell_spawn.holds(test),
             MUSICAL_STATE_TEST => test
@@ -894,11 +928,53 @@ fn camera_angle_holds(test: &EngineTest, body_turn_deg: f32) -> bool {
     else {
         return false;
     };
-    let mut delta = body_turn_deg.rem_euclid(FULL_TURN_DEG);
+    wrapped_deg(body_turn_deg).abs() >= threshold
+}
+
+/// `deg` wrapped into `(-180, 180]`.
+fn wrapped_deg(deg: f32) -> f32 {
+    let delta = deg.rem_euclid(FULL_TURN_DEG);
     if delta > HALF_TURN_DEG {
-        delta -= FULL_TURN_DEG;
+        delta - FULL_TURN_DEG
+    } else {
+        delta
     }
-    delta.abs() >= threshold
+}
+
+/// [`VELOCITY_DIRECTION_TEST`] of a body that moves at `velocity`, faces yaw `facing_yaw` and is
+/// turned `body_turn_deg` clockwise of the camera.
+fn velocity_direction_holds(
+    test: &EngineTest,
+    velocity: [f64; 3],
+    facing_yaw: f32,
+    body_turn_deg: f32,
+) -> bool {
+    let degrees = |key| {
+        test.attribute(key)
+            .and_then(|value| value.trim().parse::<f32>().ok())
+    };
+    let (Some(angle), Some(tolerance)) =
+        (degrees(ANGLE_ATTRIBUTE), degrees(ANGLE_TOLERANCE_ATTRIBUTE))
+    else {
+        return false;
+    };
+    let [x, y, _] = velocity.map(|part| part as f32);
+    if x.hypot(y) <= f32::EPSILON {
+        return false;
+    }
+    // The forward of yaw `a` is `(-sin a, cos a)` ([`crate::character::yaw_axes`]), so the way
+    // `(x, y)` has the yaw `atan2(-x, y)`; a yaw grows anticlockwise.
+    let way_yaw = (-x).atan2(y);
+    let from_facing = (facing_yaw - way_yaw).to_degrees();
+    let to_facing = test
+        .attribute(COMPARE_TO_FACING_ATTRIBUTE)
+        .is_some_and(|value| value.eq_ignore_ascii_case(TRUE_TEXT));
+    let clockwise = if to_facing {
+        from_facing
+    } else {
+        from_facing + body_turn_deg
+    };
+    wrapped_deg(clockwise - angle).abs() <= tolerance
 }
 
 /// `IfCanBreakReaction StunToBreakout`: true when `reaction_count >= StunToBreakout`.
@@ -1478,5 +1554,71 @@ mod tests {
             !water_depth_holds(&depth("Murky", "Equal"), true),
             "no such class"
         );
+    }
+
+    /// The sprint 180 turns' tests (`playeractions_sprint.actionlist`): the way the body moves,
+    /// clockwise from the way it faces, within the tolerance; false at rest.
+    #[test]
+    fn the_velocity_direction_is_read_clockwise_from_the_facing_or_the_camera() {
+        const SIDE_SPEED_MPS: f64 = 6.0;
+        const TOLERANCE: &str = "22.5";
+        /// A body turned this far clockwise of the camera.
+        const BODY_TURN_DEG: f32 = 90.0;
+        let test = |angle: &str, to_facing: &str| EngineTest {
+            name: VELOCITY_DIRECTION_TEST.to_owned(),
+            attributes: vec![
+                (COMPARE_TO_FACING_ATTRIBUTE.to_owned(), to_facing.to_owned()),
+                (ANGLE_ATTRIBUTE.to_owned(), angle.to_owned()),
+                (ANGLE_TOLERANCE_ATTRIBUTE.to_owned(), TOLERANCE.to_owned()),
+            ],
+        };
+        // Yaw 0 faces +y; its right is +x ([`crate::character::yaw_axes`]).
+        let (_, right) = crate::character::yaw_axes(0.0);
+        let moving = |sign: f64| BodyFacts {
+            velocity: [
+                sign * f64::from(right[0]) * SIDE_SPEED_MPS,
+                sign * f64::from(right[1]) * SIDE_SPEED_MPS,
+                0.0,
+            ],
+            ..BodyFacts::default()
+        };
+        let rightward = moving(1.0);
+        let leftward = moving(-1.0);
+        assert_eq!(rightward.answer(&test("90", "true")), Some(true));
+        assert_eq!(rightward.answer(&test("270", "true")), Some(false));
+        assert_eq!(leftward.answer(&test("270", "true")), Some(true));
+        assert_eq!(leftward.answer(&test("90", "true")), Some(false));
+        assert_eq!(
+            BodyFacts::default().answer(&test("0", "true")),
+            Some(false),
+            "at rest"
+        );
+        // The same body turned a quarter clockwise of the camera moves at half a turn from it.
+        let turned = BodyFacts {
+            body_turn_deg: BODY_TURN_DEG,
+            ..rightward
+        };
+        assert_eq!(turned.answer(&test("180", "false")), Some(true));
+        assert_eq!(turned.answer(&test("90", "false")), Some(false));
+    }
+
+    /// `Fall` starts past 0.60 m over the floor and ends at 0.01 m
+    /// (`playeractions_fall.actionlist`).
+    #[test]
+    fn the_height_to_ground_compares_the_feet_with_the_activation_height() {
+        const LEDGE_DROP_M: f32 = 0.45;
+        const FALL_M: f32 = 0.7;
+        let test = |height: &str| EngineTest {
+            name: HEIGHT_TO_GROUND_TEST.to_owned(),
+            attributes: vec![(ACTIVATION_HEIGHT_ATTRIBUTE.to_owned(), height.to_owned())],
+        };
+        let over = |height_to_ground_m| BodyFacts {
+            height_to_ground_m,
+            ..BodyFacts::default()
+        };
+        assert_eq!(over(LEDGE_DROP_M).answer(&test("0.60")), Some(false));
+        assert_eq!(over(LEDGE_DROP_M).answer(&test("0.01")), Some(true));
+        assert_eq!(over(FALL_M).answer(&test("0.60")), Some(true));
+        assert_eq!(over(0.0).answer(&test("0.01")), Some(false), "on the floor");
     }
 }

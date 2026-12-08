@@ -13,6 +13,8 @@ use nw_content::player_attacks::stance_tags;
 use nw_content::player_cage::{GATHERABLE_SOURCE, PlayerCage, STATION_SOURCE};
 use nw_messages::paperdoll::slot;
 
+use crate::cage_runner::SHEATHED_HAND_TAG;
+
 /// The tag source of the paper doll slots (`SetMannequinTagFromSource TagSource`).
 pub const PAPERDOLL_SOURCE: &str = "PaperdollSlot";
 /// The slot alias of the weapon in the hand.
@@ -35,6 +37,35 @@ pub fn slot_key(alias: &str) -> &str {
     } else {
         alias
     }
+}
+
+/// The slot keys ([`slot_key`]) that hold an item, for the tests of what a slot holds
+/// (`IfItemInSlot`, `IfHasWeaponPrerequisites`, `IfItemInSlotEquippable`): the weapon in the hand
+/// when `hand`, the off-hand item worn with it ([`OFF_HAND`]) when `off_hand`, and each main-hand
+/// option slot that holds an item by `worn` (its paper doll slot). Observed in the player ability
+/// lists, the aliases `IfItemInSlot` tests: `MAIN_HAND_OPTION_1` and `_2` 762 times each,
+/// `ACTIVE_MAIN_HAND_WEAPON` 39, `ACTIVE_OFF_HAND_WEAPON` 19.
+pub fn filled_slots(hand: bool, off_hand: bool, worn: impl Fn(u32) -> bool) -> Vec<&'static str> {
+    let mut filled = Vec::new();
+    if hand {
+        filled.push(ACTIVE_MAIN_HAND);
+    }
+    if off_hand {
+        filled.push(OFF_HAND);
+    }
+    filled.extend(
+        MAIN_HAND_OPTIONS
+            .iter()
+            .filter(|(_, slot_id)| worn(*slot_id))
+            .map(|(alias, _)| *alias),
+    );
+    filled
+}
+
+/// Whether the slot of alias `slot` holds an item, by the slot keys `filled` that do
+/// ([`filled_slots`]).
+pub fn holds_item(filled: &[&str], slot: &str) -> bool {
+    filled.contains(&slot_key(slot))
 }
 
 /// The stance tags of weapon item `item` (`1H_Melee,Sword`); `None` for an item of no stance.
@@ -77,6 +108,19 @@ impl SlotTags {
     /// The tags of the weapon in the hand.
     pub fn active(&self) -> &[String] {
         &self.active
+    }
+
+    /// The weapon class tags the hand gives a record's frame: the drawn weapon's, else the
+    /// sheathed hand's [`SHEATHED_HAND_TAG`]. The server and the bot take the same tags. VM bot
+    /// run 2026-12-08 (`moves-9`): the bot's frame had no tag with the weapon away, so the great
+    /// sword tags of its draws stayed and it walked with the drawn sword's `Strafe` (`1064`)
+    /// where the server's `Unarmed` put them out (`2421`).
+    pub fn hand_tags(&self, drawn: bool) -> Vec<String> {
+        if drawn {
+            self.active.clone()
+        } else {
+            vec![SHEATHED_HAND_TAG.to_owned()]
+        }
     }
 
     /// The tags of the item in the slot of alias `slot` (`ACTIVE_MAIN_HAND_WEAPON`,

@@ -82,6 +82,14 @@
             {
               "check": "The arena, Outpost Rush and capture the flag levels have collision files (2026-11-23, bots): before, their instance sims stopped at start.",
               "proof": "bots"
+            },
+            {
+              "check": "The settlements' trading post buildings are solid (2026-12-08, tests): their steps, porch, floor and walls stand in every player's ground at all 13 trading posts. Bug: the server kept them out (the level keeps them only as a slice a spawner places later), so a player at the Prydwen trading post was held on the terrain under the steps and sank under the floor.",
+              "proof": "tests"
+            },
+            {
+              "check": "A settlement well has no solid in the open world collision: not done. At the Prydwen well the server found a step-up onto a small box beside it and played the step-up over and over, so the client's well pull stopped (live 2026-12-08). Why the well's own slice brings no solid: Unknown.",
+              "proof": "none"
             }
           ]
         },
@@ -490,6 +498,10 @@
             {
               "check": "All characters on the Live page (2026-11-30, tests): a game master finds every character of the world by a part of its name, in the game or not, and moves one that is not in the game to another place, with an audit row. For a player whose game cannot load its place.",
               "proof": "tests"
+            },
+            {
+              "check": "A GM teleport to a point under the terrain lands on the ground (2026-12-08, tests). Bug: the admin place list's Prydwen point lies 7 m under the terrain; the player stood under the map and was put back there every second.",
+              "proof": "tests"
             }
           ]
         },
@@ -845,11 +857,23 @@
               "proof": "tests"
             },
             {
-              "check": "A moving jump keeps its direction and speed in the air, a jump that lands at full sprint plays the sprint landing, no jump starts in a dodge, and a jump at an obstacle 0.75 to 1.25 m high steps up onto it (2026-11-29, tests only; the replay guard passes).",
+              "check": "A moving jump keeps its direction and speed in the air, a jump that lands at full sprint plays the sprint landing, and no jump starts in a dodge (2026-11-29, tests only; the replay guard passes).",
               "proof": "tests"
             },
             {
-              "check": "Not done: the zero lunges of some held great sword chains (no body or mob in the way), the low step-up, vault and mantle.",
+              "check": "The step-up, vault and mantle play their animations and the body climbs with them (2026-12-08, tests): the server answers the game's obstacle test with the client's own detection limits, so the game's climb actions start, and the body follows the action. Bug: before, the server never answered that test, so no climb animation played, and the body climbed on its own rule. Open: at one spot of a replayed live play the server saw a 0.4 m step where the client walked a slope and played the automatic step-up (9 records).",
+              "proof": "tests"
+            },
+            {
+              "check": "Open (2026-12-08): a run-jump lands with a different landing than the client, and the client is pulled back after it. A tried fix (the fall's `Hard` tag counted from the jump's start) failed the replay check of a live client trace: it started a landing roll 2 records before the client and fixed no record of three traces. It is not in the game. Cause **Unknown**.",
+              "proof": "none"
+            },
+            {
+              "check": "Open (live 2026-12-08, client trace): the client climbs (`Mantle_Low`) in the record of the jump or 3 records after it; the server sometimes jumps instead and lands, or plays a step-up 7 records later. Found in one replayed play: the server's sprint road boost started where the client's did not, so the server's body ran up to 1.1 m ahead; there its jump found no room under a ledge, its body met the wall first and slid along it, and the climb test, which looks along the body's way, found no ledge. Why the road boost starts on the server and not on the client is **Unknown**.",
+              "proof": "none"
+            },
+            {
+              "check": "Not done: the zero lunges of some held great sword chains (no body or mob in the way).",
               "proof": "none"
             },
             {
@@ -993,6 +1017,10 @@
               "proof": "tests"
             },
             {
+              "check": "A hatchet heavy held while Berserk lasts holds the body in its charge, then plays its own lunge (2026-12-08, tests and the offline replay). Before, the body slid about 5.5 m/s forward through the whole heavy: Berserk's cooldown action counted as an ability that owned the attack key, so the server dropped the attack keys. An ability action that plays no animation no longer owns the attack key.",
+              "proof": "tests"
+            },
+            {
               "check": "Fire staff block: the block stands and walks in the staff's blocking animations, as the client plays them (2026-12-03, tests and the replay).",
               "proof": "tests"
             },
@@ -1031,6 +1059,14 @@
             {
               "check": "Authoritative movement and locomotion sync fixes from live traces (2026-12-05, tests and offline replay): sheathed and drawn Sprint_180 turns (slayer turn_180 + 11-tick root-motion curve, including across brief <=6 tick Nav_Stop gaps and sheathed 3-tick Nav_Stop + 1-tick Strafe CanTransition floor), 2D velocity turning (42/84/25 m/s^2) and reversal angle threshold (dot < -0.85), mid-dodge steering (0.10/tick from 0.167 s), post-dodge reversal braking (25 m/s^2), sheathed post-dodge camera-yaw 20 m/s^2 2D velocity blend and post-dodge/post-landing Sprint yaw snap, fast-dodge 0.500 s end with zero-speed no-key stop and back-dodge-to-forward sprint velocity reset, actionlist jump press/hold bits ((6,7)/(6,27)), mid-dodge jump block, JumpDelayTimer (0.20 s / 6 ticks), mid-air steering (100 deg/s yaw + liftoff/key blend), 30-deg Land_Sprint angle guard, post-step airborne/lifted read for zero-lag landing, dodge clearing active weapon-unsheathe layer 1, 6-record JUMP_LIFT_RECORDS, Exhausted slayer tag (1360/1296), weapon-swap Sprint timer preservation, Prone-to-Stand 23-record settle and prone yaw turning (0.20/tick), BackNav dodge.none entries across all stances, and Ice Storm tick-0 Aim idle / Incinerate 633 ms loop 3707 / Flame Thrower-to-Incinerate L1 clear & Nav_Stop stand fixes.",
               "proof": "tests"
+            },
+            {
+              "check": "A game pad with its strafe camera option on strafes with a drawn weapon as the keyboard does, so a side sprint reversed after a short stop plays the sprint 180 turn (2026-12-08, tests). Bug: before, the pad's body always turned to face where the stick pointed, so the turn's direction test failed and the server kept the stop. With the option off, as in an unchanged client, the stick still runs the body where it points.",
+              "proof": "tests"
+            },
+            {
+              "check": "Live check of the game pad strafe fix with a pad and the strafe camera option on.",
+              "proof": "none"
             },
             {
               "check": "Live replay rollback fixes for drawn fire staff movement (2026-12-05, tests and offline replay): a short same-direction restart chooses Sprint or Sprint_Start from server body speed, a side-sprint reversal across a short stop brakes from the reduced speed before the 180-turn push-off, and a diagonal jump plays the game's diagonal JumpV2 sequence. Open: the Nav_Stop run or sprint variant, a one-tick dodge press during jump wind-up, the sprint landing transition, and heavy-aim movement. Not yet played live.",
@@ -1093,7 +1129,19 @@
               "proof": "tests"
             },
             {
-              "check": "Open: a walk stop, a turn in place and a sheathe go to the next state 200 ms before their length in retail; the server waits for the full length (6 records late). Other rows, such as a landing, end at their full length in retail. Cause Unknown.",
+              "check": "A walk stop, a turn in place, a pose change and a sheathe go to the next state 200 ms before their length, as in retail (2026-12-08, tests with keyboard and controller). The game's own test of an animation's end is done 0.2 s early when the action list names no other time; the server read that as 0 and waited 6 records too long, so the hatchet and great sword sheathes stayed until a move key. Tests: `a_sheathe_ends_two_tenths_before_its_row_ends_with_keyboard_and_controller`, `a_run_let_go_goes_to_the_idle_two_tenths_before_the_end_of_the_stop`.",
+              "proof": "tests"
+            },
+            {
+              "check": "A weapon key from a sheathed hand plays the weapon's own stand and draw in the record of the key, as the client does (2026-12-08, tests with keyboard and controller). Before, the server played the empty-hand stand and draw in that record and the weapon's in the next, so a draw with a quick turn or dodge corrected the player. Test: `a_weapon_key_draws_with_the_weapons_own_moves_in_its_record_with_keyboard_and_controller`.",
+              "proof": "tests"
+            },
+            {
+              "check": "An action's animation that ends exactly on a frame edge ends one record later, as the client's own records show (2026-12-08, tests with keyboard and controller at the client's 1/30 s frames, and an offline replay of a live play). Before, the great sword and hatchet sheathes and draws, the run stop and the dodge ended one record before the client and took it over. A hit shake still ends at its full length, as retail. The client's own cause is not known. Tests: `a_sheathe_ends_two_tenths_before_its_row_ends_with_keyboard_and_controller`, `a_weapon_key_draws_with_the_weapons_own_moves_in_its_record_with_keyboard_and_controller`, `a_fragment_is_done_at_the_end_of_its_animation_less_its_offset`.",
+              "proof": "tests"
+            },
+            {
+              "check": "Open: the end of the summon animation's upper-body slot. In retail it rests at the full length in most summons; the rule for it is not proven.",
               "proof": "none"
             },
             {
@@ -1107,6 +1155,54 @@
             {
               "check": "The action-list runner reads the game's virtual inputs as the client does (2026-12-07, tests and an offline replay of a live play, keyboard and controller): an attack key counts for an action list only when the list's own condition for that input can hold, so a hatchet throw aim no longer starts a light attack, and an attack key that is only held after its release no longer fills the next-attack buffer. When the client names its next action in its input record and the game's action lists allow that step from the server's state, the server takes the client's step. Tests: `the_attack_key_s_virtual_input_is_off_in_a_throw_aim_with_keyboard_and_controller`, `a_proposed_step_near_its_clip_is_taken_and_one_the_rules_rule_out_is_not`, `a_proposed_action_starts_only_where_the_grid_lets_it`, `the_virtual_input_lists_give_their_named_conditions`.",
               "proof": "tests"
+            },
+            {
+              "check": "Weapon keys and the sheathe key after a swap by the weapon key (2026-12-07 fourth live test, tests and an offline replay of the live play): a draw by weapon key 2 left the runner on option 2 for good, so after the gear swapped to another weapon the server took no weapon key and no sheathe key, and the new weapon read the old weapon's tags (a hatchet with an ice gauntlet's tags). The option a draw puts in use now follows the gear. In the replay the server now takes each weapon key and sheathe key of that play. Test: `a_main_hand_option_put_in_use_follows_the_gear_as_it_swaps_and_the_heart_gem_does_not`.",
+              "proof": "tests"
+            },
+            {
+              "check": "Hatchet aimed throw (2026-12-07 fourth live test, tests and an offline replay, keyboard and controller): a click while aiming starts the throw only, as on the client. Before, the server also started a melee swing beside the throw, which moved the body and pulled the player back. An action that a clip asks for now starts first, and its start changes apply before the other actions test their rules. Test: `an_action_a_clip_asks_for_starts_first_and_its_changes_stop_the_others`.",
+              "proof": "tests"
+            },
+            {
+              "check": "Open: hatchet aimed throws with fast clicks replay the throw animation about 4 times a second (live 2026-12-08). The client leaves the throw one record after a correction from the server, and each later correction plays the throw again. Cause Unknown.",
+              "proof": "none"
+            },
+            {
+              "check": "A tag group clear and a tag of that group set at the same time leave the set tag (2026-12-07, tests; the order is seen in the client's trace of a back dodge). Test: `a_group_clear_and_a_set_of_its_tag_in_one_step_keep_the_set_tag`.",
+              "proof": "tests"
+            },
+            {
+              "check": "An animation variant needs the tags of the animation it is built on and its own tags (2026-12-07, tests and an offline replay: fewer missed void gauntlet starts). Test: `a_sequence_built_on_another_needs_that_ones_tags_and_its_own`.",
+              "proof": "tests"
+            },
+            {
+              "check": "Open: the void gauntlet blade heavy moves the client about 3 m forward; the server body stays still, so each blade heavy pulls the player back. Cause: the server has no motion for the blade attacks (they are ability animations, not in the attack table). Next: mine the motion of every action-list animation that moves the body.",
+              "proof": "none"
+            },
+            {
+              "check": "A back dodge with the weapon put away rolls back, as on the client (2026-12-08, tests and an offline replay of a live play, keyboard and controller). The roll direction rule needs a weapon class tag; with no weapon drawn the server now gives the `Unarmed` tag, so the back key picks the back roll. A controller reads the strafe setting by its own name, which is off, so its stick pulled back rolls the way the stick points, as the game's dodge rules say. Before, the server rolled forward and pulled the player. Test: `a_player_with_the_weapon_away_rolls_back_on_the_back_key_and_toward_a_pulled_pad_stick`.",
+              "proof": "tests"
+            },
+            {
+              "check": "Open: while aiming a hatchet throw, the client plays its out-of-stamina aim animation at times and the server does not. Cause Unknown.",
+              "proof": "none"
+            },
+            {
+              "check": "With the base layer's `Idle` and no movement key the body stands at once, as the client's own records show (2026-12-08, tests with keyboard and controller). Before, an aim that cut a stop slide to `Idle` slid on 0.16 m and the client pulled it back.",
+              "proof": "tests"
+            },
+            {
+              "check": "The test bot sends a retail client's own records again (2026-12-08, tests): the inputs in their order and with the client's timing, moved to where the bot stands, after a setup of the client's character (gear, mastery ranks, points and mapped abilities). It no longer runs the server's own rules to choose its moves, so it can no longer agree with the server by its make. For each record it compares the server's states with the client's own layers and place, and reports each take-over and pull-in. Layers that started before the replayed records, and layers the client took over from the live server, are not compared. Open: the bot's hand at the start of a window is not set to the client's hand first. No run of this bot yet.",
+              "proof": "tests"
+            },
+            {
+              "check": "Open (live 2026-12-08): a climb onto a town wall pulls the player back. The client climbed; the server found no climb, because one point of its check for room on the wall's top fell in a thin crack of the level collision. Checking along the wall's face, as the client's code does, climbed that wall but also climbed a wall where the client only stepped up, so that change was not kept.",
+              "proof": "none"
+            },
+            {
+              "check": "Open (live 2026-12-08): a dodge at the end of a life staff cast twitches. The client rolled back (`Dodge_Roll_Fast_BackNav`) with the forward key, the server rolled plain, and the server also kept the cast on the upper body during the roll. Why the client chose the back roll is not known yet.",
+              "proof": "none"
             }
           ]
         },
@@ -1228,6 +1324,10 @@
             },
             {
               "check": "Other players' states go on a steady beat (tests only, 2026-11-18): at each tick and half a tick later, about 16.7 ms apart, as retail's 12 to 16 ms. The viewer's client sets its delay for another player from the gaps between arrivals; sending at each input put a third of the gaps under 8 ms.",
+              "proof": "tests"
+            },
+            {
+              "check": "Only the tick makes another player's new state, and half a tick later each viewer gets a copy of every player state it got at that tick, whether or not that player sent new input (2026-12-08, tests). Retail repeated 63 % of other players' states about 16 ms later; ours made a new state at the half tick when new input came and sent nothing for a player that stood still. The copy keeps its tick's place and sequence time, and changes such as gear or health go once, with the tick.",
               "proof": "tests"
             },
             {
@@ -2028,6 +2128,10 @@
             {
               "check": "A blunderbuss shot right after an ability is not refused as too fast, and the shot gap counts the client's own frame time (2026-12-07, tests). Retail answered 20 shots that came sooner than the old gap after a Splitting Grenade, and 3 at slow client frames; in a replay of 27 retail captures the new rule refuses none of the answered shots. Not checked: the client's frame time against the server's clock (a separate anti-cheat item).",
               "proof": "tests"
+            },
+            {
+              "check": "A flying spell (the life staff's light orb and the other projectile spells) flies to the point under the crosshair, as arrows and bullets do (2026-12-08, tests with the live numbers). Before, it flew along the camera's angles from the body's middle and hit the floor 8 m out, short of a mob 14.7 m away. A shot that touches a body before the floor now stops at the body.",
+              "proof": "tests"
             }
           ]
         },
@@ -2369,6 +2473,10 @@
             {
               "check": "Open world encounters (2026-11-25, bots): an enter trigger that an encounter spawns is watched also in the open world (the named knight of `99C_MSQ_05`). A stage that waits for a slice object to go on or off, which no stage does (203 of the 207 such waits of the open world: enter areas, statues, a horn, a console, world boss setups), ends while a living player is in the encounter's area (Inferred: the trigger's own area and the horn's use are not built). A corrupted breach of difficulty 6: one bot with the story's staff rank 5 clears all 7 waves, gathers the portal core, the breach ends and its faction mission step counts (the core asks for a staff rank by difficulty).",
               "proof": "bots"
+            },
+            {
+              "check": "The open world leaves the mobs of the soul trials on its level to their instances (2026-12-08, tests). Bug: the Lost Legacy trial's boss stood at its door in the open world and hit players outside it.",
+              "proof": "tests"
             }
           ]
         },
@@ -3939,6 +4047,10 @@
             {
               "check": "A bot checks in at an inn (it finds the innkeeper's capital), the state names the inn, and it recalls to the inn (bots, 2026-11-21).",
               "proof": "bots"
+            },
+            {
+              "check": "The recall and shrine travel kneel again since the slayer movement engine (2026-12-08, tests): the game's fast travel animation plays as the unstuck kneel, as before the engine. Bug: the engine sent the retail fast travel animation, which the client does not play, over its own kneel. Open: the network icon after a recall is Unknown.",
+              "proof": "tests"
             }
           ]
         },
@@ -4071,8 +4183,12 @@
               "proof": "live"
             },
             {
-              "check": "Account probation (72 h, staff never).",
+              "check": "Account probation with a 72 h wait set: a new account waits 72 h for global and trade chat, staff never.",
               "proof": "live"
+            },
+            {
+              "check": "The chat wait is a world director setting (`chat_probation_hours`), 0 by default: no wait, every account can chat at once (2026-12-08). With a wait set, the client still names 72 hours in its text.",
+              "proof": "tests"
             },
             {
               "check": "Own voice service: sign-in, map cell rooms, push-to-talk audio relay; one player heard itself live (2026-11-08).",
@@ -4165,6 +4281,10 @@
             {
               "check": "Chat, a friend request and accept, and a group invite, join and leave between bots (2026-11-23).",
               "proof": "bots"
+            },
+            {
+              "check": "A move by the server (a recall, a fast travel, a teleport) tells the social service the new place at once (2026-12-08, tests). Bug: the voice channel list after a recall was the old place's, the joins were refused, and the client showed a voice channel failure.",
+              "proof": "tests"
             }
           ]
         },
@@ -4464,6 +4584,14 @@
             },
             {
               "check": "Not done (2026-11-29, bots): Barnacles and Black Powder's siren fight ran out of time on the later build; the Sandworm trial (a boss for 20 players) and the group trials ran out of time with 5 bots.",
+              "proof": "none"
+            },
+            {
+              "check": "A second press at a trial door answers the held entry again, and the end of an unused instance frees the door (2026-12-08, tests). Bug: a player whose teleport did not start could not enter the trial until a relog.",
+              "proof": "tests"
+            },
+            {
+              "check": "Live: a player enters the Lost Legacy trial at its door, ends its steps and comes back.",
               "proof": "none"
             }
           ]
@@ -5513,9 +5641,11 @@
     }
   ],
   "nextSteps": [
+    "**Run the retail replay bot once** on a recorded retail play (`nw-testclient play --activities moves --retail-play <folder> --game-master`) and read its take-over and pull-in list.",
+    "**Live check of the 2026-12-08 fixes (tests only):** enter the Lost Legacy trial at its door (no boss outside it), a GM teleport to Prydwen, a recall with voice on (no channel failure). The recall kneel (tests only).",
     "**Live play check after the 2026-12-04 animation and walk-speed fixes (tests and offline replay only).** Play with the fire staff (held heavy through blinks, walking casts, block, Flame Thrower moving and idle, Burnout), ice gauntlet (walking casts, block inside a cast, held heavies, R ability), void gauntlet (block), hatchet (aimed throw with the Aimed Throw passive unlocked, R into F), and great sword (standing swing distance) with the client trace on. Confirm no snap-backs and re-measure steady fire staff body gap.",
     "**Rubber banding fixes (2026-12-03, tests only).** Play with a great sword and hold the attack key through several swings: the body must lunge with each heavy and not snap back. Dodge back right after a few light attacks: the roll must go back. Dodge until the stamina is empty: no roll until it is full again, on both screens. Loot a crate and open a campfire with a weapon drawn: one gather, one window. Open: the height gap at a crate, a regression of the server-led body (the committed code loots crates; put back what made it work).",
-    "**Action-list animation layers (2026-12-07, first live test on the game VM).** The server runs the game's own player action lists for every player's animation layers. The first live test showed more rubber bands, attack presses that started nothing, cooldowns the client did not show, a supply crate that needed many presses and a camp that opened on a loading screen. Fixed since (tests and an offline replay of the live play, not deployed): the crate press, and fixes that cut the replay's client take-overs from 1,640 (the live build) to 1,447. Open, cause **Unknown**: the camp loading screen (next: a client trace of a camp press); the bind warning on weapons that are bound (the server binds, saves and sends the bound bit; next: a client trace of the item flags); a mob that fell through the ground (no time or mob in the logs). Open: other players' view of a player. Deployed since: each mob state goes out again on the next 16 ms beats, as retail sends it (2 sends for a moving mob, 4 for an idle one). A second live test showed held heavy attacks that turned into fast repeated swings and casts on every weapon. A client trace proved the cause: the client reads a held attack key as an attack press for its action lists, the server read it only in the press record, so the server stayed in the first charged heavy while the client went on to the next charge, and each server update restarted the client. Deployed since (tests and an offline replay, keyboard and controller): the server reads a held attack key as the client does, and follows the greatsword charge chain. Open, cause **Unknown**: the server still takes two of these steps a few records before the client (the greatsword charge chain, the fire staff charge after its cast); the client does not read the held key as a press for a while after some attacks start. Next: a live test, and a client trace that logs that input. A third traced live test showed a double greatsword swing, an extra fire staff light, a flail light after an ability, a hatchet throw that jerked into a light attack, void gauntlet heavy pull-backs and an ice gauntlet heavy that turned into lights. Fixed since (tests and an offline replay, keyboard and controller): the runner reads the game's virtual inputs, an attack key held after its release no longer starts a next attack, and the server takes the client's own next step when the game's action lists allow it. Most pull-backs in that test came during attacks, with small height errors, so they were not ground faults. Open, cause **Unknown**: the void gauntlet heavy goes to its charge two records before the client (next: a live trace); the fire staff second charge; the ice gauntlet attack and strafe tags; the flail shield tags; flail light attacks that the server misses. Later: pull-backs in towns and houses, from the terrain hole rule and prop collision (next: the client's terrain hole rule from the client function notes, then our ground against retail player positions in towns).",
+    "**Action-list animation layers (2026-12-07, first live test on the game VM).** The server runs the game's own player action lists for every player's animation layers. The first live test showed more rubber bands, attack presses that started nothing, cooldowns the client did not show, a supply crate that needed many presses and a camp that opened on a loading screen. Fixed since (tests and an offline replay of the live play, not deployed): the crate press, and fixes that cut the replay's client take-overs from 1,640 (the live build) to 1,447. Open, cause **Unknown**: the camp loading screen (next: a client trace of a camp press); the bind warning on weapons that are bound (the server binds, saves and sends the bound bit; next: a client trace of the item flags); a mob that fell through the ground (no time or mob in the logs). Open: other players' view of a player. Deployed since: each mob state goes out again on the next 16 ms beats, as retail sends it (2 sends for a moving mob, 4 for an idle one). A second live test showed held heavy attacks that turned into fast repeated swings and casts on every weapon. A client trace proved the cause: the client reads a held attack key as an attack press for its action lists, the server read it only in the press record, so the server stayed in the first charged heavy while the client went on to the next charge, and each server update restarted the client. Deployed since (tests and an offline replay, keyboard and controller): the server reads a held attack key as the client does, and follows the greatsword charge chain. Open, cause **Unknown**: the server still takes two of these steps a few records before the client (the greatsword charge chain, the fire staff charge after its cast); the client does not read the held key as a press for a while after some attacks start. Next: a live test, and a client trace that logs that input. A third traced live test showed a double greatsword swing, an extra fire staff light, a flail light after an ability, a hatchet throw that jerked into a light attack, void gauntlet heavy pull-backs and an ice gauntlet heavy that turned into lights. Fixed since (tests and an offline replay, keyboard and controller): the runner reads the game's virtual inputs, an attack key held after its release no longer starts a next attack, and the server takes the client's own next step when the game's action lists allow it. Most pull-backs in that test came during attacks, with small height errors, so they were not ground faults. Open, cause **Unknown**: the void gauntlet heavy goes to its charge two records before the client (next: a live trace); the fire staff second charge; the ice gauntlet attack and strafe tags; the flail shield tags; flail light attacks that the server misses. Later: pull-backs in towns and houses, from the terrain hole rule and prop collision (next: the client's terrain hole rule from the client function notes, then our ground against retail player positions in towns). A fourth traced live test showed bad strafes, a rubber-band back dodge, void gauntlet blade heavy pull-backs, a hatchet throw that jerked, a swap that kept the hatchet in hand and a weapon that could not be put away. Fixed since (tests and an offline replay, keyboard and controller): the weapon keys and the sheathe key after a swap, the old weapon's tags on the new weapon, and the melee swing beside a hatchet throw. Open: the blade heavy motion (no motion data for it yet), the back dodge direction with the weapon put away (cause **Unknown**), and the strafe gap.",
     "**Group 2 checks (2026-12-03, tests only).** Live: Ice Storm takes health from a mob each 0.33 s, Reap brings the mob to the player. Wind Chill needs the strike to know its action aims (with the animation runner).",
     "**Valoth fight (fixes of 2026-11-30, tests only).** Play the Demon Storm quest, or walk into the Old Tidal Cave, with the bots and live: he opens his first portal after the first hits (below 95 % health), two Priest's Swarmers come out of each portal, he never casts a light beam, and his bag holds the Tempest Priest's Boots. Read the retail facts in the research note of 2026-11-30 (Valoth retail fight).",
     "**Bot run in retail mode (2026-11-29, tests only).** Run the quest, expedition and arena bots on the VM without `--game-master`, plus `--activities door-pass,unstuck`. Read the Findings, Game master lines and Against retail sections of each report.\n\n- After the fixes of 2026-11-30: run the retail mode bots on the VM again and read the duel, gather, fishing, skinning and long walk results and the connection drops.\n- Bot fixes of 2026-11-30 (tests only): the bot searches its ways and road routes off its own loop (a bot that searched each frame for a foe on another floor sent no ack for 2 s and the gateway dropped it), ends a connection after 10 s of server silence, plays no quest step while it is down, and walks to trigger areas on upper floors. Check that no bot is dropped in a fight and that the story bots get past the raised places.",
@@ -5614,6 +5744,10 @@
     "**Anti-cheat, next steps.**\n\n- Deploy order: global migration 0011 and world migrations 0050 to 0052, then the sims, director and social service, then the admin site, then its `[staff]` config section.\n- Live check: use a teleporter, check in at an inn, open town storage and move items, respawn at a shrine, and fight as normal; each must still work.\n- Send a player report from the game client and look at it on the admin site staff page.\n- Test the flag score with bots on a bad connection."
   ],
   "done": [
+    "Game pad strafe (2026-12-08, tests): with the pad's strafe camera option on and a drawn weapon, the stick now strafes as the keys do, so a side sprint reversed after a short stop plays the sprint 180 turn.",
+    "Chat wait setting (2026-12-08, tests): the 72 hour chat wait for new accounts is now `chat_probation_hours` in `config/world-director.toml`, with a comment that says what it does. The default 0 turns it off; 72 gives the retail wait. Staff never wait.",
+    "Recheck of the night's server changes from the test bot runs (2026-12-08, tests): each one was checked again against the retail client's traces, its own functions and the game data. The changes with retail proof stay; the bot parts that copied the server's rules were removed, and the bot now replays the retail client's own records.",
+    "Weapon swap, sheathe and hatchet throw fixes for the action-list runner (2026-12-07, tests and an offline replay of the fourth live test): the option a weapon key puts in use follows the gear, so weapon keys and the sheathe key work after a swap and a new weapon no longer reads the old one's tags; a click while aiming a hatchet starts the throw only; a group clear and a set of its tag at the same time keep the tag; an animation variant needs its base's tags.",
     "Virtual inputs and the client's own next step in the action-list runner (2026-12-07, tests and an offline replay of a live play): the runner reads the game's virtual inputs as the client does, an attack key held after its release no longer fills the next-attack buffer, and the server takes the client's named next step when the game's action lists allow it from the server's state.",
     "Supply crate press with the action-list runner (2026-12-07, tests only): the server no longer puts the weapon away itself for a gather by hand, a talk or a lore note (the player's own action lists do it; a crafting station, a revive and a trigger keep the server's put-away), and an interaction ends when the client's input records stop asking for it, so the next press starts it again and is not taken as a repeat. Tests: `a_press_after_the_inputs_stopped_asking_starts_the_gather_again`, `interactions_and_the_inventory_put_the_drawn_weapon_away_and_give_it_back`.",
     "Action-list runner fixes (2026-12-06, tests and offline replays, not deployed): the runner is the only player animation path; a second walk per record; the exact frame clock; cooldowns and spell places inside a record; one record per hit (from the game program); hit windows from the animation's start (Wind Chill 11 hits); the sheathe key in its own record; prone draws by the lists only; the blunderbuss spread by aim, target lock and Nine effect; the blunderbuss blast's own shot, damage and reach, with no second hit; a melee hit's window from its start record; a block pressed again in its end; the patrol gate counts a moved path point where the mob goes; a bot walk test that is the same each time; the patrol order of the spawner's path policy; a mob goes on from the end of a partial way; a sheathed bow or gun draws into its hip shot; the blunderbuss aims; one hit for a staff cast; every shot and range from the content tables; the stamina after a dodge checked against retail; an action ends in the record its stop holds; value tests in the client's float step; every cost and cooldown row in the lists; 242 more sequences linked; a playing animation keeps its row; only a loop on the first layer loops; a client clock that runs ahead of the server's is flagged; a bow or musket shot plays the animation that fired it; the test blunderbuss fires its spread shots as retail; a musket press with the aim up fires; Stopping Power's cooldown only from its own shot; the ground under capitals by the client's own cookie rule; the replay compares only the client's own states.",
@@ -5917,6 +6051,6 @@
     "Slayer engine gap closure and live-replay metrics (2026-12-06, tests and offline live replay): add body distance and per-weapon REPL take-over rate sections to sim live-replay and log weapon_item, weapon_drawn and tags on runner layers; step cage_runner before TrackedBody to eliminate one-record lag; implement 14 missing EngineTests (ActionConditionEquipLoadCategory, IfCanBreakReaction, CameraCharacterAngle, IfAmmoLoaded, IfManaValue, IfDamaged, IfDamagedByPowerLevel, IfIsLoadoutOpen, IfVelocity, IfOnRoad, IfMusicalPerformanceState, IfFishingIsInState, IfForcingMountWalk, ifInput); wire ability tags and applies_on_enter status effects (Sprint_Delay_Timer, etc.) into the runner; track all three main-hand weapon slots and SetActiveWeapon in CageRunner; enforce cross-scope grid rules and pass>0 activation rechecks in resolve_pass; filter fragmentless upper layers in cage_due (cutting play-20261205g own states from 51,110 to 233); add HipAim priority in PlayerSlayer::rank, CageRunner::start_server_action for server-started reactions, and runner-fed card_movement for remote viewers (play-20261204 runner misses 1,100 to 684; 522 nw-content + 272 nw-sim-core + 2,127 sim tests with runner on + 3 walk_map tests, clippy -D warnings)."
   ],
   "clientBuild": "25810808",
-  "updated": "2026-12-07",
+  "updated": "2026-12-08",
   "lastCommit": "76baa6a6"
 }

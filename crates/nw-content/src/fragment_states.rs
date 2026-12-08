@@ -7,7 +7,10 @@
 //! number, whose compiled condition holds), and no game data file holds the relation (findings
 //! `2026-12-03-cage-engine.md` of the research repository, sections 3 and 7). This table is its
 //! measured result in the retail captures: a fragment plays in one state in 99.85 % of 1.42 M
-//! starts, with 0 misses against the client traces of 2026-12-03. States are counted from 0, as
+//! starts, with 0 misses against the client traces of 2026-12-03. The table has a row for each
+//! state that holds at least 1 % of a fragment's starts on a layer: `Idle` plays in state 30,
+//! and in state 23 when it is the talk case of `CommittedInteraction` (1,773 starts, 1.4 %;
+//! live 2026-12-08: the client kept 23 there). States are counted from 0, as
 //! the client counts (the wire number less one). Layer 0 holds states 0 to 30, layer 1 states
 //! 32 to 44 (44: no upper-body action), layer 2 state 45, layer 3 state 31 (Observed: each
 //! state's own code names its number and layer).
@@ -42,16 +45,16 @@ pub struct FragmentState {
     pub layer: u8,
     /// The state, counted from 0.
     pub state: u8,
-    /// Its retail starts on that layer.
+    /// Its retail starts on that layer in `state`.
     pub starts: u64,
-    /// The share of those starts in `state`.
+    /// The share of its retail starts on that layer that are in `state`.
     pub share: f32,
 }
 
 /// The table.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct FragmentStates {
-    /// One row per fragment and layer.
+    /// One row per fragment, layer and state.
     pub fragments: Vec<FragmentState>,
 }
 
@@ -87,6 +90,14 @@ impl FragmentStates {
             .max_by_key(|row| row.starts)
             .map(|row| (row.layer, row.state))
     }
+
+    /// True when retail played fragment `fragment` (any case) in state `state` of layer `layer`.
+    #[must_use]
+    pub fn plays_in(&self, fragment: &str, layer: u8, state: u8) -> bool {
+        self.fragments.iter().any(|row| {
+            row.layer == layer && row.state == state && row.fragment.eq_ignore_ascii_case(fragment)
+        })
+    }
 }
 
 #[cfg(test)]
@@ -104,5 +115,19 @@ mod tests {
         assert_eq!(table.of("idle"), Some((0, 30)));
         assert_eq!(table.of("Aim"), Some((2, 45)), "the layer of most starts");
         assert_eq!(table.of("Dance"), None);
+    }
+
+    #[test]
+    fn a_fragment_plays_in_every_state_the_table_has_a_row_for() {
+        const TABLE: &str = r#"{"fragments": [
+            {"fragment": "Idle", "layer": 0, "state": 23, "starts": 1773, "share": 0.014},
+            {"fragment": "Idle", "layer": 0, "state": 30, "starts": 126278, "share": 0.986}
+        ]}"#;
+        let table = FragmentStates::parse(TABLE).expect("table");
+        assert_eq!(table.of("Idle"), Some((0, 30)), "the state of most starts");
+        assert!(table.plays_in("idle", 0, 23));
+        assert!(table.plays_in("Idle", 0, 30));
+        assert!(!table.plays_in("Idle", 0, 25));
+        assert!(!table.plays_in("Idle", 1, 23));
     }
 }

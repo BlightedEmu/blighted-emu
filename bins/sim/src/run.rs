@@ -870,19 +870,11 @@ pub type WorldParts = (WorldSettings, CombatSettings, Arc<[Option<SpawnAi>]>);
 pub fn world_parts(config: &SimConfig, level: &LoadedLevel) -> Result<WorldParts, RunError> {
     let world_file = level.ground.terrain();
     let level_spawns = spawns_of_level(&config.level, &world_file.vitals);
-    let scripted_at: Vec<[f32; 3]> = level
-        .content
-        .dungeon_scripts
-        .game_mode(&config.level)
-        .filter(|_| config.role == SimRole::OpenMap)
-        .map(|script| {
-            script
-                .encounters
-                .iter()
-                .map(|encounter| encounter.position)
-                .collect()
-        })
-        .unwrap_or_default();
+    let scripted_at = if config.role == SimRole::OpenMap {
+        script_encounter_places(&level.content.dungeon_scripts, &config.level)
+    } else {
+        Vec::new()
+    };
     let scripted =
         config.role == SimRole::Instance && level.content.dungeon_scripts.has_level(&config.level);
     let all_ai = resolve_ai(world_file, &level.mob_ai);
@@ -931,6 +923,24 @@ pub fn world_parts(config: &SimConfig, level: &LoadedLevel) -> Result<WorldParts
     let combat =
         config.combat_settings(Arc::clone(&level.combat), spawns, Arc::clone(&level.mob_ai));
     Ok((world, combat, spawn_ai))
+}
+
+/// The places of the encounters of every script on `level`: the level's own script (the open
+/// map runs it and spawns their mobs) and the scripts of the instances on the same level (an
+/// instance sim runs them). The open map leaves the encounter spawns of their groups out.
+/// Observed (retail `12a_msq_24_defeatgawain` ledger): `Lost_Monarch`, the boss of the
+/// `QuestGawain` encounter at 6856.2 2932.4, shows only inside the trial (139.9 to 312.4 s);
+/// before and after it only `Lost_Knight_Bow_12MB05` and `Lost_Knight_Tank_12MB05` stand there.
+/// Live 2026-12-08: the open map spawned the trial's two Lost Monarchs at its door, and they hit
+/// players outside it.
+fn script_encounter_places(scripts: &DungeonScripts, level: &str) -> Vec<[f32; 3]> {
+    scripts
+        .game_modes
+        .values()
+        .filter(|script| script.level == level)
+        .flat_map(|script| &script.encounters)
+        .map(|encounter| encounter.position)
+        .collect()
 }
 
 /// How near a script encounter a plain level spawn (not `IsEncounter`) of a mob of that
@@ -1067,6 +1077,55 @@ mod tests {
     use nw_world::dungeon_scripts::{Target, TargetMob};
 
     use super::*;
+
+    /// Retail `12a_msq_24_defeatgawain` (see [`script_encounter_places`]): the open map leaves
+    /// out the `QuestGawain` trial's Lost Monarchs at its altar and keeps the Lost Knights that
+    /// stand there in the open world.
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn the_open_map_leaves_the_soul_trial_boss_to_its_instance() {
+        use nw_world::dungeon_scripts::OPEN_WORLD_LEVEL;
+        /// The `QuestGawain` encounters' place (data, build 25810808).
+        const GAWAIN_ALTAR: [f32; 2] = [6_856.175, 2_932.424_3];
+        /// The reach of the retail ledger's mob list around the altar.
+        const NEAR_M: f32 = 40.0;
+        /// The vitals of both encounters' boss (`lost_monarch_instance` and its daily form).
+        const LOST_MONARCHS: [&str; 1] = ["Lost_Monarch"];
+        const LOST_KNIGHTS: [&str; 2] = ["Lost_Knight_Bow_12MB05", "Lost_Knight_Tank_12MB05"];
+        let layout = nw_content::layout::repo_layout();
+        let scripts = DungeonScripts::load(&layout).expect("dungeon scripts file");
+        let world = nw_world::WorldFile::load(&layout, OPEN_WORLD_LEVEL).expect("world file");
+        let places = script_encounter_places(&scripts, OPEN_WORLD_LEVEL);
+        let near: Vec<&VitalsSpawn> = world
+            .vitals
+            .iter()
+            .filter(|spawn| {
+                (spawn.position[0] - GAWAIN_ALTAR[0]).hypot(spawn.position[1] - GAWAIN_ALTAR[1])
+                    <= NEAR_M
+            })
+            .collect();
+        let kept = |names: &[&str]| -> (usize, usize) {
+            let crcs: Vec<u32> = names.iter().map(|name| lowercase_crc32(name)).collect();
+            let of_names: Vec<&&VitalsSpawn> = near
+                .iter()
+                .filter(|spawn| crcs.contains(&spawn.vitals_id))
+                .collect();
+            let kept = of_names
+                .iter()
+                .filter(|spawn| !crate::mobs::in_scripted_group(spawn, &places))
+                .count();
+            (of_names.len(), kept)
+        };
+        let (monarchs, monarchs_kept) = kept(&LOST_MONARCHS);
+        assert!(
+            monarchs > 0,
+            "the level spawns the trial's boss at its altar"
+        );
+        assert_eq!(monarchs_kept, 0, "no Lost Monarch stands in the open world");
+        let (knights, knights_kept) = kept(&LOST_KNIGHTS);
+        assert!(knights > 0, "the Lost Knights stand near the altar");
+        assert_eq!(knights_kept, knights, "every Lost Knight stays");
+    }
 
     /// Glacial Tarn's `LothBoss` (data, build 25810808): the encounter at 873.92 867.95 spawns
     /// Commander Loth; the level also holds two plain spawns of him 2.8 m from it, which go, and

@@ -517,7 +517,10 @@ impl SimWorld {
                 }
                 self.activate(entity, true);
             }
-            ArenaClientMsg::TeleportIntoDungeon { .. } => self.teleport_in(entity, now_ms),
+            ArenaClientMsg::TeleportIntoDungeon { .. } => {
+                tracing::debug!(?entity, "teleport into the instance asked (946)");
+                self.teleport_in(entity, now_ms);
+            }
             ArenaClientMsg::ForfeitArena { .. } => self.exit_instance(entity),
         }
     }
@@ -635,13 +638,29 @@ impl SimWorld {
     }
 
     /// Asks the director for the instance of the selected game mode (5037 or interaction 72).
+    ///
+    /// A press at the door (interaction 72) of the game mode of a held reservation answers the
+    /// activation again: the client goes on to its 946 (retail: the 946 came 2.4 s after the
+    /// 6776). Live 2026-12-08: mobs hit a player at the `QuestGawain` door in those seconds, no
+    /// 946 came, and every later press found the reservation and did nothing until relog.
     fn activate(&mut self, entity: Entity, remote: bool) {
         let content = std::sync::Arc::clone(&self.content);
         let Some(player) = self.world.get::<Player>(entity) else {
             return;
         };
-        // The 5037 that comes with the 946 finds the instance given.
-        if player.arena.waiting || player.arena.reservation.is_some() || self.instance_sim {
+        if player.arena.waiting || self.instance_sim {
+            return;
+        }
+        if let Some(reservation) = &player.arena.reservation {
+            // The 5037 that comes with the 946 finds the instance given.
+            let again = !remote
+                && player.arena.transfer.is_none()
+                && player.arena.selected == Some(reservation.crc);
+            if again {
+                let number = player.number;
+                self.answer_activation(entity, number, ActivateResponse::Success);
+                self.push_arena_change(entity);
+            }
             return;
         }
         let Some(mode) = player
@@ -1099,6 +1118,31 @@ impl SimWorld {
             self.queue_arrived(entity, number, from_match);
         }
         self.push_arena_change(entity);
+    }
+
+    /// The instance `instance` ended: a player who holds a reservation of it and did not go in
+    /// loses it, so its next activation asks the director again.
+    pub(super) fn reservations_ended(&mut self, instance: Uuid) {
+        let mut query = self.world.query::<(Entity, &mut Player)>();
+        let ended: Vec<Entity> = query
+            .iter_mut(&mut self.world)
+            .filter_map(|(entity, mut player)| {
+                let arena = &mut player.arena;
+                let held = arena.transfer.is_none()
+                    && arena.record.stay.is_none()
+                    && arena
+                        .reservation
+                        .as_ref()
+                        .is_some_and(|reservation| reservation.instance == instance);
+                held.then(|| {
+                    arena.reservation = None;
+                    entity
+                })
+            })
+            .collect();
+        for entity in ended {
+            self.push_arena_change(entity);
+        }
     }
 
     /// Puts the change of `entity`'s arena state in its next bundle.
@@ -1858,4 +1902,117 @@ pub(super) mod tests {
     const MANY_PLAYERS: usize = 10;
     /// Past the retry wait of a taken handoff in the test settings.
     const AFTER_RETRY_MS: u64 = 60_000;
+
+    /// The facet entity of the test trial's door.
+    const DOOR: u64 = 0x0a81_3ad3_d0ab_769b;
+    /// The test instance of the door tests.
+    const DOOR_INSTANCE: Uuid = Uuid::from_u128(9);
+
+    /// An open world whose level has the test trial's door, with the player in it.
+    fn world_with_door() -> SimWorld {
+        let mut open = crate::world::tests::world_with_spawns(Vec::new());
+        open.content = std::sync::Arc::new(crate::player_content::PlayerContent {
+            instances: InstanceCatalog::build([trial()]),
+            entrances: HashMap::from([(
+                DOOR,
+                nw_content::dungeon_entrances::EntranceDoor {
+                    slice: "Dungeon/Entrance/DungeonEntrance_Trial".to_owned(),
+                    area_mode: Some(trial().id),
+                },
+            )]),
+            ..crate::player_content::PlayerContent::default()
+        });
+        crate::world::tests::join(&mut open, PLAYER, ENTRY_X);
+        open
+    }
+
+    /// The player presses `Enter` at the door (interaction 72).
+    fn press_enter(open: &mut SimWorld) {
+        let entity = open.player_by_number(PLAYER).expect("player");
+        let request = InteractionRequest {
+            target: [0; nw_messages::RAW_ID_LEN],
+            target_entity: DOOR,
+            interaction: 1,
+            kind: kind::ENTER_DUNGEON,
+            gatherable: None,
+        };
+        assert!(open.instance_interaction(entity, PLAYER, request, b""));
+    }
+
+    /// The director grants the door's instance to the player.
+    fn grant(open: &mut SimWorld) {
+        let entity = open.player_by_number(PLAYER).expect("player");
+        let character = open.world.get::<Player>(entity).expect("player").character;
+        open.instance_reply(
+            &crate::world::tests::connection(PLAYER),
+            Ok(InstanceReply::Granted {
+                instance: DOOR_INSTANCE,
+                sim: crate::world::tests::slot("inst-1"),
+                phase: PHASE,
+                members: vec![character],
+                opened: true,
+            }),
+        );
+    }
+
+    fn activated(messages: &[ServerMessage]) -> bool {
+        messages.contains(&ServerMessage::Arena(ArenaServerMsg::ActivateResult {
+            header: SimWorld::arena_header(PLAYER),
+            response: ActivateResponse::Success,
+        }))
+    }
+
+    /// Live 2026-12-08 (`QuestGawain`): the player was granted its trial but no 946 came (mobs
+    /// hit it in the seconds before the teleport), and every later press did nothing. A press
+    /// at the door of a held reservation answers the activation again, with no new request,
+    /// and the 946 that follows takes the player in.
+    #[test]
+    fn a_second_press_at_the_door_of_a_held_trial_answers_again_and_the_946_enters() {
+        use crate::world::tests::NOW;
+        let mut open = world_with_door();
+        press_enter(&mut open);
+        assert_eq!(open.take_instance_requests().len(), 1);
+        grant(&mut open);
+        assert!(activated(&arena_messages(&mut open, NOW)));
+        // No 946: the client cancelled its teleport. The next press answers again.
+        press_enter(&mut open);
+        assert!(open.take_instance_requests().is_empty());
+        assert!(activated(&arena_messages(&mut open, NOW + 1)));
+        let header = SimWorld::arena_header(PLAYER);
+        let who = crate::world::tests::connection(PLAYER);
+        open.arena_call(
+            &who,
+            ArenaClientMsg::TeleportIntoDungeon { header },
+            NOW + 1,
+        );
+        crate::world::tests::tick(&mut open, NOW + 2);
+        let entered = crate::world::tests::tick(&mut open, NOW + 2 + PHASING_BEFORE_HANDOFF_MS);
+        assert_eq!(entered.handoffs.len(), 1);
+        let stay = entered.handoffs[0]
+            .offer
+            .progression
+            .arena
+            .stay
+            .clone()
+            .expect("stay");
+        assert_eq!(stay.instance, DOOR_INSTANCE);
+    }
+
+    /// A reservation of an instance that ends before the player went in goes with it: the
+    /// next press at the door asks the director again.
+    #[test]
+    fn the_end_of_a_held_instance_frees_the_door_for_a_new_request() {
+        use crate::world::tests::NOW;
+        let mut open = world_with_door();
+        press_enter(&mut open);
+        assert_eq!(open.take_instance_requests().len(), 1);
+        grant(&mut open);
+        arena_messages(&mut open, NOW);
+        open.entrance_news(nw_bus::EntranceRunNews::Ended {
+            instance: DOOR_INSTANCE,
+        });
+        press_enter(&mut open);
+        assert_eq!(open.take_instance_requests().len(), 1);
+        assert!(!activated(&arena_messages(&mut open, NOW + 1)));
+    }
 }

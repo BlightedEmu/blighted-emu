@@ -683,7 +683,9 @@ pub enum Traversal {
 }
 
 impl Traversal {
-    fn of(name: &str) -> Option<Self> {
+    /// The type of the `TraversalType` text `name`.
+    #[must_use]
+    pub fn of(name: &str) -> Option<Self> {
         match name {
             "stepup" => Some(Self::StepUp),
             "vault" => Some(Self::Vault),

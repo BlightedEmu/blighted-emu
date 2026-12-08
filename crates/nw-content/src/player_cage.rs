@@ -70,9 +70,6 @@ pub struct CageAction {
     /// `Priority`: the client's queue starts the higher first; 0 when the action names none.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub priority: i32,
-    /// `ServerStarted`: only the server starts it.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub server_started: bool,
 }
 
 const fn is_zero(value: &i32) -> bool {
@@ -204,10 +201,7 @@ mod tests {
                     ..GridAction::default()
                 }],
                 list: AbilityList::default(),
-                engine: vec![CageAction {
-                    priority: 2,
-                    server_started: true,
-                }],
+                engine: vec![CageAction { priority: 2 }],
             }],
             tag_groups: vec![TagGroup {
                 name: "Posture".to_owned(),

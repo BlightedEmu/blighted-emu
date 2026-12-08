@@ -271,7 +271,6 @@ pub fn build_cage(
                         .find(|action| action.name == listed.name)
                         .map(|action| CageAction {
                             priority: action.priority,
-                            server_started: action.server_started,
                         })
                         .unwrap_or_default()
                 })
@@ -448,13 +447,7 @@ mod tests {
         );
         assert_eq!((report.lists, report.actions, report.rules), (2, 2, 1));
         assert_eq!(table.player_settings, ["LockedStrafeMovement"]);
-        assert_eq!(
-            table.lists[0].engine,
-            [CageAction {
-                priority: 5,
-                server_started: true,
-            }]
-        );
+        assert_eq!(table.lists[0].engine, [CageAction { priority: 5 }]);
         assert_eq!(
             table.reactions,
             [reaction],

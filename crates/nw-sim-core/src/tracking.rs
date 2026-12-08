@@ -909,6 +909,27 @@ impl TrackedBody {
         self.character.set_blocks_not_aims(blocks_not_aims);
     }
 
+    /// The player's runner plays `Idle` on its base layer ([`Character::set_base_idle`]).
+    pub const fn set_base_idle(&mut self, base_idle: bool) {
+        self.character.set_base_idle(base_idle);
+    }
+
+    /// The traversal action the player's runner runs, with its vault clip
+    /// ([`Character::set_traversal`]).
+    pub fn set_traversal(
+        &mut self,
+        traversal: Option<nw_formats::mannequin_motion::Traversal>,
+        vault_clip: crate::character::VaultClip,
+    ) {
+        self.character.set_traversal(traversal, vault_clip);
+    }
+
+    /// The direction of the body's motion (a unit vector in the ground plane): the way its
+    /// traversal detection looks ([`crate::traversal::TraversalFacts::ahead`]).
+    pub const fn heading(&self) -> [f32; 2] {
+        self.character.heading()
+    }
+
     /// Its equip load category.
     pub const fn equip_load(&self) -> EquipLoad {
         self.character.equip_load()

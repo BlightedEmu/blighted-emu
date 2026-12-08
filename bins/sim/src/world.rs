@@ -28,6 +28,7 @@ use nw_bus::{
 };
 use nw_content::mutations::MutationCatalog;
 use nw_content::recipe_cooldowns::{CooldownCount, RecipeCooldownCounts};
+use nw_formats::mannequin_motion::Traversal;
 use nw_messages::client_input::{
     CRAFTING_STATION_KIND, GATHER_KIND, LOOT_KIND, LORE_KIND, PLAY_CINEMATIC_VIDEO_KIND,
     REVIVE_PLAYER_KIND, TALK_KIND, TOWN_BOARD_KIND, TRIGGER_KIND, WAR_BOARD_KIND,
@@ -35,9 +36,7 @@ use nw_messages::client_input::{
 };
 use nw_messages::entity_ids::IdHolder;
 use nw_messages::items::{FIRST_VERSION, FullList};
-use nw_messages::paperdoll::slot::{
-    CHEST, FEET, HANDS, HEAD, LEGS, OFF_HAND_OPTION_1, OFF_HAND_OPTION_3, QUICK_SLOT_1,
-};
+use nw_messages::paperdoll::slot::QUICK_SLOT_1;
 use nw_messages::{
     ABILITY_COMPONENT, ATTRIBUTE_COMPONENT, Adopted, BundleGroup, BundleMember, ClientFacetMsg,
     ClientInputMsg, ConsumableCooldown, CooldownChange, CooldownMap, CooldownsState, CurrencyState,
@@ -50,7 +49,8 @@ use nw_messages::{
     put_looking_through_loadout, put_member,
 };
 use nw_messages::{SyncExecuteEntitiesMsg, TriggerAddress};
-use nw_sim_core::cage_runner::{CageRunner, RunnerSide};
+use nw_sim_core::cage_runner::CageRunner;
+use nw_sim_core::equip_load::EQUIP_LOAD_SLOTS;
 use nw_sim_core::{
     AmongCharacters, CellBounds, CellGrid, CellOwners, Dice, Footing, Ground, GroundCheck, Health,
     Interest, LevelGround, MobState, Motion, MotionState, MoveLimits, MoveRefusal, Position,
@@ -212,7 +212,8 @@ use gathering::{GATHERABLE_ENTITY_BASE, KeptGathers, Nodes, OpenGather};
 use gear::{Gear, HandMove, ItemReason, unix_ns};
 use level_assets::{ASSET_ENTITY_BASE, AssetViews, asset_gde_ref, spell_gde_ref};
 use level_flow::{AchievementRules, LevelFlow};
-pub(crate) use live_replay::{ANCHOR_FROM_M, ReplayCharacter, ReplayRecord, SentState};
+pub(crate) use live_replay::{ANCHOR_FROM_M, SentState};
+pub use live_replay::{ReplayCharacter, ReplayRecord};
 use members::{
     CARD_REFRESH_BUNDLES, EntityKind, MobCard, OwnCard, OwnClock, OwnPlaces, OwnTeleport, OwnTick,
     StateNumber, bundles, card_of, log_mob_group, log_player_card, log_player_state, mob_group,
@@ -265,23 +266,8 @@ use nw_messages::FRAG_TAGS_LEN;
 use nw_messages::raw_id_of_entity;
 use nw_protocol::store_api::StoreTable;
 
-/// The paperdoll slots whose items count toward the equip load: the armor and the off hand (a
-/// shield; Inferred, no capture shows its weight counted or not). The main-hand weapons do not
-/// count (live 2026-11-17: the Musketeer kit's light armor weighs 100.6 and its rapier and musket
-/// 95, the Ranger kit's medium armor 178.4 and its spear and bow 120; both clients dodged as
-/// their armor, light and medium, and with the weapons the server played the medium and heavy
-/// dodges. The tutorial swordsman's heavy armor alone, 268.5, is slow as retail's dodges were).
 /// Degrees in a full turn.
 const FULL_TURN_DEG: f32 = 360.0;
-const EQUIP_LOAD_SLOTS: [u32; 7] = [
-    HEAD,
-    CHEST,
-    HANDS,
-    LEGS,
-    FEET,
-    OFF_HAND_OPTION_1,
-    OFF_HAND_OPTION_3,
-];
 
 /// How long a bow's or a gun's camera glides back out to its boom after the aim's release, ms
 /// (Observed in the retail tutorial musket aims: from 1 m back to 5 m in about 0.6 s; the
@@ -399,6 +385,18 @@ const MAX_INPUT_FRAME_S: f32 = 0.05;
 /// holds it on. While one runs, the right-click is a block and the body takes the block pace
 /// ([`nw_sim_core::Character::set_blocks_not_aims`]).
 const BLOCK_ACTIONS: [&str; 2] = ["Block_UpperBody", "Block_Continue_UpperBody"];
+/// The player action that plays `Idle` on the base layer (`playeractions_*.actionlist`). Live
+/// replay `test-20261208c`: it ran in 2,928 of the 2,929 records whose base layer played `Idle`
+/// and in none of the others.
+const IDLE_ACTION: &str = "Idle";
+/// The traversal actions of `playeractions_traversal.actionlist` that climb the body, and their
+/// types. `StepUp_Automatic` is the walk's own step-up ([`nw_sim_core::Character`]'s automatic
+/// step-up), not a climb.
+const TRAVERSAL_ACTIONS: [(&str, Traversal); 3] = [
+    ("Vault", Traversal::Vault),
+    ("Mantle", Traversal::Mantle),
+    ("StepUp", Traversal::StepUp),
+];
 
 /// The weapon in a player's hand as one record of its moves reads it: the stance of the item
 /// and whether it is out (the attack key changes that from its own record on, before the hand
@@ -1010,13 +1008,11 @@ struct Player {
     aim_camera_until_ms: Option<u64>,
     /// The number of its ALC states from that counter ([`StateNumber`]).
     state_number: Option<StateNumber>,
-    /// Its state moved on to a new number between ticks ([`remote_now`]): the next tick's own
-    /// state carries that step, and the tick steps it no more.
-    state_stepped: bool,
-    /// The ALC fields frozen when its state moved on to its number ([`SimWorld::step_state`]):
-    /// every state of that number (at the half tick and the full tick) carries the same snapshot
-    /// to viewers so a newer input arriving in between never tears `sequence_s`, `posture`,
-    /// `flags`, `facing`, `view`, `stamina`, or `place` away from `state_number`.
+    /// The ALC fields frozen when its state moved on to its number at the tick
+    /// ([`SimWorld::step_state`]): the tick's state and its copy at the half tick ([`remote_now`])
+    /// carry the same snapshot to viewers, so a newer input arriving in between never tears
+    /// `sequence_s`, `posture`, `flags`, `facing`, `view`, `stamina`, or `place` away from
+    /// `state_number`.
     state_snapshot: Option<StateSnapshot>,
     /// The view angles of its newest input: where other players see it look.
     view: Option<LookDir>,
@@ -1418,6 +1414,9 @@ pub struct SimWorld {
     walked_floor: walked_floor::WalkedFloor,
     /// What the viewers were last sent of each player ([`replica`]).
     replica_memory: HashMap<u64, replica::ReplicaMemory>,
+    /// Every player as the players who see it got it at the last tick: the half tick sends their
+    /// states again ([`remote_now`]).
+    tick_replicas: HashMap<u64, Replica>,
     /// Where the mobs stood in the last moments: where a swing may find them.
     mob_trails: mob_trail::MobTrails,
     me: SimSlot,
@@ -1641,7 +1640,6 @@ fn player_runner(data: &nw_content::combat::CombatData) -> CageRunner {
         Arc::clone(data.player_cage()),
         data.player_sequences().slayer_shared().unwrap_or_default(),
         Arc::clone(data.fragment_states()),
-        RunnerSide::Server,
     )
 }
 
@@ -1830,6 +1828,7 @@ impl SimWorld {
             deaths: Vec::new(),
             walked_floor: walked_floor::WalkedFloor::default(),
             replica_memory: HashMap::new(),
+            tick_replicas: HashMap::new(),
             mob_trails: mob_trail::MobTrails::default(),
             combat_messages: Vec::new(),
             afk_removals: Vec::new(),
@@ -2626,7 +2625,16 @@ impl SimWorld {
         // The newest record past the server's time: its counter and frame time.
         let mut clock_ahead = None;
         for (record, seen) in records.iter().zip(views).rev() {
-            let Some(mut input) = crate::camera::track_input(record, seen) else {
+            // A drawn weapon with the pad's strafe camera on strafes the stick as the keys
+            // strafe (Inferred from the setting, `g_PlayerSetting_StrafeCamera_Alternate`;
+            // the body faces the camera with a drawn weapon, `nw_sim_core::Character::set_faces_camera`);
+            // with the setting off, the unchanged client's, the stick runs where it points.
+            let stick_strafes = weapon.is_some_and(|weapon| weapon.drawn)
+                && self.cage_runner.setting_on(
+                    player.slayer.settings(),
+                    nw_sim_core::cage_runner::GAMEPAD_STRAFE_SETTING,
+                );
+            let Some(mut input) = crate::camera::track_input(record, seen, stick_strafes) else {
                 // No view angles: the test client's point, with no counter (0 in every record).
                 if let Some(camera) = seen.camera {
                     read_any = true;
@@ -2804,6 +2812,24 @@ impl SimWorld {
                 .iter()
                 .any(|action| self.cage_runner.runs(player.slayer.cage_state(), action));
             player.tracked.set_blocks_not_aims(blocking);
+            // The base layer's `Idle` stands a body with no movement key.
+            let base_idle = self
+                .cage_runner
+                .runs(player.slayer.cage_state(), IDLE_ACTION);
+            player.tracked.set_base_idle(base_idle);
+            // The runner's traversal action (`Vault`, `Mantle`, `StepUp`) climbs the body over the
+            // obstacle its `IfTraversal` read, with the vault clip it plays: the body follows the
+            // action, as the client's own does (client trace `test-20261208f` record 61454: the
+            // client played `Mantle_Low` where ours ran `Jump`, its `IfTraversal` unanswered).
+            let traversal = TRAVERSAL_ACTIONS
+                .iter()
+                .find(|(action, _)| self.cage_runner.runs(player.slayer.cage_state(), action))
+                .map(|&(_, traversal)| traversal);
+            let vault_clip = plays
+                .iter()
+                .find_map(|play| nw_sim_core::VaultClip::of(&play.fragment))
+                .unwrap_or_default();
+            player.tracked.set_traversal(traversal, vault_clip);
             // The running fragments' `ForceStrafeNav`, `ForceWalk` and ability aim view hold the
             // body in the strafe, with no sprint, as the client's own ([`abilities::AbilityRun`]).
             // An ability's aim view holds the strafe as `ForceStrafeNav` does: the game's
@@ -3051,6 +3077,14 @@ impl SimWorld {
             }
         }
         self.note_placement(entity, now_ms);
+        // The social service hears the new place at once, before the client's next voice call:
+        // the save round's update comes up to its interval later. Live 2026-12-08: after a
+        // recall the 405 listed the channels of the place before it, the service refused their
+        // joins near the new place, and the client showed its voice channel failure.
+        let sim = self.me.id.clone();
+        if let Some(view) = self.social_player_of(entity, &sim) {
+            self.social_inputs.push(nw_bus::SocialInput::Updated(view));
+        }
     }
 
     /// Removes a player.
@@ -5616,16 +5650,13 @@ impl SimWorld {
         let own: HashSet<u64> = everyone.iter().map(|(number, _)| *number).collect();
         let mut cards: HashMap<u64, MobCard> = HashMap::new();
         // The state numbers and the actions move on to this tick: the own state and the players
-        // who see it get the same. A state that moved on at the half tick is this tick's: its
-        // own state goes now.
+        // who see it get the same, and the half tick sends that state again ([`remote_now`]).
         for (mut player, body) in self
             .world
             .query::<(&mut Player, &Body)>()
             .iter_mut(&mut self.world)
         {
-            if !std::mem::take(&mut player.state_stepped) {
-                Self::step_state(&mut player, body.motion.position(), now_ms, server_time);
-            }
+            Self::step_state(&mut player, body.motion.position(), now_ms, server_time);
         }
         // Every player as the players who see it get it this tick: ours at the place of their
         // state's number ([`Player::state_place`]), then the ghosts' at theirs.
@@ -5878,10 +5909,12 @@ impl SimWorld {
             .min(players.len() / MIN_PLAYERS_PER_THREAD)
             .max(1);
         if threads == 1 {
-            return near.bundles_of(&mut players).map(|bundled| Bundled {
+            let bundled = near.bundles_of(&mut players).map(|bundled| Bundled {
                 cards_seconds,
                 ..bundled
             });
+            self.tick_replicas = near.replicas;
+            return bundled;
         }
         let chunk = players.len().div_ceil(threads);
         let parts: Vec<Result<Bundled, MessageError>> = std::thread::scope(|scope| {
@@ -5902,6 +5935,7 @@ impl SimWorld {
             cards_seconds,
             ..Bundled::default()
         };
+        self.tick_replicas = near.replicas;
         for part in parts {
             let part = part?;
             bundled.outgoing.extend(part.outgoing);
@@ -6037,7 +6071,6 @@ impl SimWorld {
                     input_clock_ms: None,
                     aim_camera_until_ms: None,
                     state_number: None,
-                    state_stepped: false,
                     state_snapshot: None,
                     view: None,
                     facing: facing::Facing::default(),
@@ -7371,6 +7404,7 @@ impl Neighbourhood<'_> {
                                     log_player_card(own, number, group);
                                 } else {
                                     log_player_state(own, number, group);
+                                    player.remote_plan.copy_at_half_tick(number);
                                 }
                             }
                             group
@@ -12248,9 +12282,8 @@ mod tests {
         }
     }
 
-    /// Player 1 of `world` sends input record `counter` at `input_at`, between two ticks, and the
-    /// half tick then sends its new state to its viewers ([`SimWorld::states_now`]).
-    fn input_between_ticks(world: &mut SimWorld, counter: u16, input_at: u64) -> Vec<Outgoing> {
+    /// Player 1 of `world` sends input record `counter` at `input_at`, between two ticks.
+    fn input_between_ticks(world: &mut SimWorld, counter: u16, input_at: u64) {
         const VIEW: LookDir = LookDir {
             yaw: 0.5,
             pitch: 0.2,
@@ -12265,7 +12298,6 @@ mod tests {
             .position();
         let record = camera_record(counter, at, VIEW, [0.0; 2], &standing(), &standing());
         let _ = world.move_from_input(&a, &[record], input_at);
-        world.states_now(input_at, SERVER_TIME).expect("states")
     }
 
     /// The low byte of the state numbers of player 1 that `who` got among `outgoing`.
@@ -12294,25 +12326,26 @@ mod tests {
             .collect()
     }
 
-    /// Retail timing study 2026-11-18: states of another player came on a 16 ms beat; ours came
-    /// once a tick.
+    /// Retail sent another player's states on a 16 ms beat, a new one per 30 Hz tick and each
+    /// again 16 ms later whether or not its player sent new input (2026-11-18 timing study,
+    /// 2026-12-07 capture read). Ours made a new state at the half tick when new input came, and
+    /// sent nothing for a player without new input.
     #[test]
-    fn a_new_state_goes_to_the_viewers_at_the_half_tick() {
+    fn the_half_tick_sends_the_ticks_player_state_again_and_makes_no_new_one() {
         const COUNTER: u16 = 40;
+        const HALF_TICK_MS: u64 = 16;
         let mut world = two_players();
         tick(&mut world, NOW + 33);
-        let outgoing = input_between_ticks(&mut world, COUNTER, NOW + 40);
+        input_between_ticks(&mut world, COUNTER, NOW + 40);
+        let half = world.states_now(NOW + 49).expect("states");
         let [_, low] = own_state_counter(COUNTER).to_be_bytes();
-        assert_eq!(
-            remote_ids(&world, &outgoing, &connection(2)),
-            vec![low],
-            "the new state, at the half tick"
-        );
+        let before_input = remote_ids(&world, &half, &connection(2));
+        assert_eq!(before_input.len(), 1, "the copy of the tick's state");
+        assert_ne!(before_input, vec![low], "no new state at the half tick");
         assert!(
-            states_of(&world, &outgoing, &connection(1), 1).is_empty(),
-            "the own state waits for the tick"
+            states_of(&world, &half, &connection(1), 1).is_empty(),
+            "no own state at the half tick"
         );
-        // The own state of the tick carries the same number, and the tick steps it no more.
         let next = tick(&mut world, NOW + 66);
         let own: Vec<u8> = alc_children(&states_of(&world, &next.messages, &connection(1), 1))
             .into_iter()
@@ -12323,11 +12356,20 @@ mod tests {
         assert_eq!(
             remote_ids(&world, &next.messages, &connection(2)),
             vec![low],
-            "the tick sends it again"
+            "the tick makes the new state"
+        );
+        let copy = world.states_now(NOW + 66 + HALF_TICK_MS).expect("states");
+        assert_eq!(
+            remote_ids(&world, &copy, &connection(2)),
+            vec![low],
+            "the half tick sends it again without new input"
         );
         assert!(
-            input_between_ticks(&mut world, COUNTER, NOW + 70).is_empty(),
-            "an old record is no new state"
+            world
+                .states_now(NOW + 66 + HALF_TICK_MS + 1)
+                .expect("states")
+                .is_empty(),
+            "one copy a tick"
         );
     }
 
@@ -12336,9 +12378,11 @@ mod tests {
     /// 1453 came, the half tick sent its number with place A; record 1454 came before the tick,
     /// and the tick sent the same number with place B, in 24 % and 35 % of the moving states
     /// (retail, `retail-2026-11-19-towns-duels`: 2 of 57,297 moving numbers). The viewer's
-    /// client took B for the old stamp, and the other player ran in a saw-tooth.
+    /// client took B for the old stamp, and the other player ran in a saw-tooth. Now the tick
+    /// makes the state and the half tick copies it: a record that comes in between changes
+    /// neither.
     #[test]
-    fn a_state_number_keeps_its_records_place_when_the_next_record_comes_before_the_tick() {
+    fn a_states_copy_keeps_its_place_when_the_next_record_comes_before_the_half_tick() {
         use nw_sim_core::{CharacterInput, Intent};
         /// The floor of the test world, at the test players' height.
         const GROUND_M: f32 = 50.0;
@@ -12348,9 +12392,9 @@ mod tests {
         };
         /// Records run before the checked pair, so the body runs at full speed.
         const RUN_UP_RECORDS: u16 = 20;
-        /// Milliseconds from the half tick's record to the next one, both before the tick.
+        /// Milliseconds from the tick's record to the next one, both before the half tick.
         const NEXT_RECORD_MS: u64 = 12;
-        /// Milliseconds from the half tick to the tick.
+        /// Milliseconds from the tick to the half tick.
         const HALF_TICK_MS: u64 = 16;
         let keys_run = Intent::of_keys(true, false, false, false);
         let pad_run = Intent::default().with_stick(Some(STICK_FORWARD));
@@ -12430,20 +12474,20 @@ mod tests {
                     })
                     .collect::<Vec<_>>()
             };
-            let half_at = NOW + u64::from(RUN_UP_RECORDS + 1) * record_ms;
-            send(&mut world, RUN_UP_RECORDS + 1, half_at);
-            let half = world.states_now(half_at, SERVER_TIME).expect("states");
-            let half_places = places(&world, &half);
+            let tick_at = NOW + u64::from(RUN_UP_RECORDS + 1) * record_ms;
+            send(&mut world, RUN_UP_RECORDS + 1, tick_at);
+            let ticked = tick(&mut world, tick_at).messages;
+            let tick_places = places(&world, &ticked);
             assert!(
-                half_places.len() == 1 && half_places[0].1.is_some(),
-                "{device}: the half tick's state and its place: {half_places:?}"
+                tick_places.len() == 1 && tick_places[0].1.is_some(),
+                "{device}: the tick's state and its place: {tick_places:?}"
             );
-            send(&mut world, RUN_UP_RECORDS + 2, half_at + NEXT_RECORD_MS);
-            let ticked = tick(&mut world, half_at + HALF_TICK_MS);
+            send(&mut world, RUN_UP_RECORDS + 2, tick_at + NEXT_RECORD_MS);
+            let half = world.states_now(tick_at + HALF_TICK_MS).expect("states");
             assert_eq!(
                 remote_ids(&world, &half, &b),
-                remote_ids(&world, &ticked.messages, &b),
-                "{device}: the tick sends the half tick's number again"
+                remote_ids(&world, &ticked, &b),
+                "{device}: the half tick sends the tick's number again"
             );
             let seq_rel = |world: &SimWorld, outgoing: &[Outgoing]| {
                 alc_children(&states_of(world, outgoing, &b, 1))
@@ -12452,14 +12496,14 @@ mod tests {
                     .map(|(_, bytes)| bytes)
             };
             assert_eq!(
-                places(&world, &ticked.messages),
-                half_places,
-                "{device}: the number keeps its record's place"
+                places(&world, &half),
+                tick_places,
+                "{device}: the copy keeps its record's place"
             );
             assert_eq!(
-                seq_rel(&world, &ticked.messages),
                 seq_rel(&world, &half),
-                "{device}: the number keeps its record's sequence time too (no torn state)"
+                seq_rel(&world, &ticked),
+                "{device}: the copy keeps its record's sequence time too (no torn state)"
             );
         }
     }
@@ -12482,14 +12526,16 @@ mod tests {
             entities_in_groups(&world, &ticked.messages, &b).contains(&mob),
             "the tick sends the mob"
         );
-        let half = input_between_ticks(&mut world, COUNTER, INPUT_AT);
-        assert!(!half.is_empty(), "the player's state goes");
+        input_between_ticks(&mut world, COUNTER, INPUT_AT);
+        let half = world.states_now(INPUT_AT).expect("states");
         let seen = entities_in_groups(&world, &half, &b);
         assert!(
-            half.iter().all(|out| out.connection == b)
-                && !seen.is_empty()
-                && seen.iter().all(|number| *number == 1),
-            "the player alone: {seen:?}"
+            !seen.is_empty() && seen.iter().all(|number| *number == 1),
+            "the player's state copy alone: {seen:?}"
+        );
+        assert!(
+            !entities_in_groups(&world, &half, &connection(1)).contains(&mob),
+            "no mob state"
         );
     }
 
@@ -12565,9 +12611,7 @@ mod tests {
             let now = NOW + 33 * step;
             let ticked = tick(&mut world, now);
             let sent = states_of(&world, &ticked.messages);
-            let half = world
-                .states_now(now + HALF_TICK_MS, SERVER_TIME)
-                .expect("states");
+            let half = world.states_now(now + HALF_TICK_MS).expect("states");
             let again = states_of(&world, &half);
             if sent.is_empty() && again.is_empty() {
                 quiet += 1;
@@ -12588,11 +12632,12 @@ mod tests {
         assert!(quiet > 0, "an idle mob's copies end before its next state");
     }
 
-    /// The per-tick budget of remote states ([`replica::REMOTE_GROUPS_PER_TICK`]) holds for the
-    /// states sent at the half tick and the tick together.
+    /// In a crowd the tick sends at most [`replica::REMOTE_GROUPS_PER_TICK`] remote states
+    /// without a change, and the half tick copies the same ones: no more and no others.
     #[test]
-    fn states_at_the_half_tick_and_the_tick_share_the_budget() {
+    fn the_half_tick_copies_the_remote_states_the_tick_sent_in_a_crowd() {
         const CROWD: u64 = 40;
+        const HALF_TICK_MS: u64 = 16;
         let mut world = world_of("sim-a", settings(MANY, CROWD as u32));
         for number in 1..=CROWD {
             #[allow(clippy::cast_precision_loss, reason = "a small crowd")]
@@ -12602,46 +12647,26 @@ mod tests {
         tick(&mut world, NOW + 33);
         let viewer = connection(1);
         let others_of = |world: &SimWorld, outgoing: &[Outgoing]| {
-            entities_in_groups(world, outgoing, &viewer)
+            let mut others: Vec<u64> = entities_in_groups(world, outgoing, &viewer)
                 .into_iter()
                 .filter(|number| *number != 1)
-                .count()
+                .collect();
+            others.sort_unstable();
+            others
         };
-        // Each of the crowd moves on to a new state between two ticks, twice: the first time
-        // its slayer state starts (a change, which always goes), the second time nothing
-        // changes.
-        for (round, input_at) in [(1_u16, NOW + 40), (2, NOW + 73)] {
-            let mut between = Vec::new();
-            for number in 2..=CROWD {
-                let who = connection(number);
-                let entity = world.by_connection[&who];
-                let at = world
-                    .world
-                    .get::<Body>(entity)
-                    .expect("body")
-                    .motion
-                    .position();
-                let view = LookDir {
-                    yaw: 0.0,
-                    pitch: 0.0,
-                };
-                let record = camera_record(round, at, view, [0.0; 2], &standing(), &standing());
-                let _ = world.move_from_input(&who, &[record], input_at);
-            }
-            between.extend(world.states_now(input_at, SERVER_TIME).expect("states"));
-            let ticked = tick(&mut world, input_at + 26).messages;
-            if round == 2 {
-                let sent = others_of(&world, &between) + others_of(&world, &ticked);
-                assert!(
-                    sent <= replica::REMOTE_GROUPS_PER_TICK,
-                    "{sent} remote states in one tick"
-                );
-                assert!(
-                    others_of(&world, &between) > 0,
-                    "some went at the half tick"
-                );
-            }
-        }
+        let ticked = tick(&mut world, NOW + 66).messages;
+        let sent = others_of(&world, &ticked);
+        assert!(
+            !sent.is_empty() && sent.len() <= replica::REMOTE_GROUPS_PER_TICK,
+            "{} remote states in one tick",
+            sent.len()
+        );
+        let half = world.states_now(NOW + 66 + HALF_TICK_MS).expect("states");
+        assert_eq!(
+            others_of(&world, &half),
+            sent,
+            "the copies of the tick's states"
+        );
     }
 
     #[test]
@@ -12936,6 +12961,88 @@ mod tests {
             first_stand.is_some() && first_move.is_some() && first_stand < first_move,
             "the stand, then the sprint start: {sent:?}"
         );
+    }
+
+    /// A run let go stops: `Nav_Stop` plays its row, and `Idle` follows 0.2 s before the end of
+    /// the row, for the `IfFragmentDone` of `Nav_Stop` names no `ExitOffsetSeconds` (the client's
+    /// test is then done 0.2 s early). Retail: the commonest end of the 733 ms rows is 6 records
+    /// before their length (3,549 of 5,579), of the 1,500 ms rows too (3,309 of 9,066). With the
+    /// keyboard (forward key) and with the pad (left stick), the weapon away: the sprint's stop.
+    #[test]
+    fn a_run_let_go_goes_to_the_idle_two_tenths_before_the_end_of_the_stop() {
+        use nw_content::fragment_states::FragmentStates;
+        /// The slayer state child (slayer note).
+        const STATE: usize = 13;
+        const FIRST: u16 = 40;
+        const STAND_RECORDS: u16 = 5;
+        const RUN_RECORDS: u16 = 75;
+        const STOP_RECORDS: u16 = 75;
+        const FRAME_MS: u64 = 33;
+        /// The unarmed sprint's `Nav_Stop` row (`Stand`, `Sprint`), build 25810808.
+        const SPRINT_STOP_MS: u64 = 1_500;
+        /// The offset of an `IfFragmentDone` with no `ExitOffsetSeconds`. Observed (client build
+        /// 25810808): the test's maker `FUN_142c120c0` sets 0.2 s.
+        const UNNAMED_EXIT_OFFSET_MS: u64 = 200;
+        let layout = nw_content::layout::repo_layout();
+        let states = FragmentStates::load(&layout).expect("fragment states");
+        let wire_state = |fragment: &str| {
+            let (_, state) = states.of(fragment).expect("state");
+            vec![state + 1]
+        };
+        let (stop, idle) = (wire_state("Nav_Stop"), wire_state("Idle"));
+        for (device, moving) in [("keyboard", running()), ("pad", pad_running())] {
+            let mut world = runner_world();
+            join(&mut world, 1, 0.0);
+            let a = connection(1);
+            let entity = world.by_connection[&a];
+            let at = world
+                .world
+                .get::<Body>(entity)
+                .expect("body")
+                .motion
+                .position();
+            let view = LookDir {
+                yaw: 0.0,
+                pitch: 0.3,
+            };
+            let mut now = NOW;
+            let mut sent: Vec<(u16, Vec<u8>)> = Vec::new();
+            let mut before = standing();
+            let last = FIRST + STAND_RECORDS + RUN_RECORDS + STOP_RECORDS;
+            for counter in FIRST..last {
+                let run =
+                    (FIRST + STAND_RECORDS..FIRST + STAND_RECORDS + RUN_RECORDS).contains(&counter);
+                let controls = if run { moving.clone() } else { standing() };
+                let record = camera_record(counter, at, view, [0.0; 2], &controls, &before);
+                before = controls;
+                let _ = world.move_from_input(&a, &[record], now);
+                now += FRAME_MS;
+                let out = tick(&mut world, now);
+                sent.extend(
+                    alc_children(&states_of(&world, &out.messages, &a, 1))
+                        .into_iter()
+                        .filter(|(child, _)| *child == STATE)
+                        .map(|(_, value)| (counter, value)),
+                );
+            }
+            let stopped = sent.iter().position(|(_, state)| *state == stop);
+            let rested = stopped.and_then(|from| {
+                sent[from..]
+                    .iter()
+                    .find(|(_, state)| *state == idle)
+                    .map(|(counter, _)| *counter)
+            });
+            let (from, to) = stopped
+                .map(|from| sent[from].0)
+                .zip(rested)
+                .unwrap_or_else(|| panic!("{device}: the stop, then the idle: {sent:?}"));
+            let played_ms = u64::from(to - from) * FRAME_MS;
+            let done_ms = SPRINT_STOP_MS - UNNAMED_EXIT_OFFSET_MS;
+            assert!(
+                (done_ms - FRAME_MS..done_ms + FRAME_MS).contains(&played_ms),
+                "{device}: the idle 0.2 s before the end of the stop: {played_ms} ms {sent:?}"
+            );
+        }
     }
 
     /// The gather and crafting station sequences the runner plays from the game data, against
@@ -15523,19 +15630,6 @@ mod tests {
         // 1/30 s frames in whole ms count 33 ms for 33.3: the clock no longer drifts to the floor.
         let behind = run(start_ms, start_ms, MINUTE_RECORDS);
         assert!(behind < CAUGHT_UP_MS, "{behind} ms behind after a minute");
-    }
-
-    #[test]
-    fn the_main_hand_weapons_weigh_nothing_in_the_equip_load() {
-        use nw_messages::paperdoll::slot::{
-            MAIN_HAND_OPTION_1, MAIN_HAND_OPTION_2, MAIN_HAND_OPTION_3,
-        };
-        for slot in [MAIN_HAND_OPTION_1, MAIN_HAND_OPTION_2, MAIN_HAND_OPTION_3] {
-            assert!(!EQUIP_LOAD_SLOTS.contains(&slot), "slot {slot}");
-        }
-        for slot in [HEAD, CHEST, HANDS, LEGS, FEET] {
-            assert!(EQUIP_LOAD_SLOTS.contains(&slot), "armor slot {slot}");
-        }
     }
 
     #[test]

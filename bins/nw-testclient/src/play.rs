@@ -68,19 +68,21 @@ use crate::gather::GatherNode;
 use crate::gm_help::{GmLines, gives_no_help};
 use crate::group::{GroupSeat, accept_call, convert_to_raid_call, invite_call};
 use crate::hunt::{ATTACK_FRAMES, MAX_SWINGS_WITHOUT_HIT, planar, send_input};
-use crate::own_state_check::{OwnStateCheck, OwnStateContent, OwnStateReport};
+use crate::moves::{Found, MoveRow, MovesReport, ReplayRun};
+use crate::own_state_check::{ClientPlayed, OwnStateCheck, OwnStateContent, OwnStateReport};
 use crate::pair::{INPUT_CHANNEL, PairError, session_with};
 use crate::record_walk::{ARRIVED_M, CAMERA_BOOM_M, InteractionEnd, LevelGrounds, Mover};
 use crate::rep::{Received, RepClient, RepError};
 use crate::retail_compare::{ActionKind, Compare, OWN_MOVE, RetailCards};
+use crate::retail_play::{TraceFrame, offset_of};
 use crate::udp::RepOutcome;
 use crate::view::{CombatView, InteractionAnswer, WorldView};
 use crate::walk::{WalkSettings, login_token, walk};
-use nw_messages::GameModeClientMsg;
 use nw_messages::facet::SET_CRAFTING_DETAILS_TYPE_INDEX;
 use nw_messages::facet::component::GAME_MODE_PARTICIPANT;
 use nw_messages::game_mode::MATCHMAKING_LOGIN_REQUESTED_TYPE_INDEX;
 use nw_messages::social::groups::SIEGE_WARFARE_ENDED_TYPE_INDEX;
+use nw_messages::{ClientInputMsg, GameModeClientMsg};
 use sim::world::GATHER_REACH_M;
 use sim::world::door_frames::DOOR_PASS_KIND;
 
@@ -535,6 +537,8 @@ pub struct PlayReport {
     pub retail: Compare,
     /// Its own states against the client's check ([`crate::own_state_check`]).
     pub own_state: OwnStateReport,
+    /// The rows of its moves test ([`crate::moves`]).
+    pub moves: MovesReport,
 }
 
 impl PlayReport {
@@ -599,6 +603,9 @@ impl PlayReport {
             self.retail.table()
         );
         text.push_str(&self.own_state.markdown());
+        if !self.moves.rows.is_empty() {
+            text.push_str(&self.moves.markdown());
+        }
         text
     }
 }
@@ -1695,7 +1702,53 @@ struct Player {
     /// The unspent points of the bot's last spend: it asks again only once the server shows
     /// another number.
     spent_for: Option<u32>,
+    /// The rows of its moves test ([`Act::Moves`]).
+    moves: MovesReport,
+    /// The retail client's window whose records it sends.
+    replay: Option<ReplayWatch>,
 }
+
+/// A retail client's window a bot sends again ([`Act::Moves`], [`crate::retail_play`]).
+struct ReplayWatch {
+    /// The window's label.
+    label: String,
+    /// The records still to send.
+    frames: std::collections::VecDeque<TraceFrame>,
+    /// The client's place at the window's first record.
+    start: Position,
+    /// The gap from the client's places to the bot's (x, y, height, m): set at the first
+    /// record, moved by each pull-in.
+    offset: Option<[f32; 3]>,
+    /// The bot's counter of the window's first record.
+    first_counter: Option<u16>,
+    /// When the next record is due: the record before's time plus the client's own gap.
+    due: Option<Duration>,
+    /// When the last record went out: the row waits [`REPLAY_SETTLE`] more for its last own
+    /// states.
+    sent_all: Option<Duration>,
+}
+
+impl ReplayWatch {
+    /// The client pulled its body in by `gap` (x, y, height, m): the client's later places
+    /// stand that much further on ([`crate::own_state_check::OwnStateCheck::take_pull`]).
+    fn pulled(&mut self, gap: [f32; 3]) {
+        if let Some(offset) = &mut self.offset {
+            for (part, moved) in offset.iter_mut().zip(gap) {
+                *part += moved;
+            }
+        }
+    }
+}
+
+/// Why a moves row ended with no findings: its step ended before its records were sent.
+const MOVES_CUT_SHORT: &str = "the window's step ended before its records were sent";
+/// Why a moves window was not played: no record of it holds the client's place.
+const NO_CLIENT_PLACE: &str = "no record of the window holds the client's place";
+/// The weapon a retail record names when the client held none.
+const NO_WEAPON: &str = "no weapon";
+/// How long a window's row waits after its last record for the server's own states of it
+/// (our test plan: the server answers a record within a few of its ticks).
+const REPLAY_SETTLE: Duration = Duration::from_secs(1);
 
 /// The accepts of a bot's pops ([`Act::AcceptPops`]): when the act began and the match id it
 /// accepted last.
@@ -2132,11 +2185,13 @@ impl Player {
             // The client stands at its loading screen until the server moved it.
             self.mover.halt();
         }
-        if let Some(input) = self.mover.frame(since) {
+        if self.replay.is_some() {
+            for input in self.replay_due(since) {
+                send_input(client, &input)?;
+            }
+        } else if let Some(input) = self.mover.frame(since) {
             send_input(client, &input)?;
-            self.own_check.sent(&input, self.mover.place(), |target| {
-                self.combat.asset_of(target)
-            });
+            self.own_check.sent(&input, self.mover.place(), None);
         }
         if let Some(body) = self.mover.place() {
             self.watch
@@ -2145,6 +2200,96 @@ impl Player {
         }
         self.compare.tick(since);
         played
+    }
+
+    /// Starts the window `run` ([`Act::Moves`]): the bot stands and queues the window's
+    /// records; the check keeps its findings from now on. A window with no client place is its
+    /// row at once.
+    fn start_moves(&mut self, run: &ReplayRun) {
+        if let Some(cut) = self.replay.take() {
+            self.moves.rows.push(MoveRow {
+                label: cut.label,
+                found: Err(MOVES_CUT_SHORT.to_owned()),
+            });
+        }
+        let Some(start) = run.window.start() else {
+            self.moves.rows.push(MoveRow {
+                label: run.label.clone(),
+                found: Err(NO_CLIENT_PLACE.to_owned()),
+            });
+            return;
+        };
+        self.mover.halt();
+        self.own_check.keep_events();
+        // What the check found before the window is not the window's.
+        self.own_check.take_events();
+        self.replay = Some(ReplayWatch {
+            label: run.label.clone(),
+            frames: run.window.frames.iter().cloned().collect(),
+            start,
+            offset: None,
+            first_counter: None,
+            due: None,
+            sent_all: None,
+        });
+    }
+
+    /// The window's records due at `since`, each as the bot sends it: the retail client's own
+    /// record with the bot's counter, its camera and place moved to where the bot stands, kept
+    /// by the check with the layers the client played after it. Nothing goes out before the
+    /// server placed the bot or while a teleport is open. Once all went out and
+    /// [`REPLAY_SETTLE`] passed, the window is its row with what the check found.
+    fn replay_due(&mut self, since: Duration) -> Vec<ClientInputMsg> {
+        let mut inputs = Vec::new();
+        let Some(watch) = self.replay.as_mut() else {
+            return inputs;
+        };
+        if self.teleported_to.is_some() {
+            return inputs;
+        }
+        let Some(place) = self.mover.place() else {
+            return inputs;
+        };
+        let offset = *watch
+            .offset
+            .get_or_insert_with(|| offset_of(watch.start, place));
+        while !watch.frames.is_empty() && watch.due.is_none_or(|due| since >= due) {
+            let Some(frame) = watch.frames.pop_front() else {
+                break;
+            };
+            let Some((counter, input)) = self.mover.replay_frame(since, &frame, offset) else {
+                watch.frames.push_front(frame);
+                break;
+            };
+            let first = *watch.first_counter.get_or_insert(counter);
+            let played = ClientPlayed {
+                layers: frame
+                    .expected(first)
+                    .unwrap_or([None; nw_sim_core::take_over::LAYER_COUNT]),
+                weapon: frame
+                    .record
+                    .weapon_item
+                    .clone()
+                    .unwrap_or_else(|| NO_WEAPON.to_owned()),
+            };
+            self.own_check
+                .sent(&input, self.mover.place(), Some(played));
+            inputs.push(input);
+            let next_gap = watch.frames.front().map_or(Duration::ZERO, |next| next.gap);
+            watch.due = Some(watch.due.unwrap_or(since) + next_gap);
+        }
+        if watch.frames.is_empty() {
+            let sent_all = *watch.sent_all.get_or_insert(since);
+            if since.saturating_sub(sent_all) >= REPLAY_SETTLE {
+                let label = watch.label.clone();
+                self.replay = None;
+                self.moves.rows.push(MoveRow {
+                    label,
+                    found: Ok(Found::of(self.own_check.take_events())),
+                });
+            }
+        }
+        inputs
     }
 
     /// Retail mode: a dead bot asks to respawn after [`RESPAWN_WAIT`], as a player at its
@@ -2202,7 +2347,6 @@ impl Player {
         }
         for answer in &self.answers[self.answers_taken..] {
             self.mover.answered(answer);
-            self.own_check.answered(answer);
         }
         self.answers_taken = self.answers.len();
     }
@@ -2220,6 +2364,12 @@ impl Player {
             let _ = self.combat.read(received);
             for update in self.combat.take_own_updates() {
                 self.own_check.received(&update);
+                if let Some(gap) = self.own_check.take_pull() {
+                    self.mover.pull_in(gap);
+                    if let Some(watch) = &mut self.replay {
+                        watch.pulled(gap);
+                    }
+                }
             }
             if let Some(type_index) = received.envelope.type_index() {
                 self.compare.got(type_index, since);
@@ -4041,10 +4191,10 @@ impl Player {
                         client.send_message(MESSAGE_CHANNEL, true, type_index, body)?;
                     }
                 }
+                Act::Moves(run) => self.start_moves(run),
                 Act::EndInteraction { target_entity } => {
                     self.mover.close_station();
                     if let Some(interaction) = running.interaction {
-                        self.own_check.ended(interaction);
                         Self::call(
                             client,
                             &ClientFacetMsg::CancelInteraction {
@@ -4131,6 +4281,14 @@ impl Player {
                     .map(|found| note = Some(found))
                     .map_err(|why| format!("{}: {why}", step.what))
             }),
+            Proof::Worn(slot_id, item_index) => {
+                (self.own_check.worn(*slot_id) == Some(*item_index)).then_some(Ok(()))
+            }
+            Proof::Mapped(abilities) => abilities
+                .iter()
+                .all(|(key, ability)| self.own_check.mapped(*key).contains(ability))
+                .then_some(Ok(())),
+            Proof::MovesDone => self.replay.is_none().then_some(Ok(())),
         };
         match proof {
             Some(Ok(())) => {
@@ -4163,6 +4321,15 @@ impl Player {
                     Proof::Paused => "the end of the pause".to_owned(),
                     Proof::Landed => "the server's move".to_owned(),
                     Proof::Check(_, described) | Proof::Noted(_, described) => described.clone(),
+                    Proof::Worn(slot_id, item_index) => {
+                        format!("item {item_index} in slot {slot_id} of the own paper doll")
+                    }
+                    Proof::Mapped(abilities) => {
+                        format!(
+                            "the abilities {abilities:?} on their keys in the own ability state"
+                        )
+                    }
+                    Proof::MovesDone => "the window's records sent".to_owned(),
                 };
                 let answered = self.lines[running.marks.lines..].join(" / ");
                 Ok(Some(Verdict::Broken(format!(
@@ -5186,6 +5353,8 @@ impl Player {
             character: None,
             attribute_plan,
             spent_for: None,
+            moves: MovesReport::default(),
+            replay: None,
         }
     }
 }
@@ -5257,6 +5426,7 @@ pub async fn run_play(
         game_master: player.game_master,
         retail: player.compare,
         own_state: player.own_check.report(),
+        moves: player.moves,
     })
 }
 
@@ -5576,6 +5746,88 @@ mod tests {
             !old.walks_instead_of_teleport(far),
             "the game master bot teleports"
         );
+    }
+
+    /// The newest record of `input`.
+    fn newest_record(input: &ClientInputMsg) -> nw_messages::InputRecord {
+        input.filled_records().into_iter().next().expect("a record")
+    }
+
+    /// A window plays the retail client's records with the client's own gaps, each with the
+    /// bot's next counter and the camera moved to where the bot stands; the keyboard's and the
+    /// pad's records go out as the client sent them (flags, words and stick bytes). It waits
+    /// for an open teleport, a pull-in moves the later records, and the window is its row once
+    /// the server had time for its last states. A window with no client place is a row at once.
+    #[test]
+    fn a_retail_window_goes_out_with_the_clients_timing_from_the_bots_place() {
+        use crate::retail_play::samples::{FIRST, FRAME_MS, sample_windows};
+        /// Made-up flags, stick bytes and words: the bot sends them as the record holds them.
+        const PAD_FLAGS: u64 = 1;
+        const PAD_STICK: [u8; 4] = [255, 128, 128, 128];
+        const KEYS_WORDS: [u64; 10] = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let first = i64::from(FIRST);
+        let mut window = sample_windows(&[[30, first, 1080]; 3], None, &[]).remove(0);
+        window.frames[0].record.words = KEYS_WORDS.to_vec();
+        window.frames[1].record.flags = Some(PAD_FLAGS);
+        window.frames[1].record.stick = PAD_STICK;
+        let run = ReplayRun {
+            label: window.label(),
+            window,
+        };
+        let mut player = retail_player();
+        player.teleported_to = Some(Position {
+            x: 100.0,
+            y: 100.0,
+            z: FLAT_GROUND_M,
+        });
+        player.start_moves(&run);
+        assert!(
+            player.replay_due(Duration::ZERO).is_empty(),
+            "the teleport is open"
+        );
+        player.teleported_to = None;
+        let gap = Duration::from_millis(FRAME_MS);
+        let sent = player.replay_due(Duration::ZERO);
+        assert_eq!(sent.len(), 1);
+        let keys = newest_record(&sent[0]);
+        assert_eq!(keys.slots.values, KEYS_WORDS);
+        // The client stood at (1, 2, 3) with its camera at (10, 20, 30); the bot stands at
+        // (100, 100, FLAT_GROUND_M).
+        let camera = keys.bit_7.expect("camera");
+        assert!((camera.x - 109.0).abs() < 0.01 && (camera.y - 118.0).abs() < 0.01);
+        assert!(player.replay_due(gap / 2).is_empty(), "not yet due");
+        if let Some(watch) = &mut player.replay {
+            watch.pulled([1.0, 0.0, 0.0]);
+        }
+        let sent = player.replay_due(gap);
+        assert_eq!(sent.len(), 1);
+        let pad = newest_record(&sent[0]);
+        assert_eq!(pad.u16_after_mask, keys.u16_after_mask.wrapping_add(1));
+        assert_eq!(pad.bit_0, Some(PAD_FLAGS));
+        assert_eq!(pad.slots.bytes, PAD_STICK);
+        let camera = pad.bit_7.expect("camera");
+        assert!((camera.x - 110.0).abs() < 0.01, "the pull-in moved it");
+        // Late: the last record goes out at once, then the row waits for the server.
+        let late = gap * 5;
+        assert_eq!(player.replay_due(late).len(), 1);
+        assert!(player.replay.is_some());
+        assert!(player.replay_due(late + REPLAY_SETTLE / 2).is_empty());
+        assert!(player.replay.is_some());
+        player.replay_due(late + REPLAY_SETTLE);
+        assert!(player.replay.is_none());
+        assert_eq!(player.moves.rows.len(), 1);
+        assert_eq!(player.moves.rows[0].label, run.label);
+        assert_eq!(player.moves.rows[0].found, Ok(Found::default()));
+        let mut no_place = run.window.clone();
+        for frame in &mut no_place.frames {
+            frame.body = None;
+        }
+        player.start_moves(&ReplayRun {
+            label: "no place".to_owned(),
+            window: no_place,
+        });
+        assert!(player.replay.is_none());
+        assert_eq!(player.moves.rows[1].found, Err(NO_CLIENT_PLACE.to_owned()));
     }
 
     /// The test level of [`flat_walking`].
@@ -7362,6 +7614,7 @@ mod tests {
             game_master: true,
             retail: Compare::default(),
             own_state: OwnStateReport::default(),
+            moves: MovesReport::default(),
             quests: vec![
                 QuestPlay {
                     quest: "A".to_owned(),

@@ -215,6 +215,34 @@ mod tests {
         assert_eq!(envelope.body.last(), Some(&7));
     }
 
+    /// Live 2026-12-08: the 405 after a recall listed the channels of the place before it (the
+    /// service had the place of the last save round), the joins near the new place were
+    /// refused, and the client showed its voice channel failure. A move by the server (a
+    /// recall, a teleport) tells the service the new place in the same batch.
+    #[test]
+    fn a_move_by_the_server_tells_the_social_service_the_new_place_at_once() {
+        const RECALL_TO: nw_sim_core::Position = nw_sim_core::Position {
+            x: 7_380.902,
+            y: 3_731.0,
+            z: 112.669,
+        };
+        let (mut world, character) = admitted();
+        world.take_social_inputs();
+        let entity = world.player_by_number(PLAYER).expect("player");
+        world.place_player(entity, RECALL_TO, None, super::super::Placement::Drop, NOW);
+        let places: Vec<[f32; 2]> = world
+            .take_social_inputs()
+            .into_iter()
+            .filter_map(|input| match input {
+                nw_bus::SocialInput::Updated(player) if player.character == character => {
+                    Some(player.position)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(places, vec![[RECALL_TO.x, RECALL_TO.y]]);
+    }
+
     fn transfer(id: u128, character: Uuid, change: i64) -> CoinTransfer {
         CoinTransfer {
             id: Uuid::from_u128(id),

@@ -35,6 +35,28 @@ use nw_sim_core::cage_runner::{
 };
 
 /// The value of a slot's state or sequence that clears it (retail `19=00 21=00`).
+/// Debug knob (env `NW_EXPLAIN_ACTIONS`, action names split by commas): before each record, log
+/// at debug level the parts of each named action's activation that do not hold
+/// ([`CageRunner::explain`]), so a replay shows why the runner did not start an action with no
+/// rebuild. Empty by default. The name is outside the `NW_SIM_` prefix on purpose: the sim
+/// config parser rejects unknown `NW_SIM_*` env vars. Read once.
+fn explained_actions() -> &'static [String] {
+    use std::sync::OnceLock;
+    static ACTIONS: OnceLock<Vec<String>> = OnceLock::new();
+    ACTIONS.get_or_init(|| {
+        std::env::var("NW_EXPLAIN_ACTIONS")
+            .map(|names| {
+                names
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default()
+    })
+}
+
 const CLEARED_SLOT: u64 = 0;
 /// How many own states carry one slayer change (Observed: retail sent a follow-up in the state
 /// that started it and the next one, 15c1 and 15c2 at 206528 to 206577 ms).
@@ -145,15 +167,6 @@ impl Default for CageDrive {
 /// The play of layer `layer` in `plays`: an action's fragment, or the upper layer at rest.
 fn layer_play(plays: &[LayerPlay], layer: usize) -> Option<&LayerPlay> {
     plays.iter().find(|play| usize::from(play.layer) == layer)
-}
-
-/// Whether `now` starts anew against `before` of the same layer: another state, an action's
-/// fragment that started again, or an action against the rest. The rest of the upper layer has
-/// no start of its own (the runner gives it the runner time of each record).
-fn starts(now: &LayerPlay, before: &LayerPlay) -> bool {
-    now.state != before.state
-        || now.sequence.is_some() != before.sequence.is_some()
-        || (now.sequence.is_some() && now.started_ms != before.started_ms)
 }
 
 /// Whether `play` of layer `layer` is what the own spawn state gives the client
@@ -378,6 +391,14 @@ impl SlayerTrack {
         proposal: Option<SlayerInput>,
         (counter, frame_s): (u16, f32),
     ) -> Vec<LayerPlay> {
+        for action in explained_actions() {
+            tracing::debug!(
+                counter,
+                action = action.as_str(),
+                failing = runner.explain(&self.cage.state, frame, action),
+                "runner explain before the record"
+            );
+        }
         let mut plays = runner.step(&mut self.cage.state, frame);
         let proposed = proposal
             .into_iter()
@@ -401,7 +422,7 @@ impl SlayerTrack {
         for layer in 0..CAGE_LAYERS {
             let now = layer_play(plays, layer);
             let fresh = now.is_some_and(|now| {
-                layer_play(&self.cage.plays, layer).is_none_or(|before| starts(now, before))
+                layer_play(&self.cage.plays, layer).is_none_or(|before| now.starts_after(before))
             });
             if fresh {
                 self.cage.started[layer] = counter;
@@ -471,6 +492,13 @@ impl SlayerTrack {
         &self.cage.state
     }
 
+    /// The layers the script runner played after the newest record, for the tests that read
+    /// their sequences.
+    #[cfg(all(test, feature = "local-data"))]
+    pub(super) fn cage_plays(&self) -> &[LayerPlay] {
+        &self.cage.plays
+    }
+
     /// The own state's first slot and upper slots from the script runner's layers: a layer whose
     /// fragment started (or whose state changed) since the last own state starts again, in the
     /// record it started in; a layer whose sequence alone changed sends the sequence; an upper
@@ -480,7 +508,7 @@ impl SlayerTrack {
         let plays = &self.cage.plays;
         let body = layer_play(plays, BODY_LAYER).and_then(|now| {
             let sent = self.cage.sent[BODY_LAYER].as_ref();
-            if sent.is_none_or(|sent| starts(now, sent)) {
+            if sent.is_none_or(|sent| now.starts_after(sent)) {
                 Some((
                     SlayerState {
                         state: Some(wire_state(now.state)),
@@ -511,7 +539,9 @@ impl SlayerTrack {
             // Nothing sent yet: the first own state shows each upper slot at rest
             // ([`spawn_plays`]), so the rest is no change.
             let change = match layer_play(plays, layer) {
-                Some(now) if sent.map_or(!spawn_plays(now, layer), |sent| starts(now, sent)) => {
+                Some(now)
+                    if sent.map_or(!spawn_plays(now, layer), |sent| now.starts_after(sent)) =>
+                {
                     Some(SlotChange {
                         state: Some(wire_state(now.state)),
                         started: Some(self.cage.started[layer]),

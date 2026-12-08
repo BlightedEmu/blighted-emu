@@ -204,6 +204,11 @@ impl ItemRolls {
         self.items.get(&item_id.to_lowercase())
     }
 
+    /// The roll data of every item, in no set order.
+    pub fn rows(&self) -> impl Iterator<Item = &ItemRollRow> {
+        self.items.values()
+    }
+
     /// The first item whose `ItemClass` holds every class of `classes` (any case): the lowest
     /// tier, the lowest id first on a tie; `None` when no item has them all.
     pub fn first_of_classes(&self, classes: &[&str]) -> Option<&ItemRollRow> {

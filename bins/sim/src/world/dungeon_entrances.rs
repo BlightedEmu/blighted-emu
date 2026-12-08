@@ -175,6 +175,7 @@ impl SimWorld {
                 entrance
             }
             EntranceRunNews::Ended { instance } => {
+                self.reservations_ended(instance);
                 let Some((&entrance, runs)) = self
                     .entrance_runs
                     .runs

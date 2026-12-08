@@ -199,7 +199,7 @@ pub fn replay(
             last_retail = at;
             next += 1;
         }
-        let Some(input) = sim::camera::track_input(record, *view) else {
+        let Some(input) = sim::camera::track_input(record, *view, false) else {
             continue;
         };
         let tracked = body.record(input, ground, sea_level_m);
@@ -663,7 +663,7 @@ pub fn key_windows(
             .iter()
             .take_while(|(time_ms, ..)| *time_ms < end_ms)
         {
-            let Some(mut input) = sim::camera::track_input(record, *view) else {
+            let Some(mut input) = sim::camera::track_input(record, *view, false) else {
                 continue;
             };
             input.view = None;

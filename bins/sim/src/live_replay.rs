@@ -68,36 +68,50 @@ const P90: f64 = 0.9;
 /// The body of this build's first own state of one number: the number, the place, on the ground.
 type StateBodyRow = (u16, Position, bool);
 
+/// One input record of a play file, with what the client did after it.
 #[derive(Deserialize)]
-struct PlayRecord {
-    counter: u16,
-    server_ms: u64,
-    client_ms: Option<u64>,
-    frame_s: Option<f32>,
-    words: Vec<u64>,
-    mask: u32,
+pub struct PlayRecord {
+    /// The record counter.
+    pub counter: u16,
+    /// When the live sim read it, ms of the UTC day.
+    pub server_ms: u64,
+    /// When the client made it, ms of the UTC day (body trace `OWN utc_ms`).
+    pub client_ms: Option<u64>,
+    /// Its frame time, s.
+    pub frame_s: Option<f32>,
+    /// Its ten input words.
+    pub words: Vec<u64>,
+    /// Its mask.
+    pub mask: u32,
     /// The record flags (its prefix integer; the `flags` of its `input record` line, logs from
     /// 2026-12-06 on).
     #[serde(default)]
-    flags: Option<u64>,
-    stick: Vec<u8>,
-    view_yaw: Option<f32>,
-    view_pitch: Option<f32>,
+    pub flags: Option<u64>,
+    /// Its scaled stick bytes.
+    pub stick: Vec<u8>,
+    /// The view's yaw.
+    pub view_yaw: Option<f32>,
+    /// The view's pitch.
+    pub view_pitch: Option<f32>,
+    /// The camera.
     #[serde(default)]
-    camera: Option<[f32; 3]>,
+    pub camera: Option<[f32; 3]>,
+    /// The action the client named (row 1).
     #[serde(default)]
-    action: Option<[u64; 4]>,
-    weapon_item: Option<String>,
-    weapon_drawn: Option<bool>,
+    pub action: Option<[u64; 4]>,
+    /// The weapon item in the hand, as the live sim had it.
+    pub weapon_item: Option<String>,
+    /// Whether that weapon was out.
+    pub weapon_drawn: Option<bool>,
     /// The live sim's body after the record (its `input record` line).
-    body: Option<[f32; 3]>,
+    pub body: Option<[f32; 3]>,
     /// The client's own predicted place after the record (body trace `OWN pos`).
     #[serde(default)]
-    client_body: Option<[f32; 3]>,
+    pub client_body: Option<[f32; 3]>,
     /// The client's own layers after the record, each state, started counter and sequence
     /// (body trace `OWN layers=`, `ownaction.js` version 5).
     #[serde(default)]
-    client_layers: Option<Vec<[i64; 3]>>,
+    pub client_layers: Option<Vec<[i64; 3]>>,
 }
 
 #[derive(Deserialize)]
@@ -107,9 +121,30 @@ struct ClientPlay {
     sequence: i64,
 }
 
+/// One take-over of the client in the live play (`REPL` lines).
 #[derive(Deserialize)]
-struct TakeOver {
-    client_ms: u64,
+pub struct TakeOver {
+    /// When the client took the server's state over, ms of the UTC day.
+    pub client_ms: u64,
+    /// Every layer was taken.
+    #[serde(default)]
+    pub all: bool,
+    /// The layers taken, as the server's state gave them.
+    #[serde(default)]
+    pub layers: Vec<TakenLayer>,
+}
+
+/// One layer of a take-over: the layer and the server's state, started counter and sequence.
+#[derive(Deserialize)]
+pub struct TakenLayer {
+    /// The layer, 0 to 3.
+    pub layer: usize,
+    /// The state.
+    pub state: i64,
+    /// The record counter it started in.
+    pub started: i64,
+    /// The client sequence.
+    pub sequence: i64,
 }
 
 #[derive(Deserialize)]
@@ -118,12 +153,24 @@ struct LiveSent {
     layers: BTreeMap<String, [Option<u64>; 3]>,
 }
 
+/// A play file of `slayer-replay/extract.py`.
 #[derive(Deserialize)]
-struct Play {
-    records: Vec<PlayRecord>,
+pub struct Play {
+    /// The input records, in counter order.
+    pub records: Vec<PlayRecord>,
     plays: Vec<ClientPlay>,
-    takes: Vec<TakeOver>,
+    /// The client's take-overs.
+    pub takes: Vec<TakeOver>,
     sent: Vec<LiveSent>,
+}
+
+/// The play file at `path`.
+///
+/// # Errors
+///
+/// Returns [`RunError::ReplayInput`] when it does not read.
+pub fn read_play(path: &Path) -> Result<Play, RunError> {
+    read_json(path)
 }
 
 /// What one server sent on one layer: the record it applies from and the client sequence.
@@ -145,7 +192,7 @@ pub fn replay(
 ) -> Result<(), RunError> {
     let config = load_sim_config(config_path)?;
     let _log_flush = init_logging(log_filter)?;
-    let play: Play = read_json(play_path)?;
+    let play = read_play(play_path)?;
     let character = read_character(character_dir)?;
     let level = load_level(&config, &nw_content::layout::content_dir())?;
     let mut world = offline_world(&config, &level)?;
@@ -231,7 +278,12 @@ fn rows(dir: &Path, name: &str) -> Result<Vec<Vec<String>>, RunError> {
         .collect())
 }
 
-fn read_character(dir: &Path) -> Result<ReplayCharacter, RunError> {
+/// The character of the character folder `dir` ([module text](self)).
+///
+/// # Errors
+///
+/// Returns [`RunError::ReplayInput`] when a file does not read or holds a row that is not valid.
+pub fn read_character(dir: &Path) -> Result<ReplayCharacter, RunError> {
     let bad =
         |name: &str| RunError::ReplayInput(dir.join(name), "a row that is not valid".to_owned());
     let masteries = rows(dir, "masteries.txt")?
@@ -283,7 +335,7 @@ fn read_character(dir: &Path) -> Result<ReplayCharacter, RunError> {
 /// and no camera for a record whose camera the aim held (906 of one bow play's 14,179); such a
 /// record gets the view and the camera of the newest record that named them, as the client
 /// held them, since the world reads no record without a view.
-fn replay_records(play: &Play) -> Vec<ReplayRecord> {
+pub fn replay_records(play: &Play) -> Vec<ReplayRecord> {
     let mut held: (Option<[f32; 2]>, Option<[f32; 3]>) = (None, None);
     play.records
         .iter()

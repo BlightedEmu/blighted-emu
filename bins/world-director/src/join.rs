@@ -35,10 +35,6 @@ const RANK_READ_TIMEOUT: Duration = Duration::from_millis(300);
 /// (`config/rep-gateway.toml` `join_timeout_ms`).
 const ACCOUNT_READ_ATTEMPTS: u32 = 3;
 const ACCOUNT_READ_PAUSE: Duration = Duration::from_millis(100);
-/// An account younger than this is in probation: its client blocks global and trade chat
-/// (the client's `javelin.account-probation-time-hours` default 72, the text
-/// `ui_cannot_chat_global_blocked` "...until your account is older than {hoursNeeded} hours").
-const ACCOUNT_PROBATION_HOURS: i64 = 72;
 const SECONDS_PER_HOUR: i64 = 3_600;
 
 /// The handoff count and the bundle sequence of a new player.
@@ -55,6 +51,8 @@ pub struct JoinContext {
     pub starts: Vec<Position>,
     /// Longest wait for the sim.
     pub admit_timeout: Duration,
+    /// Hours a new account is in probation ([`in_probation`]); 0 is never.
+    pub chat_probation_hours: u32,
     /// The world database.
     pub db: PgPool,
     /// The global database with the admin ranks; `None` gives no account the GM flag.
@@ -273,7 +271,12 @@ pub async fn route_join(
         ),
         _ => progression,
     };
-    let standing = account_standing(context.ranks.as_ref(), join.account).await?;
+    let standing = account_standing(
+        context.ranks.as_ref(),
+        join.account,
+        context.chat_probation_hours,
+    )
+    .await?;
     let game_master = standing.game_master;
     let stay = progression.arena.stay.as_ref().and_then(|stay| {
         stay_route(
@@ -362,16 +365,20 @@ struct Standing {
     holds: StaffHolds,
 }
 
-/// The standing of `account` from the global database `ranks`. No database gives no GM rights,
-/// no probation and no store entitlements (a world with no global database configured). A read
-/// that fails or is slower than [`RANK_READ_TIMEOUT`] is tried again, [`ACCOUNT_READ_ATTEMPTS`]
-/// times in all.
+/// The standing of `account` from the global database `ranks`, with a probation of
+/// `probation_hours` ([`in_probation`]). No database gives no GM rights, no probation and no
+/// store entitlements (a world with no global database configured). A read that fails or is
+/// slower than [`RANK_READ_TIMEOUT`] is tried again, [`ACCOUNT_READ_ATTEMPTS`] times in all.
 ///
 /// # Errors
 ///
 /// Returns [`JoinRefusal::AccountUnavailable`] when no read succeeded, and
 /// [`JoinRefusal::Banned`] for a banned account.
-async fn account_standing(ranks: Option<&PgPool>, account: Uuid) -> Result<Standing, JoinRefusal> {
+async fn account_standing(
+    ranks: Option<&PgPool>,
+    account: Uuid,
+    probation_hours: u32,
+) -> Result<Standing, JoinRefusal> {
     let Some(ranks) = ranks else {
         return Ok(Standing::default());
     };
@@ -400,7 +407,7 @@ async fn account_standing(ranks: Option<&PgPool>, account: Uuid) -> Result<Stand
         JoinRefusal::AccountUnavailable(error)
     })?;
     let (rank, found, holdings, holds) = read;
-    standing_of(rank, found, holdings, holds, unix_now())
+    standing_of(rank, found, holdings, holds, probation_hours, unix_now())
 }
 
 /// What an account holds in the store, as the global database has it.
@@ -415,12 +422,14 @@ struct StoreHoldings {
 }
 
 /// What the admin rank `rank`, the account row `found`, the store holdings `holdings` and the
-/// staff holds `holds` give an account at Unix second `now_unix`; a banned account is refused.
+/// staff holds `holds` give an account at Unix second `now_unix`, with a probation of
+/// `probation_hours`; a banned account is refused.
 fn standing_of(
     rank: Option<AdminRank>,
     found: Option<nw_db::Account>,
     holdings: StoreHoldings,
     holds: nw_db::AccountHolds,
+    probation_hours: u32,
     now_unix: i64,
 ) -> Result<Standing, JoinRefusal> {
     if found.as_ref().is_some_and(|found| found.banned) {
@@ -428,7 +437,12 @@ fn standing_of(
     }
     Ok(Standing {
         game_master: rank.is_some_and(|rank| rank >= AdminRank::GameMaster),
-        in_probation: in_probation(rank, found.map(|found| found.created_at_unix), now_unix),
+        in_probation: in_probation(
+            rank,
+            found.map(|found| found.created_at_unix),
+            probation_hours,
+            now_unix,
+        ),
         entitlements: holdings
             .entitlements
             .into_iter()
@@ -470,14 +484,24 @@ where
 }
 
 /// Whether an account with the admin rank `rank`, created at `created_at_unix`, is in
-/// probation at `now_unix`: it is younger than [`ACCOUNT_PROBATION_HOURS`]. Any admin rank (a
-/// CSR, a game master, a head admin) is never in probation, and neither is an account whose age
-/// is not known. Retail's rule also waits for a character play time
+/// probation at `now_unix`: it is younger than `probation_hours` (`chat_probation_hours` of
+/// `config/world-director.toml`). In probation its client blocks global and trade chat (the
+/// text `ui_cannot_chat_global_blocked` "...until your account is older than {hoursNeeded}
+/// hours"; the client's own `javelin.account-probation-time-hours` default is 72). A
+/// `probation_hours` of 0 puts no account in probation. Any admin rank (a CSR, a game master, a
+/// head admin) is never in probation, and neither is an account whose age is not known.
+/// Retail's rule also waits for a character play time
 /// (`javelin.character-probation-time-minutes` 180); this server does not count play time.
-fn in_probation(rank: Option<AdminRank>, created_at_unix: Option<i64>, now_unix: i64) -> bool {
-    rank.is_none()
+fn in_probation(
+    rank: Option<AdminRank>,
+    created_at_unix: Option<i64>,
+    probation_hours: u32,
+    now_unix: i64,
+) -> bool {
+    probation_hours > 0
+        && rank.is_none()
         && created_at_unix.is_some_and(|created| {
-            now_unix.saturating_sub(created) < ACCOUNT_PROBATION_HOURS * SECONDS_PER_HOUR
+            now_unix.saturating_sub(created) < i64::from(probation_hours) * SECONDS_PER_HOUR
         })
 }
 
@@ -846,6 +870,9 @@ fn player_inventory(saved: SavedInventory) -> PlayerInventory {
 mod tests {
     use super::*;
 
+    /// The probation of retail (the client's `javelin.account-probation-time-hours` default).
+    const RETAIL_PROBATION_HOURS: u32 = 72;
+
     #[tokio::test]
     async fn a_failed_account_read_is_tried_again_then_refuses_the_join() {
         let pause = Duration::from_millis(1);
@@ -877,7 +904,7 @@ mod tests {
         );
         // No global database configured: the join goes on with no rights.
         assert_eq!(
-            account_standing(None, Uuid::from_u128(1)).await,
+            account_standing(None, Uuid::from_u128(1), RETAIL_PROBATION_HOURS).await,
             Ok(Standing::default())
         );
     }
@@ -897,6 +924,7 @@ mod tests {
                 Some(account(true)),
                 StoreHoldings::default(),
                 nw_db::AccountHolds::default(),
+                RETAIL_PROBATION_HOURS,
                 NOW
             ),
             Err(JoinRefusal::Banned)
@@ -907,6 +935,7 @@ mod tests {
             Some(account(false)),
             StoreHoldings::default(),
             nw_db::AccountHolds::default(),
+            RETAIL_PROBATION_HOURS,
             NOW,
         )
         .expect("not banned");
@@ -942,6 +971,7 @@ mod tests {
                 }],
             },
             nw_db::AccountHolds::default(),
+            RETAIL_PROBATION_HOURS,
             NOW,
         )
         .expect("not banned");
@@ -963,6 +993,7 @@ mod tests {
                 chat_muted_until_unix_ms: Some(MUTE_END_MS),
                 jailed_until_unix_ms: Some(JAIL_END_MS),
             },
+            RETAIL_PROBATION_HOURS,
             NOW,
         )
         .expect("not banned");
@@ -978,18 +1009,42 @@ mod tests {
     #[test]
     fn a_young_account_is_in_probation_unless_it_has_an_admin_rank() {
         const NOW: i64 = 1_800_000_000;
-        let hours_ago = |hours: i64| Some(NOW - hours * SECONDS_PER_HOUR);
-        assert!(in_probation(None, hours_ago(1), NOW));
-        assert!(in_probation(
-            None,
-            hours_ago(ACCOUNT_PROBATION_HOURS - 1),
-            NOW
-        ));
-        assert!(!in_probation(None, hours_ago(ACCOUNT_PROBATION_HOURS), NOW));
+        const HOURS: u32 = RETAIL_PROBATION_HOURS;
+        let hours_ago = |hours: u32| Some(NOW - i64::from(hours) * SECONDS_PER_HOUR);
+        assert!(in_probation(None, hours_ago(1), HOURS, NOW));
+        assert!(in_probation(None, hours_ago(HOURS - 1), HOURS, NOW));
+        assert!(!in_probation(None, hours_ago(HOURS), HOURS, NOW));
         for rank in [AdminRank::Csr, AdminRank::GameMaster, AdminRank::HeadAdmin] {
-            assert!(!in_probation(Some(rank), hours_ago(1), NOW), "{rank:?}");
+            assert!(!in_probation(Some(rank), hours_ago(1), HOURS, NOW), "{rank:?}");
         }
-        assert!(!in_probation(None, None, NOW), "age not known");
+        assert!(!in_probation(None, None, HOURS, NOW), "age not known");
+    }
+
+    #[test]
+    fn a_probation_of_zero_hours_puts_no_account_in_probation() {
+        const NOW: i64 = 1_800_000_000;
+        const OFF: u32 = 0;
+        const CLOCK_AHEAD_S: i64 = 60;
+        assert!(!in_probation(None, Some(NOW), OFF, NOW), "new account");
+        assert!(
+            !in_probation(None, Some(NOW + CLOCK_AHEAD_S), OFF, NOW),
+            "account clock ahead of the server"
+        );
+        let standing = standing_of(
+            None,
+            Some(nw_db::Account {
+                id: Uuid::from_u128(1),
+                display_name: "Ann".to_owned(),
+                created_at_unix: NOW,
+                banned: false,
+            }),
+            StoreHoldings::default(),
+            nw_db::AccountHolds::default(),
+            OFF,
+            NOW,
+        )
+        .expect("not banned");
+        assert!(!standing.in_probation);
     }
 
     #[test]

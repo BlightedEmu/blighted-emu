@@ -3223,11 +3223,50 @@ mod tests {
     /// sent for an unstuck (`15=b247`).
     #[test]
     fn an_unstuck_wait_starts_the_lists_kneel_in_the_own_state() {
+        let sequences = own_sequences_while(|travel, _, due_ms| {
+            travel.unstuck_due_ms = Some(due_ms);
+        });
+        assert!(
+            sequences.contains(&KNEEL_SEQUENCE_BYTES.to_vec()),
+            "the kneel's sequence: {sequences:?}"
+        );
+    }
+
+    /// The channel is the fact the lists' `FastTravel` reads (`IfFastTravelTeleporting`): its
+    /// fragment plays the unstuck's kneel ([`nw_sim_core::cage_runner`]'s played fragments), as
+    /// the server sent it before the runner (the user's call of 2026-11-08), not the retail
+    /// `FastTravel` sequence (wire `05`) that did not play live.
+    #[test]
+    fn a_fast_travel_channel_plays_the_unstuck_s_kneel_in_the_own_state() {
+        let sequences = own_sequences_while(|travel, at, due_ms| {
+            travel.channel = Some(Channel {
+                to: at,
+                facing: None,
+                due_ms,
+                purpose: Purpose::Inn,
+            });
+        });
+        assert!(
+            sequences.contains(&KNEEL_SEQUENCE_BYTES.to_vec()),
+            "the kneel's sequence: {sequences:?}"
+        );
+        assert!(
+            !sequences.contains(&FAST_TRAVEL_SEQUENCE_BYTES.to_vec()),
+            "not the retail fast travel sequence: {sequences:?}"
+        );
+    }
+
+    /// The kneel's sequence on the wire (retail unstuck `15=b247`).
+    const KNEEL_SEQUENCE_BYTES: [u8; 2] = [0xb2, 0x47];
+    /// The retail `FastTravel` sequence on the wire (`15=05`).
+    const FAST_TRAVEL_SEQUENCE_BYTES: [u8; 1] = [0x05];
+
+    /// The own `slayerSequenceId` children of a standing player's own states over ten records,
+    /// after `start` set its travel state (its position, and the time the wait ends).
+    fn own_sequences_while(start: impl FnOnce(&mut TravelState, Position, u64)) -> Vec<Vec<u8>> {
         use crate::world::tests::{alc_children, camera_record, runner_world, standing, states_of};
         /// The own `slayerSequenceId` child.
         const SEQUENCE_CHILD: usize = 15;
-        /// The kneel's sequence on the wire (retail unstuck `15=b247`).
-        const KNEEL_SEQUENCE_BYTES: [u8; 2] = [0xb2, 0x47];
         const FIRST: u16 = 40;
         const RECORDS: u16 = 10;
         const FRAME_MS: u64 = 33;
@@ -3246,12 +3285,15 @@ mod tests {
             yaw: 0.0,
             pitch: 0.3,
         };
-        world
-            .world
-            .get_mut::<Player>(entity)
-            .expect("player")
-            .travel
-            .unstuck_due_ms = Some(NOW + WAIT_MS);
+        start(
+            &mut world
+                .world
+                .get_mut::<Player>(entity)
+                .expect("player")
+                .travel,
+            at,
+            NOW + WAIT_MS,
+        );
         let mut now = NOW;
         let mut sequences = Vec::new();
         for counter in FIRST..FIRST + RECORDS {
@@ -3266,10 +3308,7 @@ mod tests {
                     .map(|(_, bytes)| bytes),
             );
         }
-        assert!(
-            sequences.contains(&KNEEL_SEQUENCE_BYTES.to_vec()),
-            "the kneel's sequence: {sequences:?}"
-        );
+        sequences
     }
 
     #[test]

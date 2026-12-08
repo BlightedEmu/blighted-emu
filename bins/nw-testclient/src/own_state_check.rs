@@ -1,81 +1,39 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The bot's own state check: the bot runs the player's action lists on its own side as the real
-//! client does (the script runner on [`RunnerSide::Client`]), keeps its own record of the four
-//! slayer layers and its body place for each input record it sends, and checks each own state
-//! of the server against the record of the counter the state names, by the client's own rule
-//! ([`nw_sim_core::take_over`]). A take-over (the client throws its own play away and plays the
-//! server's, the rubber banding) or a body pull-in fails the bot's report.
+//! The bot's own state check: for each input record it sends, the bot keeps its body place and,
+//! for a record of a retail client's play ([`crate::retail_play`]), what that client played
+//! after it (its own four slayer layers); it checks each own state of the server against the
+//! record of the counter the state names, by the client's own rule ([`nw_sim_core::take_over`]).
+//! A take-over (the client throws its own play away and plays the server's, the rubber banding)
+//! or a body pull-in fails the bot's report.
 //!
-//! What the bot gives its runner (the client's own knowledge of its player):
-//! - each record's inputs, frame time, stick and flags, as it sends them;
-//! - its hands from its own paper doll state (Observed: the sheathe and active maps, `gear.rs`
-//!   `Hands` of `nw-messages`): the weapon in the hand, its item classes and its stance tags;
-//! - a server-started action (death, reactions, stun) when an own state's layer plays its
-//!   fragment and the runner does not run it ([`RunnerSide::Client`]; Inferred: the client starts
-//!   it as the state comes, before its next record);
-//! - the interaction request kind of each record (`IsRequestingInteraction`), as it sends it;
-//! - the tags of the item in each paper doll slot (`PaperdollSlot`) from its own paper doll
-//!   state, and the tool in the gather hand while it gathers (the hand shows slot 9 drawn);
-//! - the gatherable it gathers and the crafting station it uses (`InteractingGatherable`,
-//!   `InteractingCraftingStation`, [`nw_sim_core::cage_sources`]): from the record that sends
-//!   the request (the gatherable of the request; the station entry of the level's station of its
-//!   target, or of the slice of the target's card) until the server refuses it (3743), ends it
-//!   (3746) or the bot cancels it. Inferred: the client takes them as it sends the request, as
-//!   the server does as it reads it.
-//!
-//! What it cannot give (each test it is asked is listed in the report as Unknown): the entry of
-//! a station that is neither a level station nor a settlement station card it saw; the
-//! cooldowns, mana, heart rune charge, status effects, passive abilities and client settings of
-//! the player; absolute stamina and mana (the shares are taken as full, Inferred for a bot that
-//! plays with game master help); the body turn from the camera (taken as 0); swim, mount and
-//! air (taken as on foot on the ground); the capsule sizes that fit where it stands (taken as
-//! all, open ground: the bot has no level collision); the spell place raycast (taken as none).
-//! A heart rune's list names no weapon class, so the runner has it on for every weapon.
+//! The bot never decides its layers with the server's rules: the script runner of `nw-sim-core`
+//! is the server's own code, and a bot that runs it agrees with the server by its make
+//! (2026-12-08: the bot runs of that night proved nothing about the retail client). A record
+//! the bot made itself (a walk, a quest step) holds no layers of a retail client: its own state
+//! is checked for the body place only, and the report counts it apart.
 
-use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::sync::Arc;
 
 use nw_content::Tables;
-use nw_content::combat::{CombatData, CombatDataError, CombatRows};
-use nw_content::fragment_states::{FragmentStates, FragmentStatesError};
-use nw_content::gathering::Gatherables;
 use nw_content::layout::ContentLayout;
-use nw_content::player_abilities::{PlayerAbilities, PlayerAbilitiesError};
-use nw_content::player_attacks::{PlayerAttacks, PlayerAttacksError};
-use nw_content::player_cage::{PlayerCage, PlayerCageError, STATION_SOURCE};
 use nw_content::player_slayer::{PlayerSlayer, PlayerSlayerError};
 use nw_content::starter::StarterKits;
-use nw_content::town_props::ASSET_ID_LEN;
-use nw_content::town_stations::{TownStations, TownStationsError};
-use nw_formats::mannequin::{
-    CageWorld, CooldownTest, EngineTest, ManaCompare, StatusTest, ValueCompare,
-};
 use nw_messages::abilities::PersistentAbilities;
-use nw_messages::client_input::CRAFTING_STATION_KIND;
 use nw_messages::paperdoll::{PaperdollState, SlotBits, slot};
-use nw_messages::wire::RAW_ID_LEN;
 use nw_messages::wire::Reader;
 use nw_messages::{
-    AlcState, ClientInputMsg, InputRecord, InteractionRequest, ItemRecord, MAX_MAPPED_SLOTS,
-    MemberState, ReplicatedList, SlotUpdate, WorldPosition,
+    AlcState, ClientInputMsg, ItemRecord, MemberState, ReplicatedList, SlotUpdate, WorldPosition,
 };
 use nw_sim_core::Position;
-use nw_sim_core::cage_body::{BodyFacts, ControllerFits};
-use nw_sim_core::cage_runner::{
-    CageFrame, CageRunner, RunnerSide, RunnerState, UNCHANGED_CLIENT_SETTINGS, frame_us,
-};
-use nw_sim_core::cage_sources::{Interacting, SlotTags, source_tags, weapon_tags};
 use nw_sim_core::take_over::{
-    self, BodyRest, CorrectionLimits, LAYER_COUNT, LayerRecord, Layers, OwnRecord, PullIn, Verdict,
-    WireChange,
+    self, BodyRest, CorrectionLimits, LAYER_COUNT, LayerRecord, Layers, PullIn, Verdict, WireChange,
 };
-use nw_world::stations::CraftingStation;
 use thiserror::Error;
 
-use crate::play::ACCEPTED;
-use crate::view::{InteractionAnswer, apply_list};
+use crate::retail_play::with_server;
+use crate::view::apply_list;
 
 /// The own state child of the low byte of the state number, `idRel` (Observed: the slayer note
 /// of the research repository; `alc.rs` `ID_REL_CHILD`).
@@ -100,22 +58,6 @@ const BITS_PER_BYTE: u32 = 8;
 const KEPT_RECORDS: usize = 512;
 /// The mismatches listed with both sides.
 const LISTED_MISMATCHES: usize = 20;
-/// Hundredths of a metre in one metre (`MoveSpeed` compares hundredths of a metre a second).
-const CENTI_PER_M: f32 = 100.0;
-/// A share that is full.
-const FULL_SHARE: f64 = 1.0;
-/// The capsule sizes that fit where the bot stands: all, as on open ground (Inferred; module
-/// text).
-const OPEN_GROUND_FITS: ControllerFits = ControllerFits {
-    default: true,
-    crouch: true,
-    prone: true,
-    mount: true,
-};
-/// The name of the weapon in the hand when the bot holds none.
-const NO_WEAPON: &str = "unarmed";
-/// The bytes of the GDE id at the start of a level entity's raw id.
-const GDE_ID_LEN: usize = size_of::<u64>();
 /// The main-hand option slots, in option order.
 const MAIN_HAND_OPTIONS: [u32; 3] = [
     slot::MAIN_HAND_OPTION_1,
@@ -126,191 +68,41 @@ const MAIN_HAND_OPTIONS: [u32; 3] = [
 /// A table the check needs did not load.
 #[derive(Debug, Error)]
 pub enum OwnStateCheckError {
-    /// The player grid.
-    #[error("player grid: {0}")]
-    Cage(#[from] PlayerCageError),
     /// The player slayer table.
     #[error("player slayer table: {0}")]
     Slayer(#[from] PlayerSlayerError),
-    /// The fragment state table.
-    #[error("fragment state table: {0}")]
-    States(#[from] FragmentStatesError),
-    /// The player ability table.
-    #[error("player ability table: {0}")]
-    Abilities(#[from] PlayerAbilitiesError),
-    /// The player attack table.
-    #[error("player attack table: {0}")]
-    Attacks(#[from] PlayerAttacksError),
-    /// The combat rows.
-    #[error("combat rows: {0}")]
-    Combat(#[from] CombatDataError),
-    /// The settlement station table.
-    #[error("settlement station table: {0}")]
-    TownStations(#[from] TownStationsError),
-}
-
-/// The crafting station entries (`m_craftingStationEntry`) the client reads from the slice of a
-/// station it opens: the level's stations by GDE id, the settlement stations by slice asset.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct StationEntries {
-    level: HashMap<u64, String>,
-    town: HashMap<[u8; ASSET_ID_LEN], String>,
-}
-
-impl StationEntries {
-    /// The entries of the level's stations `level` and of the settlement station slices of
-    /// `town`.
-    fn of(level: &[CraftingStation], town: &TownStations) -> Self {
-        Self {
-            level: level
-                .iter()
-                .map(|station| (station.id, station.components.station_type.clone()))
-                .collect(),
-            town: town
-                .slots()
-                .iter()
-                .flat_map(|slot| town.slices_of(slot.upgrade))
-                .map(|slice| (slice.asset, slice.station_type.clone()))
-                .collect(),
-        }
-    }
-
-    /// The entry of the station of raw id `target` whose card shows slice asset `asset`.
-    fn entry(&self, target: &[u8; RAW_ID_LEN], asset: Option<[u8; ASSET_ID_LEN]>) -> Option<&str> {
-        asset
-            .and_then(|asset| self.town.get(&asset))
-            .or_else(|| self.level.get(&gde_id(target)))
-            .map(String::as_str)
-    }
-}
-
-/// The GDE id a level entity's raw id holds: its first bytes, little-endian (Observed: the
-/// sim's level station ids, `crafting.rs` `gde_ref_of`).
-fn gde_id(target: &[u8; RAW_ID_LEN]) -> u64 {
-    let mut id = [0; GDE_ID_LEN];
-    id.copy_from_slice(&target[..GDE_ID_LEN]);
-    u64::from_le_bytes(id)
-}
-
-/// What an interaction the bot runs gives its runner.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Using {
-    /// A gather of the gatherable of this CRC-32 of its lowercase id.
-    Gather(u32),
-    /// A crafting station of this entry; `None` for one the bot cannot name.
-    Station(Option<String>),
-}
-
-/// The bot's running gather or station use.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct OpenInteraction {
-    interaction: u64,
-    using: Using,
 }
 
 /// The tables of the check, loaded once for every bot of a run.
 pub struct OwnStateContent {
-    runner: CageRunner,
-    slayer: Arc<PlayerSlayer>,
-    combat: CombatData,
+    slayer: PlayerSlayer,
     kits: StarterKits,
-    gatherables: Gatherables,
-    stations: StationEntries,
-    /// The server-started actions by the fragment they play (lowercase).
-    server_started: HashMap<String, String>,
 }
 
 impl OwnStateContent {
-    /// The tables of `layout`, with the item and gatherable rows of `tables` and the crafting
-    /// stations `stations` of the level.
+    /// The tables of `layout`, with the item rows of `tables`.
     ///
     /// # Errors
     ///
     /// Returns [`OwnStateCheckError`] when a table does not load.
-    pub fn load(
-        layout: &ContentLayout,
-        tables: &Tables,
-        stations: &[CraftingStation],
-    ) -> Result<Self, OwnStateCheckError> {
-        let cage = PlayerCage::load(layout)?;
-        let slayer = Arc::new(PlayerSlayer::load(layout)?);
-        let states = FragmentStates::load(layout)?;
-        let combat = CombatData::from_tables(tables, &CombatRows::default())?
-            .with_player_attacks(PlayerAttacks::load(layout)?)
-            .with_player_abilities(PlayerAbilities::load(layout)?);
-        Ok(Self::of(
-            cage,
-            slayer,
-            states,
-            combat,
-            (
-                StarterKits::from_tables(tables),
-                Gatherables::from_tables(tables),
-                StationEntries::of(stations, &TownStations::load(layout)?),
-            ),
-        ))
+    pub fn load(layout: &ContentLayout, tables: &Tables) -> Result<Self, OwnStateCheckError> {
+        Ok(Self {
+            slayer: PlayerSlayer::load(layout)?,
+            kits: StarterKits::from_tables(tables),
+        })
     }
 
-    /// The check's tables from loaded ones.
-    fn of(
-        cage: PlayerCage,
-        slayer: Arc<PlayerSlayer>,
-        states: FragmentStates,
-        combat: CombatData,
-        (kits, gatherables, stations): (StarterKits, Gatherables, StationEntries),
-    ) -> Self {
-        let server_started = cage
-            .lists
-            .iter()
-            .flat_map(|list| list.list.actions.iter().zip(&list.engine))
-            .filter(|(_, engine)| engine.server_started)
-            .flat_map(|(action, _)| {
-                std::iter::once(action.fragment.as_str())
-                    .chain(
-                        action
-                            .fragment_cases
-                            .iter()
-                            .map(|case| case.fragment.as_str()),
-                    )
-                    .filter(|fragment| !fragment.is_empty())
-                    .map(|fragment| (fragment.to_lowercase(), action.name.clone()))
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-        Self {
-            runner: CageRunner::new(
-                Arc::new(cage),
-                Arc::clone(&slayer),
-                Arc::new(states),
-                RunnerSide::Client,
-            ),
-            slayer,
-            combat,
-            kits,
-            gatherables,
-            stations,
-            server_started,
-        }
+    /// The item catalog.
+    pub const fn kits(&self) -> &StarterKits {
+        &self.kits
     }
 
-    /// What the bot's open interaction `open` gives its runner.
-    fn interacting<'a>(&'a self, open: Option<&'a OpenInteraction>) -> Interacting<'a> {
-        let cage = self.runner.cage();
-        match open.map(|open| &open.using) {
-            Some(Using::Gather(crc)) => {
-                let gatherable = self.gatherables.get(*crc);
-                Interacting::of(
-                    cage,
-                    (
-                        gatherable.and_then(|gatherable| gatherable.action.as_deref()),
-                        gatherable.and_then(|gatherable| gatherable.fragment.as_deref()),
-                    ),
-                    None,
-                )
-            }
-            Some(Using::Station(entry)) => Interacting::of(cage, (None, None), entry.as_deref()),
-            None => Interacting::default(),
-        }
+    /// The name of the fragment of slayer sequence `sequence` (counted from 0); `None` for no
+    /// sequence or one the player's slayer table does not know.
+    fn fragment_of(&self, sequence: i32) -> Option<&str> {
+        u32::try_from(sequence)
+            .ok()
+            .and_then(|sequence| self.slayer.fragment_name(sequence))
     }
 }
 
@@ -388,7 +180,7 @@ impl OwnState {
     }
 }
 
-/// The bot's hands, as its own paper doll states say them.
+/// The bot's worn items and hands, as its own paper doll states say them.
 #[derive(Debug, Clone, Default, PartialEq)]
 struct OwnGear {
     visible_slots: Vec<u32>,
@@ -396,7 +188,6 @@ struct OwnGear {
     hidden_slots: Vec<u32>,
     hidden_items: Vec<ItemRecord>,
     sheathed: Option<SlotBits>,
-    active: Option<SlotBits>,
 }
 
 /// Whether `bits` holds slot `slot_id`.
@@ -424,7 +215,6 @@ impl OwnGear {
         if let Some(public) = &state.public {
             apply_some(&mut self.visible_slots, public.visible_slots.as_ref());
             self.sheathed = public.sheathed.or(self.sheathed);
-            self.active = public.active.or(self.active);
         }
     }
 
@@ -450,221 +240,26 @@ impl OwnGear {
             .into_iter()
             .find(|option| !holds(sheathed, *option) && self.worn(*option).is_some())
     }
-
-    /// The main-hand option selected (the active map; the first when none is known).
-    fn active(&self) -> u32 {
-        self.active
-            .and_then(|active| {
-                MAIN_HAND_OPTIONS
-                    .into_iter()
-                    .find(|option| holds(active, *option))
-            })
-            .unwrap_or(slot::MAIN_HAND_OPTION_1)
-    }
-
-    /// The option in the hand: the drawn one, else the selected one.
-    fn held(&self) -> u32 {
-        self.drawn().unwrap_or_else(|| self.active())
-    }
-
-    /// The client item index of the tool in the gather hand: worn in slot
-    /// [`slot::GATHERABLE_HAND`], which the sheathe map leaves out (Observed: the sim's
-    /// `Gear::hold_tool` after retail's tool gathers and fishing).
-    fn gather_hand(&self) -> Option<u32> {
-        let sheathed = self.sheathed?;
-        if holds(sheathed, slot::GATHERABLE_HAND) {
-            return None;
-        }
-        self.worn(slot::GATHERABLE_HAND)
-    }
 }
 
-/// The off-hand slot drawn with main-hand option `option` (Observed: `gear.rs` of the sim,
-/// `off_hand_of`).
-const fn off_hand_of(option: u32) -> Option<u32> {
-    match option {
-        slot::MAIN_HAND_OPTION_1 | slot::MAIN_HAND_OPTION_2 => Some(slot::OFF_HAND_OPTION_1),
-        slot::MAIN_HAND_OPTION_3 => Some(slot::OFF_HAND_OPTION_3),
-        _ => None,
-    }
+/// What a retail client played after one record ([`crate::retail_play`]): its own layers
+/// (`None` for a layer it did not play by its own rule) and the weapon in its hand.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientPlayed {
+    /// Its own layers, by the counters the bot sent.
+    pub layers: [Option<LayerRecord>; LAYER_COUNT],
+    /// The weapon item in its hand.
+    pub weapon: String,
 }
 
-/// What the bot holds for one record: the weapon item, its item classes and tags, its hands and
-/// the tags of its paper doll slots.
-#[derive(Debug, Clone, Default, PartialEq)]
-struct Hands {
-    weapon: Option<String>,
-    classes: Vec<String>,
-    tags: Vec<String>,
-    drawn: bool,
-    active_slot: u8,
-    slots: SlotTags,
-}
-
-impl Hands {
-    /// The hands of `gear`; while the bot gathers (`gathering`), the tags are those of the tool
-    /// in the gather hand (Inferred, as the sim's `gather_hand_tags`: retail's mining sequence
-    /// `2161` is the `Gather` entry `2H_Melee,Pick,Mining`).
-    fn of(gear: &OwnGear, content: &OwnStateContent, gathering: bool) -> Self {
-        let item_id = |slot_id: u32| {
-            let index = gear.worn(slot_id)?;
-            content.kits.item_at(index).map(|item| item.item_id.clone())
-        };
-        let held = gear.held();
-        let weapon = item_id(held);
-        let classes: Vec<String> = weapon
-            .iter()
-            .cloned()
-            .chain(off_hand_of(held).and_then(item_id))
-            .flat_map(|item| content.combat.weapon_item_classes(&item).to_vec())
-            .collect();
-        let drawn = gear.drawn().is_some();
-        let slots = SlotTags::of(&content.combat, weapon.as_deref(), item_id);
-        let tool_tags = gathering
-            .then(|| gear.gather_hand())
-            .flatten()
-            .and_then(|index| content.kits.item_at(index))
-            .and_then(|tool| weapon_tags(&content.combat, &tool.item_id));
-        let tags = match tool_tags {
-            Some(tags) => tags,
-            None if drawn => slots.active().to_vec(),
-            None => Vec::new(),
-        };
-        Self {
-            weapon,
-            classes,
-            tags,
-            drawn,
-            active_slot: u8::try_from(held.saturating_sub(slot::MAIN_HAND_OPTION_1))
-                .unwrap_or_default(),
-            slots,
-        }
-    }
-}
-
-/// The engine of the bot's runner: its body facts, its hands, what its interaction gives, and the
-/// tests it cannot answer, noted.
-struct BotEngine<'a> {
-    body: BodyFacts,
-    hands: &'a Hands,
-    interacting: Interacting<'a>,
-    /// It uses a crafting station whose entry it cannot name.
-    station_unknown: bool,
-    unknown: &'a RefCell<BTreeSet<String>>,
-}
-
-impl BotEngine<'_> {
-    /// Notes that the bot cannot answer test `name`; the answer is no.
-    fn unknown(&self, name: &str) -> bool {
-        self.unknown.borrow_mut().insert(name.to_owned());
-        false
-    }
-}
-
-impl CageWorld for BotEngine<'_> {
-    fn tag(&self, _tag: &str) -> bool {
-        false
-    }
-
-    fn marker(&self, _marker: &str) -> bool {
-        false
-    }
-
-    fn input(&self, _input: &str) -> bool {
-        false
-    }
-
-    fn cooldown(&self, _test: &CooldownTest) -> bool {
-        self.unknown("cooldown")
-    }
-
-    fn move_speed(&self, centi_mps: i32, compare: ValueCompare, _output: bool) -> bool {
-        self.body.moves(centi_mps, compare)
-    }
-
-    fn mana_cost(&self, _cost: &str, _compare: ManaCompare) -> bool {
-        self.unknown("mana cost")
-    }
-
-    fn charge_amount(&self, _compare: ManaCompare, _value: u32) -> bool {
-        self.unknown("heart rune charge")
-    }
-
-    fn status_effect(&self, _test: &StatusTest) -> bool {
-        self.unknown("status effect")
-    }
-
-    fn ability_active(&self, _ability: &str) -> bool {
-        self.unknown("passive ability")
-    }
-
-    fn slot_holds_item(&self, _slot: &str) -> bool {
-        self.unknown("slot holds item")
-    }
-
-    fn tag_in_slot(&self, tag: &str, slot: &str) -> bool {
-        self.hands
-            .slots
-            .in_slot(slot)
-            .iter()
-            .any(|own| own.eq_ignore_ascii_case(tag))
-    }
-
-    fn source_tags(&self, source: &str, slot: &str) -> Vec<String> {
-        if self.station_unknown && source.eq_ignore_ascii_case(STATION_SOURCE) {
-            self.unknown("crafting station entry");
-        }
-        source_tags(
-            (source, slot),
-            |slot| self.hands.slots.in_slot(slot),
-            &self.interacting,
-        )
-    }
-
-    fn source_fragment(&self, source: &str) -> Option<String> {
-        self.interacting.fragment_of(source).map(str::to_owned)
-    }
-
-    fn config_var(&self, _variable: &str) -> bool {
-        self.unknown("client setting")
-    }
-
-    fn required_equipment(&self, classes: &[String]) -> bool {
-        classes.iter().any(|wanted| {
-            self.hands
-                .classes
-                .iter()
-                .any(|own| own.eq_ignore_ascii_case(wanted))
-        })
-    }
-
-    fn other(&self, test: &EngineTest) -> bool {
-        self.body
-            .answer(test)
-            .unwrap_or_else(|| self.unknown(&test.name))
-    }
-}
-
-/// The bot's own record of one counter.
+/// What the bot keeps of one record it sent.
 #[derive(Debug, Clone, PartialEq)]
 struct OwnStep {
-    layers: Layers,
+    /// What the retail client played after it; `None` for a record the bot made itself.
+    played: Option<ClientPlayed>,
     place: Option<Position>,
     /// Its place did not change since the record before.
     still: bool,
-    weapon: String,
-}
-
-/// What one record gives the runner besides its engine.
-#[derive(Debug, Clone, Default, PartialEq)]
-struct FrameParts {
-    inputs: Vec<String>,
-    /// The abilities mapped to each ability key ([`CageFrame::key_abilities`]).
-    key_abilities: Vec<Vec<u32>>,
-    hands: Hands,
-    stick: Option<[f32; 2]>,
-    record_flags: u64,
-    body: BodyFacts,
 }
 
 /// The result of the bot's own state check.
@@ -672,17 +267,24 @@ struct FrameParts {
 pub struct OwnStateReport {
     /// Why the check did not run; `None` when it ran.
     pub not_run: Option<String>,
-    /// Records read by the bot's runner.
+    /// Records sent.
     pub records: usize,
-    /// Records read before the first own state (kept by no record).
+    /// Records of a retail client's play among them.
+    pub retail_records: usize,
+    /// Records sent before the first own state (kept by no record).
     pub before_spawn: usize,
-    /// Own states compared with a record.
+    /// Own states compared with a record (its body place).
     pub compared: usize,
+    /// Of those, the own states of a record the bot made itself: their layers are not compared.
+    pub own_records: usize,
+    /// Of those, the own states of a retail record with no layer of the client's own rule
+    /// ([`crate::retail_play`]): their layers are not compared.
+    pub no_own_layer: usize,
     /// Own states that name no record the bot kept.
     pub no_record: usize,
     /// Own states that teleport (no compare: the client takes them as they are, `FUN_14486fbb0`).
     pub teleports: usize,
-    /// Compared with no mismatch.
+    /// Layers compared with no mismatch.
     pub same: usize,
     /// Absorbed by the upper-body reaction fix-up.
     pub absorbed: usize,
@@ -692,12 +294,8 @@ pub struct OwnStateReport {
     pub episodes: usize,
     /// Pull-ins by kind (none included).
     pub pulls: BTreeMap<PullIn, usize>,
-    /// Server-started actions the runner started from an own state.
-    pub server_actions: BTreeMap<String, usize>,
     /// The first mismatches, as text.
     pub first: Vec<String>,
-    /// The tests the bot could not answer (each answered no).
-    pub unknown_tests: BTreeSet<String>,
 }
 
 impl OwnStateReport {
@@ -715,11 +313,14 @@ impl OwnStateReport {
             .sum()
     }
 
-    /// The check ran, compared at least one own state, and the client took over none and
-    /// pulled its body in at none.
+    /// The check ran, compared at least one own state, the layers of the retail records when the
+    /// bot sent some, and the client took over none and pulled its body in at none.
     pub fn passed(&self) -> bool {
+        let retail_compared =
+            self.retail_records == 0 || self.same + self.absorbed + self.take_over_count() > 0;
         self.not_run.is_none()
             && self.compared > 0
+            && retail_compared
             && self.take_over_count() == 0
             && self.pull_count() == 0
     }
@@ -733,17 +334,21 @@ impl OwnStateReport {
         }
         let _ = writeln!(
             text,
-            "The bot ran the player's action lists on its side as the client does and checked \
-             each own state of the server against its record of that counter \
-             (`nw_sim_core::take_over`). Verdict: **{}**.\n",
+            "The bot checked each own state of the server against its record of that counter \
+             (`nw_sim_core::take_over`): the body place of every record, and the layers a retail \
+             client played after each record of its play that the bot sent again. Verdict: \
+             **{}**.\n",
             if self.passed() { "passed" } else { "failed" }
         );
         let _ = writeln!(
             text,
-            "| Count | Value |\n|---|---|\n| Records read | {} |\n| Records before the first own state | {} |\n| Own states compared | {} |\n| No record of the counter | {} |\n| Teleports (not compared) | {} |\n| Same | {} |\n| Absorbed | {} |\n| Take-overs | {} |\n| Take-over runs | {} |\n| Pull-ins | {} |\n",
+            "| Count | Value |\n|---|---|\n| Records sent | {} |\n| Retail client records | {} |\n| Records before the first own state | {} |\n| Own states compared | {} |\n| Own states of the bot's own records (place only) | {} |\n| Own states of retail records with no layer of the client's own rule | {} |\n| No record of the counter | {} |\n| Teleports (not compared) | {} |\n| Same | {} |\n| Absorbed | {} |\n| Take-overs | {} |\n| Take-over runs | {} |\n| Pull-ins | {} |\n",
             self.records,
+            self.retail_records,
             self.before_spawn,
             self.compared,
+            self.own_records,
+            self.no_own_layer,
             self.no_record,
             self.teleports,
             self.same,
@@ -765,30 +370,6 @@ impl OwnStateReport {
             .map(|(kind, count)| format!("{kind:?} {count}"))
             .collect();
         let _ = writeln!(text, "Pull-in kinds: {}.\n", pulls.join(", "));
-        let actions: Vec<String> = self
-            .server_actions
-            .iter()
-            .map(|(name, count)| format!("{name} {count}"))
-            .collect();
-        let _ = writeln!(
-            text,
-            "Server-started actions taken from own states: {}.\n",
-            if actions.is_empty() {
-                "none".to_owned()
-            } else {
-                actions.join(", ")
-            }
-        );
-        let unknown: Vec<&str> = self.unknown_tests.iter().map(String::as_str).collect();
-        let _ = writeln!(
-            text,
-            "Tests the bot could not answer (answered no, Unknown): {}.\n",
-            if unknown.is_empty() {
-                "none".to_owned()
-            } else {
-                unknown.join(", ")
-            }
-        );
         for line in &self.first {
             let _ = writeln!(text, "- {line}");
         }
@@ -815,19 +396,83 @@ fn layers_text(layers: &Layers) -> String {
         .join(" ")
 }
 
+/// One layer of a take-over as one side has it: the state, the counter it started in, the
+/// sequence and the sequence's fragment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LayerSide {
+    /// The layer record.
+    pub layer: LayerRecord,
+    /// The name of the sequence's fragment; `None` when the slayer table does not know it.
+    pub fragment: Option<String>,
+}
+
+impl LayerSide {
+    /// The side as report text: the sequence, its fragment, the state and the start counter.
+    pub fn text(&self) -> String {
+        format!(
+            "seq {} ({}) state {} from {:#x}",
+            self.layer.sequence,
+            self.fragment.as_deref().unwrap_or("no fragment known"),
+            self.layer.state,
+            self.layer.started
+        )
+    }
+}
+
+/// One finding of the check at one compared own state, kept while a caller asks for them
+/// ([`OwnStateCheck::keep_events`]).
+#[derive(Debug, Clone, PartialEq)]
+pub enum CheckEvent {
+    /// The client would throw its own play of a layer away and take the server's.
+    TakeOver {
+        /// The record counter the own state names.
+        counter: u16,
+        /// The weapon in the client's hand at the record.
+        weapon: String,
+        /// The layer, 0 to 3.
+        layer: usize,
+        /// What did not match ([`take_over::Part::name`]).
+        part: &'static str,
+        /// The client's own layer at the counter.
+        client: LayerSide,
+        /// The server's state of the layer.
+        server: LayerSide,
+    },
+    /// The client would pull its body toward the server's place ([`take_over::pull_in`]).
+    PullIn {
+        /// The record counter the own state names.
+        counter: u16,
+        /// How it pulled the body in.
+        kind: PullIn,
+        /// The distance from the bot's own place at the record to the server's place, m.
+        distance_m: f32,
+    },
+}
+
+/// Keeps `event` in `events` while a caller asks for them.
+fn note(events: &mut Option<Vec<CheckEvent>>, event: CheckEvent) {
+    if let Some(events) = events {
+        events.push(event);
+    }
+}
+
+/// The length of a place gap, m.
+fn gap_m([x, y, z]: [f32; 3]) -> f32 {
+    x.hypot(y).hypot(z)
+}
+
 /// The bot's own state check ([`OwnStateReport`]).
 pub struct OwnStateCheck {
     content: Option<Arc<OwnStateContent>>,
-    runner_state: RunnerState,
     /// The layers of the server's own states so far.
     server: Layers,
     /// The high byte of the state number, as the newest state that sent it said.
     number_high: Option<u8>,
     /// The teleport number, as the newest state that sent it said.
     teleport_number: Option<u8>,
-    /// The own record, from the first own state on.
-    own: Option<OwnRecord>,
-    /// The newest record counter read.
+    /// The first own state came (the spawn state: the layers the client starts from).
+    spawned: bool,
+    /// The newest record counter sent.
     newest: Option<u16>,
     steps: HashMap<u16, OwnStep>,
     order: VecDeque<u16>,
@@ -835,15 +480,13 @@ pub struct OwnStateCheck {
     /// The mapped abilities, as the newest own update that carried them said.
     mapping: PersistentAbilities,
     last_place: Option<Position>,
-    last_frame: FrameParts,
     previous_take_over: Option<u16>,
-    /// The gather or station use that runs.
-    open: Option<OpenInteraction>,
-    /// The newest interaction id that ended: a record that still carries it or an older one
-    /// opens nothing.
-    last_closed: u64,
-    unknown: RefCell<BTreeSet<String>>,
     report: OwnStateReport,
+    /// The take-overs and pull-ins since the last take, while a caller asks for them.
+    events: Option<Vec<CheckEvent>>,
+    /// The place gap of the newest pull-in that the bot's body did not take yet
+    /// ([`Self::take_pull`]).
+    pull: Option<[f32; 3]>,
 }
 
 impl OwnStateCheck {
@@ -855,195 +498,128 @@ impl OwnStateCheck {
         };
         Self {
             content,
-            runner_state: RunnerState::standing(),
             server: take_over::EMPTY_LAYERS,
             number_high: None,
             teleport_number: None,
-            own: None,
+            spawned: false,
             newest: None,
             steps: HashMap::new(),
             order: VecDeque::new(),
             gear: OwnGear::default(),
             mapping: PersistentAbilities::default(),
             last_place: None,
-            last_frame: FrameParts::default(),
             previous_take_over: None,
-            open: None,
-            last_closed: 0,
-            unknown: RefCell::new(BTreeSet::new()),
             report: OwnStateReport {
                 not_run,
                 ..OwnStateReport::default()
             },
+            events: None,
+            pull: None,
         }
     }
 
-    /// The bot sent `input`; its body stands at `place` after it, and `card_asset` names the
-    /// slice asset of the card of an id it saw. Each record not read before goes through the
-    /// runner, oldest first.
+    /// From now on the check keeps each take-over and pull-in for [`Self::take_events`].
+    pub fn keep_events(&mut self) {
+        self.events.get_or_insert_with(Vec::new);
+    }
+
+    /// The take-overs and pull-ins kept since the last take, oldest first.
+    pub fn take_events(&mut self) -> Vec<CheckEvent> {
+        self.events.as_mut().map(std::mem::take).unwrap_or_default()
+    }
+
+    /// The place gap (x, y, height, m) of the newest pull-in since the last take: the client pulls
+    /// its body in by it (`FUN_144870090`), so the bot's body takes it too. The kept records'
+    /// places move with the body, so a later state of an older record does not pull it in again
+    /// (Inferred: the client's own record history after a correction is Unknown).
+    pub fn take_pull(&mut self) -> Option<[f32; 3]> {
+        let gap = self.pull.take()?;
+        for place in self
+            .steps
+            .values_mut()
+            .filter_map(|step| step.place.as_mut())
+        {
+            place.x += gap[0];
+            place.y += gap[1];
+            place.z += gap[2];
+        }
+        Some(gap)
+    }
+
+    /// Whether the bot holds its weapon drawn, by its own paper doll state; `None` before the
+    /// state gave the sheathe map.
+    pub fn weapon_drawn(&self) -> Option<bool> {
+        self.gear.sheathed.map(|_| self.gear.drawn().is_some())
+    }
+
+    /// The client item index worn in paper doll slot `slot_id`, by the bot's own paper doll
+    /// state.
+    pub fn worn(&self, slot_id: u32) -> Option<u32> {
+        self.gear.worn(slot_id)
+    }
+
+    /// The abilities mapped to ability key `key` (0 to 2), by the newest own update that carried
+    /// the mapping.
+    pub fn mapped(&self, key: usize) -> Vec<u32> {
+        self.mapping.mapped_to(key).collect()
+    }
+
+    /// The bot sent `input`; its body stands at `place` after it. `played` is what a retail
+    /// client played after the newest record of `input` when the bot sends that client's
+    /// record again ([`crate::retail_play`]); `None` for a record the bot made itself. Each
+    /// record not sent before is kept, oldest first.
     pub fn sent(
         &mut self,
         input: &ClientInputMsg,
         place: Option<Position>,
-        card_asset: impl Fn(&[u8; RAW_ID_LEN]) -> Option<[u8; ASSET_ID_LEN]>,
+        played: Option<ClientPlayed>,
     ) {
-        let Some(content) = self.content.clone() else {
+        if self.content.is_none() {
             return;
-        };
+        }
         let mut records = input.filled_records();
         records.reverse();
+        let newest = records.last().map(|record| record.u16_after_mask);
+        let mut played = played;
         for record in records {
             let counter = record.u16_after_mask;
             if self.newest.is_some_and(|newest| !is_newer(counter, newest)) {
                 continue;
             }
             self.newest = Some(counter);
-            let request = interaction_request(&record);
-            self.open_from(&content, request, &card_asset);
-            self.step(&content, &record, place);
+            let step_played = if Some(counter) == newest {
+                played.take()
+            } else {
+                None
+            };
+            self.keep_sent(counter, place, step_played);
         }
     }
 
-    /// Reads one record of counter `record.u16_after_mask` into the runner and keeps the record.
-    fn step(&mut self, content: &OwnStateContent, record: &InputRecord, place: Option<Position>) {
-        let frame_s = record.bit_5.unwrap_or_default().max(0.0);
-        let body = BodyFacts {
-            interaction_request: interaction_request(record).map(|request| request.kind),
-            ..body_facts(self.last_place, place, frame_s)
-        };
-        let gathering = matches!(
-            self.open,
-            Some(OpenInteraction {
-                using: Using::Gather(_),
-                ..
-            })
-        );
-        let parts = FrameParts {
-            inputs: content
-                .combat
-                .ability_inputs_on(|number| record.input_on(number)),
-            key_abilities: self.key_abilities(),
-            hands: Hands::of(&self.gear, content, gathering),
-            stick: record.left_stick(),
-            record_flags: record.bit_0.unwrap_or_default(),
-            body,
-        };
-        let plays = {
-            let engine = BotEngine {
-                body: parts.body,
-                hands: &parts.hands,
-                interacting: content.interacting(self.open.as_ref()),
-                station_unknown: station_unknown(self.open.as_ref()),
-                unknown: &self.unknown,
-            };
-            let frame = frame_of(&parts, frame_us(frame_s), &engine);
-            content.runner.step(&mut self.runner_state, &frame)
-        };
+    /// Keeps record `counter`, its body at `place`, with what a retail client played after it.
+    fn keep_sent(&mut self, counter: u16, place: Option<Position>, played: Option<ClientPlayed>) {
         self.report.records += 1;
-        let counter = record.u16_after_mask;
+        if played.is_some() {
+            self.report.retail_records += 1;
+        }
         let still = place.is_some() && place == self.last_place;
         self.last_place = place;
-        let weapon = parts
-            .hands
-            .weapon
-            .clone()
-            .unwrap_or_else(|| NO_WEAPON.to_owned());
-        self.last_frame = parts;
-        let Some(own) = &mut self.own else {
+        if !self.spawned {
             self.report.before_spawn += 1;
             return;
-        };
-        let layers = own.step(&plays, counter);
-        self.keep(
-            counter,
-            OwnStep {
-                layers,
-                place,
-                still,
-                weapon,
-            },
-        );
-    }
-
-    /// The gather or station use that interaction request `request` starts, unless it runs or
-    /// ended: a gather of the request's gatherable, or the station of its target
-    /// ([`StationEntries::entry`], the card's slice asset by `card_asset`). Another kind starts
-    /// none.
-    fn open_from(
-        &mut self,
-        content: &OwnStateContent,
-        request: Option<InteractionRequest>,
-        card_asset: impl Fn(&[u8; RAW_ID_LEN]) -> Option<[u8; ASSET_ID_LEN]>,
-    ) {
-        let Some(request) = request else {
-            return;
-        };
-        if request.interaction <= self.last_closed
-            || self
-                .open
-                .as_ref()
-                .is_some_and(|open| open.interaction == request.interaction)
-        {
-            return;
         }
-        let using = match request.gatherable {
-            Some(gatherable) => Using::Gather(gatherable),
-            None if request.kind == CRAFTING_STATION_KIND => Using::Station(
-                content
-                    .stations
-                    .entry(&request.target, card_asset(&request.target))
-                    .map(str::to_owned),
-            ),
-            None => return,
-        };
-        self.open = Some(OpenInteraction {
-            interaction: request.interaction,
-            using,
-        });
-    }
-
-    /// The server answered an interaction of the bot: a refusal (3743, another status than
-    /// [`ACCEPTED`]) of the running one or its end (3746) ends it.
-    pub fn answered(&mut self, answer: &InteractionAnswer) {
-        match *answer {
-            InteractionAnswer::Validated {
-                interaction,
-                status,
-            } if status != ACCEPTED => self.close(interaction),
-            InteractionAnswer::Validated { .. } => {}
-            InteractionAnswer::Ended => {
-                if let Some(open) = &self.open {
-                    self.close(open.interaction);
-                }
-            }
-        }
-    }
-
-    /// The bot cancelled its interaction `interaction` (2473): it ends.
-    pub fn ended(&mut self, interaction: u64) {
-        self.close(interaction);
-    }
-
-    fn close(&mut self, interaction: u64) {
         if self
-            .open
-            .as_ref()
-            .is_some_and(|open| open.interaction == interaction)
+            .steps
+            .insert(
+                counter,
+                OwnStep {
+                    played,
+                    place,
+                    still,
+                },
+            )
+            .is_none()
         {
-            self.open = None;
-        }
-        self.last_closed = self.last_closed.max(interaction);
-    }
-
-    /// The abilities mapped to each ability key, as the client's runner reads them.
-    fn key_abilities(&self) -> Vec<Vec<u32>> {
-        (0..MAX_MAPPED_SLOTS)
-            .map(|key| self.mapping.mapped_to(key).collect())
-            .collect()
-    }
-
-    fn keep(&mut self, counter: u16, step: OwnStep) {
-        if self.steps.insert(counter, step).is_none() {
             self.order.push_back(counter);
         }
         while self.order.len() > KEPT_RECORDS {
@@ -1058,9 +634,9 @@ impl OwnStateCheck {
         if let Some(mapping) = &update.abilities {
             self.mapping.clone_from(mapping);
         }
-        let Some(content) = self.content.clone() else {
+        if self.content.is_none() {
             return;
-        };
+        }
         if let Some(paperdoll) = &update.paperdoll {
             self.gear.apply(paperdoll);
         }
@@ -1078,10 +654,9 @@ impl OwnStateCheck {
             (Some(now), Some(before)) if now != before
         );
         self.teleport_number = state.teleport.or(self.teleport_number);
-        self.start_server_actions(&content, &state);
-        if self.own.is_none() {
+        if !self.spawned {
             // The first own state gives the layers the client starts from (the spawn state).
-            self.own = Some(OwnRecord::new(self.server));
+            self.spawned = true;
             return;
         }
         let Some(number) = state
@@ -1097,16 +672,14 @@ impl OwnStateCheck {
         self.check(number, update.position);
     }
 
-    /// Checks the server's layers against the record of `number`, then takes them into it
-    /// (`FUN_142a25ba0`), and the place gap of the same record.
+    /// Checks the place gap of the record of `number` and, for a retail record, the server's
+    /// layers against what the client played after it.
     fn check(&mut self, number: u16, position: Option<WorldPosition>) {
         let server = self.server;
-        let Some(step) = self.steps.get_mut(&number) else {
+        let Some(step) = self.steps.get(&number) else {
             self.report.no_record += 1;
             return;
         };
-        let verdict = take_over::compare(&step.layers, &server);
-        let record = std::mem::replace(&mut step.layers, server);
         self.report.compared += 1;
         if let (Some(own), Some(at)) = (step.place, position) {
             let gap = [at.x - own.x, at.y - own.y, at.z() - own.z];
@@ -1118,9 +691,28 @@ impl OwnStateCheck {
             // Missed server states: Unknown, none (the stricter full distance).
             let kind = take_over::pull_in(gap, rest, 0, &CorrectionLimits::RETAIL);
             *self.report.pulls.entry(kind).or_default() += 1;
+            if kind != PullIn::None {
+                self.pull = Some(gap);
+                note(
+                    &mut self.events,
+                    CheckEvent::PullIn {
+                        counter: number,
+                        kind,
+                        distance_m: gap_m(gap),
+                    },
+                );
+            }
         }
-        let weapon = step.weapon.clone();
-        let (mismatch, take_over) = match verdict {
+        let Some(played) = step.played.clone() else {
+            self.report.own_records += 1;
+            return;
+        };
+        if played.layers.iter().all(Option::is_none) {
+            self.report.no_own_layer += 1;
+            return;
+        }
+        let record = with_server(&played.layers, &server);
+        let (mismatch, take_over) = match take_over::compare(&record, &server) {
             Verdict::Same => {
                 self.report.same += 1;
                 return;
@@ -1131,6 +723,7 @@ impl OwnStateCheck {
             }
             Verdict::TakeOver(mismatch) => (mismatch, true),
         };
+        let weapon = played.weapon;
         if take_over {
             *self
                 .report
@@ -1141,10 +734,26 @@ impl OwnStateCheck {
                 self.report.episodes += 1;
             }
             self.previous_take_over = Some(number);
+            let content = self.content.as_deref();
+            let side = |layer: LayerRecord| LayerSide {
+                layer,
+                fragment: content
+                    .and_then(|content| content.fragment_of(layer.sequence))
+                    .map(str::to_owned),
+            };
+            let event = CheckEvent::TakeOver {
+                counter: number,
+                weapon: weapon.clone(),
+                layer: mismatch.layer,
+                part: mismatch.part.name(),
+                client: side(mismatch.record),
+                server: side(mismatch.server),
+            };
+            note(&mut self.events, event);
         }
         if self.report.first.len() < LISTED_MISMATCHES {
             self.report.first.push(format!(
-                "{} at {number:#x} ({weapon}): L{} {}; record {}; server {}",
+                "{} at {number:#x} ({weapon}): L{} {}; client {}; server {}",
                 if take_over { "take-over" } else { "absorbed" },
                 mismatch.layer,
                 mismatch.part.name(),
@@ -1154,48 +763,9 @@ impl OwnStateCheck {
         }
     }
 
-    /// Starts each server-started action whose fragment a layer of `state` starts and that the
-    /// runner does not run.
-    fn start_server_actions(&mut self, content: &OwnStateContent, state: &OwnState) {
-        for (layer, change) in self.server.iter().zip(state.changes) {
-            if change.is_none_or(|(_, _, sequence)| sequence.is_none()) {
-                continue;
-            }
-            let Some(name) = u32::try_from(layer.sequence)
-                .ok()
-                .and_then(|sequence| content.slayer.fragment_name(sequence))
-                .and_then(|fragment| content.server_started.get(&fragment.to_lowercase()))
-            else {
-                continue;
-            };
-            let running = content.runner.running(&self.runner_state);
-            let prefix = format!("{name}:");
-            if running.iter().any(|action| action.starts_with(&prefix)) {
-                continue;
-            }
-            let engine = BotEngine {
-                body: self.last_frame.body,
-                hands: &self.last_frame.hands,
-                interacting: content.interacting(self.open.as_ref()),
-                station_unknown: station_unknown(self.open.as_ref()),
-                unknown: &self.unknown,
-            };
-            let frame = frame_of(&self.last_frame, 0, &engine);
-            if content
-                .runner
-                .start_server_action(&mut self.runner_state, &frame, name)
-            {
-                *self.report.server_actions.entry(name.clone()).or_default() += 1;
-            }
-        }
-    }
-
     /// The report so far.
     pub fn report(&self) -> OwnStateReport {
-        OwnStateReport {
-            unknown_tests: self.unknown.borrow().clone(),
-            ..self.report.clone()
-        }
+        self.report.clone()
     }
 }
 
@@ -1203,65 +773,6 @@ impl OwnStateCheck {
 const fn is_newer(counter: u16, newest: u16) -> bool {
     let ahead = counter.wrapping_sub(newest);
     ahead != 0 && ahead < u16::MAX / 2
-}
-
-/// The runner frame of `parts` with frame time `frame_us` (microseconds) and engine `engine`.
-fn frame_of<'a>(parts: &FrameParts, frame_us: u64, engine: &'a BotEngine<'a>) -> CageFrame<'a> {
-    CageFrame {
-        frame_us,
-        inputs: parts.inputs.clone(),
-        weapon_classes: parts.hands.classes.clone(),
-        tags: parts.hands.tags.clone(),
-        drawn: parts.hands.drawn,
-        active_slot: parts.hands.active_slot,
-        stick: parts.stick,
-        body_turn_deg: 0.0,
-        settings: UNCHANGED_CLIENT_SETTINGS,
-        record_flags: parts.record_flags,
-        key_abilities: parts.key_abilities.clone(),
-        engine,
-    }
-}
-
-/// The interaction request `record` carries: its kind (`InteractionUIActions`) is what the
-/// client's runner reads (`IsRequestingInteraction`).
-fn interaction_request(record: &InputRecord) -> Option<InteractionRequest> {
-    record.bit_8.as_ref().and_then(|body| body.interaction())
-}
-
-/// The open interaction `open` is a station use whose entry the bot cannot name.
-fn station_unknown(open: Option<&OpenInteraction>) -> bool {
-    matches!(
-        open,
-        Some(OpenInteraction {
-            using: Using::Station(None),
-            ..
-        })
-    )
-}
-
-/// The body facts of a bot that moved from `before` to `now` in `frame_s` (Inferred: on foot on
-/// the ground with full vitals; module text).
-fn body_facts(before: Option<Position>, now: Option<Position>, frame_s: f32) -> BodyFacts {
-    let velocity = match (before, now) {
-        (Some(before), Some(now)) if frame_s > 0.0 => [
-            (now.x - before.x) / frame_s,
-            (now.y - before.y) / frame_s,
-            (now.z - before.z) / frame_s,
-        ],
-        _ => [0.0; 3],
-    };
-    let speed = velocity[0].hypot(velocity[1]);
-    BodyFacts {
-        // A speed of a few metres a second.
-        centi_mps: (speed * CENTI_PER_M).round() as i32,
-        health_share: FULL_SHARE,
-        stamina_share: FULL_SHARE,
-        mana_share: FULL_SHARE,
-        velocity: velocity.map(f64::from),
-        controller_fits: OPEN_GROUND_FITS,
-        ..BodyFacts::default()
-    }
 }
 
 #[cfg(test)]
@@ -1319,64 +830,12 @@ mod tests {
         assert!(!holds(bits, slot::MAIN_HAND_OPTION_1));
     }
 
-    #[test]
-    fn the_hands_are_the_option_the_sheathe_map_leaves_out_else_the_active_one() {
-        let item = |item_index| ItemRecord {
-            item_index,
-            ..ItemRecord::default()
-        };
-        let mut gear = OwnGear {
-            visible_slots: vec![slot::MAIN_HAND_OPTION_1, slot::MAIN_HAND_OPTION_2],
-            visible_items: vec![item(7), item(8)],
-            sheathed: Some(SlotBits::of(
-                std::iter::once(slot::MAIN_HAND_OPTION_1)
-                    .chain(slot::MAIN_HAND_OPTION_3..=slot::OFF_HAND_OPTION_3),
-            )),
-            active: Some(SlotBits::of([
-                slot::MAIN_HAND_OPTION_1,
-                slot::OFF_HAND_OPTION_1,
-            ])),
-            ..OwnGear::default()
-        };
-        assert_eq!(gear.drawn(), Some(slot::MAIN_HAND_OPTION_2));
-        assert_eq!(gear.held(), slot::MAIN_HAND_OPTION_2);
-        assert_eq!(gear.worn(slot::MAIN_HAND_OPTION_2), Some(8));
-        // Every weapon sheathed: the selected option is the one in the hand.
-        gear.sheathed = Some(SlotBits::of(MAIN_HAND_OPTIONS));
-        assert_eq!(gear.drawn(), None);
-        assert_eq!(gear.held(), slot::MAIN_HAND_OPTION_1);
-    }
-
-    #[test]
-    fn a_body_that_moved_has_its_speed_and_full_shares() {
-        const FRAME_S: f32 = 0.5;
-        let facts = body_facts(Some(place(0.0)), Some(place(2.0)), FRAME_S);
-        assert_eq!(facts.centi_mps, 400);
-        assert!((facts.health_share - FULL_SHARE).abs() < f64::EPSILON);
-        assert_eq!(body_facts(None, Some(place(2.0)), FRAME_S).centi_mps, 0);
-        assert_eq!(facts.controller_fits, OPEN_GROUND_FITS);
-    }
-
-    #[test]
-    fn a_record_with_a_gather_request_names_the_gather_kind() {
-        use nw_messages::Bit8;
-        use nw_messages::client_input::GATHER_KIND;
-        const GATHERABLE: u32 = 0x1234_5678;
-        let mut record = InputRecord::default();
-        assert_eq!(interaction_request(&record), None);
-        record.bit_8 = Some(Bit8::gather([0; 16], 1, 2, GATHERABLE).expect("gather"));
-        assert_eq!(
-            interaction_request(&record).map(|request| request.kind),
-            Some(GATHER_KIND)
-        );
-    }
-
-    /// A check with no tables, the first own state taken: it compares the records it is given.
+    /// A check that runs, with the server's layers `layers` and its spawn state come.
     fn checked(layers: Layers) -> OwnStateCheck {
         let mut check = OwnStateCheck::new(Err("no tables in this test".to_owned()));
         check.report.not_run = None;
         check.server = layers;
-        check.own = Some(OwnRecord::new(layers));
+        check.spawned = true;
         check
     }
 
@@ -1395,59 +854,206 @@ mod tests {
         LayerRecord::EMPTY,
     ];
 
+    /// What a retail client played: the body layer of `STAND` with sequence `sequence`, the
+    /// other layers not its own.
+    fn played(sequence: i32) -> ClientPlayed {
+        ClientPlayed {
+            layers: [
+                Some(LayerRecord {
+                    sequence,
+                    ..STAND[0]
+                }),
+                None,
+                None,
+                None,
+            ],
+            weapon: "2hGreatSwordT3".to_owned(),
+        }
+    }
+
+    fn step(place_m: f32, played: Option<ClientPlayed>) -> OwnStep {
+        OwnStep {
+            played,
+            place: Some(place(place_m)),
+            still: false,
+        }
+    }
+
     #[test]
-    fn a_state_that_matches_the_record_passes_and_one_that_does_not_fails_the_report() {
+    fn a_state_that_matches_the_clients_layer_passes_and_one_that_does_not_fails_the_report() {
         let mut check = checked(STAND);
-        let step = |layers| OwnStep {
-            layers,
-            place: Some(place(0.0)),
-            still: true,
-            weapon: NO_WEAPON.to_owned(),
-        };
-        check.keep(5, step(STAND));
+        check.steps.insert(5, step(0.0, Some(played(1080))));
         let at = WorldPosition::from_metres(0.0, 0.0, 0.0);
         check.check(5, at);
         assert!(check.report().passed(), "{:?}", check.report());
-        // The server's body layer plays another sequence than the record of counter 6.
-        let mut other = STAND;
-        other[0].sequence = 1100;
-        check.keep(6, step(STAND));
-        check.server = other;
+        // The client's body layer played another sequence than the server's at counter 6.
+        check.steps.insert(6, step(0.0, Some(played(1100))));
         check.check(6, at);
         let report = check.report();
         assert_eq!(report.take_over_count(), 1);
         assert_eq!(report.episodes, 1);
+        assert_eq!(
+            report
+                .take_overs
+                .keys()
+                .next()
+                .map(|(weapon, _)| weapon.as_str()),
+            Some("2hGreatSwordT3")
+        );
         assert!(!report.passed());
         assert!(report.markdown().contains("take-over at 0x6"));
-        // The client took the server's layers into the record.
-        assert_eq!(check.steps[&6].layers, other);
+    }
+
+    #[test]
+    fn a_layer_the_client_did_not_play_by_its_own_rule_is_not_compared() {
+        let mut check = checked(STAND);
+        let mut other = STAND;
+        other[1].sequence = 2350;
+        check.server = other;
+        check.steps.insert(5, step(0.0, Some(played(1080))));
+        check.check(5, WorldPosition::from_metres(0.0, 0.0, 0.0));
+        let report = check.report();
+        assert_eq!((report.same, report.take_over_count()), (1, 0));
+    }
+
+    #[test]
+    fn a_record_the_bot_made_itself_is_checked_for_its_place_only() {
+        let mut check = checked(STAND);
+        let mut other = STAND;
+        other[0].sequence = 1100;
+        check.server = other;
+        check.steps.insert(5, step(0.0, None));
+        check.check(5, WorldPosition::from_metres(0.0, 0.0, 0.0));
+        let report = check.report();
+        assert_eq!((report.own_records, report.take_over_count()), (1, 0));
+        assert!(report.passed(), "{report:?}");
     }
 
     #[test]
     fn a_body_far_from_the_record_is_a_pull_in_that_fails_the_report() {
         let mut check = checked(STAND);
-        check.keep(
-            5,
-            OwnStep {
-                layers: STAND,
-                place: Some(place(0.0)),
-                still: false,
-                weapon: NO_WEAPON.to_owned(),
-            },
-        );
+        check.steps.insert(5, step(0.0, None));
         check.check(5, WorldPosition::from_metres(2.0, 0.0, 0.0));
         let report = check.report();
         assert_eq!(report.pulls.get(&PullIn::Snap), Some(&1));
         assert!(!report.passed());
     }
 
+    /// The body takes a pull-in once, and the kept records move with it: a later state of a
+    /// record from before the pull-in at the server's place pulls nothing in.
     #[test]
-    fn the_runner_gets_the_abilities_the_server_mapped_to_each_key() {
+    fn the_body_takes_a_pull_in_once_and_the_records_move_with_it() {
         let mut check = checked(STAND);
-        assert_eq!(
-            check.key_abilities(),
-            vec![Vec::<u32>::new(); MAX_MAPPED_SLOTS]
+        check.steps.insert(5, step(0.0, None));
+        check.steps.insert(6, step(0.0, None));
+        check.check(5, WorldPosition::from_metres(0.0, 0.0, 0.6));
+        let gap = check.take_pull().expect("a pull-in");
+        // The wire's height is rounded to its own step.
+        assert!(gap[0] == 0.0 && (gap[2] - 0.6).abs() < 0.02, "{gap:?}");
+        assert_eq!(check.take_pull(), None, "taken once");
+        check.check(6, WorldPosition::from_metres(0.0, 0.0, 0.6));
+        assert_eq!(check.take_pull(), None, "the record moved with the body");
+        assert_eq!(check.report().pull_count(), 1);
+    }
+
+    /// While a caller asks for them, the check keeps each take-over with both sides of its
+    /// layer and each pull-in with its distance; a take gives them once.
+    #[test]
+    fn the_check_keeps_its_take_overs_and_pull_ins_for_a_caller_that_asks() {
+        let mut check = checked(STAND);
+        check.steps.insert(5, step(0.0, None));
+        check.check(5, WorldPosition::from_metres(2.0, 0.0, 0.0));
+        assert!(check.take_events().is_empty(), "kept only once asked");
+        check.keep_events();
+        check.steps.insert(6, step(0.0, None));
+        check.check(6, WorldPosition::from_metres(2.0, 0.0, 0.0));
+        check.steps.insert(7, step(2.0, Some(played(1100))));
+        check.check(7, WorldPosition::from_metres(2.0, 0.0, 0.0));
+        let events = check.take_events();
+        assert_eq!(events.len(), 2, "{events:?}");
+        let CheckEvent::PullIn {
+            counter,
+            kind,
+            distance_m,
+        } = events[0]
+        else {
+            panic!("a pull-in first: {events:?}");
+        };
+        assert_eq!((counter, kind), (6, PullIn::Snap));
+        assert!((distance_m - 2.0).abs() < 1e-3, "{distance_m}");
+        let CheckEvent::TakeOver {
+            counter,
+            layer,
+            client,
+            server,
+            ..
+        } = &events[1]
+        else {
+            panic!("a take-over second: {events:?}");
+        };
+        assert_eq!((*counter, *layer), (7, 0));
+        assert_eq!((client.layer.sequence, server.layer.sequence), (1100, 1080));
+        assert!(client.text().contains("seq 1100 (no fragment known)"));
+        assert!(check.take_events().is_empty(), "taken once");
+    }
+
+    /// The bot's input of records 10 and 11 (newest first, as the client sends them); the newest
+    /// one carries what the retail client played.
+    #[test]
+    fn a_sent_input_keeps_each_new_record_once_and_the_clients_play_on_its_newest() {
+        use nw_messages::{ClientControls, InputDevice, InputRecord};
+        const FRAME_S: f32 = 1.0 / 30.0;
+        let camera = InputPosition::from_metres(0.0, 0.0, 0.0).expect("finite");
+        let idle = ClientControls::new(InputDevice::Keys);
+        let record = |counter| InputRecord::frame(counter, FRAME_S, [0.0; 2], camera, &idle, &idle);
+        let mut check = checked(STAND);
+        check.content = Some(Arc::new(
+            OwnStateContent::load(
+                &nw_content::layout::repo_layout(),
+                &nw_content::ContentBundle::load(&nw_content::layout::repo_layout())
+                    .expect("bundle")
+                    .tables,
+            )
+            .expect("tables"),
+        ));
+        check.sent(
+            &ClientInputMsg::history(vec![record(10)]),
+            Some(place(0.0)),
+            None,
         );
+        check.sent(
+            &ClientInputMsg::history(vec![record(11), record(10)]),
+            Some(place(0.0)),
+            Some(played(1080)),
+        );
+        assert_eq!(check.report().records, 2, "record 10 once");
+        assert_eq!(check.report().retail_records, 1);
+        assert_eq!(check.steps[&10].played, None);
+        assert_eq!(check.steps[&11].played, Some(played(1080)));
+        assert!(check.steps[&11].still, "its place did not change");
+    }
+
+    /// The drawn weapon and the worn items come from the bot's own paper doll state.
+    #[test]
+    fn the_hands_and_the_worn_items_come_from_the_own_paper_doll() {
+        let mut check = checked(STAND);
+        assert_eq!(check.weapon_drawn(), None, "no sheathe map yet");
+        check.gear.visible_slots = vec![slot::MAIN_HAND_OPTION_1];
+        check.gear.visible_items = vec![ItemRecord {
+            item_index: 77,
+            ..ItemRecord::default()
+        }];
+        check.gear.sheathed = Some(SlotBits::of([]));
+        assert_eq!(check.weapon_drawn(), Some(true));
+        assert_eq!(check.worn(slot::MAIN_HAND_OPTION_1), Some(77));
+        check.gear.sheathed = Some(SlotBits::of(MAIN_HAND_OPTIONS));
+        assert_eq!(check.weapon_drawn(), Some(false));
+    }
+
+    #[test]
+    fn the_abilities_the_server_mapped_to_each_key_come_from_the_own_ability_state() {
+        let mut check = checked(STAND);
+        assert!(check.mapped(2).is_empty());
         let combo = 0x0352_4f2e;
         let mapping = PersistentAbilities {
             tables: vec![nw_messages::abilities::MappedTable {
@@ -1463,364 +1069,23 @@ mod tests {
             abilities: Some(mapping),
             ..OwnUpdate::default()
         });
-        assert_eq!(check.key_abilities(), vec![vec![], vec![], vec![combo]]);
+        assert_eq!(check.mapped(2), [combo]);
         // An update without the ability state keeps the mapping.
         check.received(&OwnUpdate::default());
-        assert_eq!(check.key_abilities()[2], [combo]);
+        assert_eq!(check.mapped(2), [combo]);
     }
 
     #[test]
     fn a_check_with_no_tables_does_not_run_and_fails() {
-        let mut check = OwnStateCheck::new(Err("no player grid".to_owned()));
+        let mut check = OwnStateCheck::new(Err("no player slayer table".to_owned()));
         check.received(&OwnUpdate::default());
         let report = check.report();
         assert!(!report.passed());
-        assert!(report.markdown().contains("Not run: no player grid"));
-    }
-
-    /// The check's tables from the repository's content, with the level's stations `stations`.
-    fn repo_content(stations: &[CraftingStation]) -> Arc<OwnStateContent> {
-        let layout = nw_content::layout::repo_layout();
-        let tables = nw_content::ContentBundle::load(&layout)
-            .expect("bundle")
-            .tables;
-        Arc::new(OwnStateContent::load(&layout, &tables, stations).expect("tables"))
-    }
-
-    /// The pick of the retail mining gather (`2H_Melee,Pick` stance).
-    const PICK: &str = "2hPickT1";
-    /// The level station of the smelter cases.
-    const STATION_ID: u64 = 0x0102_0304;
-    const SMELTER: &str = "Smelting3";
-
-    /// The level's smelter.
-    fn smelter() -> CraftingStation {
-        CraftingStation {
-            id: STATION_ID,
-            components: nw_world::stations::StationSlice {
-                station_type: SMELTER.to_owned(),
-                ..nw_world::stations::StationSlice::default()
-            },
-            ..CraftingStation::default()
-        }
-    }
-
-    /// The raw id of the level entity of GDE id `id`.
-    fn raw_id_of(id: u64) -> [u8; RAW_ID_LEN] {
-        let mut raw = [0; RAW_ID_LEN];
-        raw[..GDE_ID_LEN].copy_from_slice(&id.to_le_bytes());
-        raw
-    }
-
-    /// Gear that shows item `index` in `slot_id` and every weapon option sheathed.
-    fn gear_with(content: &OwnStateContent, item: &str, slot_id: u32) -> OwnGear {
-        let index = content.kits.item(item).expect("item").item_index;
-        OwnGear {
-            visible_slots: vec![slot_id],
-            visible_items: vec![ItemRecord {
-                item_index: index,
-                ..ItemRecord::default()
-            }],
-            sheathed: Some(SlotBits::of(MAIN_HAND_OPTIONS)),
-            ..OwnGear::default()
-        }
-    }
-
-    /// The body layer's sequences the bot's runner plays for records that carry `request`, with
-    /// `gear`, each record's inputs those of the activity `activity` gives for its place from the
-    /// first (as the sim's gather and station sequence test sends them).
-    fn sequences(
-        content: &Arc<OwnStateContent>,
-        gear: OwnGear,
-        request: InteractionRequest,
-        activity: impl Fn(u16) -> nw_messages::ClientActivity,
-    ) -> Vec<i32> {
-        use nw_messages::{Bit8, ClientControls, InputDevice, InputPosition};
-        const FIRST: u16 = 40;
-        const RECORDS: u16 = 30;
-        const FRAME_S: f32 = 0.033;
-        let mut check = OwnStateCheck::new(Ok(Arc::clone(content)));
-        check.own = Some(OwnRecord::new(STAND));
-        check.gear = gear;
-        let camera = InputPosition::from_metres(0.0, 0.0, 0.0).expect("finite");
-        let body = Bit8::of_interaction(request, &[]).expect("request");
-        let mut before = ClientControls::new(InputDevice::Keys);
-        let mut played = Vec::new();
-        for counter in FIRST..FIRST + RECORDS {
-            let controls =
-                ClientControls::new(InputDevice::Keys).with_activity(activity(counter - FIRST));
-            let mut record =
-                InputRecord::frame(counter, FRAME_S, [0.0; 2], camera, &controls, &before);
-            record.bit_8 = Some(body.clone());
-            before = controls;
-            check.open_from(content, interaction_request(&record), |_| None);
-            check.step(content, &record, Some(place(0.0)));
-            played.push(check.steps[&counter].layers[0].sequence);
-        }
-        played
-    }
-
-    /// The runner's number of the wire sequence `wire` (the own states send it one up).
-    fn client_sequence(wire: u64) -> i32 {
-        LayerRecord::EMPTY
-            .with_change((None, None, Some(wire)))
-            .sequence
-    }
-
-    /// The gather request of gatherable `id`.
-    fn gather_request(id: &str) -> InteractionRequest {
-        InteractionRequest {
-            target: [0x5b; RAW_ID_LEN],
-            target_entity: 0x5b,
-            interaction: 1,
-            kind: nw_messages::client_input::GATHER_KIND,
-            gatherable: Some(nw_formats::objectstream::lowercase_crc32(id)),
-        }
-    }
-
-    /// The first gatherable of the content that `wanted` takes.
-    fn first_gatherable(
-        content: &OwnStateContent,
-        wanted: impl Fn(&nw_content::gathering::Gatherable) -> bool,
-    ) -> String {
-        content
-            .gatherables
-            .iter()
-            .filter(|gatherable| wanted(gatherable))
-            .map(|gatherable| gatherable.id.clone())
-            .min()
-            .expect("a gatherable")
-    }
-
-    /// The first record asks, the rest gather.
-    fn gathering(place: u16) -> nw_messages::ClientActivity {
-        if place == 0 {
-            nw_messages::ClientActivity::Interaction
-        } else {
-            nw_messages::ClientActivity::Gathering
-        }
-    }
-
-    #[test]
-    fn a_mining_gather_with_the_pick_gives_the_mining_tag_and_plays_the_tagged_gather_row() {
-        /// Retail's `Gather` entry `2H_Melee,Pick,Mining` (`player-sequences.json`).
-        const MINING_SEQUENCE: u64 = 2161;
-        const MINING: &str = "Mining";
-        let content = repo_content(&[]);
-        let vein = first_gatherable(&content, |gatherable| {
-            !gatherable.by_hand
-                && gatherable.action.as_deref() == Some(MINING)
-                && gatherable.fragment.is_none()
-                && !gatherable.loot_container
-                && gatherable.game_event.is_none()
-        });
-        let request = gather_request(&vein);
-        let open = OpenInteraction {
-            interaction: request.interaction,
-            using: Using::Gather(request.gatherable.expect("gatherable")),
-        };
-        let interacting = content.interacting(Some(&open));
-        assert_eq!(
-            source_tags(
-                (nw_content::player_cage::GATHERABLE_SOURCE, ""),
-                |_| Vec::new(),
-                &interacting
-            ),
-            [MINING]
-        );
-        let gear = gear_with(&content, PICK, slot::GATHERABLE_HAND);
-        let hands = Hands::of(&gear, &content, true);
-        assert!(hands.tags.iter().any(|tag| tag == "Pick"), "{hands:?}");
-        let mined = sequences(&content, gear, request, gathering);
         assert!(
-            mined.contains(&client_sequence(MINING_SEQUENCE)),
-            "{vein}: {mined:?}"
+            report
+                .markdown()
+                .contains("Not run: no player slayer table")
         );
-    }
-
-    #[test]
-    fn a_hand_picked_gather_and_a_pondered_one_play_their_retail_rows() {
-        /// Retail's hand-pick `Gather` row and `Emote_Pondering` (`player-sequences.json`).
-        const HANDPICKING_SEQUENCE: u64 = 3832;
-        const PONDERING_SEQUENCE: u64 = 2739;
-        const NO_ACTION: &str = "None";
-        const PONDERING: &str = "Emote_Pondering";
-        let content = repo_content(&[]);
-        let handpicked = first_gatherable(&content, |gatherable| {
-            gatherable.by_hand
-                && gatherable.action.as_deref() == Some(NO_ACTION)
-                && gatherable.fragment.is_none()
-                && !gatherable.loot_container
-                && gatherable.game_event.is_none()
-        });
-        let picked = sequences(
-            &content,
-            OwnGear::default(),
-            gather_request(&handpicked),
-            gathering,
-        );
-        assert!(
-            picked.contains(&client_sequence(HANDPICKING_SEQUENCE)),
-            "{handpicked}: {picked:?}"
-        );
-        let pondered = first_gatherable(&content, |gatherable| {
-            gatherable.by_hand && gatherable.fragment.as_deref() == Some(PONDERING)
-        });
-        let request = gather_request(&pondered);
-        let open = OpenInteraction {
-            interaction: request.interaction,
-            using: Using::Gather(request.gatherable.expect("gatherable")),
-        };
-        assert_eq!(
-            content
-                .interacting(Some(&open))
-                .fragment_of(nw_content::player_cage::GATHERABLE_SOURCE),
-            Some(PONDERING)
-        );
-        let played = sequences(&content, OwnGear::default(), request, gathering);
-        assert!(
-            played.contains(&client_sequence(PONDERING_SEQUENCE)),
-            "{pondered}: {played:?}"
-        );
-    }
-
-    #[test]
-    fn the_level_smelter_gives_the_smelting_tag_and_plays_the_retail_station_row() {
-        /// Retail's smelting row (`player-sequences.json`).
-        const SMELTING_SEQUENCE: u64 = 3490;
-        const SMELTING_TAG: &str = "Smelting_Craft";
-        /// The records at the station before its craft starts.
-        const STATION_RECORDS: u16 = 5;
-        let content = repo_content(&[smelter()]);
-        let target = raw_id_of(STATION_ID);
-        assert_eq!(content.stations.entry(&target, None), Some(SMELTER));
-        let open = OpenInteraction {
-            interaction: 1,
-            using: Using::Station(Some(SMELTER.to_owned())),
-        };
-        assert_eq!(
-            source_tags(
-                (STATION_SOURCE, ""),
-                |_| Vec::new(),
-                &content.interacting(Some(&open))
-            ),
-            [SMELTING_TAG]
-        );
-        let request = InteractionRequest {
-            target,
-            target_entity: STATION_ID,
-            interaction: 1,
-            kind: CRAFTING_STATION_KIND,
-            gatherable: None,
-        };
-        let played = sequences(&content, OwnGear::default(), request, |place| {
-            if place < STATION_RECORDS {
-                nw_messages::ClientActivity::Interaction
-            } else {
-                nw_messages::ClientActivity::Crafting
-            }
-        });
-        assert!(
-            played.contains(&client_sequence(SMELTING_SEQUENCE)),
-            "{played:?}"
-        );
-    }
-
-    #[test]
-    fn a_weapon_in_a_paper_doll_slot_gives_its_stance_tags() {
-        let content = repo_content(&[]);
-        let gear = gear_with(&content, PICK, slot::MAIN_HAND_OPTION_1);
-        let hands = Hands::of(&gear, &content, false);
-        let wanted = weapon_tags(&content.combat, PICK).expect("stance");
-        let unknown = RefCell::new(BTreeSet::new());
-        let engine = BotEngine {
-            body: BodyFacts::default(),
-            hands: &hands,
-            interacting: Interacting::default(),
-            station_unknown: false,
-            unknown: &unknown,
-        };
-        assert_eq!(
-            engine.source_tags(
-                nw_sim_core::cage_sources::PAPERDOLL_SOURCE,
-                "MAIN_HAND_OPTION_1"
-            ),
-            wanted
-        );
-        assert!(
-            engine
-                .source_tags(
-                    nw_sim_core::cage_sources::PAPERDOLL_SOURCE,
-                    "MAIN_HAND_OPTION_2"
-                )
-                .is_empty()
-        );
-        assert!(engine.tag_in_slot(&wanted[0], "MAIN_HAND_OPTION_1"));
-        assert!(unknown.borrow().is_empty());
-    }
-
-    #[test]
-    fn a_gather_holds_from_its_request_until_a_refusal_an_end_or_a_cancel() {
-        let content = repo_content(&[]);
-        let mut check = OwnStateCheck::new(Ok(Arc::clone(&content)));
-        let request = |interaction| InteractionRequest {
-            interaction,
-            ..gather_request(PICK)
-        };
-        check.open_from(&content, Some(request(1)), |_| None);
-        assert!(matches!(
-            check.open,
-            Some(OpenInteraction { interaction: 1, .. })
-        ));
-        check.answered(&InteractionAnswer::Validated {
-            interaction: 1,
-            status: ACCEPTED,
-        });
-        assert!(check.open.is_some(), "accepted");
-        check.answered(&InteractionAnswer::Ended);
-        assert!(check.open.is_none(), "3746 ends it");
-        check.open_from(&content, Some(request(1)), |_| None);
-        assert!(
-            check.open.is_none(),
-            "a record sent before the end opens nothing"
-        );
-        check.open_from(&content, Some(request(2)), |_| None);
-        check.answered(&InteractionAnswer::Validated {
-            interaction: 2,
-            status: ACCEPTED + 1,
-        });
-        assert!(check.open.is_none(), "refused");
-        check.open_from(&content, Some(request(3)), |_| None);
-        check.ended(3);
-        assert!(check.open.is_none(), "cancelled");
-    }
-
-    #[test]
-    fn a_station_the_bot_cannot_name_is_reported_unknown() {
-        let content = repo_content(&[]);
-        let mut check = OwnStateCheck::new(Ok(Arc::clone(&content)));
-        let request = InteractionRequest {
-            target: raw_id_of(STATION_ID),
-            target_entity: STATION_ID,
-            interaction: 1,
-            kind: CRAFTING_STATION_KIND,
-            gatherable: None,
-        };
-        check.open_from(&content, Some(request), |_| None);
-        assert_eq!(
-            check.open.as_ref().map(|open| &open.using),
-            Some(&Using::Station(None))
-        );
-        let hands = Hands::default();
-        let engine = BotEngine {
-            body: BodyFacts::default(),
-            hands: &hands,
-            interacting: content.interacting(check.open.as_ref()),
-            station_unknown: station_unknown(check.open.as_ref()),
-            unknown: &check.unknown,
-        };
-        assert!(engine.source_tags(STATION_SOURCE, "").is_empty());
-        assert!(check.unknown.borrow().contains("crafting station entry"));
     }
 
     #[test]
@@ -1830,5 +1095,25 @@ mod tests {
         let report = check.report();
         assert_eq!((report.no_record, report.compared), (1, 0));
         assert!(!report.passed(), "nothing compared proves nothing");
+    }
+
+    #[test]
+    fn a_retail_record_with_no_layer_of_the_clients_own_is_not_compared() {
+        let mut check = checked(STAND);
+        check.report.retail_records = 1;
+        check.steps.insert(
+            5,
+            step(
+                0.0,
+                Some(ClientPlayed {
+                    layers: [None; LAYER_COUNT],
+                    weapon: String::new(),
+                }),
+            ),
+        );
+        check.check(5, WorldPosition::from_metres(0.0, 0.0, 0.0));
+        let report = check.report();
+        assert_eq!((report.no_own_layer, report.same), (1, 0));
+        assert!(!report.passed(), "retail records sent, no layer compared");
     }
 }

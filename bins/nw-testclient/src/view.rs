@@ -589,14 +589,6 @@ impl CombatView {
             .find_map(|asset| self.cards.get(asset).copied())
     }
 
-    /// The slice asset of the newest card seen with id `target`.
-    pub fn asset_of(&self, target: &[u8; RAW_ID_LEN]) -> Option<[u8; ASSET_ID_LEN]> {
-        self.cards
-            .iter()
-            .find(|(_, id)| *id == target)
-            .map(|(asset, _)| *asset)
-    }
-
     /// The cards seen since the last call, oldest first: each slice asset and the members
     /// (component, class) of its group.
     pub fn take_new_cards(&mut self) -> Vec<NewCard> {

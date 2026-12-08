@@ -54,6 +54,8 @@ pub struct DirectorSettings {
     pub grid: CellGrid,
     /// Longest wait for a sim to take a player.
     pub admit_timeout: Duration,
+    /// Hours a new account waits for global and trade chat; 0 is no wait.
+    pub chat_probation_hours: u32,
     /// Time between table publications and free-slot reports.
     pub heartbeat_interval: Duration,
     /// Missed sim heartbeats before its cells move.
@@ -122,6 +124,7 @@ pub async fn serve<Q: QueueStore>(
             level: settings.level.clone(),
             starts: settings.starts.clone(),
             admit_timeout: settings.admit_timeout,
+            chat_probation_hours: settings.chat_probation_hours,
             db,
             ranks,
             bus: bus.clone(),
@@ -364,6 +367,7 @@ mod tests {
             starts: vec![WEST],
             grid: CellGrid::new(LEVEL_M, LEVEL_M, CELL_M).expect("grid"),
             admit_timeout: ADMIT_TIMEOUT,
+            chat_probation_hours: 0,
             heartbeat_interval: HEARTBEAT,
             heartbeat_misses: MISSES,
             instances: None,

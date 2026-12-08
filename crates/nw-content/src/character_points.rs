@@ -515,6 +515,11 @@ impl CharacterPoints {
         self.points.get(&lowercase_crc32(id))
     }
 
+    /// Every weapon progression point, by CRC.
+    pub fn points(&self) -> impl Iterator<Item = &PointRule> {
+        self.points.values()
+    }
+
     /// The CRC of every ability table, in table order.
     pub fn ability_tables(&self) -> &[u32] {
         &self.ability_tables

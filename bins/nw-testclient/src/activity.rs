@@ -222,6 +222,9 @@ pub enum ActivityKind {
     /// A walk, then an unstuck: the landing must be on the body's own track and on the floor
     /// ([`crate::findings::Landing::Unstuck`]).
     Unstuck,
+    /// A retail client's own records sent again with its timing, against the own state check
+    /// ([`crate::moves`]); `play` builds it from the play folder of `--retail-play`.
+    Moves,
 }
 
 /// One call of a step, written once the bot knows its own entity number.
@@ -386,6 +389,9 @@ pub enum Act {
         /// The longest match.
         longest: Duration,
     },
+    /// A window of the moves test: the retail client's records it sends with the client's
+    /// timing, and its row of the report ([`crate::moves`]).
+    Moves(Box<crate::moves::ReplayRun>),
 }
 
 /// What proves that a step worked.
@@ -431,6 +437,12 @@ pub enum Proof {
     /// A check of what the bot saw whose note the report gives after the step ([`NoteCheck`]),
     /// described.
     Noted(NoteCheck, String),
+    /// The bot's own paper doll state shows the item of this client item index in this slot.
+    Worn(u32, u32),
+    /// The bot's own ability state maps each of these abilities (key, ability CRC) to its key.
+    Mapped(Vec<(usize, u32)>),
+    /// The step's moves window sent its records and noted its row ([`Act::Moves`]).
+    MovesDone,
 }
 
 /// What a bot does in a match of a queued game mode ([`Act::PlayMatch`]). The two roles of
@@ -713,6 +725,11 @@ impl Activity {
                 .to_owned()),
             ActivityKind::DoorPass => door_pass(data),
             ActivityKind::Unstuck => Ok(unstuck()),
+            ActivityKind::Moves => {
+                Err("needs a retail client's play folder and the tables of the \
+                 own state check: `nw-testclient play --retail-play <folder>` builds it"
+                    .to_owned())
+            }
         };
         Self { kind, steps }
     }

@@ -694,8 +694,9 @@ pub struct SpawnFilter<'a> {
     pub open_map: bool,
     /// The vitals categories, for the open map's rule.
     pub kill_types: &'a KillTypes,
-    /// The places of the open world encounters whose script the sim runs: the script spawns
-    /// their mobs, so the encounter spawns of their groups are left out.
+    /// The places of the encounters of the scripts on the open map's level
+    /// (`run::script_encounter_places`): its own script spawns their mobs, and an instance sim
+    /// runs the others, so the encounter spawns of their groups are left out.
     pub scripted_at: &'a [[f32; 3]],
 }
 

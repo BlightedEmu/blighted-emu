@@ -235,14 +235,8 @@ impl StatusEffects {
         test: &StatusTest,
         owner: u64,
     ) -> bool {
-        let matched = match (&test.effect, &test.category) {
-            (Some(effect), _) => EffectMatch::Ids(vec![effect.clone()]),
-            (None, Some(category)) => EffectMatch::Categories(vec![category.clone()]),
-            (None, None) => return false,
-        };
-        let stacks = self.stacks_of(rules, &matched, test.owned_only.then_some(owner));
-        test.stack.map_or(stacks > 0, |(compare, size)| {
-            compare.holds(i32::try_from(stacks).unwrap_or(i32::MAX), size)
+        EffectMatch::of_test(test).is_some_and(|matched| {
+            test.holds_stacks(self.stacks_of(rules, &matched, test.owned_only.then_some(owner)))
         })
     }
 
@@ -257,14 +251,7 @@ impl StatusEffects {
         self.held
             .iter()
             .filter(|held| source.is_none_or(|source| held.source == source))
-            .filter(|held| match matched {
-                EffectMatch::Ids(ids) => ids.iter().any(|id| lowercase_crc32(id) == held.crc),
-                EffectMatch::Categories(categories) => rules.get(held.crc).is_some_and(|rule| {
-                    categories
-                        .iter()
-                        .any(|category| rule.has_category(&category.to_lowercase()))
-                }),
-            })
+            .filter(|held| matched.matches(rules, held.crc))
             .map(|held| u32::from(held.stacks))
             .sum()
     }

@@ -206,19 +206,45 @@ impl FragmentRow {
     }
 
     /// Whether it is done `since_start_ms` after it started, `exit_offset_ms` before its end
-    /// (`IfFragmentDone`): its animation layers played to their end less the offset; a fragment
-    /// that ends in a loop is never done.
+    /// (`IfFragmentDone`), its end read as `end` says: its animation layers played to their end
+    /// less the offset; a fragment that ends in a loop is never done.
     ///
     /// Observed (client build 25810808): `IfFragmentDone` (`FUN_142a63d40`) holds when the
     /// action's fragment plays once (action flag `0x1000`, set at install from its scope) and the
-    /// scope's fragment time is at least its duration less `ExitOffsetSeconds`. The duration is
+    /// scope's fragment time is at least its duration less `ExitOffsetSeconds` (0.2 s when the
+    /// test names none: `nw_formats::mannequin::DEFAULT_EXIT_OFFSET_MS`). The duration is
     /// the sum of the fragment's normal parts (`FUN_146dc23a0`), with no blend-out term, and
     /// every CAGE action is built without the automatic blend-out (flag `0x2`,
-    /// `FUN_142a5e5d0`). Retail: a level 0 shake (`unarmed_r0_f`) cleared its slot at its full
-    /// length, 17 records after it started (new character 2026-09-18, 94.211 s).
-    pub fn done_at(&self, since_start_ms: u64, exit_offset_ms: u32) -> bool {
-        !self.loops && since_start_ms + u64::from(exit_offset_ms) >= self.length_ms
+    /// `FUN_142a5e5d0`).
+    pub fn done_at(&self, since_start_ms: u64, exit_offset_ms: u32, end: FragmentEnd) -> bool {
+        let at_ms = since_start_ms + u64::from(exit_offset_ms);
+        !self.loops
+            && match end {
+                FragmentEnd::Passed => at_ms > self.length_ms,
+                FragmentEnd::Reached => at_ms >= self.length_ms,
+            }
     }
+}
+
+/// How a fragment's end is read ([`FragmentRow::done_at`]). The split is Inferred from the
+/// ends below; its client cause is Unknown. Lead (cage-engine notes 6.7, Observed): the scope's
+/// fragment time starts at minus its transition parts, which a fragment that follows another on
+/// its scope may have; a transition shorter than a frame moves only an end on a frame edge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FragmentEnd {
+    /// The time passes the end: an action's own fragment. An end on a frame edge (a whole
+    /// number of the client's 1/30 s frames) is done one record later. Observed (live
+    /// 2026-12-08, replay `test-20261208c`, the client's first records): the great sword's
+    /// sheathe (1,000 ms less 0.2 s, 24 frames) rested 24 records after its start, the
+    /// hatchet's (600 ms less 0.2 s) 12, the hatchet's draw (833 ms, 25 frames) 25, the great
+    /// sword's (1,467 ms, 44 frames) 44; retail's run `Nav_Stop` (733 ms less 0.2 s, 16 frames)
+    /// ends 6 records before its 22-record length. Off an edge it is the same as reached:
+    /// Rain of Arrows' 1,344 ms shot ended 41 records in (live 2026-12-04).
+    Passed,
+    /// The time reaches the end: a hit reaction's fragment (`SetReactionFragment`). Retail: a
+    /// level 0 shake (`unarmed_r0_f`, 567 ms, 17 frames) cleared its slot 16 records after its
+    /// start record (new character 2026-09-18, 94.211 s).
+    Reached,
 }
 
 /// A `SpellData` row, as far as the server reads it.
@@ -680,7 +706,10 @@ mod tests {
             casts: Vec::new(),
             mana_pays: Vec::new(),
         };
-        assert!(!fragment.done_at(LONG_AFTER_MS, 0), "a loop is never done");
+        assert!(
+            !fragment.done_at(LONG_AFTER_MS, 0, FragmentEnd::Reached),
+            "a loop is never done"
+        );
         assert_eq!(fragment.markers_at(LONG_AFTER_MS), [BLOCK_DISABLED]);
         let transition = &fragment.transitions[0];
         assert!(!transition.on_at(STOP_START_MS - 1));
@@ -688,7 +717,7 @@ mod tests {
         assert!(transition.on_at(LONG_AFTER_MS), "no end: on while it plays");
         fragment.loops = false;
         assert!(
-            fragment.done_at(0, 0),
+            fragment.done_at(0, 0, FragmentEnd::Reached),
             "without the loop, a fragment of no length is done at once"
         );
     }
@@ -699,10 +728,19 @@ mod tests {
         let list = smite_list();
         let fragment = list.fragment("Smite").expect("fragment");
         let length = fragment.length_ms;
-        assert!(!fragment.done_at(length - u64::from(EXIT_OFFSET_MS) - 1, EXIT_OFFSET_MS));
-        assert!(fragment.done_at(length - u64::from(EXIT_OFFSET_MS), EXIT_OFFSET_MS));
-        assert!(fragment.done_at(length, 0));
-        assert!(!fragment.done_at(length - 1, 0));
+        let reached = FragmentEnd::Reached;
+        let done_ms = length - u64::from(EXIT_OFFSET_MS);
+        assert!(!fragment.done_at(done_ms - 1, EXIT_OFFSET_MS, reached));
+        assert!(fragment.done_at(done_ms, EXIT_OFFSET_MS, reached));
+        assert!(fragment.done_at(length, 0, reached));
+        assert!(!fragment.done_at(length - 1, 0, reached));
+        let passed = FragmentEnd::Passed;
+        assert!(
+            !fragment.done_at(done_ms, EXIT_OFFSET_MS, passed),
+            "an action's fragment passes its end"
+        );
+        assert!(fragment.done_at(done_ms + 1, EXIT_OFFSET_MS, passed));
+        assert!(!fragment.done_at(length, 0, passed));
     }
 
     #[test]
@@ -759,8 +797,14 @@ mod tests {
                     .any(|end_ms| end_ms.is_none()),
                 "{name}: a marker or transition lasts while the fragment plays: {fragment:?}"
             );
-            assert!(!fragment.done_at(length_ms - 1, 0), "{name}");
-            assert!(fragment.done_at(length_ms, 0), "{name}");
+            assert!(
+                !fragment.done_at(length_ms - 1, 0, FragmentEnd::Reached),
+                "{name}"
+            );
+            assert!(
+                fragment.done_at(length_ms, 0, FragmentEnd::Reached),
+                "{name}"
+            );
         }
     }
 
@@ -804,7 +848,10 @@ mod tests {
             let row = fragment(name);
             assert!(row.loops, "{name}");
             assert_eq!(row.length_ms, loop_start_ms, "{name}");
-            assert!(!row.done_at(u64::MAX / 2, 0), "{name}");
+            assert!(
+                !row.done_at(u64::MAX / 2, 0, FragmentEnd::Reached),
+                "{name}"
+            );
         }
         for (name, length_ms) in BEAST_FORM {
             let row = fragment(name);

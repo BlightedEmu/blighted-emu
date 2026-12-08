@@ -5,7 +5,7 @@
 //! before each and the number of the own state that carried them.
 //!
 //! The world runs as the live server's loop runs it (`server.rs`): the 30 Hz ticks at the
-//! deadlines of [`TickClock`], the players' new states at each half tick
+//! deadlines of [`TickClock`], the copies of the remote states at each half tick
 //! ([`SimWorld::states_now`]), and each packet's records in one input message at the time the
 //! live sim read them (records it read in the same millisecond came in one packet). The phase of
 //! the live sim's ticks against the records is not in its log (Unknown): the replay's first tick
@@ -49,39 +49,39 @@ pub(crate) const ANCHOR_FROM_M: f32 = 1.0;
 
 /// One input record of a live play, as the live sim logged it (`input record` lines).
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct ReplayRecord {
+pub struct ReplayRecord {
     /// The record counter.
-    pub(crate) counter: u16,
+    pub counter: u16,
     /// When the live sim read it, ms of the UTC day.
-    pub(crate) server_ms: u64,
+    pub server_ms: u64,
     /// Its frame time, s.
-    pub(crate) frame_s: f32,
+    pub frame_s: f32,
     /// Its ten input words.
-    pub(crate) words: Vec<u64>,
+    pub words: Vec<u64>,
     /// Its mask.
-    pub(crate) mask: u32,
+    pub mask: u32,
     /// Its flags (the prefix integer: the game pad and camera lock bits); `None` for a log
     /// that did not name them.
-    pub(crate) flags: Option<u64>,
+    pub flags: Option<u64>,
     /// Its scaled stick bytes.
-    pub(crate) stick: [u8; 4],
+    pub stick: [u8; 4],
     /// The view's yaw and pitch, when the record held one.
-    pub(crate) view: Option<[f32; 2]>,
+    pub view: Option<[f32; 2]>,
     /// The camera, when the record held one.
-    pub(crate) camera: Option<[f32; 3]>,
+    pub camera: Option<[f32; 3]>,
     /// The action the client named (row 1): sequence, state, second state, second sequence.
-    pub(crate) action: Option<[u64; 4]>,
+    pub action: Option<[u64; 4]>,
     /// The weapon item in the hand after it, as the live sim had it.
-    pub(crate) weapon_item: Option<String>,
+    pub weapon_item: Option<String>,
     /// Whether that weapon was out.
-    pub(crate) weapon_drawn: bool,
+    pub weapon_drawn: bool,
     /// The live sim's body after it; `None` for a log that did not name it.
-    pub(crate) body: Option<[f32; 3]>,
+    pub body: Option<[f32; 3]>,
 }
 
 impl ReplayRecord {
     /// The input record the client sent.
-    fn input(&self) -> InputRecord {
+    pub fn input(&self) -> InputRecord {
         InputRecord {
             mask: self.mask,
             u16_after_mask: self.counter,
@@ -112,15 +112,15 @@ impl ReplayRecord {
 
 /// The character of a live play: what the world database held of its skills.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct ReplayCharacter {
+pub struct ReplayCharacter {
     /// The experience of each weapon mastery.
-    pub(crate) masteries: BTreeMap<String, u32>,
+    pub masteries: BTreeMap<String, u32>,
     /// The level of each weapon progression point, in the order first assigned.
-    pub(crate) weapon_points: Vec<(String, u16)>,
+    pub weapon_points: Vec<(String, u16)>,
     /// The mapped ability slots: mastery, slot, ability.
-    pub(crate) ability_slots: Vec<(String, u8, String)>,
+    pub ability_slots: Vec<(String, u8, String)>,
     /// The worn items: paperdoll slot and item id (armor, jewelry, weapons, tools).
-    pub(crate) worn: Vec<(u32, String)>,
+    pub worn: Vec<(u32, String)>,
 }
 
 /// One own slayer state the world handed out, with the newest record it had read then.
@@ -277,11 +277,19 @@ impl SimWorld {
         // The hand as the live sim read a packet: as the record before it left it. The play's
         // first record names the hand after it; nothing names the hand before it.
         let mut hand_before = records.first();
-        for packet in records.chunk_by(|one, other| one.server_ms == other.server_ms) {
+        for (packet_index, packet) in records
+            .chunk_by(|one, other| one.server_ms == other.server_ms)
+            .enumerate()
+        {
             let read_us = packet[0].server_ms * US_PER_MS;
             self.run_replay_loop(entity, &mut run, read_us);
             if let Some(before) = hand_before {
-                self.hold_replay_weapon(entity, before, read_us / US_PER_MS);
+                let hand = if packet_index == 0 {
+                    ReplayHand::Start
+                } else {
+                    ReplayHand::Play
+                };
+                self.hold_replay_weapon(entity, before, hand, read_us / US_PER_MS);
                 if self.anchor_replay_body(entity, before, read_us / US_PER_MS) {
                     run.output.anchors.push(before.counter);
                 }
@@ -315,7 +323,7 @@ impl SimWorld {
             let now_ms = next_us / US_PER_MS;
             if half_us.is_some() {
                 run.half_ran_us = half_us;
-                let _ = self.states_now(now_ms, now_ms);
+                let _ = self.states_now(now_ms);
             } else {
                 let _ = run.clock.due(next_us);
                 let _ = self.tick(now_ms, now_ms);
@@ -407,7 +415,19 @@ impl SimWorld {
     /// for the ice gauntlet of option 2 names the gauntlet; put in before that record, it took
     /// the fire staff's place, and the swap drew the option 2 item of the character's later
     /// loadout (the life staff), whose tags the runner kept.
-    fn hold_replay_weapon(&mut self, entity: Entity, record: &ReplayRecord, now_ms: u64) {
+    ///
+    /// The same weapon is drawn to match the live sim only at the start of the play
+    /// ([`ReplayHand::Start`]). Later draws and sheathes come from the player's own keys. Observed
+    /// (replay `test-20261208c`, records 3210 to 3215): the replay's sheathe ended one record
+    /// before the live sim's; the live record still named the hand drawn, so the hand went back
+    /// in with no draw, and the weapon key of record 3215 drew nothing.
+    fn hold_replay_weapon(
+        &mut self,
+        entity: Entity,
+        record: &ReplayRecord,
+        hand: ReplayHand,
+        now_ms: u64,
+    ) {
         let Some(item_id) = record.weapon_item.as_deref() else {
             return;
         };
@@ -426,7 +446,7 @@ impl SimWorld {
             .main_weapon()
             .is_some_and(|(held, _)| held.eq_ignore_ascii_case(item_id))
         {
-            if record.weapon_drawn && gear.drawn().is_none() {
+            if hand == ReplayHand::Start && record.weapon_drawn && gear.drawn().is_none() {
                 gear.draw(option_slot - slot::MAIN_HAND_OPTION_1, now_ms, time_ns);
             }
             return;
@@ -435,6 +455,15 @@ impl SimWorld {
             gear.draw(option_slot - slot::MAIN_HAND_OPTION_1, now_ms, time_ns);
         }
     }
+}
+
+/// Which hand the live sim's record sets in the replay.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReplayHand {
+    /// The first packet: the hand as the live sim held it when the play starts.
+    Start,
+    /// A later packet: a weapon the live sim swapped in, never a draw or a sheathe.
+    Play,
 }
 
 #[cfg(test)]
@@ -494,14 +523,18 @@ mod tests {
         const PLAYER: u64 = 1;
         /// A record whose client names an action (row 1: sequence, state, second state, second
         /// sequence, wire numbers), with a pause after it in which the ticks run. The server
-        /// takes the client's proposal where the grid's rules allow it
-        /// ([`nw_sim_core::cage_runner::CageRunner::follow_proposal`]): its own state of that
-        /// record plays the named fragment (`Strafe`), in the sequence of the server's own tags,
-        /// and none carries the client's sequence (`Strafe_Bow_Crouch_Aim`).
+        /// takes the client's proposal where the grid's rules allow it and its own tags give the
+        /// named sequence ([`nw_sim_core::cage_runner::CageRunner::follow_proposal`]): its own
+        /// state of that record plays the named `Strafe`.
         const NAMED_AT: u16 = 15;
-        const NAMED: [u64; 4] = [1082, 32, 0, 0];
         /// The wire sequence of `Strafe` with no tag.
         const STRAFE: u64 = 2422;
+        const NAMED: [u64; 4] = [STRAFE, 32, 0, 0];
+        /// A later record whose client names a sequence of tags the server does not hold
+        /// (`Strafe_Bow_Crouch_Aim`, with no bow in the hand): the server does not take it, so
+        /// none of its own states carries that sequence.
+        const FOREIGN_AT: u16 = 22;
+        const FOREIGN: [u64; 4] = [1082, 32, 0, 0];
         let mut world = world();
         let at = Position {
             x: 10.0,
@@ -510,9 +543,11 @@ mod tests {
         };
         let mut records = still_records(RECORDS);
         records[usize::from(NAMED_AT - 1)].action = Some(NAMED);
+        records[usize::from(FOREIGN_AT - 1)].action = Some(FOREIGN);
         // The first record's own state goes out in the pause after it, before the second record.
         pause_before(&mut records, 1);
         pause_before(&mut records, usize::from(NAMED_AT));
+        pause_before(&mut records, usize::from(FOREIGN_AT));
         let sent = world
             .replay_live(
                 (PLAYER, &connection(PLAYER)),
@@ -526,15 +561,15 @@ mod tests {
         assert!(
             sent.sent
                 .iter()
-                .all(|state| body_sequence(state) != Some(NAMED[0])),
-            "the client's sequence is not the server's: {:?}",
+                .all(|state| body_sequence(state) != Some(FOREIGN[0])),
+            "a sequence of tags the server does not hold is not taken: {:?}",
             sent.sent
         );
         assert!(
             sent.sent.iter().any(|state| {
                 state.after_counter == NAMED_AT && body_sequence(state) == Some(STRAFE)
             }),
-            "the named fragment plays in the server's sequence: {:?}",
+            "the named sequence plays in its record: {:?}",
             sent.sent
         );
         assert_eq!(
@@ -638,6 +673,48 @@ mod tests {
             held_after(&[sword, sword, staff, staff]).as_deref(),
             Some(staff),
             "the record after the staff's reads it"
+        );
+    }
+
+    #[test]
+    fn only_the_first_record_draws_the_weapon_the_live_sim_held() {
+        use super::super::gear;
+        const PLAYER: u64 = 1;
+        let at = Position {
+            x: 10.0,
+            y: 10.0,
+            z: 50.0,
+        };
+        let character = ReplayCharacter {
+            worn: vec![(slot::MAIN_HAND_OPTION_1, gear::tests::SWORD.to_owned())],
+            ..ReplayCharacter::default()
+        };
+        let drawn_after = |drawn: &[bool]| {
+            let mut world = world();
+            world.content = std::sync::Arc::new(crate::player_content::PlayerContent {
+                kits: gear::tests::kits(),
+                archetype_unlocks: vec![(gear::tests::BACKSTORY.to_owned(), String::new())],
+                ..crate::player_content::PlayerContent::default()
+            });
+            let mut records = still_records(u16::try_from(drawn.len()).expect("few records"));
+            for (record, drawn) in records.iter_mut().zip(drawn) {
+                record.weapon_item = Some(gear::tests::SWORD.to_owned());
+                record.weapon_drawn = *drawn;
+            }
+            world
+                .replay_live((PLAYER, &connection(PLAYER)), (&character, at), &records)
+                .expect("the replay");
+            let entity = world.player_by_number(PLAYER).expect("the player");
+            world
+                .world
+                .get::<Player>(entity)
+                .and_then(|player| player.gear.as_ref()?.drawn())
+                .is_some()
+        };
+        assert!(drawn_after(&[true, true, true]), "the play starts drawn");
+        assert!(
+            !drawn_after(&[false, true, true]),
+            "a later live draw comes from the player's key, which these records do not press"
         );
     }
 

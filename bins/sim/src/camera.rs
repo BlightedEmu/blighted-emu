@@ -59,8 +59,14 @@ pub fn record_views(records: &[InputRecord]) -> Vec<RecordView> {
 }
 
 /// The movement input of `record` with its view `seen`; `None` without view angles (a client
-/// that sends only a point: the test client, the load-test bots).
-pub fn track_input(record: &InputRecord, seen: RecordView) -> Option<TrackInput> {
+/// that sends only a point: the test client, the load-test bots). A game pad's stick runs the
+/// body where it points ([`Intent::toward_stick`]) unless `stick_strafes`: then the stick
+/// strafes as the direction keys do, facing the camera.
+pub fn track_input(
+    record: &InputRecord,
+    seen: RecordView,
+    stick_strafes: bool,
+) -> Option<TrackInput> {
     let look = seen.view?;
     let keys = record.move_keys();
     let intent = Intent {
@@ -74,7 +80,11 @@ pub fn track_input(record: &InputRecord, seen: RecordView) -> Option<TrackInput>
         ..Intent::of_keys(keys.forward, keys.back, keys.left, keys.right)
     }
     .with_stick(record.left_stick());
-    let (intent, yaw) = intent.toward_stick(look.yaw);
+    let (intent, yaw) = if stick_strafes {
+        (intent, look.yaw)
+    } else {
+        intent.toward_stick(look.yaw)
+    };
     Some(TrackInput {
         character: CharacterInput {
             intent,
@@ -169,7 +179,7 @@ mod tests {
                 z: 3.0,
             }),
         };
-        let input = track_input(&record, seen).expect("a view");
+        let input = track_input(&record, seen, false).expect("a view");
         assert_eq!(
             input.character.intent,
             Intent::of_keys(true, false, false, false)
@@ -182,9 +192,9 @@ mod tests {
             camera: None,
             ..seen
         };
-        assert_eq!(track_input(&record, no_camera).expect("a view").view, None);
+        assert_eq!(track_input(&record, no_camera, false).expect("a view").view, None);
         let point_only = RecordView { view: None, ..seen };
-        assert_eq!(track_input(&record, point_only), None);
+        assert_eq!(track_input(&record, point_only, false), None);
     }
 
     #[test]
@@ -199,7 +209,7 @@ mod tests {
             }),
             camera: None,
         };
-        let intent = track_input(&record, seen).expect("a view").character.intent;
+        let intent = track_input(&record, seen, false).expect("a view").character.intent;
         assert!(intent.block && intent.dodge, "{intent:?}");
     }
 
@@ -217,7 +227,7 @@ mod tests {
             camera: None,
         };
         let acts = |keys: &[ClientKey], before: &[ClientKey]| {
-            track_input(&keys_record(keys, before), seen)
+            track_input(&keys_record(keys, before), seen, false)
                 .expect("a view")
                 .action_started
         };
@@ -246,7 +256,7 @@ mod tests {
             let record = keys_record(&[key], &[]);
             assert!(record.ability_key().is_some(), "{key:?}");
             assert!(
-                track_input(&record, seen).expect("a view").action_started,
+                track_input(&record, seen, false).expect("a view").action_started,
                 "{key:?}"
             );
         }
@@ -265,7 +275,7 @@ mod tests {
             }),
             camera: None,
         };
-        let intent = track_input(&record, seen).expect("a view").character.intent;
+        let intent = track_input(&record, seen, false).expect("a view").character.intent;
         assert!(
             intent.crouch_toggle && intent.prone_toggle && intent.walk,
             "{intent:?}"
@@ -285,7 +295,7 @@ mod tests {
             }),
             camera: None,
         };
-        let intent = track_input(&record, seen).expect("a view").character.intent;
+        let intent = track_input(&record, seen, false).expect("a view").character.intent;
         let [right, forward] = intent.stick.expect("a tilted stick");
         assert!(right.abs() < CLOSE && forward > 0.99, "{intent:?}");
         assert_eq!((intent.forward, intent.right), (1, 0));
@@ -305,11 +315,33 @@ mod tests {
             }),
             camera: None,
         };
-        let character = track_input(&record, seen).expect("a view").character;
+        let character = track_input(&record, seen, false).expect("a view").character;
         assert_eq!((character.intent.forward, character.intent.right), (1, 0));
         assert!(
             (character.yaw.abs() - std::f32::consts::PI).abs() < CLOSE,
             "faces the camera's back: {}",
+            character.yaw
+        );
+    }
+
+    #[test]
+    fn a_strafing_stick_moves_sideways_facing_the_camera() {
+        const STICK_RIGHT: [f32; 2] = [1.0, 0.0];
+        const CAMERA_YAW: f32 = 0.5;
+        let record = stick_record(STICK_RIGHT);
+        let seen = RecordView {
+            frame_s: None,
+            view: Some(LookDir {
+                yaw: CAMERA_YAW,
+                pitch: 0.0,
+            }),
+            camera: None,
+        };
+        let character = track_input(&record, seen, true).expect("a view").character;
+        assert_eq!((character.intent.forward, character.intent.right), (0, 1));
+        assert!(
+            (character.yaw - CAMERA_YAW).abs() < CLOSE,
+            "faces the camera: {}",
             character.yaw
         );
     }

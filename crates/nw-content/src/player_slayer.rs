@@ -61,8 +61,8 @@ pub struct SlayerRecipe {
     /// The sequences it builds on.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bases: Vec<u32>,
-    /// The tags it is for (the bits its code sets); empty for a sequence that takes the tags
-    /// of the one it builds on.
+    /// The tags it is for (the bits its code sets) beside those of the one it builds on; empty
+    /// for a sequence that takes only the tags of the one it builds on.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
 }
@@ -180,8 +180,11 @@ impl PlayerSlayer {
             .sequences
             .iter()
             .map(|own| {
-                // A sequence built on another plays that one's fragment, and takes its tags
-                // when it has none of its own, some bases deep.
+                // A sequence built on another plays that one's fragment and needs its tags
+                // beside its own, some bases deep. Observed (live 2026-12-08, the void blade):
+                // the client played `4511` (`365` and `TEMP_WeaponMaster`) and `185` (`364` and
+                // `TEMP_WeaponMaster`) with the tags `MagicGauntlet`, `VoidGauntlet` and
+                // `TEMP_WeaponMaster` on; with its own tag alone `4511` lost to `365`'s two.
                 let mut known = Known {
                     tags: own.tags.iter().map(|tag| key(tag)).collect(),
                     ..Known::default()
@@ -189,8 +192,11 @@ impl PlayerSlayer {
                 let mut recipe = own;
                 for depth in 0..BASES_DEEP {
                     known.depth = depth;
-                    if known.tags.is_empty() {
-                        known.tags = recipe.tags.iter().map(|tag| key(tag)).collect();
+                    for tag in &recipe.tags {
+                        let tag = key(tag);
+                        if !known.tags.contains(&tag) {
+                            known.tags.push(tag);
+                        }
                     }
                     known.fragment = recipe
                         .name
@@ -511,6 +517,49 @@ mod tests {
             table.replayed(9, &["2H_Ranged", "Rifle"]),
             Some(9),
             "a twin that ties with the best stays itself"
+        );
+    }
+
+    /// Live 2026-12-08: with the void blade's tags and `TEMP_WeaponMaster` on, the client
+    /// played the heavy's `4511`, the sequence built on the named `365` with that one tag; it
+    /// played `365` with the tag off.
+    #[test]
+    fn a_sequence_built_on_another_needs_that_ones_tags_and_its_own() {
+        const BLADE: [&str; 2] = ["MagicGauntlet", "VoidGauntlet"];
+        const MASTER: &str = "TEMP_WeaponMaster";
+        const HEAVY: &str = "Ability_VoidGauntlet_Blade_Attack_Heavy";
+        let table = PlayerSlayer::new(SlayerTable {
+            tag_priorities: BTreeMap::new(),
+            fragments: vec![SlayerFragment {
+                name: HEAVY.to_owned(),
+                entries: vec![BLADE.map(str::to_owned).to_vec()],
+            }],
+            sequences: vec![
+                recipe(
+                    Some("Ability_VoidGauntlet_Blade_Attack_Heavy_MagicGauntlet_VoidGauntlet"),
+                    &[],
+                    &BLADE,
+                ),
+                recipe(None, &[0], &[MASTER]),
+            ],
+            weapon_tags: Vec::new(),
+            move_tags: BTreeMap::new(),
+        });
+        let [gauntlet, void] = BLADE;
+        assert_eq!(
+            table.sequence_for(HEAVY, &[gauntlet, void, MASTER]),
+            Some(1),
+            "the built sequence with every tag on"
+        );
+        assert_eq!(
+            table.sequence_for(HEAVY, &BLADE),
+            Some(0),
+            "the named one with its own tag off"
+        );
+        assert_eq!(
+            table.sequence_for(HEAVY, &[MASTER]),
+            None,
+            "the built one needs the named one's tags too"
         );
     }
 

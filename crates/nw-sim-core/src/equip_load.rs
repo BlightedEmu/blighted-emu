@@ -6,8 +6,43 @@
 //! (`playeractions_dodge.actionlist` `ActionConditionEquipLoadCategory`), and an overburdened
 //! character neither sprints nor dodges.
 
+use nw_content::equip_load::{EquipLoadRatios, EquipLoads};
+use nw_messages::paperdoll::slot::{
+    CHEST, FEET, HANDS, HEAD, LEGS, OFF_HAND_OPTION_1, OFF_HAND_OPTION_3,
+};
+
 /// Percent of a whole.
 const PERCENT: f32 = 100.0;
+
+/// The paperdoll slots whose items count toward the equip load: the armor and the off hand (a
+/// shield; Inferred, no capture shows its weight counted or not). The main-hand weapons do not
+/// count (live 2026-11-17: the Musketeer kit's light armor weighs 100.6 and its rapier and musket
+/// 95, the Ranger kit's medium armor 178.4 and its spear and bow 120; both clients dodged as
+/// their armor, light and medium, and with the weapons the server played the medium and heavy
+/// dodges. The tutorial swordsman's heavy armor alone, 268.5, is slow as retail's dodges were).
+pub const EQUIP_LOAD_SLOTS: [u32; 7] = [
+    HEAD,
+    CHEST,
+    HANDS,
+    LEGS,
+    FEET,
+    OFF_HAND_OPTION_1,
+    OFF_HAND_OPTION_3,
+];
+
+/// The equip load category of a character wearing `items` (item ids), by the weights and the
+/// player's limits of `loads`; `None` without the player's limits. The server and a client's
+/// check both use it.
+pub fn category_of<'a>(
+    loads: &EquipLoads,
+    items: impl IntoIterator<Item = &'a str>,
+) -> Option<EquipLoad> {
+    let limits = EquipLoadLimits::of(loads.limits.as_ref()?);
+    // A load of a few hundred.
+    #[allow(clippy::cast_possible_truncation)]
+    let load = loads.load(items) as f32;
+    Some(limits.category(load))
+}
 
 /// The equip load category.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -37,6 +72,20 @@ pub struct EquipLoadLimits {
 }
 
 impl EquipLoadLimits {
+    /// The limits of the player's `ratios`.
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "the equip load maximum and ratios are a few hundred"
+    )]
+    pub const fn of(ratios: &EquipLoadRatios) -> Self {
+        Self {
+            base_max: ratios.base_max as f32,
+            normal_percent: ratios.normal_percent as f32,
+            slow_percent: ratios.slow_percent as f32,
+            overburdened_percent: ratios.overburdened_percent as f32,
+        }
+    }
+
     /// The category of an equip load of `load` (a load on a ratio is in the higher category:
     /// Inferred, the client's comparison is not decoded).
     pub fn category(&self, load: f32) -> EquipLoad {
@@ -56,6 +105,19 @@ impl EquipLoadLimits {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_main_hand_weapons_weigh_nothing_in_the_equip_load() {
+        use nw_messages::paperdoll::slot::{
+            MAIN_HAND_OPTION_1, MAIN_HAND_OPTION_2, MAIN_HAND_OPTION_3,
+        };
+        for slot in [MAIN_HAND_OPTION_1, MAIN_HAND_OPTION_2, MAIN_HAND_OPTION_3] {
+            assert!(!EQUIP_LOAD_SLOTS.contains(&slot), "slot {slot}");
+        }
+        for slot in [HEAD, CHEST, HANDS, LEGS, FEET] {
+            assert!(EQUIP_LOAD_SLOTS.contains(&slot), "armor slot {slot}");
+        }
+    }
 
     /// The player row of the retail encumbrance limits.
     const PLAYER: EquipLoadLimits = EquipLoadLimits {

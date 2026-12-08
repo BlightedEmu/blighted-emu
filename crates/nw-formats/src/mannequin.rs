@@ -100,7 +100,6 @@ const ACTION_LIST_NAME_ATTRIBUTE: &str = "Name";
 const COMMENT_ATTRIBUTE: &str = "Comment";
 const FRAGMENT_NAME_ATTRIBUTE: &str = "FragmentName";
 const ACTION_PRIORITY_ATTRIBUTE: &str = "Priority";
-const SERVER_STARTED_ATTRIBUTE: &str = "ServerStarted";
 const CONDITIONS_ELEMENT: &str = "Conditions";
 const AND_ELEMENT: &str = "And";
 /// A `<Group>` of tests: every one of them holds (Observed: the reaction table's `r_R0` rows wrap
@@ -140,6 +139,12 @@ const FRAGMENT_PLAYING_TEST_ELEMENT: &str = "IfFragmentPlaying";
 const FRAGMENT_DONE_TEST_ELEMENT: &str = "IfFragmentDone";
 const USE_HOST_FRAGMENT_ATTRIBUTE: &str = "UseHostActionFragment";
 const EXIT_OFFSET_ATTRIBUTE: &str = "ExitOffsetSeconds";
+/// The offset of an `IfFragmentDone` that names no `ExitOffsetSeconds`, ms. Observed (client build
+/// 25810808): the test's maker `FUN_142c120c0` sets its offset (`+0x28`) to 0.2 s; its loader
+/// `FUN_142c19520` writes `ExitOffsetSeconds` over it only when the attribute is there; the test
+/// (`0x142c17e30`) gives `+0x28` to `FUN_142a63d40` as the offset. Retail: `Nav_Stop` (no
+/// attribute) goes on 200 ms before the end of its clip, `Unsheathe_UpperBody` (`"0"`) at it.
+pub const DEFAULT_EXIT_OFFSET_MS: u32 = 200;
 const ABILITY_ACTIVE_TEST_ELEMENT: &str = "IfAbilityActive";
 const ITEM_IN_SLOT_TEST_ELEMENT: &str = "IfItemInSlot";
 const SLOT_ALIAS_ATTRIBUTE: &str = "SlotToCheckAlias";
@@ -1690,6 +1695,15 @@ impl AnimDatabase {
     }
 }
 
+/// The parts of a [`Condition`] that count as either way when it is asked whether it can hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OpenParts {
+    /// The player's inputs, the named conditions left open and the engine tests.
+    InputsAndEngine,
+    /// The player's inputs only.
+    Inputs,
+}
+
 /// A CAGE action list condition, as far as a character's tags, the markers of its fragment and
 /// its inputs decide it: the logic elements, `True`, a Mannequin tag, a fragment marker, an
 /// input and a named condition of the list; any other test (a status effect, an ability, a
@@ -1738,7 +1752,7 @@ pub enum Condition {
     FragmentDone {
         /// The fragment.
         fragment: Option<String>,
-        /// `ExitOffsetSeconds`, ms.
+        /// `ExitOffsetSeconds`, ms; [`DEFAULT_EXIT_OFFSET_MS`] when the test names none.
         exit_offset_ms: u32,
     },
     /// `<IfActiveAbilityMoveName AbilityName BackTicks>`: the key of this mapped ability was
@@ -1942,6 +1956,24 @@ pub struct CooldownTest {
     pub infinite: bool,
 }
 
+impl CooldownTest {
+    /// Whether the test holds at `now_ms` with the cooldowns `running` (the CRC-32 of the
+    /// lowercase ability id and the end, ms of the same clock; `u64::MAX`: no end): the cooldown
+    /// of its ability runs; with `IsInfinite`, only a cooldown with no end counts (Observed: the
+    /// client's test `FUN_142c02090` asks for the end value `u64::MAX`).
+    pub fn holds(&self, now_ms: u64, running: impl IntoIterator<Item = (u32, u64)>) -> bool {
+        let ability = crate::objectstream::lowercase_crc32(&self.ability);
+        running.into_iter().any(|(own, end_ms)| {
+            own == ability
+                && if self.infinite {
+                    end_ms == u64::MAX
+                } else {
+                    end_ms > now_ms
+                }
+        })
+    }
+}
+
 /// An `<IfHasStatusEffect>` test.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StatusTest {
@@ -1956,6 +1988,16 @@ pub struct StatusTest {
     /// `CheckForPredictedStatusEffects="true"`: effects the client predicts count too. A server
     /// predicts nothing: its own effects are the ones that count.
     pub predicted: bool,
+}
+
+impl StatusTest {
+    /// Whether `stacks` stacks of the effects it names pass it: they compare with its stack
+    /// size as it says, or, with no stack size, are more than none.
+    pub fn holds_stacks(&self, stacks: u32) -> bool {
+        self.stack.map_or(stacks > 0, |(compare, size)| {
+            compare.holds(i32::try_from(stacks).unwrap_or(i32::MAX), size)
+        })
+    }
 }
 
 /// An `<IfItemInSlot>` test.
@@ -2499,7 +2541,9 @@ impl Condition {
                     .attribute(EXIT_OFFSET_ATTRIBUTE)
                     .and_then(|offset| offset.parse::<f64>().ok())
                     // A fraction of a fragment's length.
-                    .map_or(0, |seconds| (seconds * MS_PER_SECOND).round() as u32),
+                    .map_or(DEFAULT_EXIT_OFFSET_MS, |seconds| {
+                        (seconds * MS_PER_SECOND).round() as u32
+                    }),
             },
             ABILITY_MOVE_TEST_ELEMENT => Self::AbilityMove {
                 ability: attribute(ABILITY_NAME_ATTRIBUTE),
@@ -2658,16 +2702,29 @@ impl Condition {
     /// a move stick, an ability key, a named condition left open and an engine test count as
     /// either way). `attack_primary_virtual` with the tag `Aim` on cannot hold for any input.
     pub fn may_hold_in(&self, world: &dyn CageWorld) -> bool {
-        self.known_in(world) != Some(false)
+        self.known_in(world, OpenParts::InputsAndEngine) != Some(false)
     }
 
-    /// Whether it holds in `world` whatever the player's inputs are; `None` when that hangs on
-    /// an input ([`Self::may_hold_in`]).
-    fn known_in(&self, world: &dyn CageWorld) -> Option<bool> {
+    /// Whether the player's inputs can make it hold in `world`: `false` when its parts that read
+    /// no input rule it out, as `world` answers them (an input that can be on,
+    /// [`CageWorld::input_may_hold`], a move stick and an ability key count as either way; a
+    /// named condition left open and an engine test count as `world` answers them). Live
+    /// 2026-12-08 record 4282: with [`Self::may_hold_in`] the client's greatsword idle started
+    /// the `Cutscene` action (activation `HasTimelineFragment`, a cutscene of the server), which
+    /// never ended and held the body: the weapon keys and the sheathe key did nothing after it.
+    pub fn inputs_may_make_hold(&self, world: &dyn CageWorld) -> bool {
+        self.known_in(world, OpenParts::Inputs) != Some(false)
+    }
+
+    /// Whether it holds in `world` whatever the parts `open` names are; `None` when that hangs
+    /// on one of them ([`Self::may_hold_in`], [`Self::inputs_may_make_hold`]).
+    fn known_in(&self, world: &dyn CageWorld, open: OpenParts) -> Option<bool> {
         match self {
             Self::All(parts) => {
-                let known: Vec<Option<bool>> =
-                    parts.iter().map(|part| part.known_in(world)).collect();
+                let known: Vec<Option<bool>> = parts
+                    .iter()
+                    .map(|part| part.known_in(world, open))
+                    .collect();
                 if known.contains(&Some(false)) {
                     Some(false)
                 } else {
@@ -2675,20 +2732,20 @@ impl Condition {
                 }
             }
             Self::Any(parts) => {
-                let known: Vec<Option<bool>> =
-                    parts.iter().map(|part| part.known_in(world)).collect();
+                let known: Vec<Option<bool>> = parts
+                    .iter()
+                    .map(|part| part.known_in(world, open))
+                    .collect();
                 if known.contains(&Some(true)) {
                     Some(true)
                 } else {
                     known.iter().all(Option::is_some).then_some(false)
                 }
             }
-            Self::Not(part) => part.known_in(world).map(|holds| !holds),
+            Self::Not(part) => part.known_in(world, open).map(|holds| !holds),
             Self::Input(test) => (!world.input_may_hold(&test.name)).then_some(false),
-            Self::AnalogInput(_)
-            | Self::AbilityMove { .. }
-            | Self::External(_)
-            | Self::Other(_) => None,
+            Self::AnalogInput(_) | Self::AbilityMove { .. } => None,
+            Self::External(_) | Self::Other(_) if open == OpenParts::InputsAndEngine => None,
             known => Some(known.holds_in(world)),
         }
     }
@@ -2880,9 +2937,6 @@ pub struct Action {
     /// (findings `2026-12-03-cage-engine.md` of the research repository, section 6; 3 player
     /// actions name one).
     pub priority: i32,
-    /// `ServerStarted="true"`: the action starts only when the server starts it (death,
-    /// reactions, stun, deflection and the riposte out: 13 player actions).
-    pub server_started: bool,
     /// The spells its activities cast, in file order.
     pub casts: Vec<SpellCast>,
     /// The slice triggers its `TriggerEntity` activities run, in file order.
@@ -4171,9 +4225,6 @@ impl ActionList {
                             .attribute(ACTION_PRIORITY_ATTRIBUTE)
                             .and_then(|value| value.trim().parse().ok())
                             .unwrap_or_default(),
-                        server_started: action
-                            .attribute(SERVER_STARTED_ATTRIBUTE)
-                            .is_some_and(|value| value.eq_ignore_ascii_case(TRUE_VALUE)),
                         casts: casts(action)
                             .into_iter()
                             .map(|cast| SpellCast {
@@ -4623,6 +4674,27 @@ mod tests {
         let virtual_input = Condition::Input(InputTest::named("attack_primary_virtual"));
         assert!(!virtual_input.may_hold_in(&NoAttackKey(standing)));
         assert!(virtual_input.may_hold_in(&standing));
+    }
+
+    /// The player's inputs alone cannot make a condition hold whose engine test the world
+    /// answers off: the `Cutscene` action's `HasTimelineFragment` with no cutscene (live
+    /// 2026-12-08 record 4282). Its input part still counts as either way.
+    #[test]
+    fn inputs_cannot_make_a_condition_hold_whose_engine_test_is_off() {
+        let cutscene = Condition::Other(EngineTest::named("HasTimelineFragment"));
+        let keyed = Condition::All(vec![
+            Condition::Input(InputTest::named("attack_primary")),
+            Condition::Any(vec![cutscene.clone(), Condition::Tag("Aim".to_owned())]),
+        ]);
+        let standing = CageState::default();
+        let aiming = CageState {
+            tags: &["Aim"],
+            ..CageState::default()
+        };
+        assert!(cutscene.may_hold_in(&standing), "an engine test is open");
+        assert!(!cutscene.inputs_may_make_hold(&standing), "no cutscene");
+        assert!(!keyed.inputs_may_make_hold(&standing));
+        assert!(keyed.inputs_may_make_hold(&aiming), "the key decides");
     }
 
     #[test]
@@ -5965,6 +6037,39 @@ mod tests {
                 exit_offset_ms: 250
             }]))
         );
+    }
+
+    /// `IfFragmentDone` without `ExitOffsetSeconds` is done 0.2 s before the end of its fragment
+    /// (the client's maker of the test sets that offset; its loader writes the attribute over
+    /// it): `Nav_Stop` and `Sheathe_MainHand_1_UB` name none, `Unsheathe_MainHand_1_UB` names
+    /// `"0"`, `Unsheathe_MainHand_1_Attack` `"0.1"` (build 25810808).
+    #[test]
+    fn a_fragment_done_test_without_an_exit_offset_is_done_two_tenths_before_the_end() {
+        const NAMED_NONE_MS: u32 = 200;
+        const NAMED_ZERO_MS: u32 = 0;
+        const NAMED_TENTH_MS: u32 = 100;
+        let text = r#"<ActionList><Actions>
+ <Action Name="Nav_Stop" FragmentName="Nav_Stop"><DeactivationCondition>
+  <IfFragmentDone UseHostActionFragment="true" FragmentName=""/></DeactivationCondition></Action>
+ <Action Name="Unsheathe_MainHand_1_UB" FragmentName="Unsheathe_UpperBody"><DeactivationCondition>
+  <IfFragmentDone UseHostActionFragment="true" ExitOffsetSeconds="0"/></DeactivationCondition></Action>
+ <Action Name="Unsheathe_MainHand_1_Attack" FragmentName="Attack_Unsheathe_C1"><DeactivationCondition>
+  <IfFragmentDone UseHostActionFragment="true" ExitOffsetSeconds="0.1"/></DeactivationCondition></Action>
+</Actions></ActionList>"#;
+        let list = ActionList::parse(text).expect("list");
+        let offset = |name: &str| {
+            let deactivation = list.action(name).expect("action").deactivation.clone();
+            match deactivation {
+                Some(Condition::All(tests)) => match tests.as_slice() {
+                    [Condition::FragmentDone { exit_offset_ms, .. }] => Some(*exit_offset_ms),
+                    _ => None,
+                },
+                _ => None,
+            }
+        };
+        assert_eq!(offset("Nav_Stop"), Some(NAMED_NONE_MS), "no attribute");
+        assert_eq!(offset("Unsheathe_MainHand_1_UB"), Some(NAMED_ZERO_MS));
+        assert_eq!(offset("Unsheathe_MainHand_1_Attack"), Some(NAMED_TENTH_MS));
     }
 
     /// `playeractions_ability_musket.actionlist` and `playeractions_archery.actionlist`: a tag

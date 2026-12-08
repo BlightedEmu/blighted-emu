@@ -19,30 +19,33 @@
 //! meets, else the end of its reach with its fall), and a splash meets the bodies around the
 //! solid's point.
 //!
-//! **Crosshair.** A shot flies from the shooter toward the point under the crosshair: the first
-//! body or solid of the level that the camera's look meets, else the end of the shot's range on
-//! that look ([`SimWorld::crosshair_point`]). Observed (`bowaim`, 1,195 retail ledgers, own
-//! arrows of `Bow/Basic` to `Bow/Basic_Plus_Heavy`): of 2,673 arrows that hit a mob 3 m or more
+//! **Crosshair.** A shot without a lock or an aim point (a weapon's shot and a projectile spell
+//! alike, [`SimWorld::shot_aim`]) flies from the shooter toward the point under the crosshair: the
+//! first body, solid or terrain of the level that the camera's look meets, else the end of the
+//! shot's range on that look ([`SimWorld::crosshair_point`]). The client sends the aim point (input
+//! row 3) only while its camera lock is on (Observed: the input builder `FUN_142a24660` asks for
+//! row 3 only when it set flag bit 8 from the lock test). Observed (`bowaim`, 1,195 retail ledgers,
+//! own arrows of `Bow/Basic` to `Bow/Basic_Plus_Heavy`): of 2,673 arrows that hit a mob 3 m or more
 //! away, the spawn velocity was 0.42 degrees (median) off the line to the point of the camera's
-//! look nearest the mob, and 1.80 degrees off the camera's own angles; the arrow flew straight
-//! at that point (0.06 to 0.29 degrees, median per 10 m of distance, with no climb to make up
-//! for its fall). An example: `20261004-175416-488` 601,916 ms, the camera looked down 0.125 rad
-//! and the arrow flew down 0.091 rad to the mob it hit 5.5 m away. No retail input carried an
-//! aim point (row 3) with an own arrow (0 of 9,770). Before, a shot without an aim point flew
-//! along the camera's angles from the middle of the body, 1.6 to 1.8 m under the camera: aimed
-//! at a boar 30 m away, it passed 1.2 to 1.4 m under its feet (live 2026-11-19, two shots at
-//! 17:35:43 and 17:35:46 with the camera's look 0.03 to 0.14 m beside the boar), and the old
-//! rule met 2,245 of 2,876 of those retail hits, the new one 2,568.
+//! look nearest the mob, and 1.80 degrees off the camera's own angles; the arrow flew straight at
+//! that point (0.06 to 0.29 degrees, median per 10 m of distance, with no climb to make up for its
+//! fall). An example: `20261004-175416-488` 601,916 ms, the camera looked down 0.125 rad and the
+//! arrow flew down 0.091 rad to the mob it hit 5.5 m away. No retail input carried an aim point
+//! (row 3) with an own arrow (0 of 9,770). Before, a shot without an aim point flew along the
+//! camera's angles from the middle of the body, 1.6 to 1.8 m under the camera: aimed at a boar 30 m
+//! away, it passed 1.2 to 1.4 m under its feet (live 2026-11-19, two shots at 17:35:43 and 17:35:46
+//! with the camera's look 0.03 to 0.14 m beside the boar), and the old rule met 2,245 of 2,876 of
+//! those retail hits, the new one 2,568.
 
 use nw_bus::ConnectionRef;
 use nw_content::player_attacks::Flight;
-use nw_sim_core::Position;
+use nw_sim_core::{Ground, Position};
 
 use super::SimWorld;
 use super::attack::{Aim, Pace};
 use super::hit_shape::PLAYER_CAPSULE;
 use super::mob_timeline::yaw_toward;
-use super::turrets::{body_on_line, point_on};
+use super::turrets::{GROUND_STEP_M, body_on_line, ground_along, point_on};
 use crate::combat::{AttackOutcome, AttackRefusal};
 use crate::mobs::{Capsule, spawn_index};
 
@@ -55,6 +58,9 @@ const CROSSHAIR_RAY_RADIUS_M: f32 = 0.0;
 /// 0.27 m; the retail head volumes hang on the skeleton's head joint, which the server does not
 /// animate).
 const HEAD_SHARE: f32 = 0.15;
+/// Halvings of the walk's last step that find where a look enters the terrain: 0.5 m over 2^8
+/// is 2 mm (retail's rain opened 0.01 m from the look's meeting with the floor).
+const TERRAIN_HALVINGS: u32 = 8;
 
 /// How a projectile or hit scan of one attack meets bodies.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -299,6 +305,53 @@ pub(super) fn muzzle_of(from: Position) -> Position {
     }
 }
 
+/// Where the look of a camera at `camera` along `look` first meets the level within
+/// `range_m` of the camera: a solid of its structures ([`Ground::first_solid`]) or the terrain
+/// ([`ground_along`]), whichever is nearer; `None` when it meets neither. The one rule for the
+/// level under the crosshair: the shots' point ([`SimWorld::crosshair_point`]) and the area
+/// spells' place ([`super::abilities`]) both take it.
+pub(super) fn look_meets_level(
+    ground: &dyn Ground,
+    camera: Position,
+    look: AimLine,
+    range_m: f32,
+) -> Option<Position> {
+    let end = point_on(camera, look, range_m);
+    let solid = ground.first_solid(camera, end).map(|(at, _)| at);
+    let under = |along_m: f32| {
+        let at = point_on(camera, look, along_m);
+        ground
+            .height_at(at.x, at.y)
+            .is_some_and(|height| at.z <= height)
+    };
+    let terrain =
+        ground_along(camera, look, range_m, |x, y| ground.height_at(x, y)).map(|along_m| {
+            // The walk's step under the terrain: halve the step before it to the entry point.
+            let (mut above_m, mut below_m) = ((along_m - GROUND_STEP_M).max(0.0), along_m);
+            for _ in 0..TERRAIN_HALVINGS {
+                let middle_m = (above_m + below_m) * HALF;
+                if under(middle_m) {
+                    below_m = middle_m;
+                } else {
+                    above_m = middle_m;
+                }
+            }
+            point_on(camera, look, below_m)
+        });
+    let from_camera = |at: &Position| {
+        let (dx, dy, dz) = (at.x - camera.x, at.y - camera.y, at.z - camera.z);
+        dx * dx + dy * dy + dz * dz
+    };
+    match (solid, terrain) {
+        (Some(solid), Some(terrain)) => Some(if from_camera(&solid) <= from_camera(&terrain) {
+            solid
+        } else {
+            terrain
+        }),
+        (one, other) => one.or(other),
+    }
+}
+
 /// The first body of `bodies` (mob, place, capsule) that `shot` from a shooter standing at `from`
 /// along `aim` meets, with how long it flies to it (seconds); `None` when it meets none. It meets
 /// a body whose edge is within its range and its radius of its line, before its flight ends,
@@ -421,7 +474,11 @@ impl SimWorld {
 
     /// Where `shot` from a shooter standing at `position` along `aim` ends: on the body `met`
     /// ([`first_on_line`] of `places`) unless a solid of the level stands on the way to it,
-    /// else on the first solid within its reach (module doc **Level stops**).
+    /// else on the first solid within its reach (module doc **Level stops**). The way to the
+    /// body ends where the shot touches it, not at its middle (Inferred: a shot aimed at the
+    /// floor just before a body's feet touches the body before the floor). Live 2026-12-08: the
+    /// look of a light cast passed 0.05 m under the feet of a mob 14.7 m away and met the floor
+    /// 0.07 m before the edge of the mob's body; a way to the body's middle ended on the floor.
     pub(super) fn shot_stop(
         &self,
         shot: &Shot,
@@ -433,10 +490,11 @@ impl SimWorld {
         // The shot flies along its own line ([`point_along`]) up to the body it met, or to the
         // end of its reach: a solid of the level on that way stops it first.
         let body = met.and_then(|(target, flight_s)| {
-            places
-                .iter()
-                .find(|(number, _, _)| *number == target)
-                .map(|(_, at, _)| (target, flight_s, muzzle.horizontal_distance(*at)))
+            let (_, at, capsule) = places.iter().find(|(number, _, _)| *number == target)?;
+            let (along_m, aside_m, _, _) = line_at(shot, position, aim, *at)?;
+            let touch_m = shot.radius_m + capsule.radius_m;
+            let before_m = (touch_m * touch_m - aside_m * aside_m).max(0.0).sqrt();
+            Some((target, flight_s, (along_m - before_m).max(0.0)))
         });
         let way_m = body.map_or(shot.end().0, |(_, _, along_m)| along_m);
         if let Some(stop) = self.level_stop(muzzle, point_along(shot, muzzle, aim, way_m)) {
@@ -557,8 +615,10 @@ impl SimWorld {
 
     /// The point under the crosshair of a camera at `camera` that looks along `look`, for `shot`
     /// of a shooter standing at `from`: where the look meets the first body of `bodies` (the
-    /// point of the look nearest the body's middle, [`body_on_line`]) or, before it, a solid of
-    /// the level; else the end of the shot's range on the look. The look counts from the
+    /// point of the look nearest the body's middle, [`body_on_line`]) or, before it, the level
+    /// (a solid or the terrain, [`look_meets_level`]); else the end of the shot's range on the
+    /// look. Inferred: the client's crosshair ray stops on the terrain as on a solid; the end of
+    /// the range under the floor would aim the shot through the floor. The look counts from the
     /// shooter's own depth on it (Inferred: a body between the camera and the shooter is not
     /// under the crosshair), and the range counts from there (Inferred: `m_maxRange` is the
     /// shot's reach from its shooter).
@@ -578,10 +638,8 @@ impl SimWorld {
         let start = point_on(camera, look, depth_m);
         let reach_m = body_on_line(start, look, (shot.range_m, CROSSHAIR_RAY_RADIUS_M), bodies)
             .map_or(shot.range_m, |(_, along_m)| along_m);
-        let end = point_on(start, look, reach_m);
-        self.ground
-            .first_solid(start, end)
-            .map_or(end, |(at, _)| at)
+        look_meets_level(&*self.ground, start, look, reach_m)
+            .unwrap_or_else(|| point_on(start, look, reach_m))
     }
 
     /// The yaw of an attack from `from` with the aim of a lock on `lock_target` (toward it when it
@@ -734,7 +792,7 @@ impl SimWorld {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     const FROM: Position = Position {
@@ -942,8 +1000,8 @@ mod tests {
         }
     }
 
-    /// A world on the level of [`WallGround`].
-    fn wall_world() -> SimWorld {
+    /// A world on the level of `ground`.
+    fn world_on(ground: impl nw_sim_core::Ground + Send + Sync + 'static) -> SimWorld {
         use std::sync::Arc;
 
         use super::super::tests::{MANY, MAX_PLAYERS, settings, slot};
@@ -953,11 +1011,40 @@ mod tests {
         SimWorld::new(
             settings(MANY, MAX_PLAYERS),
             WorldIds::random(0).expect("ids"),
-            Arc::new(WallGround),
+            Arc::new(ground),
             slot("sim-a"),
             test_combat(),
             Arc::default(),
         )
+    }
+
+    /// A world on the level of [`WallGround`].
+    fn wall_world() -> SimWorld {
+        world_on(WallGround)
+    }
+
+    /// A level whose floor at the height it holds is a solid (as a floor of the level's
+    /// collision), with nothing over it.
+    pub(in crate::world) struct SolidFloor(pub(in crate::world) f32);
+
+    impl nw_sim_core::Ground for SolidFloor {
+        fn height_at(&self, _x: f32, _y: f32) -> Option<f32> {
+            Some(self.0)
+        }
+
+        fn first_solid(&self, from: Position, to: Position) -> Option<(Position, Option<u64>)> {
+            let fall = from.z - to.z;
+            if fall <= f32::EPSILON || from.z < self.0 || to.z > self.0 {
+                return None;
+            }
+            let share = (from.z - self.0) / fall;
+            let at = Position {
+                x: from.x + (to.x - from.x) * share,
+                y: from.y + (to.y - from.y) * share,
+                z: self.0,
+            };
+            Some((at, None))
+        }
     }
 
     #[test]
@@ -1231,6 +1318,99 @@ mod tests {
             world.shot_aim(&ARROW, (FROM, Aim::default()), &bodies),
             None
         );
+    }
+
+    /// The life staff's light orb (`Spell_LifeStaff_Light_Projectile_Heal`, build 25810808:
+    /// 50 m, radius 0.15; 100 m/s, 25 more at once, no gravity, 0.5 s).
+    const LIGHT_ORB: Shot = Shot::projectile(
+        50.0,
+        0.15,
+        Flight {
+            base_speed_mps: 100.0,
+            extra_speed_mps: 25.0,
+            time_for_max_speed_s: 0.0,
+            gravity_mps2: 0.0,
+            lifetime_s: 0.5,
+        },
+    );
+
+    /// The floor of the live 2026-12-08 light casts: the caster and the mob stood on it.
+    const LIVE_FLOOR_Z: f32 = 42.568_59;
+
+    /// The mob of the live 2026-12-08 light casts (mob 17179883464, the server's default body),
+    /// 14.66 m from the caster.
+    const LIVE_STAFF_MOB: (u64, Position, Capsule) = (
+        17_179_883_464,
+        Position {
+            x: 6_811.835_4,
+            y: 2_293.874_8,
+            z: LIVE_FLOOR_Z,
+        },
+        crate::mobs::DEFAULT_MOB_CAPSULE,
+    );
+
+    #[test]
+    fn a_life_staff_orb_with_the_crosshair_on_a_mob_s_feet_meets_the_mob() {
+        // Live 2026-12-08 16:45:31.66 (input 3370 of the caster, a light cast of the life staff,
+        // no aim point): the camera 2.52 m over the feet and 6.94 m behind looked 0.119 rad down
+        // at the mob 14.66 m away. Along the camera's angles from the middle of the body the orb
+        // met the floor 8.3 m ahead; nine casts at 0.090 to 0.119 rad hurt nothing.
+        let world = world_on(SolidFloor(LIVE_FLOOR_Z));
+        let body = Position {
+            x: 6_825.720_7,
+            y: 2_298.588_4,
+            z: LIVE_FLOOR_Z,
+        };
+        let camera = Position {
+            x: 6_832.04,
+            y: 2_301.500_2,
+            z: 45.088_882,
+        };
+        let (yaw, pitch) = (1.932_514_4, 0.119_281_71);
+        let mob = [LIVE_STAFF_MOB];
+        let angles = AimLine { yaw, pitch };
+        let ShotEnd::Level { stop, .. } = world.shot_stop(
+            &LIGHT_ORB,
+            (body, angles),
+            first_on_line(&LIGHT_ORB, body, angles, &mob),
+            &mob,
+        ) else {
+            panic!("the camera's angles from the body meet the floor");
+        };
+        let floor_m = PLAYER_CAPSULE.height_m * HALF / pitch.tan();
+        assert!((stop.along_m - floor_m).abs() < 0.01, "{stop:?}");
+        let aim = world
+            .shot_aim(&LIGHT_ORB, (body, live_aim(yaw, pitch, camera)), &mob)
+            .expect("aim");
+        let met = first_on_line(&LIGHT_ORB, body, aim, &mob);
+        assert_eq!(met.map(|(mob, _)| mob), Some(LIVE_STAFF_MOB.0), "{aim:?}");
+        assert!(
+            matches!(
+                world.shot_stop(&LIGHT_ORB, (body, aim), met, &mob),
+                ShotEnd::Body { target, .. } if target == LIVE_STAFF_MOB.0
+            ),
+            "the orb touches the mob before the floor under the crosshair: {aim:?}"
+        );
+    }
+
+    #[test]
+    fn the_crosshair_stops_on_the_terrain() {
+        // A level of terrain only, 1 m under the shooter's feet: a look 0.2 rad down from a
+        // camera 2 m over the feet meets it, not the end of the range under it.
+        const LOOK_DOWN: f32 = 0.2;
+        let world = world_on(nw_sim_core::test_support::FlatGround(FROM.z - 1.0));
+        let camera = Position {
+            z: FROM.z + 2.0,
+            ..at(0.0, -4.0)
+        };
+        let look = AimLine {
+            yaw: 0.0,
+            pitch: LOOK_DOWN,
+        };
+        let point = world.crosshair_point(&BOLT, FROM, (camera, look), &[]);
+        assert!((point.z - (FROM.z - 1.0)).abs() < 0.01, "{point:?}");
+        let along_m = 3.0 / LOOK_DOWN.tan();
+        assert!((point.y - (camera.y + along_m)).abs() < 0.05, "{point:?}");
     }
 
     #[test]

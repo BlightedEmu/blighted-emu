@@ -11,7 +11,8 @@
 //!
 //! A shown station's slice stands in every player's ground with its solids, which the level
 //! collision keeps as the deferred slice its spawner places ([`crate::asset_solids::SliceSolids`]):
-//! the client stands on the station's floor, not on the terrain under it.
+//! the client stands on the station's floor, not on the terrain under it. The settlements'
+//! trading post buildings stand in the same ground ([`super::trading_post_cards::solids`]).
 
 use std::sync::Arc;
 
@@ -38,21 +39,28 @@ pub(super) struct TownStationsShown {
     shown: Vec<Option<(u64, u8)>>,
     /// The solids of each slot's shown slice.
     bodies: Vec<Vec<Body>>,
-    /// The solids of all shown slices, as the players' ground has them.
+    /// The solids of the trading post buildings, which always stand; `None` before the first
+    /// sync.
+    trading_posts: Option<Vec<Body>>,
+    /// The solids of all shown slices and of the trading post buildings, as the players' ground
+    /// has them.
     solids: Option<Arc<CollisionIndex>>,
 }
 
 /// Two are equal when they show the same slices: the index only places their solids.
 impl PartialEq for TownStationsShown {
     fn eq(&self, other: &Self) -> bool {
-        self.shown == other.shown && self.bodies == other.bodies
+        self.shown == other.shown
+            && self.bodies == other.bodies
+            && self.trading_posts == other.trading_posts
     }
 }
 
 impl TownStationsShown {
     /// Shows each slot of `table` among `stations` as the slice of the claim tier `tier_of` gives
     /// its territory and upgrade, with the slice's solids of `solids`; a slot whose station type
-    /// changed leaves every view and comes back as the new one (module doc).
+    /// changed leaves every view and comes back as the new one (module doc). The first sync
+    /// adds the trading post buildings' solids of `solids`.
     fn sync(
         &mut self,
         table: &TownStations,
@@ -63,7 +71,10 @@ impl TownStationsShown {
         let slots = table.slots();
         self.shown.resize(slots.len(), None);
         self.bodies.resize(slots.len(), Vec::new());
-        let mut changed = false;
+        let mut changed = self.trading_posts.is_none();
+        let trading_posts = self
+            .trading_posts
+            .get_or_insert_with(|| super::trading_post_cards::solids(solids));
         for (index, slot) in slots.iter().enumerate() {
             let tier = tier_of(slot.territory, slot.upgrade);
             let station_type = station_tier(slot.upgrade, tier);
@@ -88,7 +99,7 @@ impl TownStationsShown {
             changed = true;
         }
         if changed {
-            self.solids = solids.index(self.bodies.concat());
+            self.solids = solids.index([self.bodies.concat(), trading_posts.clone()].concat());
         }
     }
 }
@@ -258,6 +269,58 @@ mod tests {
     }
 
     #[test]
+    fn a_trading_post_building_stands_in_the_players_ground_without_any_station_slot() {
+        use nw_world::collision::{DeferredSlice, Geometry, IDENTITY_AFFINE, LevelCollision};
+        /// The Prydwen trading post's point (retail cards) and its master slice.
+        const PRYDWEN: [f32; 3] = [7349.4575, 3743.714, 111.512];
+        const MASTER: &str = "fd4e0c614e525c8bb2459904c8ba9b71";
+        /// The building's floor over its point, m (the master slice's floor under the live
+        /// client at 7344.48, 3735.00 stood 0.66 m over the point).
+        const FLOOR_HALF_M: f32 = 0.33;
+        let mut place = IDENTITY_AFFINE;
+        place[0][3] = PRYDWEN[0];
+        place[1][3] = PRYDWEN[1];
+        place[2][3] = PRYDWEN[2] + FLOOR_HALF_M;
+        let mut slice = [0; 16];
+        hex::decode_to_slice(MASTER, &mut slice).expect("asset id");
+        let collision = LevelCollision {
+            geometries: vec![Geometry::Box {
+                half_extents: [6.0, 10.0, FLOOR_HALF_M],
+            }],
+            deferred: vec![DeferredSlice {
+                slice,
+                sub_id: DYNAMIC_SLICE_SUB_ID,
+                origin: PRYDWEN,
+                bodies: vec![Body { geometry: 0, place }],
+                healthy: Vec::new(),
+                depleted: Vec::new(),
+            }],
+            ..LevelCollision::default()
+        };
+        let index = Arc::new(CollisionIndex::new(collision.clone()));
+        let mut world = world_with_spawns(Vec::new());
+        world.content = Arc::new(PlayerContent {
+            slice_solids: SliceSolids::of(&collision, &index),
+            ..PlayerContent::default()
+        });
+        join(&mut world, 1, 0.0);
+        world.tick_town_stations();
+        let entity = world.player_by_number(1).expect("player");
+        let solids = world
+            .world
+            .get::<Player>(entity)
+            .and_then(|player| player.solids.clone())
+            .expect("the trading post's solids");
+        let floor = solids
+            .floor_at(PRYDWEN[0] - 5.0, PRYDWEN[1] - 8.7, PRYDWEN[2] + 1.0)
+            .expect("the floor under the live client's place");
+        assert!(
+            (floor - (PRYDWEN[2] + 2.0 * FLOOR_HALF_M)).abs() < 1e-3,
+            "{floor}"
+        );
+    }
+
+    #[test]
     fn a_use_of_a_settlement_station_opens_it_with_its_station_type() {
         const INTERACTION: u64 = 18_148_271_865_582_212_903;
         let mut world = world();
@@ -334,6 +397,42 @@ mod retail_tests {
 
     /// 13 settlements x 10 crafts (town crafting stations study, 2026-11-14).
     const RETAIL_SLOTS: usize = 130;
+
+    /// The solids of the 13 trading post buildings in the build's open world collision: 82 of
+    /// the master slice at 12 points, 84 of the trading post's own slice at one.
+    const TRADING_POST_SOLIDS: usize = 12 * 82 + 84;
+    /// The live client's own places at the Prydwen trading post (client trace
+    /// `ownaction-body-20261208a`, records 7335 and 7639: at the porch's steps and under the
+    /// floor inside, where it sank after it took the server's place), and the floor of the
+    /// building there, m. The server held the body on the terrain, 111.41 m, at both.
+    const PRYDWEN_FLOORS: [([f32; 3], f32); 2] = [
+        ([7351.268, 3748.203, 111.583], 113.266),
+        ([7344.478, 3735.003, 111.062], 112.173),
+    ];
+    /// How far over the client's feet the floor search starts, m.
+    const SEARCH_ABOVE_M: f32 = 0.5;
+    /// How far the server's floor may lie from the building's, m.
+    const FLOOR_TOLERANCE_M: f32 = 0.01;
+
+    #[test]
+    fn every_retail_trading_post_building_stands_in_the_players_ground() {
+        let (_level, mut world) = crate::quest_walk::tests::retail_world("trading-posts");
+        assert_eq!(
+            super::super::trading_post_cards::solids(&world.content.slice_solids).len(),
+            TRADING_POST_SOLIDS
+        );
+        world.tick_town_stations();
+        let solids = world.town_stations.solids.clone().expect("the solids");
+        for ([x, y, feet], floor) in PRYDWEN_FLOORS {
+            let found = solids
+                .floor_at(x, y, feet + SEARCH_ABOVE_M)
+                .unwrap_or_else(|| panic!("no floor at {x}, {y}"));
+            assert!(
+                (found - floor).abs() < FLOOR_TOLERANCE_M,
+                "{x}, {y}: {found} against {floor}"
+            );
+        }
+    }
     const CRAFTS_PER_SETTLEMENT: usize = 10;
     /// Monarch's Bluffs (`12A_MSQ` story).
     const MONARCHS_BLUFFS: u16 = 12;

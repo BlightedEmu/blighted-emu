@@ -185,9 +185,15 @@ impl SimWorld {
 
     /// The height a GM teleport to `to` drops from: the floor at most
     /// [`TELEPORT_FLOOR_ABOVE_M`] above the asked point when one is there, else the floor at
-    /// most [`TELEPORT_FLOOR_BELOW_M`] under it, else the asked height. A point taken from the data can sit just under its floor (live 2026-11-23: Horus's
-    /// spawn point in `nw_dungeon_brimstonesands_00` is 0.3 m under the arena floor), and a drop
-    /// from there fell through to the floor 61 m below.
+    /// most [`TELEPORT_FLOOR_BELOW_M`] under it, else, when the asked point is under the
+    /// terrain, the place an arriving player stands there (`onto_ground`: the floor from the
+    /// terrain, or the swim height), else the asked height. A point taken from the data can sit
+    /// just under its floor (live 2026-11-23: Horus's spawn point in
+    /// `nw_dungeon_brimstonesands_00` is 0.3 m under the arena floor), and a drop from there fell
+    /// through to the floor 61 m below. A landmark point can sit deep under the terrain (live
+    /// 2026-12-08: the Prydwen settlement landmark of the admin place list is at z 104.16, the
+    /// terrain there at 111.41): its client stood under the map, and each refused move put it
+    /// back there.
     fn teleport_drop_start(&self, to: Point) -> f32 {
         self.ground
             .floor_at(to.x, to.y, to.z + TELEPORT_FLOOR_ABOVE_M)
@@ -196,6 +202,18 @@ impl SimWorld {
                 self.ground
                     .floor_at(to.x, to.y, to.z)
                     .filter(|floor| *floor <= to.z && to.z - *floor <= TELEPORT_FLOOR_BELOW_M)
+            })
+            .or_else(|| {
+                let asked = nw_sim_core::Position::from(to);
+                self.ground
+                    .height_at(to.x, to.y)
+                    .filter(|terrain| *terrain > to.z)
+                    .map(|_| {
+                        self.settings
+                            .limits
+                            .onto_ground(&*self.ground, asked, self.settings.ocean_level_m)
+                            .z
+                    })
             })
             .unwrap_or(to.z)
     }
@@ -620,6 +638,76 @@ mod tests {
                 .expect("player");
             assert_eq!(player.z, TARGET.z - lands_m);
         }
+    }
+
+    /// The z of player [`PLAYER`] in `world`'s snapshot.
+    fn player_z(world: &mut SimWorld) -> f32 {
+        let (players, _, _) = world.snapshot();
+        players
+            .iter()
+            .find(|player| player.entity == PLAYER)
+            .expect("player")
+            .z
+    }
+
+    /// A point 7 m under the terrain with a structure floor 70 m under it (live 2026-12-08, the
+    /// Prydwen landmark): the teleport lands on the terrain, not under it.
+    #[test]
+    fn a_teleport_under_the_terrain_lands_on_the_terrain() {
+        const TERRAIN_ABOVE_M: f32 = 7.25;
+        const FAR_FLOOR_BELOW_M: f32 = 70.0;
+        struct TerrainOver;
+        impl nw_sim_core::Ground for TerrainOver {
+            fn height_at(&self, _: f32, _: f32) -> Option<f32> {
+                Some(TARGET.z + TERRAIN_ABOVE_M)
+            }
+            fn floor_at(&self, _: f32, _: f32, z: f32) -> Option<f32> {
+                let terrain = TARGET.z + TERRAIN_ABOVE_M;
+                Some(if z >= terrain {
+                    terrain
+                } else {
+                    TARGET.z - FAR_FLOOR_BELOW_M
+                })
+            }
+        }
+        let mut world = admitted();
+        world.ground = std::sync::Arc::new(TerrainOver);
+        assert_eq!(
+            world.admin(&teleport(PLAYER, TARGET), NOW),
+            AdminReply::Done
+        );
+        assert_eq!(player_z(&mut world), TARGET.z + TERRAIN_ABOVE_M);
+    }
+
+    /// Live 2026-12-08: the admin place list's Prydwen (its settlement landmark) on the real
+    /// open world. The teleport lands on the terrain there, as the floor of the player ground
+    /// gives it from above.
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn a_teleport_to_the_prydwen_landmark_lands_on_its_terrain() {
+        use nw_sim_core::Ground;
+        const PRYDWEN_LANDMARK: Point = Point {
+            x: 7_348.941,
+            y: 3_740.322_8,
+            z: 104.163_35,
+        };
+        /// Over every floor at the landmark (the terrain there is 111.41 m).
+        const HIGH_ABOVE_Z: f32 = 200.0;
+        let layout = nw_content::layout::repo_layout();
+        let (ground, _) =
+            nw_sim_core::player_level_ground(&layout, nw_world::dungeon_scripts::OPEN_WORLD_LEVEL)
+                .expect("the open world");
+        let floor = ground
+            .floor_at(PRYDWEN_LANDMARK.x, PRYDWEN_LANDMARK.y, HIGH_ABOVE_Z)
+            .expect("a floor");
+        assert!(floor > PRYDWEN_LANDMARK.z, "the landmark is under {floor}");
+        let mut world = admitted();
+        world.ground = std::sync::Arc::new(ground);
+        assert_eq!(
+            world.admin(&teleport(PLAYER, PRYDWEN_LANDMARK), NOW),
+            AdminReply::Done
+        );
+        assert_eq!(player_z(&mut world), floor);
     }
 
     #[test]

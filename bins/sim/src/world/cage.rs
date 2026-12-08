@@ -23,6 +23,7 @@ use nw_sim_core::cage_body::{
 use nw_sim_core::cage_runner::{CageFrame, CageRunner, EffectChange, LayerPlay, frame_us};
 use nw_sim_core::cage_sources::{Interacting, source_tags, weapon_tags};
 use nw_sim_core::movement::Ground;
+use nw_sim_core::traversal::TraversalFacts;
 
 use super::Player;
 use super::abilities::{
@@ -38,15 +39,6 @@ use crate::player_content::PlayerContent;
 const CENTI_PER_UNIT: f32 = 100.0;
 /// The client setting that lets a weapon shoot with no ammo ([`CLIENT_SETTINGS_ON`]).
 const AMMOLESS_SETTING: &str = "javelin.enable-ammoless-weapons";
-/// The item tests of a slot, and the attribute that names the slot: `IfHasWeaponPrerequisites
-/// WeaponSlot` (`FUN_142c1e080`: a byte of the item in the slot) and `IfItemInSlotEquippable
-/// SlotToCheckAlias` (`FUN_142c35dd0`: the item in the slot and `FUN_145c68500`); both false
-/// with no item. Inferred: the server equips only an item that the player meets the
-/// prerequisites of and may equip, so an item in the slot passes both.
-const SLOT_ITEM_TESTS: [(&str, &str); 2] = [
-    ("IfHasWeaponPrerequisites", "WeaponSlot"),
-    ("IfItemInSlotEquippable", "SlotToCheckAlias"),
-];
 /// The facts of a player for its runner's tests that the world holds (its vitals, its mount,
 /// what it belongs to, its place), read before the player itself ([`step`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -158,13 +150,22 @@ impl CageWorld for CageEngine<'_> {
     }
 
     fn other(&self, test: &EngineTest) -> bool {
-        if let Some((_, key)) = SLOT_ITEM_TESTS.iter().find(|(name, _)| test.name == *name) {
-            return test
-                .attribute(key)
-                .is_some_and(|slot| self.world.slot_holds_item(slot));
-        }
         self.body.answer(test).unwrap_or_default()
     }
+}
+
+/// How far the feet of `player` are over the floor of `ground` under them while it is off the
+/// floor and does not swim, metres; 0 on the floor. Over a place with no floor data it is as high
+/// as can be: every `HeightToGround` holds, as for a body off the floor before the tests read
+/// the height.
+fn height_to_ground(player: &Player, ground: &dyn Ground) -> f32 {
+    if player.tracked.is_grounded() || player.tracked.is_swimming() {
+        return 0.0;
+    }
+    let feet = player.tracked.position();
+    ground
+        .floor_at(feet.x, feet.y, feet.z)
+        .map_or(f32::INFINITY, |floor| (feet.z - floor).max(0.0))
 }
 
 /// The stance tags of the tool the gather hand holds ([`Gear::hold_tool`]: the hands show
@@ -240,7 +241,7 @@ pub(super) fn step(
         control: player.status_effects.control(&content.status_effects),
         mounted: player.tracked.is_mounted(),
         overburdened: equip_load == EquipLoad::Overburdened,
-        airborne: !player.tracked.is_grounded() && !player.tracked.is_swimming(),
+        height_to_ground_m: height_to_ground(player, ground),
         swimming: player.tracked.is_swimming(),
         health_share: health.share,
         dead: health.dead,
@@ -270,6 +271,8 @@ pub(super) fn step(
             max: f64::from(GRIT_MAX),
         },
         velocity: [f64::from(right), f64::from(forward), 0.0],
+        // Before its first input it faces yaw 0, as its body turn reads it.
+        facing_yaw: player.facing.yaw.unwrap_or_default(),
         mount: health.mount,
         belong: health.belong,
         trading: health.trading,
@@ -282,17 +285,16 @@ pub(super) fn step(
             SpellSpawnState::None
         },
         controller_fits: ControllerFits::at(ground, player.tracked.position()),
+        traversal: TraversalFacts::ahead(
+            ground,
+            player.tracked.position(),
+            player.tracked.heading(),
+        ),
         interaction_request: player.interaction,
     };
     let gather = health.gather.unwrap_or_default();
     let tags: Vec<String> = gather_hand_tags(data, player.gear.as_ref(), gather.tool_slot)
-        .unwrap_or_else(|| {
-            if drawn {
-                holder.tags().into_iter().map(str::to_owned).collect()
-            } else {
-                Vec::new()
-            }
-        });
+        .unwrap_or_else(|| holder.hand_tags(drawn));
     let interacting = Interacting::of(
         runner.cage(),
         (gather.action, gather.fragment),
@@ -494,5 +496,103 @@ mod tests {
                 .all(|(_, sequence)| *sequence == AWAY_IDLE_SEQUENCE),
             "no drawn idle again: {changes:?}"
         );
+    }
+
+    /// A player who comes into the world with the weapon away and presses the dodge with the
+    /// back key held rolls back in strafe mode, as the client does: the hand's
+    /// [`nw_sim_core::cage_runner::SHEATHED_HAND_TAG`] is a weapon class tag of `CombatNav`
+    /// (live 2026-12-08, record 1555: the client's `Dodge_Roll_Fast_BackNav` with the gauntlet
+    /// away; the live server rolled forward). A pad reads the strafe setting by its own name
+    /// (`LockedStrafeMovement_Alternate`, off), so `CombatNav` is off and a stick pulled back
+    /// rolls forward the way the stick points (`Dodge_Forward`: any input direction,
+    /// `playeractions_dodge.actionlist`, build 25810808). The test gear is a medium load, so the
+    /// roll is the medium one.
+    #[test]
+    fn a_player_with_the_weapon_away_rolls_back_on_the_back_key_and_toward_a_pulled_pad_stick() {
+        /// The wire sequence of `Dodge_Roll_BackNav` (sequence 4876).
+        const BACK_ROLL_SEQUENCE: u64 = 4877;
+        /// The wire sequence of `Dodge_Roll` with no direction tag (sequence 4840).
+        const FORWARD_ROLL_SEQUENCE: u64 = 4841;
+        /// Off the test map's edge at x = 0: a pad body turned round may step a hair west.
+        const JOIN_X: f32 = 5.0;
+        /// The record of the dodge press.
+        const PRESS: u16 = 3;
+        const RECORDS: u16 = 6;
+        /// The pad's left stick pulled back (right, forward).
+        const STICK_BACK: [f32; 2] = [0.0, -1.0];
+        const VIEW: LookDir = LookDir {
+            yaw: 0.0,
+            pitch: 0.0,
+        };
+        for device in [InputDevice::Keys, InputDevice::Pad] {
+            let mut world = runner_world();
+            join(&mut world, 1, JOIN_X);
+            let entity = world.by_connection[&connection(1)];
+            world.world.get_mut::<Player>(entity).expect("player").gear =
+                gear::tests::starter_gear();
+            tick(&mut world, NOW);
+            let body = world
+                .world
+                .get::<Body>(entity)
+                .expect("body")
+                .motion
+                .position();
+            let back = match device {
+                InputDevice::Keys => ClientControls::new(device).with_keys(&[ClientKey::Back]),
+                InputDevice::Pad => ClientControls::new(device).with_stick(STICK_BACK),
+            };
+            let roll = match device {
+                InputDevice::Keys => BACK_ROLL_SEQUENCE,
+                InputDevice::Pad => FORWARD_ROLL_SEQUENCE,
+            };
+            let mut before = ClientControls::new(device);
+            let mut rolls = Vec::new();
+            for counter in 1..=RECORDS {
+                let controls = if counter == PRESS {
+                    let mut keys = back.keys.clone();
+                    keys.push(ClientKey::Dodge);
+                    back.clone().with_keys(&keys)
+                } else {
+                    back.clone()
+                };
+                let record = camera_record(counter, body, VIEW, [0.0; 2], &controls, &before);
+                before = controls;
+                let at = NOW + u64::from(counter) * u64::from(INPUT_RECORD_MS);
+                let _ = world.move_from_input(&connection(1), &[record], at);
+                let mut player = world.world.get_mut::<Player>(entity).expect("player");
+                assert_eq!(
+                    player.gear.as_ref().and_then(Gear::drawn),
+                    None,
+                    "{device:?}: the weapon stays away"
+                );
+                let number = own_state_counter(counter);
+                player.slayer.advance(number, at);
+                let due = player.slayer.take_due();
+                if counter >= PRESS
+                    && let Some(sequence) = due.state.map(|state| state.sequence)
+                {
+                    rolls.push((counter, sequence));
+                }
+            }
+            assert_eq!(
+                rolls.first(),
+                Some(&(PRESS, roll)),
+                "{device:?}: the roll in the press record: {rolls:?}"
+            );
+            assert!(
+                rolls.iter().all(|(_, sequence)| *sequence == roll),
+                "{device:?}: the roll plays on: {rolls:?}"
+            );
+            let after = world
+                .world
+                .get::<Body>(entity)
+                .expect("body")
+                .motion
+                .position();
+            assert!(
+                after.y < body.y,
+                "{device:?}: the body goes back, away from the camera's forward: {body:?} to {after:?}"
+            );
+        }
     }
 }

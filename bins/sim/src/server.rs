@@ -458,7 +458,7 @@ struct Loop {
     sims: Publisher<InputBatch>,
     /// Gateway outputs of this tick, per gateway, in order.
     pending_outputs: BTreeMap<BusId, Vec<GatewayOutput>>,
-    /// The half tick ([`TickClock::half_deadline_us`]) whose players' states went last.
+    /// The half tick ([`TickClock::half_deadline_us`]) whose state copies went last.
     half_tick_sent_us: Option<u64>,
     /// Inputs to send on, per sim, in order.
     pending_forwards: BTreeMap<BusId, Vec<SimInput>>,
@@ -868,9 +868,8 @@ impl Loop {
         }
     }
 
-    /// Sends the players' states and the mobs' state copies of the half tick
-    /// ([`SimWorld::states_now`]) with the gateway
-    /// outputs that wait, at once.
+    /// Sends the copies of the remote states of the half tick ([`SimWorld::states_now`]) with the
+    /// gateway outputs that wait, at once.
     fn send_between_ticks(&mut self, states: Result<Vec<Outgoing>, nw_messages::MessageError>) {
         match states {
             Ok(states) if states.is_empty() => {}
@@ -1766,14 +1765,14 @@ impl Loop {
         let now_us = u64::try_from(self.started.elapsed().as_micros()).unwrap_or(u64::MAX);
         let due = clock.due(now_us);
         if due.count == 0 {
-            // Half a tick after a tick, the players' new states and the mobs' state copies go:
-            // with the ticks, a steady beat of about 16.7 ms (`world/remote_now.rs`).
+            // Half a tick after a tick, the copies of the tick's remote states go: with the
+            // ticks, a steady beat of about 16.7 ms (`world/remote_now.rs`).
             let half = clock
                 .half_deadline_us()
                 .filter(|half| now_us >= *half && self.half_tick_sent_us != Some(*half));
             if let Some(half) = half {
                 self.half_tick_sent_us = Some(half);
-                let states = self.world.states_now(now_ms, server_time());
+                let states = self.world.states_now(now_ms);
                 self.send_between_ticks(states);
             }
             return;

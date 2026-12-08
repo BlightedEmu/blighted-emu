@@ -49,11 +49,12 @@
 
 use std::collections::HashMap;
 
+use nw_formats::mannequin::StatusTest;
 use nw_formats::objectstream::lowercase_crc32;
 
 use crate::Tables;
 use crate::generated::AbilityData;
-use crate::status_effects::RowKey;
+use crate::status_effects::{RowKey, StatusEffectRules};
 
 /// Separates the entries of a list cell.
 const LIST_SEPARATOR: char = ',';
@@ -220,6 +221,31 @@ pub enum EffectMatch {
     Ids(Vec<String>),
     /// Effects of these categories.
     Categories(Vec<String>),
+}
+
+impl EffectMatch {
+    /// What the status effect test `test` (`IfHasStatusEffect`) looks for: its effect id, else
+    /// its category; `None` for a test that names neither.
+    pub fn of_test(test: &StatusTest) -> Option<Self> {
+        match (&test.effect, &test.category) {
+            (Some(effect), _) => Some(Self::Ids(vec![effect.clone()])),
+            (None, Some(category)) => Some(Self::Categories(vec![category.clone()])),
+            (None, None) => None,
+        }
+    }
+
+    /// Whether the effect of CRC-32 `crc` (of its lowercase id) is one it names: by its id, or
+    /// by a category of its rule in `rules`.
+    pub fn matches(&self, rules: &StatusEffectRules, crc: u32) -> bool {
+        match self {
+            Self::Ids(ids) => ids.iter().any(|id| lowercase_crc32(id) == crc),
+            Self::Categories(categories) => rules.get(crc).is_some_and(|rule| {
+                categories
+                    .iter()
+                    .any(|category| rule.has_category(&category.to_lowercase()))
+            }),
+        }
+    }
 }
 
 /// How many stacks of the matched effects a condition needs.

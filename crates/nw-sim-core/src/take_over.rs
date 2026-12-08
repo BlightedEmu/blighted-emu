@@ -11,8 +11,8 @@
 //! server's state names, and compares the four slayer layers of the record with the server's,
 //! in layer order, each by exact equality ([`compare`]). Sequence time, body place, body turn and
 //! look are not read. When a layer does not match, `FUN_14486c3b0` first absorbs the mismatch
-//! with an upper-body reaction fix-up when the fourth layer's state or started counter differ
-//! ([`Verdict::Absorbed`]); else the client takes over.
+//! with an upper-body reaction fix-up when a reaction plays on one side and the fourth layer's
+//! state or started counter differ ([`Verdict::Absorbed`]); else the client takes over.
 //!
 //! **Body pull-in** (Observed, `FUN_144870090`): the place gap of the same counter is pulled in
 //! with no replay of inputs ([`pull_in`]).
@@ -28,8 +28,6 @@
 //!   the absorb before the fourth layer is read;
 //! - the client's full reset when the state's teleport byte (`+0xb`) changes (`FUN_14486fbb0`):
 //!   no compare, the state is taken as it is.
-
-use crate::cage_runner::LayerPlay;
 
 /// The slayer layers of a player's state (Observed: the `REPL` lines of the client trace give
 /// `L0` to `L3`; the server's own state children 13 to 24).
@@ -115,71 +113,6 @@ impl LayerRecord {
             started: started.unwrap_or(self.started),
             sequence: sequence.map_or(self.sequence, client_id),
         }
-    }
-}
-
-/// A player's own record of the four layers, kept record by record from the layers its script
-/// runner plays ([`crate::cage_runner::CageRunner::step`]): a layer that plays a sequence holds its state, the
-/// counter of the record its fragment (or state) started in and its sequence; a layer that
-/// stopped holds none from the record it stopped in; a layer that never played keeps what the
-/// player had (the spawn state's). Inferred: the same rule the server's own states follow from
-/// the same runner (sim `SlayerTrack::cage_step` and `cage_due`), so a client runner and the
-/// server's give the same record when they read the same records.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OwnRecord {
-    layers: Layers,
-    /// The play of each layer in the record before.
-    plays: [Option<LayerPlay>; LAYER_COUNT],
-}
-
-impl OwnRecord {
-    /// A record that holds `layers` (the spawn state's) and plays nothing yet.
-    #[must_use]
-    pub fn new(layers: Layers) -> Self {
-        Self {
-            layers,
-            plays: Default::default(),
-        }
-    }
-
-    /// The layers it holds.
-    #[must_use]
-    pub const fn layers(&self) -> &Layers {
-        &self.layers
-    }
-
-    /// Takes the layers `plays` of the runner after the record of counter `counter`; the
-    /// layers of that record.
-    pub fn step(&mut self, plays: &[LayerPlay], counter: u16) -> Layers {
-        for (layer, (own, before)) in self.layers.iter_mut().zip(&mut self.plays).enumerate() {
-            let now = plays
-                .iter()
-                .find(|play| usize::from(play.layer) == layer && play.sequence.is_some());
-            match (now, before.as_ref()) {
-                (Some(now), before) => {
-                    let fresh = before.is_none_or(|before| {
-                        before.started_ms != now.started_ms || before.state != now.state
-                    });
-                    *own = LayerRecord {
-                        state: i32::from(now.state),
-                        started: if fresh { counter } else { own.started },
-                        sequence: now
-                            .sequence
-                            .and_then(|sequence| i32::try_from(sequence).ok())
-                            .unwrap_or(NO_ID),
-                    };
-                }
-                (None, Some(_)) => {
-                    *own = LayerRecord {
-                        started: counter,
-                        ..LayerRecord::EMPTY
-                    };
-                }
-                (None, None) => {}
-            }
-            *before = now.cloned();
-        }
-        self.layers
     }
 }
 
@@ -286,10 +219,10 @@ impl Mismatch {
 pub enum Verdict {
     /// Every layer matches: no take-over.
     Same,
-    /// A layer does not match, but the fourth layer's state or started counter differ: the
-    /// client fixes up the upper-body reaction and does not take over (`FUN_14486c3b0`; console
-    /// variable `IgnoreUpperBodyReactions`, default 1, "Set to skip rollbacks by upper body
-    /// reactions.", registered in `FUN_14485f060`).
+    /// A layer does not match, but an upper-body reaction plays on one side and the fourth
+    /// layer's state or started counter differ: the client fixes up the upper-body reaction and
+    /// does not take over (`FUN_14486c3b0`; console variable `IgnoreUpperBodyReactions`, default
+    /// 1, "Set to skip rollbacks by upper body reactions.", registered in `FUN_14485f060`).
     Absorbed(Mismatch),
     /// The client takes over: it copies the server's state into its record and replays its
     /// newer inputs (`FUN_142a25ba0`, `FUN_14486f2a0`).
@@ -325,8 +258,17 @@ pub fn layer_part(record: LayerRecord, server: LayerRecord) -> Option<Part> {
 
 /// What the client does with a server state of layers `server` against its own record `record`
 /// of the same input counter: the first layer that does not match (`FUN_1421ae2c0` stops at the
-/// first), then the upper-body reaction fix-up of `FUN_14486c3b0` (the fourth layer's state or
-/// started counter differ: absorbed), else a take-over.
+/// first), then the upper-body reaction fix-up of `FUN_14486c3b0` (an upper-body reaction plays
+/// on one side and the fourth layer's state or started counter differ: absorbed), else a
+/// take-over.
+///
+/// Inferred (`FUN_14486c3b0`, read 2026-12-08): with no upper-body reaction in the server's state
+/// (its slot `0x200` false) the fix-up absorbs only a record that plays one; with none on either
+/// side it returns 0 and the take-over goes on. The fourth layer holds only the reactions' state
+/// (`combat/fragment-states.json`: 10 of 10 layer-3 fragments are state 31), so a reaction plays
+/// on a side whose fourth layer is not empty. An ended reaction keeps its end's started counter
+/// on the server's side (VM bot run 2026-12-08: `-1/0x2a/-1` after `r_R0_L`), which alone absorbs
+/// nothing.
 #[must_use]
 pub fn compare(record: &Layers, server: &Layers) -> Verdict {
     let Some(mismatch) = record
@@ -345,7 +287,9 @@ pub fn compare(record: &Layers, server: &Layers) -> Verdict {
         return Verdict::Same;
     };
     let (own, sent) = (record[REACTION_LAYER], server[REACTION_LAYER]);
-    let reaction_differs = own.state != sent.state || own.started != sent.started;
+    let reaction_plays = !own.is_empty() || !sent.is_empty();
+    let reaction_differs =
+        reaction_plays && (own.state != sent.state || own.started != sent.started);
     if reaction_differs {
         Verdict::Absorbed(mismatch)
     } else {
@@ -490,53 +434,6 @@ mod tests {
         assert_eq!(before.with_change((None, None, None)), before);
     }
 
-    /// A play of `layer` in `state` with `sequence`, its fragment started at `started_ms`.
-    fn play(layer: u8, state: u8, sequence: Option<u32>, started_ms: u64) -> LayerPlay {
-        LayerPlay {
-            layer,
-            state,
-            sequence,
-            fragment: String::new(),
-            started_ms,
-        }
-    }
-
-    #[test]
-    fn the_own_record_restarts_a_layer_only_when_its_fragment_or_state_starts_again() {
-        let mut record = OwnRecord::new(STAND);
-        // The upper layers never played: they keep the spawn state's.
-        let first = record.step(&[play(0, 30, Some(1080), 0)], 5);
-        assert_eq!(first[0], layer(30, 5, 1080));
-        assert_eq!(first[1], STAND[1]);
-        // The same fragment on: the started counter stays; a sequence change alone keeps it too.
-        assert_eq!(
-            record.step(&[play(0, 30, Some(1080), 0)], 6)[0],
-            layer(30, 5, 1080)
-        );
-        assert_eq!(
-            record.step(&[play(0, 30, Some(1081), 0)], 7)[0],
-            layer(30, 5, 1081)
-        );
-        // A new fragment start: the counter of its record.
-        assert_eq!(
-            record.step(&[play(0, 30, Some(1081), 99)], 8)[0],
-            layer(30, 8, 1081)
-        );
-    }
-
-    #[test]
-    fn an_upper_layer_that_stops_is_none_from_its_record() {
-        let mut record = OwnRecord::new(STAND);
-        let playing = [play(0, 30, Some(1080), 0), play(1, 2, Some(500), 0)];
-        assert_eq!(record.step(&playing, 3)[1], layer(2, 3, 500));
-        // The upper layer at rest gives no sequence: it stopped.
-        let rest = [play(0, 30, Some(1080), 0), play(1, 44, None, 0)];
-        let stopped = record.step(&rest, 4);
-        assert_eq!(stopped[1], layer(NO_ID, 4, NO_ID));
-        assert!(stopped[1].is_empty());
-        assert_eq!(record.layers()[1], stopped[1]);
-    }
-
     #[test]
     fn a_wire_layer_is_the_client_number_plus_one() {
         // Live own state of play-20261206c: layer 0 `[27, 382, 2422]`.
@@ -652,6 +549,32 @@ mod tests {
         record[3] = server[3];
         server[0] = layer(25, 600, 3049);
         assert!(compare(&record, &server).is_take_over());
+    }
+
+    /// VM bot run 2026-12-08 (`moves-4`): after a mob's hit the server's fourth layer ended as
+    /// `-1/0x2a/-1` and the bot's stayed `-1/0x0/-1`; 28,559 of 32,512 compares were then called
+    /// absorbed and hid the body layers' mismatches.
+    #[test]
+    fn an_ended_reaction_s_started_counter_absorbs_no_body_mismatch() {
+        const REACTION_STATE: i32 = 31;
+        const REACTION_START: u16 = 0x1a;
+        const REACTION_END: u16 = 0x2a;
+        const R0_L: i32 = 3412;
+        let mut server = STAND;
+        server[3] = LayerRecord {
+            state: NO_ID,
+            started: REACTION_END,
+            sequence: NO_ID,
+        };
+        server[0] = layer(25, 600, 3049);
+        assert!(compare(&STAND, &server).is_take_over());
+        // While the reaction plays on either side, it is absorbed.
+        server[3] = layer(REACTION_STATE, REACTION_START, R0_L);
+        assert!(matches!(compare(&STAND, &server), Verdict::Absorbed(_)));
+        let mut record = STAND;
+        record[3] = server[3];
+        server[3] = STAND[3];
+        assert!(matches!(compare(&record, &server), Verdict::Absorbed(_)));
     }
 
     #[test]

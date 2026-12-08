@@ -270,6 +270,14 @@ pub(super) fn check(
                 *result.episodes.entry(row.weapon.clone()).or_default() += 1;
             }
             previous_take_over = Some(number);
+            tracing::debug!(
+                counter = number,
+                weapon = row.weapon,
+                ?mismatch,
+                client = ?own,
+                server = ?sent,
+                "take-over"
+            );
         }
         if result.first.len() < FIRST_MISMATCHES {
             result.first.push(MismatchRow {
@@ -307,6 +315,15 @@ fn pull(
     };
     // Missed server states: Unknown, none (the stricter full distance).
     let kind = take_over::pull_in(gap, rest, 0, &CorrectionLimits::RETAIL);
+    tracing::debug!(
+        counter = row.counter,
+        weapon = row.weapon,
+        ?kind,
+        ?place,
+        ?gap,
+        ?rest,
+        "pull-in"
+    );
     result.placed += 1;
     *result.pulls.entry((row.weapon.clone(), kind)).or_default() += 1;
 }

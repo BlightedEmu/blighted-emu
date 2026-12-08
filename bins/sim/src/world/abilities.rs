@@ -29,9 +29,7 @@ use nw_messages::paperdoll::slot;
 use nw_messages::player_components::{CHARGE_COMPONENT, CHARGE_TYPE_INDEX};
 use nw_messages::{AbilityCooldown, BundleMember, LookDir, MemberState};
 use nw_sim_core::cage_runner::{AbilityEffect, ActionRef, CageRunner, hit_start_ms};
-use nw_sim_core::cage_sources::{
-    ACTIVE_MAIN_HAND, MAIN_HAND_OPTIONS, OFF_HAND, SlotTags, slot_key,
-};
+use nw_sim_core::cage_sources::{self, MAIN_HAND_OPTIONS, SlotTags};
 use nw_sim_core::{Ground, Position, weapon_damage_scale};
 
 use super::ability_instances::AbilityInstances;
@@ -39,10 +37,12 @@ use super::gear::Gear;
 use super::hit_shape::PLAYER_CAPSULE;
 use super::points::Attributes;
 use super::progression::Masteries;
-use super::projectile::{AimLine, Shot, ShotEnd, ShotHit, first_on_line, flight_ms, meets_head};
+use super::attack::Aim;
+use super::projectile::{
+    AimLine, Shot, ShotEnd, ShotHit, first_on_line, flight_ms, look_meets_level, meets_head,
+};
 use super::spell_areas::SpellArea;
 use super::status_effects::StatusEffects;
-use super::turrets::{GROUND_STEP_M, ground_along, point_on};
 use super::{Player, SimWorld};
 use crate::combat::{AttackOutcome, AttackRefusal};
 use crate::mobs::Capsule;
@@ -430,19 +430,14 @@ pub(super) struct AbilityRun {
 }
 
 impl AbilityRun {
-    /// The `IfCooldownTimer` test at `now_ms`: the cooldown of its ability runs; with
-    /// `IsInfinite`, only a cooldown with no end counts (Observed: the client's test
-    /// `FUN_142c02090` asks for the end value `u64::MAX`).
+    /// The `IfCooldownTimer` test at `now_ms` ([`CooldownTest::holds`]).
     pub(super) fn cooldown_test(&self, test: &CooldownTest, now_ms: u64) -> bool {
-        let crc = lowercase_crc32(&test.ability);
-        self.cooldowns.iter().any(|cooldown| {
-            cooldown.ability == crc
-                && if test.infinite {
-                    cooldown.end_ms == u64::MAX
-                } else {
-                    cooldown.end_ms > now_ms
-                }
-        })
+        test.holds(
+            now_ms,
+            self.cooldowns
+                .iter()
+                .map(|cooldown| (cooldown.ability, cooldown.end_ms)),
+        )
     }
 
     /// The heart rune charge compares with `value` so (`IfChargeAmount`).
@@ -507,9 +502,12 @@ impl AbilityRun {
         self.newest_record = Some((record.counter, record.now_ms));
         let mut stopped: Vec<ActionRef> = Vec::new();
         for effect in effects {
+            for id in runner.started_cooldowns(&effect) {
+                self.start_cooldown(runner, id, record);
+            }
             match effect {
                 AbilityEffect::Started { action, from } => {
-                    self.started(runner, (action, from), record, &mut stopped);
+                    self.started(runner, (action, from), &mut stopped);
                 }
                 AbilityEffect::Stopped(action) => {
                     self.fragment_over(action);
@@ -524,9 +522,7 @@ impl AbilityRun {
                     kind,
                     from_clip,
                 } => self.cast(runner, action, spell, (kind, from_clip)),
-                AbilityEffect::Cooldown { ability, .. } => {
-                    self.start_cooldown(runner, &ability, record);
-                }
+                AbilityEffect::Cooldown { .. } => {}
                 AbilityEffect::ManaPay { cost, .. } => self.mana.add(-cost),
                 AbilityEffect::ChargeTake { amount, .. } => self.charge.take(amount),
                 AbilityEffect::Strike {
@@ -574,7 +570,6 @@ impl AbilityRun {
         &mut self,
         runner: &CageRunner,
         (action, from): (ActionRef, Option<ActionRef>),
-        record: &AbilityRecord,
         stopped: &mut Vec<ActionRef>,
     ) {
         if let Some(from) = from
@@ -591,9 +586,6 @@ impl AbilityRun {
         };
         if ability.move_name.is_some() {
             self.spell_placed = false;
-        }
-        for id in &ability.starts_cooldowns {
-            self.start_cooldown(runner, id, record);
         }
         for id in &ability.performs {
             let crc = lowercase_crc32(id);
@@ -969,6 +961,11 @@ impl<'a> PlayerHolder<'a> {
         self.slots.active().iter().map(String::as_str).collect()
     }
 
+    /// The weapon class tags its hand gives a record's frame ([`SlotTags::hand_tags`]).
+    pub(super) fn hand_tags(&self, drawn: bool) -> Vec<String> {
+        self.slots.hand_tags(drawn)
+    }
+
     /// It passes the status effect test `test` (`IfHasStatusEffect`,
     /// [`StatusEffects::holds_test`]).
     pub(super) fn status_holds(&self, test: &StatusTest) -> bool {
@@ -976,9 +973,9 @@ impl<'a> PlayerHolder<'a> {
     }
 
     /// An item is in the slot of alias `slot` (`ACTIVE_MAIN_HAND_WEAPON`, `MAIN_HAND_OPTION_2`,
-    /// `ACTIVE_OFF_HAND_WEAPON`, ...; [`slot_key`]).
+    /// `ACTIVE_OFF_HAND_WEAPON`, ...; [`cage_sources::slot_key`]).
     pub(super) fn item_in_slot(&self, slot: &str) -> bool {
-        self.filled_slots.contains(&slot_key(slot))
+        cage_sources::holds_item(&self.filled_slots, slot)
     }
 
     /// The Mannequin tags of the item in slot `slot`: those of its weapon stance.
@@ -1090,26 +1087,13 @@ impl CageWorld for HolderWorld<'_> {
     }
 }
 
-/// The slot aliases that `IfItemInSlot` tests (Observed in the player ability lists:
-/// `MAIN_HAND_OPTION_1` and `_2` 762 times each, `ACTIVE_MAIN_HAND_WEAPON` 39,
-/// `ACTIVE_OFF_HAND_WEAPON` 19) that hold an item of `gear`, by their keys ([`slot_key`]): the
-/// weapon in the hand, the off-hand item worn with it ([`OFF_HAND`]), and each main-hand option
-/// slot with a weapon.
+/// The slot keys of `gear` that hold an item ([`cage_sources::filled_slots`]).
 fn filled_slots(gear: &Gear) -> Vec<&'static str> {
-    let mut filled = Vec::new();
-    if gear.main_weapon().is_some() {
-        filled.push(ACTIVE_MAIN_HAND);
-    }
-    if gear.off_hand_weapon().is_some() {
-        filled.push(OFF_HAND);
-    }
-    filled.extend(
-        MAIN_HAND_OPTIONS
-            .iter()
-            .filter(|(_, slot_id)| gear.worn_item(*slot_id).is_some())
-            .map(|(alias, _)| *alias),
-    );
-    filled
+    cage_sources::filled_slots(
+        gear.main_weapon().is_some(),
+        gear.off_hand_weapon().is_some(),
+        |slot_id| gear.worn_item(slot_id).is_some(),
+    )
 }
 /// A player that casts a spell.
 pub(super) struct Caster {
@@ -1340,13 +1324,14 @@ impl SimWorld {
         })
     }
 
-    /// Fires the `projectile` of `spell` from `caster` along its view at `now_ms` (toward its
-    /// locked mob, as a basic shot). The first mob on its line takes the damage row and the
-    /// status effects when its targets take enemies; the first other player on it the status
-    /// effects when they take friends; both splash over the spell's radius (Inferred: a flying
-    /// spell's `Radius` is its impact's). Its secondary spell opens where it ends: on what it
-    /// met first, else at its range or the end of its flight (Inferred: no ground under the
-    /// line is known).
+    /// Fires the `projectile` of `spell` from `caster` at `now_ms` along the line of a basic
+    /// shot ([`SimWorld::shot_aim`]): toward its locked mob, else to the aim point of its input,
+    /// else to the point under its crosshair among the bodies the spell can meet. The first mob
+    /// on its line takes the damage row and the status effects when its targets take enemies;
+    /// the first other player on it the status effects when they take friends; both splash over
+    /// the spell's radius (Inferred: a flying spell's `Radius` is its impact's). Its secondary
+    /// spell opens where it ends: on what it met first, else at its range or the end of its
+    /// flight (Inferred: no ground under the line is known).
     fn fire_ability_spell(
         &mut self,
         caster: &Caster,
@@ -1355,14 +1340,6 @@ impl SimWorld {
         now_ms: u64,
     ) -> Vec<Result<AttackOutcome, AttackRefusal>> {
         let places = self.attack_places(caster.entity);
-        let facing = caster.view.map(|view| view.yaw);
-        let yaw = Self::aim_yaw(caster.lock_target, facing, caster.from, &places);
-        let point = fresh_aim(caster.aim, now_ms).filter(|_| caster.lock_target.is_none());
-        let pitch = caster.view.map_or(0.0, |view| view.pitch);
-        let Some(aim) = AimLine::of(caster.from, point, yaw, Some(pitch)) else {
-            return vec![Err(AttackRefusal::NoAim)];
-        };
-        let places = self.shot_places(&places, caster.from, aim);
         let splash_m = spell.radius_m.unwrap_or_default();
         let shot = projectile
             .flight
@@ -1376,15 +1353,35 @@ impl SimWorld {
         // A spell on enemies with status effects and no damage row puts its effects on them.
         let reaches_enemies =
             takes_enemies && (enemy_row.is_some() || !spell.status_effects.is_empty());
+        let friends = (!spell.status_effects.is_empty() && FRIEND_TARGETS.contains(&targets))
+            .then(|| self.friend_places(caster.entity));
+        // The crosshair meets the bodies the spell can meet: the mobs and foes when it reaches
+        // enemies, the other players when it reaches friends. A lock aims at its mob, which is
+        // among the mobs.
+        let locked = caster.lock_target.is_some();
+        let bodies: Vec<(u64, Position, Capsule)> = places
+            .iter()
+            .filter(|_| reaches_enemies || locked)
+            .chain(friends.iter().flatten())
+            .copied()
+            .collect();
+        let aim = Aim {
+            facing: caster.view.map(|view| view.yaw),
+            pitch: Some(caster.view.map_or(0.0, |view| view.pitch)),
+            lock_target: caster.lock_target,
+            point: fresh_aim(caster.aim, now_ms),
+            camera: caster.camera,
+        };
+        let Some(aim) = self.shot_aim(&shot, (caster.from, aim), &bodies) else {
+            return vec![Err(AttackRefusal::NoAim)];
+        };
+        let places = self.shot_places(&places, caster.from, aim);
         let met_mob = reaches_enemies
             .then(|| first_on_line(&shot, caster.from, aim, &places))
             .flatten();
-        let met_friend = (!spell.status_effects.is_empty() && FRIEND_TARGETS.contains(&targets))
-            .then(|| {
-                let friends = self.friend_places(caster.entity);
-                first_on_line(&shot, caster.from, aim, &friends)
-            })
-            .flatten();
+        let met_friend = friends
+            .as_deref()
+            .and_then(|friends| first_on_line(&shot, caster.from, aim, friends));
         let mut results = Vec::new();
         let entity = self.shot_entity_of(
             &caster.connection,
@@ -1395,6 +1392,16 @@ impl SimWorld {
         );
         let end =
             reaches_enemies.then(|| self.shot_stop(&shot, (caster.from, aim), met_mob, &places));
+        // The line and the end of each spell shot, to check them against the crosshair (live
+        // 2026-12-08: light casts with the crosshair on a mob 14.7 m away hurt nothing).
+        tracing::debug!(
+            player = caster.number,
+            spell = %spell.id,
+            ?aim,
+            ?end,
+            friend = ?met_friend.map(|(friend, _)| friend),
+            "ability spell fired"
+        );
         let effects = (!spell.status_effects.is_empty())
             .then_some((spell.status_effects.as_slice(), caster.number));
         match end {
@@ -1755,56 +1762,6 @@ const MIN_AIM_PITCH: f32 = 0.01;
 /// The smallest share of a look's length that counts as ground-plane reach: a look almost
 /// straight down still gets a line of bounded length (Inferred).
 const MIN_LOOK_LEVEL: f32 = 0.1;
-/// Halvings of the walk's last step that find where a look enters the terrain: 0.5 m over 2^8
-/// is 2 mm (retail's rain opened 0.01 m from the look's meeting with the floor).
-const TERRAIN_HALVINGS: u32 = 8;
-/// Half of a length.
-const HALF: f32 = 0.5;
-
-/// Where the look of a camera at `camera` along `look` first meets the level within
-/// `range_m` of the camera: a solid of its structures ([`Ground::first_solid`]) or the terrain
-/// ([`super::turrets::ground_along`]), whichever is nearer; `None` when it meets neither.
-fn look_meets_level(
-    ground: &dyn Ground,
-    camera: Position,
-    look: AimLine,
-    range_m: f32,
-) -> Option<Position> {
-    let end = point_on(camera, look, range_m);
-    let solid = ground.first_solid(camera, end).map(|(at, _)| at);
-    let under = |along_m: f32| {
-        let at = point_on(camera, look, along_m);
-        ground
-            .height_at(at.x, at.y)
-            .is_some_and(|height| at.z <= height)
-    };
-    let terrain =
-        ground_along(camera, look, range_m, |x, y| ground.height_at(x, y)).map(|along_m| {
-            // The walk's step under the terrain: halve the step before it to the entry point.
-            let (mut above_m, mut below_m) = ((along_m - GROUND_STEP_M).max(0.0), along_m);
-            for _ in 0..TERRAIN_HALVINGS {
-                let middle_m = (above_m + below_m) * HALF;
-                if under(middle_m) {
-                    below_m = middle_m;
-                } else {
-                    above_m = middle_m;
-                }
-            }
-            point_on(camera, look, below_m)
-        });
-    let from_camera = |at: &Position| {
-        let (dx, dy, dz) = (at.x - camera.x, at.y - camera.y, at.z - camera.z);
-        dx * dx + dy * dy + dz * dz
-    };
-    match (solid, terrain) {
-        (Some(solid), Some(terrain)) => Some(if from_camera(&solid) <= from_camera(&terrain) {
-            solid
-        } else {
-            terrain
-        }),
-        (one, other) => one.or(other),
-    }
-}
 
 /// Where `caster` aims a spell of reach `reach_m` at `now_ms` on `ground`, never farther than
 /// the reach from the caster (Inferred: `CastDistance` is the most a cast goes). Observed in
@@ -1923,7 +1880,6 @@ mod tests {
     use nw_content::player_cage::{CageList, PlayerCage};
     use nw_content::status_effects::{EffectSourceRow, StatusEffectSource};
     use nw_formats::mannequin::AbilityUse;
-    use nw_sim_core::cage_runner::RunnerSide;
 
     use super::*;
     use crate::combat::test_support::TEST_SWORD_DAMAGE;
@@ -2081,7 +2037,6 @@ mod tests {
             }),
             Arc::default(),
             Arc::default(),
-            RunnerSide::Server,
         )
     }
 
@@ -2508,10 +2463,13 @@ mod tests {
     fn the_filled_slots_are_those_of_the_worn_weapons() {
         let gear = super::super::gear::tests::gear_with_staff();
         let filled = filled_slots(&gear);
-        assert!(filled.contains(&ACTIVE_MAIN_HAND));
+        assert!(filled.contains(&cage_sources::ACTIVE_MAIN_HAND));
         assert!(filled.contains(&"MAIN_HAND_OPTION_1") && filled.contains(&"MAIN_HAND_OPTION_2"));
         assert!(!filled.contains(&"MAIN_HAND_OPTION_3"), "an empty option");
-        assert_eq!(filled.contains(&OFF_HAND), gear.off_hand_weapon().is_some());
+        assert_eq!(
+            filled.contains(&cage_sources::OFF_HAND),
+            gear.off_hand_weapon().is_some()
+        );
     }
 
     #[test]
@@ -2603,6 +2561,73 @@ mod tests {
             hit_mobs(world.player_swings_due(NOW + LATER_MS + flight_ms)),
             vec![mob_entity(0), mob_entity(1)],
             "the splash takes the one behind"
+        );
+    }
+
+    /// Live 2026-12-08 16:45:31.66 (input 3370 of the caster, a light cast of the life staff,
+    /// no aim point): the camera 2.52 m over the feet, 6.94 m behind and 0.49 m right looked
+    /// 0.119 rad down at a mob 14.65 m ahead and 0.51 m right, on a floor of the level. The
+    /// orb flies to the point under the crosshair and meets the mob. Before, it flew along the
+    /// camera's angles from the middle of the body and met the floor 8.3 m ahead: nine casts
+    /// at 0.090 to 0.119 rad hurt nothing.
+    #[test]
+    fn a_projectile_spell_flies_to_the_mob_under_the_crosshair() {
+        const LIVE_PITCH: f32 = 0.119_281_71;
+        const MOB_AHEAD_M: f32 = 14.654_81;
+        const CAMERA_BEHIND_M: f32 = 6.940_81;
+        const CAMERA_UP_M: f32 = 2.520_29;
+        /// The camera's place right of the mob's line (live: 0.487 m right of the caster, the
+        /// mob 0.505 m right).
+        const CAMERA_RIGHT_OF_MOB_M: f32 = 0.487_09 - 0.505_11;
+        /// `Spell_LifeStaff_Light_Projectile_Heal` (build 25810808).
+        const ORB_RANGE_M: f32 = 50.0;
+        const ORB_RADIUS_M: f32 = 0.15;
+        const ORB_SPEED_MPS: f32 = 100.0;
+        const ORB_EXTRA_SPEED_MPS: f32 = 25.0;
+        const ORB_LIFETIME_S: f32 = 0.5;
+        let (mut world, caster) = spell_fight(&[CASTER_X - MOB_AHEAD_M]);
+        let feet = world
+            .world
+            .get::<super::super::Body>(caster)
+            .expect("body")
+            .motion
+            .position();
+        world.ground = Arc::new(super::super::projectile::tests::SolidFloor(feet.z));
+        {
+            let mut player = world.world.get_mut::<Player>(caster).expect("player");
+            player.view = Some(LookDir {
+                yaw: FACING_WEST,
+                pitch: LIVE_PITCH,
+            });
+            // Facing west, right is north.
+            player.camera = Some(Position {
+                x: feet.x + CAMERA_BEHIND_M,
+                y: feet.y + CAMERA_RIGHT_OF_MOB_M,
+                z: feet.z + CAMERA_UP_M,
+            });
+        }
+        let orb = SpellRow {
+            id: "Spell_LifeStaff_Light_Projectile_Heal".to_owned(),
+            target_types: Some("All".to_owned()),
+            projectile: Some(SpellProjectile {
+                range_m: ORB_RANGE_M,
+                radius_m: ORB_RADIUS_M,
+                flight: Some(Flight {
+                    base_speed_mps: ORB_SPEED_MPS,
+                    extra_speed_mps: ORB_EXTRA_SPEED_MPS,
+                    time_for_max_speed_s: 0.0,
+                    gravity_mps2: 0.0,
+                    lifetime_s: ORB_LIFETIME_S,
+                }),
+            }),
+            ..bolt(None)
+        };
+        let fired = world.cast_ability_spell(caster, "Test", &orb, CastKind::Plain, NOW);
+        assert!(fired.is_empty(), "on its way: {fired:?}");
+        assert_eq!(
+            hit_mobs(world.player_swings_due(NOW + BOLT_FLIGHT_MS)),
+            vec![mob_entity(0)],
+            "the orb meets the mob under the crosshair"
         );
     }
 
@@ -5133,6 +5158,7 @@ mod tests {
             use nw_content::player_abilities::PlayerAbilities;
             use nw_content::player_attacks::{AttackHit, AttackKind};
             use nw_messages::{ClientFacetMsg, FacetHeader};
+            use nw_sim_core::cage_runner::STEP_MARK;
 
             use super::*;
             use crate::combat::test_support::{
@@ -5143,6 +5169,9 @@ mod tests {
 
             /// The installed lists ([`Driven::new`]).
             const RETAIL: Option<Vec<AbilityList>> = None;
+            /// The client's frame time, s: retail clients send 30 records a second (Observed:
+            /// the retail own rifle ledgers).
+            const CLIENT_FRAME_S: f32 = 1.0 / 30.0;
             /// The third ability key, F.
             const F: ClientKey = ClientKey::Ability3;
             /// The left mouse button.
@@ -5191,12 +5220,14 @@ mod tests {
                 }
 
                 /// The running actions that play a fragment, each with its fragment
-                /// ([`CageRunner::running`]: `name:fragment[scopes]@start`).
+                /// ([`CageRunner::running`]: `name:fragment[scopes]@start`), the name without
+                /// the ability step mark ([`STEP_MARK`]).
                 fn playing(&self) -> Vec<(String, String)> {
                     self.running()
                         .into_iter()
                         .filter_map(|running| {
                             let (name, rest) = running.split_once(':')?;
+                            let name = name.strip_prefix(STEP_MARK).unwrap_or(name);
                             let (fragment, _) = rest.split_once('[')?;
                             (!fragment.is_empty()).then(|| (name.to_owned(), fragment.to_owned()))
                         })
@@ -5941,6 +5972,223 @@ mod tests {
                 assert!(throws(&[]).is_none(), "no point, no throw");
             }
 
+            /// Live 2026-12-08 10:42:09 UTC (a hatchet, records 827 and 828): with the forward key
+            /// held the client ended its sprint (`Sprint_1H_Melee`, 1566) in the record after the
+            /// aim started and played the aim strafe (3176); ours sprinted on and took the client
+            /// over 65 times. A sprinting player who holds the right button stops sprinting as the
+            /// aim starts and goes on in the aim strafe, with keyboard and controller.
+            #[test]
+            fn a_sprint_ends_as_the_hatchet_aim_starts_with_keyboard_and_controller() {
+                const AIMED_THROW: &str = "Passive_Hatchet_ThrowingAxe_AimedThrow";
+                const SPRINT: &str = "Sprint";
+                const AIM: &str = "Hatchet_AimThrow_SubState";
+                const SPRINT_RECORDS: usize = 90;
+                /// The aim starts in the first record of the button and ends the sprint in the
+                /// next (the client's records 827 and 828).
+                const AIM_RECORDS: usize = 2;
+                const FORWARD_STICK: [f32; 2] = [0.0, 1.0];
+                for device in [InputDevice::Keys, InputDevice::Pad] {
+                    let mut driven =
+                        Driven::new(RETAIL, &[Armed::of(HATCHET, &[]).holding(&[AIMED_THROW])]);
+                    driven.device = device;
+                    match device {
+                        InputDevice::Keys => driven.hold(ClientKey::Forward),
+                        _ => driven.tilt(FORWARD_STICK),
+                    }
+                    for _ in 0..SPRINT_RECORDS {
+                        driven.read(&[]);
+                    }
+                    assert!(driven.runs(SPRINT), "{device:?}: {:?}", driven.running());
+                    driven.hold(RIGHT_BUTTON);
+                    for _ in 0..AIM_RECORDS {
+                        driven.read(&[]);
+                    }
+                    assert!(driven.runs(AIM), "{device:?}: {:?}", driven.running());
+                    assert!(!driven.runs(SPRINT), "{device:?}: {:?}", driven.running());
+                }
+            }
+
+            /// A dodge out of a sprint with the forward way held goes back to `Sprint` in the
+            /// record after the roll's `CanTransition` mark, which starts at 500 ms: a whole 15
+            /// frames. Observed (live 2026-12-08 10:43:56 to 10:48:15 UTC, 9 light and medium
+            /// dodges of `Dodge_Roll`, sequences 4840 and 4888): each time the client started
+            /// `Sprint` 15 records after the dodge's record; ours, 14.
+            #[test]
+            fn a_sprint_after_a_dodge_starts_fifteen_records_after_it_with_keyboard_and_controller()
+            {
+                const SPRINT_RECORDS: usize = 30;
+                /// The live records from the dodge's to the sprint's.
+                const DODGE_RECORDS: usize = 15;
+                const DODGE_ROLL: &str = "Dodge:Dodge_Roll[";
+                const SPRINT: &str = "Sprint";
+                const FORWARD_STICK: [f32; 2] = [0.0, 1.0];
+                for device in [InputDevice::Keys, InputDevice::Pad] {
+                    let mut driven = Driven::new(RETAIL, &[Armed::of(SWORD, &[])]);
+                    driven.device = device;
+                    match device {
+                        InputDevice::Keys => driven.hold(ClientKey::Forward),
+                        _ => driven.tilt(FORWARD_STICK),
+                    }
+                    for _ in 0..SPRINT_RECORDS {
+                        driven.read(&[]);
+                    }
+                    driven.read(&[ClientKey::Dodge]);
+                    let rolls = |driven: &Driven| {
+                        driven
+                            .running()
+                            .iter()
+                            .any(|own| own.starts_with(DODGE_ROLL))
+                    };
+                    assert!(rolls(&driven), "{device:?}: {:?}", driven.running());
+                    let mut records = 0;
+                    while !driven.runs(SPRINT) && records <= DODGE_RECORDS {
+                        driven.read(&[]);
+                        records += 1;
+                    }
+                    assert_eq!(records, DODGE_RECORDS, "{device:?}: {:?}", driven.running());
+                }
+            }
+
+            /// A running jump plays a `JumpV2` sequence in the jump state 13, forward, back and
+            /// diagonal, with keyboard and controller. Live 2026-12-08 11:41 UTC (records 3065 to
+            /// 3079, strafe lock on): the client played `JumpV2_2H_Melee_ForwardNav` (807) in 13;
+            /// ours played `Jump_Diagonal` with no first layer and took the client over.
+            #[test]
+            fn a_running_jump_plays_the_retail_jump_with_keyboard_and_controller() {
+                const RUN_RECORDS: usize = 30;
+                /// The records after the jump key in which the jump must play.
+                const JUMP_RECORDS: usize = 3;
+                const JUMP_STATE: u8 = 13;
+                const JUMP_ACTIONS: [&str; 2] = ["Jump", "Jump_Diagonal"];
+                let ways: [(&[ClientKey], [f32; 2]); 3] = [
+                    (&[ClientKey::Forward], [0.0, 1.0]),
+                    (&[ClientKey::Back], [0.0, -1.0]),
+                    (&[ClientKey::Forward, ClientKey::Left], [-0.7, 0.7]),
+                ];
+                for device in [InputDevice::Keys, InputDevice::Pad] {
+                    for (keys, stick) in ways {
+                        let mut driven = Driven::new(RETAIL, &[Armed::of(SWORD, &[])]);
+                        driven.device = device;
+                        if device == InputDevice::Keys {
+                            for key in keys {
+                                driven.hold(*key);
+                            }
+                        } else {
+                            driven.stick = Some(stick);
+                        }
+                        for _ in 0..RUN_RECORDS {
+                            driven.read(&[]);
+                        }
+                        driven.read(&[ClientKey::Jump]);
+                        let mut seen = Vec::new();
+                        let mut jumped = false;
+                        for _ in 0..JUMP_RECORDS {
+                            let base = driven
+                                .player()
+                                .slayer
+                                .cage_plays()
+                                .iter()
+                                .find(|play| play.layer == 0)
+                                .map(|play| (play.state, play.sequence, play.fragment.clone()));
+                            let jumping = JUMP_ACTIONS.iter().any(|action| driven.runs(action));
+                            jumped |= jumping
+                                && base.as_ref().is_some_and(|(state, sequence, _)| {
+                                    *state == JUMP_STATE && sequence.is_some()
+                                });
+                            seen.push((driven.running(), base));
+                            driven.read(&[]);
+                        }
+                        assert!(jumped, "{device:?} {keys:?}: {seen:?}");
+                    }
+                }
+            }
+
+            /// A side sprint reversed after a short stop plays the sprint 180 turn of its side.
+            /// Observed (live 2026-12-08 10:41:54 UTC, strafe lock on, records 371 to 382): the
+            /// right key up for four records (`Nav_Stop` from 371), the left key down at 375,
+            /// the client's `Sprint_RightToLeft_180` at 376; ours played `Nav_Stop` to 378 and
+            /// `Sprint_Start` at 379 (its `IfVelocityDirection` had no answer).
+            #[test]
+            fn a_side_sprint_reversed_after_a_short_stop_plays_the_180_turn_with_keyboard_and_controller()
+             {
+                /// A second of side sprint: the test player stands 10 m from the world's edge on
+                /// its left, which a longer sprint left reaches.
+                const SPRINT_RECORDS: usize = 30;
+                /// The records with no key between the two sides (live records 371 to 374).
+                const STOP_RECORDS: usize = 4;
+                /// The records from the new side's key to its turn (live 375 to 376).
+                const TURN_RECORDS: usize = 2;
+                const SPRINT_START: &str = "Sprint_Start";
+                /// `LockedStrafeMovement_Alternate`, the strafe lock a game pad's tests read: bit
+                /// 17 of the list's settings (`player-cage.json` `player_settings`).
+                const PAD_STRAFE_LOCK_BIT: u32 = 17;
+                const RIGHT_STICK: [f32; 2] = [1.0, 0.0];
+                const LEFT_STICK: [f32; 2] = [-1.0, 0.0];
+                let sides = [
+                    (
+                        ClientKey::Right,
+                        RIGHT_STICK,
+                        ClientKey::Left,
+                        LEFT_STICK,
+                        "Sprint_RightToLeft_180",
+                    ),
+                    (
+                        ClientKey::Left,
+                        LEFT_STICK,
+                        ClientKey::Right,
+                        RIGHT_STICK,
+                        "Sprint_LeftToRight_180",
+                    ),
+                ];
+                for device in [InputDevice::Keys, InputDevice::Pad] {
+                    for (from_key, from_stick, to_key, to_stick, turn) in sides {
+                        let mut driven = Driven::new(RETAIL, &[Armed::of(SWORD, &[])]);
+                        driven
+                            .world
+                            .world
+                            .get_mut::<Player>(driven.entity)
+                            .expect("player")
+                            .slayer
+                            .set_settings(
+                                nw_sim_core::cage_runner::UNCHANGED_CLIENT_SETTINGS
+                                    | 1 << PAD_STRAFE_LOCK_BIT,
+                            );
+                        driven.device = device;
+                        let side = |driven: &mut Driven, key: Option<ClientKey>, stick| {
+                            if let Some(held) = driven.controls.keys.first().copied() {
+                                driven.let_go(held);
+                            }
+                            match (device, key) {
+                                (InputDevice::Keys, Some(key)) => driven.hold(key),
+                                (InputDevice::Keys, None) => {}
+                                _ => driven.stick = key.map(|_| stick),
+                            }
+                        };
+                        side(&mut driven, Some(from_key), from_stick);
+                        for _ in 0..SPRINT_RECORDS {
+                            driven.read(&[]);
+                        }
+                        assert!(
+                            driven.runs(SPRINT_START) || driven.runs("Sprint"),
+                            "{device:?} {turn}: {:?}",
+                            driven.running()
+                        );
+                        side(&mut driven, None, from_stick);
+                        for _ in 0..STOP_RECORDS {
+                            driven.read(&[]);
+                        }
+                        side(&mut driven, Some(to_key), to_stick);
+                        let mut plays = Vec::new();
+                        for _ in 0..TURN_RECORDS {
+                            driven.read(&[]);
+                            plays.push(driven.running());
+                        }
+                        assert!(driven.runs(turn), "{device:?} {turn}: {plays:?}");
+                        assert!(!driven.runs(SPRINT_START), "{device:?} {turn}: {plays:?}");
+                    }
+                }
+            }
+
             /// The record of the click after an aimed ability's key or the start of an aim: about
             /// 0.6 s later (retail `general-other-01`: Sacred Ground's key at 78.857 s, the click
             /// at 79.458 s, the spell at 79.792 s; the hatchet's aimed throw takes a click from
@@ -6681,6 +6929,200 @@ mod tests {
                 }
             }
 
+            /// Live 2026-12-08 (replay `test-20261208c`, counters 5268 to 5322): with Berserk on,
+            /// a hatchet heavy held with forward down slid the body 0.183 m a record through
+            /// `Attack_Start_Charge` and `Attack_Heavy_Charged`. Berserk's cooldown action
+            /// (`Hatchet_Berserk_Cooldown`, no fragment) counted as an ability that owned the
+            /// attack key, so the server dropped the attack keys and the charge did not hold the
+            /// body. The charge holds it while Berserk lasts, with keyboard and controller.
+            #[test]
+            fn a_hatchet_heavy_charge_holds_the_body_while_berserk_lasts_with_keyboard_and_controller()
+             {
+                const BERSERK: &str = "Ability_Hatchet_Berserk";
+                const BERSERK_ACTION: &str = "Hatchet_Berserk";
+                const COOLDOWN_ACTION: &str = "Hatchet_Berserk_Cooldown";
+                const CHARGE: &str = "Attack_Start_Charge";
+                /// The most records Berserk's own move may play.
+                const BERSERK_RECORDS: usize = 120;
+                const WALK_RECORDS: usize = 20;
+                const CHARGE_RECORDS: usize = 30;
+                /// The charge brings a run to a stop in this many records.
+                const STOP_RECORDS: usize = 12;
+                /// The most a held body moves in a record.
+                const HELD_STEP_M: f32 = 0.02;
+                const FORWARD_STICK: [f32; 2] = [0.0, 1.0];
+                for device in [InputDevice::Keys, InputDevice::Pad] {
+                    let mut driven = Driven::new(RETAIL, &[Armed::of(HATCHET, &[BERSERK])]);
+                    driven.device = device;
+                    driven.read(&[Q]);
+                    let mut records = 0;
+                    while records < BERSERK_RECORDS
+                        && (driven.runs(BERSERK_ACTION) || !driven.runs(COOLDOWN_ACTION))
+                    {
+                        driven.read(&[]);
+                        records += 1;
+                    }
+                    assert!(
+                        driven.runs(COOLDOWN_ACTION) && !driven.runs(BERSERK_ACTION),
+                        "{device:?}: Berserk's move ended and its cooldown runs: {:?}",
+                        driven.running()
+                    );
+                    match device {
+                        InputDevice::Keys => driven.hold(ClientKey::Forward),
+                        InputDevice::Pad => driven.tilt(FORWARD_STICK),
+                    }
+                    for _ in 0..WALK_RECORDS {
+                        driven.read(&[]);
+                    }
+                    let place = |driven: &Driven| {
+                        driven
+                            .world
+                            .world
+                            .get::<Body>(driven.entity)
+                            .expect("body")
+                            .motion
+                            .position()
+                    };
+                    driven.hold(ClientKey::Attack);
+                    let mut last = place(&driven);
+                    let mut charge_steps = Vec::new();
+                    for _ in 0..CHARGE_RECORDS {
+                        driven.read(&[]);
+                        let now = place(&driven);
+                        if driven
+                            .playing()
+                            .iter()
+                            .any(|(_, fragment)| fragment.eq_ignore_ascii_case(CHARGE))
+                        {
+                            charge_steps.push(now.horizontal_distance(last));
+                        }
+                        last = now;
+                    }
+                    assert!(
+                        charge_steps.len() > STOP_RECORDS,
+                        "{device:?}: the charge plays: {charge_steps:?}"
+                    );
+                    assert!(
+                        charge_steps[STOP_RECORDS..]
+                            .iter()
+                            .all(|step| *step <= HELD_STEP_M),
+                        "{device:?}: the charge holds the body: {charge_steps:?}"
+                    );
+                    assert!(
+                        driven.runs(COOLDOWN_ACTION),
+                        "{device:?}: Berserk lasts through the charge"
+                    );
+                }
+            }
+
+            /// Live 2026-12-08 (client trace, presses 3396 and 3462 with the hatchet, 3187 with the
+            /// great sword): the client's upper body goes to rest 12 records after a hatchet's
+            /// sheathe press and 24 after a great sword's: 0.2 s before the end of the row
+            /// (`Sheathe_UpperBody` `From_1H_Melee` 600 ms, `From_Greatsword` 1,000 ms), for the
+            /// `IfFragmentDone` of `Sheathe_MainHand_1_UB` names no `ExitOffsetSeconds`. The
+            /// server's sheathe ran 5 to 6 records longer, and its states took the client back
+            /// into the sheathe until a move key started a new state. The sheathe ends as the
+            /// client's, with keyboard and controller.
+            #[test]
+            fn a_sheathe_ends_two_tenths_before_its_row_ends_with_keyboard_and_controller() {
+                use crate::combat::test_support::GREAT_SWORD;
+                const SHEATHE: &str = "Sheathe_MainHand_1_UB";
+                /// The client's records from the press to the rest: hatchet and great sword.
+                const HATCHET_RECORDS: usize = 12;
+                const GREAT_SWORD_RECORDS: usize = 24;
+                /// More records than any sheathe plays.
+                const MOST_RECORDS: usize = 60;
+                for device in [InputDevice::Keys, InputDevice::Pad] {
+                    for (weapon, records) in [
+                        (HATCHET, HATCHET_RECORDS),
+                        (GREAT_SWORD, GREAT_SWORD_RECORDS),
+                    ] {
+                        let tags = weapon.tags;
+                        let mut driven = Driven::new(RETAIL, &[Armed::of(weapon, &[])]);
+                        driven.device = device;
+                        driven.frame_s = CLIENT_FRAME_S;
+                        driven.read(&[ClientKey::Sheathe]);
+                        assert!(
+                            driven.runs(SHEATHE),
+                            "{device:?} {tags:?}: the sheathe starts"
+                        );
+                        let played = (1..=MOST_RECORDS).find(|_| {
+                            driven.read(&[]);
+                            !driven.runs(SHEATHE)
+                        });
+                        assert_eq!(
+                            played,
+                            Some(records),
+                            "{device:?} {tags:?}: the sheathe ends as the client's"
+                        );
+                    }
+                }
+            }
+
+            /// Live 2026-12-08 (replay `test-20261208c`): a weapon key with the weapon away
+            /// played the weapon's stand and its draw in the key's own record (records 3429 and
+            /// 3751: hatchet stand `4077`, draw `3249`), and the draw's slot rested 25 records
+            /// after the key for the hatchet (833 ms; 3429-3454, 3751-3776) and 44 for the great
+            /// sword (1,467 ms; 3274-3318). Ours played the stand and draw of the empty hand in
+            /// the key's record and changed them in the record after (a take-over of both layers
+            /// as the player turned), and rested the slot one record early.
+            #[test]
+            fn a_weapon_key_draws_with_the_weapons_own_moves_in_its_record_with_keyboard_and_controller()
+             {
+                use crate::combat::test_support::GREAT_SWORD;
+                const DRAW: &str = "Unsheathe_MainHand_1_UB";
+                /// Past the sheathe's end.
+                const SHEATHED_MS: u64 = 2_000;
+                /// The client's records from the key to the draw's rest: hatchet and great sword.
+                const HATCHET_RECORDS: usize = 25;
+                const GREAT_SWORD_RECORDS: usize = 44;
+                /// More records than any draw plays.
+                const MOST_RECORDS: usize = 80;
+                /// The stand's layer and the draw's.
+                const LAYERS: [u8; 2] = [0, 1];
+                let sequences = |driven: &Driven| -> Vec<(u8, Option<u32>)> {
+                    driven
+                        .player()
+                        .slayer
+                        .cage_plays()
+                        .iter()
+                        .filter(|play| LAYERS.contains(&play.layer))
+                        .map(|play| (play.layer, play.sequence))
+                        .collect()
+                };
+                for device in [InputDevice::Keys, InputDevice::Pad] {
+                    for (weapon, records) in [
+                        (HATCHET, HATCHET_RECORDS),
+                        (GREAT_SWORD, GREAT_SWORD_RECORDS),
+                    ] {
+                        let tags = weapon.tags;
+                        let mut driven = Driven::new(RETAIL, &[Armed::of(weapon, &[])]);
+                        driven.device = device;
+                        driven.frame_s = CLIENT_FRAME_S;
+                        driven.read(&[ClientKey::Sheathe]);
+                        driven.idle_until(driven.now_ms() + SHEATHED_MS);
+                        driven.read(&[ClientKey::Weapon1]);
+                        assert!(driven.runs(DRAW), "{device:?} {tags:?}: the draw starts");
+                        let at_key = sequences(&driven);
+                        driven.read(&[]);
+                        assert_eq!(
+                            at_key,
+                            sequences(&driven),
+                            "{device:?} {tags:?}: the key's record plays the weapon's moves"
+                        );
+                        let played = (2..=MOST_RECORDS).find(|_| {
+                            driven.read(&[]);
+                            !driven.runs(DRAW)
+                        });
+                        assert_eq!(
+                            played,
+                            Some(records),
+                            "{device:?} {tags:?}: the draw rests as the client's"
+                        );
+                    }
+                }
+            }
+
             /// The time, after the first record, that the first running action or fragment named
             /// `name` (any case) played, over the records of `keys_of`, `records` of them.
             fn first_play(
@@ -6933,13 +7375,11 @@ mod tests {
                 /// A press every 200 ms for 2.2 s.
                 const PRESS_EVERY: u64 = 6;
                 const RECORDS: u64 = 66;
-                /// The client's frame time, s: retail clients send 30 records a second (Observed:
-                /// the retail own rifle ledgers). The windows from a shot to the next (shot 267,
-                /// reload 633 and 633, ready 300 ms) pass 8, 18, 18 and 8 records after the record
-                /// that started each (findings 6.12 of `2026-12-03-cage-engine.md`;
-                /// `cage_runner::tests::a_window_passes_in_the_record_its_retail_time_passes_in`):
-                /// 52 records, 1,733 ms. Frames of 33 ms take 8, 19, 19 and 9 records: 1,815 ms.
-                const CLIENT_FRAME_S: f32 = 1.0 / 30.0;
+                // With client frames the windows from a shot to the next (shot 267, reload 633
+                // and 633, ready 300 ms) pass 8, 18, 18 and 8 records after the record that
+                // started each (findings 6.12 of `2026-12-03-cage-engine.md`;
+                // `cage_runner::tests::a_window_passes_in_the_record_its_retail_time_passes_in`):
+                // 52 records, 1,733 ms. Frames of 33 ms take 8, 19, 19 and 9 records: 1,815 ms.
                 for device in [InputDevice::Keys, InputDevice::Pad] {
                     let mut driven = Driven::new(RETAIL, &[Armed::of(MUSKET, &[])]);
                     driven.device = device;
@@ -7005,8 +7445,6 @@ mod tests {
                 /// The records read after the press: the measure's 500 ms window at 30 records
                 /// a second.
                 const AFTER_RECORDS: u64 = 15;
-                /// The client's frame time, s: retail clients send 30 records a second.
-                const CLIENT_FRAME_S: f32 = 1.0 / 30.0;
                 const AIM_LOOP: &str = "Firearm_AimShoot_SubState:Firearm_Aim_UpperBody";
                 const STOPPING_POWER: &str = "Ability_Musket_StoppingPower";
                 let stopping_power = lowercase_crc32(STOPPING_POWER);

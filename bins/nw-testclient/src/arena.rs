@@ -931,6 +931,7 @@ mod tests {
                 game_master: true,
                 retail: crate::retail_compare::Compare::default(),
                 own_state: crate::own_state_check::OwnStateReport::default(),
+                moves: crate::moves::MovesReport::default(),
             }),
         }
     }

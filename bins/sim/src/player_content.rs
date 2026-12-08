@@ -54,7 +54,7 @@ use nw_content::tradeskill_xp::{BonusChances, TradeskillCurves};
 use nw_formats::objectstream::lowercase_crc32;
 use nw_login::config::ShopConfig;
 use nw_protocol::store_api::StoreTable;
-use nw_sim_core::{EquipLoad, EquipLoadLimits, Position};
+use nw_sim_core::{EquipLoad, Position};
 use nw_world::camps::CampSlices;
 use nw_world::claim_plots::PlacedClaimPlot;
 use nw_world::collision::QuestVolume;
@@ -2213,20 +2213,9 @@ impl PlayerContent {
     }
 
     /// The equip load category of a character wearing `items`; `None` without the player's
-    /// limits.
-    #[allow(
-        clippy::cast_possible_truncation,
-        reason = "equip loads and limits of a few hundred"
-    )]
+    /// limits ([`nw_sim_core::equip_load::category_of`]).
     pub fn equip_load<'a>(&self, items: impl IntoIterator<Item = &'a str>) -> Option<EquipLoad> {
-        let ratios = self.equip_loads.limits?;
-        let limits = EquipLoadLimits {
-            base_max: ratios.base_max as f32,
-            normal_percent: ratios.normal_percent as f32,
-            slow_percent: ratios.slow_percent as f32,
-            overburdened_percent: ratios.overburdened_percent as f32,
-        };
-        Some(limits.category(self.equip_loads.load(items) as f32))
+        nw_sim_core::equip_load::category_of(&self.equip_loads, items)
     }
 
     /// The share the equip load category `load` adds to the damage of a player's hits
