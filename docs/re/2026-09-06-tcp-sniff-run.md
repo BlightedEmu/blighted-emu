@@ -6,6 +6,7 @@ Date: 2026-09-06.
 ([memory-hook fallback](2026-09-06-memory-hook-fallback.md)), and the project uses the on-disk
 client patch ([docs/client-patch.md](../client-patch.md)). The dump folder
 `local-data/tcp-sniff` (not kept) does not exist now.
+The tool `bins/nw-tcp-sniff` was removed on 2026-12-08; this note is history only.
 
 Goal: learn the TCP transport body-boundary rule by reading the real
 client's first bytes. The tool is `bins/nw-tcp-sniff`. It accepts TCP

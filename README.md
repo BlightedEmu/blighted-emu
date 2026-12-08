@@ -258,8 +258,6 @@ just capture-check
 
 To print class names next to type indexes, add `--names local-data/Aeternum-World-main/Catalog/uuid_to_class.json` (Aeternum-World, AGPL-3.0). The tool joins it to `typeindex.json` in your install by UUID.
 
-`nw-tcp-sniff` records the raw bytes that a client sends over TCP, to learn the transport framing. It listens on `127.0.0.1:33435` (the client's `rep-default-port`) and writes dump files to `local-data/tcp-sniff/` (`--listen` and `--out-dir` change them). See `docs/re/2026-09-06-tcp-sniff-run.md`.
-
 ## Login server and launcher
 
 `edge-http` is the HTTPS login server. Players log in with the `launcher` program, by username and password or with Discord (one mode per server, `[auth] mode` in `config/edge.toml`).

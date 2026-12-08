@@ -48,7 +48,6 @@ exceptions = [
     { crate = "sim", allow = ["AGPL-3.0-or-later"] },
     { crate = "world-director", allow = ["AGPL-3.0-or-later"] },
     { crate = "nw-testclient", allow = ["AGPL-3.0-or-later"] },
-    { crate = "nw-tcp-sniff", allow = ["AGPL-3.0-or-later"] },
     { crate = "social", allow = ["AGPL-3.0-or-later"] },
     { crate = "status-reporter", allow = ["AGPL-3.0-or-later"] },
     { crate = "voice-server", allow = ["AGPL-3.0-or-later"] },
