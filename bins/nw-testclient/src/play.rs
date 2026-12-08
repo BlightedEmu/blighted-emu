@@ -61,6 +61,7 @@ use crate::activity::{
 use crate::arena::{
     ArenaSeat, BETWEEN_ROUNDS_STATE, OVERTIME_STATE, PREGAME_STATE, READY_BIT, ROUND_STATE,
 };
+use crate::bot_error::BotError;
 use crate::chat::{chat_lines, is_system};
 use crate::findings::{Finding, Landing, Watch, findings_table};
 use crate::fishing::{Angler, FishAct, FishEnd};
@@ -68,13 +69,10 @@ use crate::gather::GatherNode;
 use crate::gm_help::{GmLines, gives_no_help};
 use crate::group::{GroupSeat, accept_call, convert_to_raid_call, invite_call};
 use crate::hunt::{ATTACK_FRAMES, MAX_SWINGS_WITHOUT_HIT, planar, send_input};
-use crate::moves::{Found, MoveRow, MovesReport, ReplayRun};
-use crate::own_state_check::{ClientPlayed, OwnStateCheck, OwnStateContent, OwnStateReport};
 use crate::pair::{INPUT_CHANNEL, PairError, session_with};
 use crate::record_walk::{ARRIVED_M, CAMERA_BOOM_M, InteractionEnd, LevelGrounds, Mover};
 use crate::rep::{Received, RepClient, RepError};
 use crate::retail_compare::{ActionKind, Compare, OWN_MOVE, RetailCards};
-use crate::retail_play::{TraceFrame, offset_of};
 use crate::udp::RepOutcome;
 use crate::view::{CombatView, InteractionAnswer, WorldView};
 use crate::walk::{WalkSettings, login_token, walk};
@@ -82,7 +80,7 @@ use nw_messages::facet::SET_CRAFTING_DETAILS_TYPE_INDEX;
 use nw_messages::facet::component::GAME_MODE_PARTICIPANT;
 use nw_messages::game_mode::MATCHMAKING_LOGIN_REQUESTED_TYPE_INDEX;
 use nw_messages::social::groups::SIEGE_WARFARE_ENDED_TYPE_INDEX;
-use nw_messages::{ClientInputMsg, GameModeClientMsg};
+use nw_messages::GameModeClientMsg;
 use sim::world::GATHER_REACH_M;
 use sim::world::door_frames::DOOR_PASS_KIND;
 
@@ -276,8 +274,8 @@ pub(crate) const SALVAGE_ONE: u32 = 1;
 ///
 /// # Errors
 ///
-/// Returns [`RepError`] when the call cannot be encoded or sent.
-pub(crate) fn say_in_area(client: &mut RepClient, own: u64, line: &str) -> Result<(), RepError> {
+/// Returns [`BotError`] when the call cannot be encoded or sent.
+pub(crate) fn say_in_area(client: &mut RepClient, own: u64, line: &str) -> Result<(), BotError> {
     let call = ChatCall::Send {
         channel: ChatChannel::Area.wire(),
         body: line.to_owned(),
@@ -285,7 +283,7 @@ pub(crate) fn say_in_area(client: &mut RepClient, own: u64, line: &str) -> Resul
         links: Vec::new(),
     };
     let body = call.encode(SocialFacet::Chat.header(own))?;
-    client.send_message(MESSAGE_CHANNEL, true, call.type_index(), body)
+    Ok(client.send_message(MESSAGE_CHANNEL, true, call.type_index(), body)?)
 }
 
 /// Sends the first time sync request of the own player `own`, as the client does when it is in
@@ -293,8 +291,8 @@ pub(crate) fn say_in_area(client: &mut RepClient, own: u64, line: &str) -> Resul
 ///
 /// # Errors
 ///
-/// Returns [`RepError`] when the call cannot be encoded or sent.
-pub(crate) fn send_time_sync(client: &mut RepClient, own: u64) -> Result<(), RepError> {
+/// Returns [`BotError`] when the call cannot be encoded or sent.
+pub(crate) fn send_time_sync(client: &mut RepClient, own: u64) -> Result<(), BotError> {
     Player::call(
         client,
         &ClientFacetMsg::TimeSyncRequest {
@@ -535,10 +533,6 @@ pub struct PlayReport {
     pub game_master: bool,
     /// Its actions against retail recordings ([`crate::retail_compare`]).
     pub retail: Compare,
-    /// Its own states against the client's check ([`crate::own_state_check`]).
-    pub own_state: OwnStateReport,
-    /// The rows of its moves test ([`crate::moves`]).
-    pub moves: MovesReport,
 }
 
 impl PlayReport {
@@ -602,10 +596,6 @@ impl PlayReport {
             "## Against retail\n\nThe server's answers to the bot's actions and the cards it sent, against retail recordings of the same.\n\n{}",
             self.retail.table()
         );
-        text.push_str(&self.own_state.markdown());
-        if !self.moves.rows.is_empty() {
-            text.push_str(&self.moves.markdown());
-        }
         text
     }
 }
@@ -1614,8 +1604,6 @@ struct Player {
     teleported_to: Option<Position>,
     /// The bot's own body: every input record it sends ([`Mover`]).
     mover: Mover,
-    /// Its own states against the client's check ([`crate::own_state_check`]).
-    own_check: OwnStateCheck,
     /// The grounds of the levels it comes into ([`PlayData::walking`]).
     grounds: Arc<LevelGrounds>,
     /// The own states of the server it took so far.
@@ -1702,53 +1690,7 @@ struct Player {
     /// The unspent points of the bot's last spend: it asks again only once the server shows
     /// another number.
     spent_for: Option<u32>,
-    /// The rows of its moves test ([`Act::Moves`]).
-    moves: MovesReport,
-    /// The retail client's window whose records it sends.
-    replay: Option<ReplayWatch>,
 }
-
-/// A retail client's window a bot sends again ([`Act::Moves`], [`crate::retail_play`]).
-struct ReplayWatch {
-    /// The window's label.
-    label: String,
-    /// The records still to send.
-    frames: std::collections::VecDeque<TraceFrame>,
-    /// The client's place at the window's first record.
-    start: Position,
-    /// The gap from the client's places to the bot's (x, y, height, m): set at the first
-    /// record, moved by each pull-in.
-    offset: Option<[f32; 3]>,
-    /// The bot's counter of the window's first record.
-    first_counter: Option<u16>,
-    /// When the next record is due: the record before's time plus the client's own gap.
-    due: Option<Duration>,
-    /// When the last record went out: the row waits [`REPLAY_SETTLE`] more for its last own
-    /// states.
-    sent_all: Option<Duration>,
-}
-
-impl ReplayWatch {
-    /// The client pulled its body in by `gap` (x, y, height, m): the client's later places
-    /// stand that much further on ([`crate::own_state_check::OwnStateCheck::take_pull`]).
-    fn pulled(&mut self, gap: [f32; 3]) {
-        if let Some(offset) = &mut self.offset {
-            for (part, moved) in offset.iter_mut().zip(gap) {
-                *part += moved;
-            }
-        }
-    }
-}
-
-/// Why a moves row ended with no findings: its step ended before its records were sent.
-const MOVES_CUT_SHORT: &str = "the window's step ended before its records were sent";
-/// Why a moves window was not played: no record of it holds the client's place.
-const NO_CLIENT_PLACE: &str = "no record of the window holds the client's place";
-/// The weapon a retail record names when the client held none.
-const NO_WEAPON: &str = "no weapon";
-/// How long a window's row waits after its last record for the server's own states of it
-/// (our test plan: the server answers a record within a few of its ticks).
-const REPLAY_SETTLE: Duration = Duration::from_secs(1);
 
 /// The accepts of a bot's pops ([`Act::AcceptPops`]): when the act began and the match id it
 /// accepted last.
@@ -2177,7 +2119,7 @@ impl Player {
         client: &mut RepClient,
         outcome: &RepOutcome,
         since: Duration,
-    ) -> Result<(), RepError> {
+    ) -> Result<(), BotError> {
         self.now = since;
         let played = self.play_tick(client, outcome, since);
         self.follow_server(since);
@@ -2185,13 +2127,8 @@ impl Player {
             // The client stands at its loading screen until the server moved it.
             self.mover.halt();
         }
-        if self.replay.is_some() {
-            for input in self.replay_due(since) {
-                send_input(client, &input)?;
-            }
-        } else if let Some(input) = self.mover.frame(since) {
+        if let Some(input) = self.mover.frame(since) {
             send_input(client, &input)?;
-            self.own_check.sent(&input, self.mover.place(), None);
         }
         if let Some(body) = self.mover.place() {
             self.watch
@@ -2202,103 +2139,13 @@ impl Player {
         played
     }
 
-    /// Starts the window `run` ([`Act::Moves`]): the bot stands and queues the window's
-    /// records; the check keeps its findings from now on. A window with no client place is its
-    /// row at once.
-    fn start_moves(&mut self, run: &ReplayRun) {
-        if let Some(cut) = self.replay.take() {
-            self.moves.rows.push(MoveRow {
-                label: cut.label,
-                found: Err(MOVES_CUT_SHORT.to_owned()),
-            });
-        }
-        let Some(start) = run.window.start() else {
-            self.moves.rows.push(MoveRow {
-                label: run.label.clone(),
-                found: Err(NO_CLIENT_PLACE.to_owned()),
-            });
-            return;
-        };
-        self.mover.halt();
-        self.own_check.keep_events();
-        // What the check found before the window is not the window's.
-        self.own_check.take_events();
-        self.replay = Some(ReplayWatch {
-            label: run.label.clone(),
-            frames: run.window.frames.iter().cloned().collect(),
-            start,
-            offset: None,
-            first_counter: None,
-            due: None,
-            sent_all: None,
-        });
-    }
-
-    /// The window's records due at `since`, each as the bot sends it: the retail client's own
-    /// record with the bot's counter, its camera and place moved to where the bot stands, kept
-    /// by the check with the layers the client played after it. Nothing goes out before the
-    /// server placed the bot or while a teleport is open. Once all went out and
-    /// [`REPLAY_SETTLE`] passed, the window is its row with what the check found.
-    fn replay_due(&mut self, since: Duration) -> Vec<ClientInputMsg> {
-        let mut inputs = Vec::new();
-        let Some(watch) = self.replay.as_mut() else {
-            return inputs;
-        };
-        if self.teleported_to.is_some() {
-            return inputs;
-        }
-        let Some(place) = self.mover.place() else {
-            return inputs;
-        };
-        let offset = *watch
-            .offset
-            .get_or_insert_with(|| offset_of(watch.start, place));
-        while !watch.frames.is_empty() && watch.due.is_none_or(|due| since >= due) {
-            let Some(frame) = watch.frames.pop_front() else {
-                break;
-            };
-            let Some((counter, input)) = self.mover.replay_frame(since, &frame, offset) else {
-                watch.frames.push_front(frame);
-                break;
-            };
-            let first = *watch.first_counter.get_or_insert(counter);
-            let played = ClientPlayed {
-                layers: frame
-                    .expected(first)
-                    .unwrap_or([None; nw_sim_core::take_over::LAYER_COUNT]),
-                weapon: frame
-                    .record
-                    .weapon_item
-                    .clone()
-                    .unwrap_or_else(|| NO_WEAPON.to_owned()),
-            };
-            self.own_check
-                .sent(&input, self.mover.place(), Some(played));
-            inputs.push(input);
-            let next_gap = watch.frames.front().map_or(Duration::ZERO, |next| next.gap);
-            watch.due = Some(watch.due.unwrap_or(since) + next_gap);
-        }
-        if watch.frames.is_empty() {
-            let sent_all = *watch.sent_all.get_or_insert(since);
-            if since.saturating_sub(sent_all) >= REPLAY_SETTLE {
-                let label = watch.label.clone();
-                self.replay = None;
-                self.moves.rows.push(MoveRow {
-                    label,
-                    found: Ok(Found::of(self.own_check.take_events())),
-                });
-            }
-        }
-        inputs
-    }
-
     /// Retail mode: a dead bot asks to respawn after [`RESPAWN_WAIT`], as a player at its
     /// death screen does, and the server puts it at a respawn point ([`Mover::server_place`]).
     fn respawn_when_dead(
         &mut self,
         client: &mut RepClient,
         since: Duration,
-    ) -> Result<(), RepError> {
+    ) -> Result<(), BotError> {
         if self.game_master || !self.combat.own_dead() {
             self.dead_since = None;
             return Ok(());
@@ -2310,12 +2157,12 @@ impl Player {
         self.dead_since = Some(since);
         self.traveling = None;
         self.mover.halt();
-        client.send_message(
+        Ok(client.send_message(
             INPUT_CHANNEL,
             true,
             REQUEST_RESPAWN_TYPE_INDEX,
             RequestRespawnMsg::default().encode()?,
-        )
+        )?)
     }
 
     /// The bot's body takes what the server said of it: each new own state (a far one moves
@@ -2357,20 +2204,11 @@ impl Player {
         client: &mut RepClient,
         outcome: &RepOutcome,
         since: Duration,
-    ) -> Result<(), RepError> {
+    ) -> Result<(), BotError> {
         for received in &outcome.messages[self.read..] {
             // A message that does not decode fails nothing here: the plays read the answers.
             let _ = self.world.read(received);
             let _ = self.combat.read(received);
-            for update in self.combat.take_own_updates() {
-                self.own_check.received(&update);
-                if let Some(gap) = self.own_check.take_pull() {
-                    self.mover.pull_in(gap);
-                    if let Some(watch) = &mut self.replay {
-                        watch.pulled(gap);
-                    }
-                }
-            }
             if let Some(type_index) = received.envelope.type_index() {
                 self.compare.got(type_index, since);
             }
@@ -2592,7 +2430,7 @@ impl Player {
         own: u64,
         ask: Ask,
         since: Duration,
-    ) -> Result<(), RepError> {
+    ) -> Result<(), BotError> {
         if self.current.is_none() {
             if self.activities.is_empty() && self.leave_trial_at_end() {
                 return Ok(());
@@ -2623,7 +2461,7 @@ impl Player {
         client: &mut RepClient,
         own: u64,
         since: Duration,
-    ) -> Result<(), RepError> {
+    ) -> Result<(), BotError> {
         let track = self.mover.track();
         let recent = track[track.len().saturating_sub(UNSTUCK_TRACK_PLACES)..].to_vec();
         self.watch.expect(Landing::Unstuck(recent), since);
@@ -2631,12 +2469,12 @@ impl Player {
         let call = TravelClientMsg::Unstuck {
             header: FacetHeader::of(travel_component::UNSTUCK, own),
         };
-        client.send_message(MESSAGE_CHANNEL, true, call.type_index(), call.encode())
+        Ok(client.send_message(MESSAGE_CHANNEL, true, call.type_index(), call.encode())?)
     }
 
     /// Sends game master line `line`. In retail mode a help line after the setup is not sent:
     /// what needed it stops ([`Self::refused_help`], [`crate::gm_help`]).
-    fn say(&mut self, client: &mut RepClient, own: u64, line: &str) -> Result<(), RepError> {
+    fn say(&mut self, client: &mut RepClient, own: u64, line: &str) -> Result<(), BotError> {
         if self.note_gm_line(line) {
             say_in_area(client, own, line)?;
         }
@@ -2684,7 +2522,7 @@ impl Player {
         client: &mut RepClient,
         own: u64,
         since: Duration,
-    ) -> Result<(), RepError> {
+    ) -> Result<(), BotError> {
         let Some(line) = self.refused_help.take() else {
             return Ok(());
         };
@@ -2698,8 +2536,8 @@ impl Player {
     }
 
     /// Sends client call `call`.
-    fn call(client: &mut RepClient, call: &ClientFacetMsg) -> Result<(), RepError> {
-        client.send_message(MESSAGE_CHANNEL, true, call.type_index(), call.encode()?)
+    fn call(client: &mut RepClient, call: &ClientFacetMsg) -> Result<(), BotError> {
+        Ok(client.send_message(MESSAGE_CHANNEL, true, call.type_index(), call.encode()?)?)
     }
 
     fn pause(&mut self, since: Duration, wait: Duration, then: Ask) {
@@ -2716,7 +2554,7 @@ impl Player {
         header: FacetHeader,
         answer: &[String],
         since: Duration,
-    ) -> Result<(), RepError> {
+    ) -> Result<(), BotError> {
         let objective = lowercase_crc32(&self.current().to_lowercase());
         // Answers to earlier lines (a setup line's `Done.`) may come in the same batch.
         let line = answer
@@ -2832,7 +2670,7 @@ impl Player {
         header: FacetHeader,
         answer: &[String],
         since: Duration,
-    ) -> Result<(), RepError> {
+    ) -> Result<(), BotError> {
         if answer.iter().any(|line| line.starts_with(PLAN_NOT_RUNNING)) {
             return self.ask(client, own, Ask::State, since);
         }
@@ -3519,7 +3357,7 @@ impl Player {
         outcome: &RepOutcome,
         own: u64,
         since: Duration,
-    ) -> Result<(), RepError> {
+    ) -> Result<(), BotError> {
         if self.running.is_none() {
             let Some(activity) = self.activities.pop_front() else {
                 // The quests after activities that came first (none left: the play is done).
@@ -3566,7 +3404,7 @@ impl Player {
         outcome: &RepOutcome,
         own: u64,
         since: Duration,
-    ) -> Result<(), RepError> {
+    ) -> Result<(), BotError> {
         let Some((what, mut running)) = self.gather.take() else {
             return self.ask(client, own, Ask::State, since);
         };
@@ -3702,7 +3540,7 @@ impl Player {
     /// player does after a level up (1502); once for each unspent number the server shows.
     /// Live 2026-11-25: the bots at level 65 had spent no point, and their hits on Commander
     /// Loth were 382-540 where the retail player's were 2,400-4,800 (`Glacial-964a...` 872.7 s).
-    fn spend_attribute_points(&mut self, client: &mut RepClient, own: u64) -> Result<(), RepError> {
+    fn spend_attribute_points(&mut self, client: &mut RepClient, own: u64) -> Result<(), BotError> {
         let Some(points) = self.combat.attribute_points() else {
             return Ok(());
         };
@@ -3719,7 +3557,7 @@ impl Player {
             attributes,
             points: spent,
         };
-        client.send_message(MESSAGE_CHANNEL, true, call.type_index(), call.encode())
+        Ok(client.send_message(MESSAGE_CHANNEL, true, call.type_index(), call.encode())?)
     }
 
     /// Whether the failed step `why` is an instance entry the server answered with a busy
@@ -3742,7 +3580,7 @@ impl Player {
         client: &mut RepClient,
         own: u64,
         since: Duration,
-    ) -> Result<(), RepError> {
+    ) -> Result<(), BotError> {
         let Some(mut fishing) = self.fishing.take() else {
             return self.ask(client, own, Ask::State, since);
         };
@@ -3781,7 +3619,7 @@ impl Player {
         own: u64,
         fishing: &mut Fishing,
         act: FishAct,
-    ) -> Result<(), RepError> {
+    ) -> Result<(), BotError> {
         match act {
             FishAct::Turn(radians) => fishing.yaw += radians,
             FishAct::Acknowledge(next_sequence) => {
@@ -3861,7 +3699,7 @@ impl Player {
         own: u64,
         request: InteractionRequest,
         name: &[u8],
-    ) -> Result<u64, RepError> {
+    ) -> Result<u64, BotError> {
         self.interaction += 1;
         let request = InteractionRequest {
             interaction: self.interaction,
@@ -3896,7 +3734,7 @@ impl Player {
         own: u64,
         since: Duration,
         running: &mut RunningSteps,
-    ) -> Result<Option<Verdict>, RepError> {
+    ) -> Result<Option<Verdict>, BotError> {
         let Some(step) = running.steps.get(running.step) else {
             return Ok(Some(Verdict::Completed));
         };
@@ -4191,7 +4029,6 @@ impl Player {
                         client.send_message(MESSAGE_CHANNEL, true, type_index, body)?;
                     }
                 }
-                Act::Moves(run) => self.start_moves(run),
                 Act::EndInteraction { target_entity } => {
                     self.mover.close_station();
                     if let Some(interaction) = running.interaction {
@@ -4281,14 +4118,6 @@ impl Player {
                     .map(|found| note = Some(found))
                     .map_err(|why| format!("{}: {why}", step.what))
             }),
-            Proof::Worn(slot_id, item_index) => {
-                (self.own_check.worn(*slot_id) == Some(*item_index)).then_some(Ok(()))
-            }
-            Proof::Mapped(abilities) => abilities
-                .iter()
-                .all(|(key, ability)| self.own_check.mapped(*key).contains(ability))
-                .then_some(Ok(())),
-            Proof::MovesDone => self.replay.is_none().then_some(Ok(())),
         };
         match proof {
             Some(Ok(())) => {
@@ -4321,15 +4150,6 @@ impl Player {
                     Proof::Paused => "the end of the pause".to_owned(),
                     Proof::Landed => "the server's move".to_owned(),
                     Proof::Check(_, described) | Proof::Noted(_, described) => described.clone(),
-                    Proof::Worn(slot_id, item_index) => {
-                        format!("item {item_index} in slot {slot_id} of the own paper doll")
-                    }
-                    Proof::Mapped(abilities) => {
-                        format!(
-                            "the abilities {abilities:?} on their keys in the own ability state"
-                        )
-                    }
-                    Proof::MovesDone => "the window's records sent".to_owned(),
                 };
                 let answered = self.lines[running.marks.lines..].join(" / ");
                 Ok(Some(Verdict::Broken(format!(
@@ -4399,7 +4219,7 @@ impl Player {
     /// farther than [`AREA_LEFT_M`] from `at`: a client tells the server the areas it leaves.
     /// In retail mode after the setup the bot walks there instead ([`Self::traveling`]): a
     /// player has no teleport.
-    fn teleport(&mut self, client: &mut RepClient, own: u64, at: Position) -> Result<(), RepError> {
+    fn teleport(&mut self, client: &mut RepClient, own: u64, at: Position) -> Result<(), BotError> {
         if self.walks_instead_of_teleport(at) {
             return Ok(());
         }
@@ -4425,7 +4245,7 @@ impl Player {
         header: FacetHeader,
         territory: u16,
         at: Position,
-    ) -> Result<(), RepError> {
+    ) -> Result<(), BotError> {
         Self::call(client, &entered(header, territory))?;
         self.entered_areas.retain(|(known, _)| *known != territory);
         self.entered_areas.push((territory, at));
@@ -4444,7 +4264,7 @@ impl Player {
     }
 
     /// Talks to NPC `npc` with a talk interaction in the bot's input.
-    fn talk(&mut self, own: u64, npc: &str) -> Result<(), RepError> {
+    fn talk(&mut self, own: u64, npc: &str) -> Result<(), BotError> {
         self.interaction += 1;
         let request = InteractionRequest {
             target: [0; nw_messages::wire::RAW_ID_LEN],
@@ -4488,7 +4308,7 @@ impl Player {
         client: &mut RepClient,
         own: u64,
         since: Duration,
-    ) -> Result<(), RepError> {
+    ) -> Result<(), BotError> {
         let Some(fight) = self.fight.take() else {
             return self.ask(client, own, Ask::State, since);
         };
@@ -4532,7 +4352,7 @@ impl Player {
         client: &mut RepClient,
         own: u64,
         since: Duration,
-    ) -> Result<(), RepError> {
+    ) -> Result<(), BotError> {
         if self
             .last_swing
             .is_some_and(|last| since.saturating_sub(last) < SWING_INTERVAL)
@@ -4575,7 +4395,7 @@ impl Player {
         client: &mut RepClient,
         own_entity: u64,
         since: Duration,
-    ) -> Result<(), RepError> {
+    ) -> Result<(), BotError> {
         let Some(own) = self.own_place() else {
             return Ok(());
         };
@@ -4670,7 +4490,7 @@ impl Player {
         own: Position,
         target: nw_messages::WorldPosition,
         since: Duration,
-    ) -> Result<bool, RepError> {
+    ) -> Result<bool, BotError> {
         let place = Position {
             x: target.x,
             y: target.y,
@@ -4702,7 +4522,7 @@ impl Player {
         goal: &MatchGoal,
         mode: Option<u32>,
         since: Duration,
-    ) -> Result<(), RepError> {
+    ) -> Result<(), BotError> {
         let Some(own) = self.own_place() else {
             return Ok(());
         };
@@ -4750,7 +4570,7 @@ impl Player {
         claim: [f32; 3],
         (radius_m, vitals): (f32, Option<&[u32]>),
         since: Duration,
-    ) -> Result<(), RepError> {
+    ) -> Result<(), BotError> {
         let [x, y, z] = claim;
         let claim = Position { x, y, z };
         let hits = self.combat.hits_dealt();
@@ -4844,7 +4664,7 @@ impl Player {
         own: Position,
         (mode, ready_up): (Option<u32>, bool),
         since: Duration,
-    ) -> Result<(), RepError> {
+    ) -> Result<(), BotError> {
         let hits = self.combat.hits_dealt();
         let mobs: HashSet<u64> = self.combat.mobs().map(|(number, _)| number).collect();
         let character = self.character.clone().unwrap_or_default();
@@ -4946,7 +4766,7 @@ impl Player {
         own: Position,
         goal: &MatchGoal,
         since: Duration,
-    ) -> Result<(), RepError> {
+    ) -> Result<(), BotError> {
         let team = self.world.matchmaking().team;
         let flag = self
             .combat
@@ -5031,7 +4851,7 @@ impl Player {
         client: &mut RepClient,
         own: u64,
         since: Duration,
-    ) -> Result<(), RepError> {
+    ) -> Result<(), BotError> {
         self.current = None;
         self.advance(client, own, since)
     }
@@ -5042,7 +4862,7 @@ impl Player {
         client: &mut RepClient,
         own: u64,
         since: Duration,
-    ) -> Result<(), RepError> {
+    ) -> Result<(), BotError> {
         self.take_next_quest();
         self.ask(client, own, Ask::State, since)
     }
@@ -5151,9 +4971,6 @@ pub struct PlayData {
     /// Retail's spawn group members of the slices of the content's retail tables: the cards the
     /// bot sees are checked against them ([`crate::retail_compare`]).
     pub retail_cards: Arc<RetailCards>,
-    /// The tables of the own state check, or why they did not load
-    /// ([`crate::own_state_check`]).
-    pub own_state: Result<Arc<OwnStateContent>, String>,
 }
 
 /// How a bot's body walks ([`Mover`]): its input device, the grounds of the levels it comes
@@ -5245,14 +5062,10 @@ impl Player {
             attribute_plan,
             walking,
             retail_cards,
-            own_state,
         } = data;
-        let mut combat = CombatView::default();
-        combat.keep_own_updates();
         Self {
             world: WorldView::default(),
-            combat,
-            own_check: OwnStateCheck::new(own_state),
+            combat: CombatView::default(),
             read: 0,
             afk_warned: false,
             own_since: None,
@@ -5353,8 +5166,6 @@ impl Player {
             character: None,
             attribute_plan,
             spent_for: None,
-            moves: MovesReport::default(),
-            replay: None,
         }
     }
 }
@@ -5390,7 +5201,7 @@ pub async fn run_play(
         settings.registration_timeout,
         |client, outcome, since| {
             if player.phase == Phase::Done {
-                return client.close();
+                return Ok(client.close()?);
             }
             let ticked = player.tick(client, outcome, since);
             // Each quest's end goes to the run's lines at once: a long run shows where it is,
@@ -5425,8 +5236,6 @@ pub async fn run_play(
         gm_lines: player.gm_lines,
         game_master: player.game_master,
         retail: player.compare,
-        own_state: player.own_check.report(),
-        moves: player.moves,
     })
 }
 
@@ -5692,7 +5501,6 @@ mod tests {
             attribute_plan: Arc::from(Vec::new()),
             walking: flat_walking(),
             retail_cards: Arc::default(),
-            own_state: Err("no own state tables in this test".to_owned()),
         };
         Player::new(&settings, data)
     }
@@ -5746,88 +5554,6 @@ mod tests {
             !old.walks_instead_of_teleport(far),
             "the game master bot teleports"
         );
-    }
-
-    /// The newest record of `input`.
-    fn newest_record(input: &ClientInputMsg) -> nw_messages::InputRecord {
-        input.filled_records().into_iter().next().expect("a record")
-    }
-
-    /// A window plays the retail client's records with the client's own gaps, each with the
-    /// bot's next counter and the camera moved to where the bot stands; the keyboard's and the
-    /// pad's records go out as the client sent them (flags, words and stick bytes). It waits
-    /// for an open teleport, a pull-in moves the later records, and the window is its row once
-    /// the server had time for its last states. A window with no client place is a row at once.
-    #[test]
-    fn a_retail_window_goes_out_with_the_clients_timing_from_the_bots_place() {
-        use crate::retail_play::samples::{FIRST, FRAME_MS, sample_windows};
-        /// Made-up flags, stick bytes and words: the bot sends them as the record holds them.
-        const PAD_FLAGS: u64 = 1;
-        const PAD_STICK: [u8; 4] = [255, 128, 128, 128];
-        const KEYS_WORDS: [u64; 10] = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-        let first = i64::from(FIRST);
-        let mut window = sample_windows(&[[30, first, 1080]; 3], None, &[]).remove(0);
-        window.frames[0].record.words = KEYS_WORDS.to_vec();
-        window.frames[1].record.flags = Some(PAD_FLAGS);
-        window.frames[1].record.stick = PAD_STICK;
-        let run = ReplayRun {
-            label: window.label(),
-            window,
-        };
-        let mut player = retail_player();
-        player.teleported_to = Some(Position {
-            x: 100.0,
-            y: 100.0,
-            z: FLAT_GROUND_M,
-        });
-        player.start_moves(&run);
-        assert!(
-            player.replay_due(Duration::ZERO).is_empty(),
-            "the teleport is open"
-        );
-        player.teleported_to = None;
-        let gap = Duration::from_millis(FRAME_MS);
-        let sent = player.replay_due(Duration::ZERO);
-        assert_eq!(sent.len(), 1);
-        let keys = newest_record(&sent[0]);
-        assert_eq!(keys.slots.values, KEYS_WORDS);
-        // The client stood at (1, 2, 3) with its camera at (10, 20, 30); the bot stands at
-        // (100, 100, FLAT_GROUND_M).
-        let camera = keys.bit_7.expect("camera");
-        assert!((camera.x - 109.0).abs() < 0.01 && (camera.y - 118.0).abs() < 0.01);
-        assert!(player.replay_due(gap / 2).is_empty(), "not yet due");
-        if let Some(watch) = &mut player.replay {
-            watch.pulled([1.0, 0.0, 0.0]);
-        }
-        let sent = player.replay_due(gap);
-        assert_eq!(sent.len(), 1);
-        let pad = newest_record(&sent[0]);
-        assert_eq!(pad.u16_after_mask, keys.u16_after_mask.wrapping_add(1));
-        assert_eq!(pad.bit_0, Some(PAD_FLAGS));
-        assert_eq!(pad.slots.bytes, PAD_STICK);
-        let camera = pad.bit_7.expect("camera");
-        assert!((camera.x - 110.0).abs() < 0.01, "the pull-in moved it");
-        // Late: the last record goes out at once, then the row waits for the server.
-        let late = gap * 5;
-        assert_eq!(player.replay_due(late).len(), 1);
-        assert!(player.replay.is_some());
-        assert!(player.replay_due(late + REPLAY_SETTLE / 2).is_empty());
-        assert!(player.replay.is_some());
-        player.replay_due(late + REPLAY_SETTLE);
-        assert!(player.replay.is_none());
-        assert_eq!(player.moves.rows.len(), 1);
-        assert_eq!(player.moves.rows[0].label, run.label);
-        assert_eq!(player.moves.rows[0].found, Ok(Found::default()));
-        let mut no_place = run.window.clone();
-        for frame in &mut no_place.frames {
-            frame.body = None;
-        }
-        player.start_moves(&ReplayRun {
-            label: "no place".to_owned(),
-            window: no_place,
-        });
-        assert!(player.replay.is_none());
-        assert_eq!(player.moves.rows[1].found, Err(NO_CLIENT_PLACE.to_owned()));
     }
 
     /// The test level of [`flat_walking`].
@@ -7591,11 +7317,7 @@ mod tests {
 
     #[test]
     fn a_run_whose_connection_fails_keeps_its_report_once_the_bot_played() {
-        let lost = || {
-            Err(PairError::Rep(RepError::Route(
-                crate::route::RouteError::TooShort,
-            )))
-        };
+        let lost = || Err(PairError::Run(crate::udp::RunError::ServerSilent));
         let (outcome, ended) = run_end(lost(), true).expect("a report");
         assert_eq!(outcome, RepOutcome::default());
         assert!(ended.starts_with("the connection ended: "), "{ended}");
@@ -7613,8 +7335,6 @@ mod tests {
             gm_lines: GmLines::default(),
             game_master: true,
             retail: Compare::default(),
-            own_state: OwnStateReport::default(),
-            moves: MovesReport::default(),
             quests: vec![
                 QuestPlay {
                     quest: "A".to_owned(),

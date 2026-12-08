@@ -8,11 +8,13 @@ pub mod decode;
 pub mod index;
 pub mod ledger;
 pub mod names;
+pub mod raw;
 #[cfg(any(test, feature = "test-util"))]
 pub mod test_support;
 
 pub use decode::{
-    Decoded, Decoder, DeliveredEnvelope, Detail, MemberFailure, MemberRef, RecordOutput, describe,
+    Decoded, Decoder, DeliveredEnvelope, Detail, MemberFailure, MemberRef, RawRecordOutput,
+    RecordOutput, describe,
 };
 pub use index::{
     SessionIndex, StreamFailure, Summary, TRACK_GAP_MS, Track, TrackPoint, TypeStats, message_bytes,
@@ -22,3 +24,6 @@ pub use ledger::{
     RECORD_HEADER_LEN, SERVER_TO_CLIENT, is_connect_request, ledger_records, parse_ledger,
 };
 pub use names::TypeNames;
+pub use raw::{
+    ConnectionId, ConnectionMessages, ConnectionSpan, RawMessage, connection_messages, connections,
+};

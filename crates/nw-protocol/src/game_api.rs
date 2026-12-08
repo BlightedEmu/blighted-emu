@@ -10,6 +10,8 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+/// Path part in front of the game session key: `/s/<session>`.
+pub const SESSION_PREFIX: &str = "/s";
 /// Stage path that the client appends to the auth stack endpoint (`https://%s/Prod`).
 pub const AUTH_STACK_STAGE: &str = "/Prod";
 /// Path that the client appends to the auth stack URL for the Steam ticket exchange.

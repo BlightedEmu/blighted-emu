@@ -186,6 +186,9 @@ impl RepOutcome {
     }
 }
 
+/// The failure of a per-tick hook, boxed into [`RunError::Tick`].
+pub type TickFailure = Box<dyn std::error::Error + Send + Sync>;
+
 /// A failed REP run.
 #[derive(Debug, Error)]
 pub enum RunError {
@@ -198,6 +201,9 @@ pub enum RunError {
     /// The server sent nothing for [`SERVER_SILENCE_LIMIT`] after the registration.
     #[error("the server sent nothing for {} s", SERVER_SILENCE_LIMIT.as_secs())]
     ServerSilent,
+    /// The caller's per-tick hook failed ([`run_rep_with`]); the hook's crate owns the error.
+    #[error(transparent)]
+    Tick(TickFailure),
 }
 
 /// When the server last sent a datagram ([`SERVER_SILENCE_LIMIT`]).
@@ -233,23 +239,27 @@ pub async fn run_rep(
     hold: Hold,
     timeout: Duration,
 ) -> Result<RepOutcome, RunError> {
-    run_rep_with(gateway, client, hold, timeout, |_, _, _| Ok(())).await
+    run_rep_with(gateway, client, hold, timeout, |_, _, _| {
+        Ok::<(), std::convert::Infallible>(())
+    })
+    .await
 }
 
 /// [`run_rep`], and after the registration response `on_tick` runs about every [`TICK`] with the
 /// client, the outcome so far, and the time since the response; it may queue client messages and
-/// take the messages it has read out of the outcome.
+/// take the messages it has read out of the outcome. Its error, of any type of the caller, ends
+/// the run as [`RunError::Tick`].
 ///
 /// # Errors
 ///
 /// Returns [`RunError`] when the socket, a protocol layer, or `on_tick` fails, or when the
 /// server went silent ([`SERVER_SILENCE_LIMIT`]).
-pub async fn run_rep_with(
+pub async fn run_rep_with<E: Into<TickFailure>>(
     gateway: SocketAddr,
     client: RepClient,
     hold: Hold,
     timeout: Duration,
-    on_tick: impl FnMut(&mut RepClient, &mut RepOutcome, Duration) -> Result<(), RepError>,
+    on_tick: impl FnMut(&mut RepClient, &mut RepOutcome, Duration) -> Result<(), E>,
 ) -> Result<RepOutcome, RunError> {
     let socket = UdpSocket::bind(ANY_LOCAL).await?;
     run_rep_on(socket, gateway, client, hold, timeout, on_tick).await
@@ -261,13 +271,13 @@ pub async fn run_rep_with(
 ///
 /// Returns [`RunError`] when the socket, a protocol layer, or `on_tick` fails, or when the
 /// server went silent ([`SERVER_SILENCE_LIMIT`]).
-pub async fn run_rep_on(
+pub async fn run_rep_on<E: Into<TickFailure>>(
     socket: UdpSocket,
     gateway: SocketAddr,
     mut client: RepClient,
     hold: Hold,
     timeout: Duration,
-    mut on_tick: impl FnMut(&mut RepClient, &mut RepOutcome, Duration) -> Result<(), RepError>,
+    mut on_tick: impl FnMut(&mut RepClient, &mut RepOutcome, Duration) -> Result<(), E>,
 ) -> Result<RepOutcome, RunError> {
     let started = Instant::now();
     let now = || u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -294,7 +304,8 @@ pub async fn run_rep_on(
             break;
         }
         if let Some(at) = registered_at {
-            on_tick(&mut client, &mut outcome, at.elapsed())?;
+            on_tick(&mut client, &mut outcome, at.elapsed())
+                .map_err(|error| RunError::Tick(error.into()))?;
         }
         for datagram in client.poll(now())? {
             if faults.is_clean() {

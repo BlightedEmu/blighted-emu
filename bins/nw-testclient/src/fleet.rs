@@ -19,9 +19,10 @@ use sim::server::{
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
+use crate::bot_error::BotError;
 use crate::pair::Check;
 use crate::play::send_time_sync;
-use crate::rep::{RepClient, RepError};
+use crate::rep::RepClient;
 use crate::udp::{ANY_LOCAL, Hold, RepOutcome, RunError, run_rep_on};
 use crate::walk::{WalkSettings, login_token, walk};
 use nw_common::prometheus::Scrape;
@@ -92,13 +93,13 @@ pub trait FleetBot: Send + 'static {
     ///
     /// # Errors
     ///
-    /// Returns [`RepError`] when a message cannot be sent; the run stops.
+    /// Returns [`BotError`] when a message cannot be sent; the run stops.
     fn tick(
         &mut self,
         client: &mut RepClient,
         outcome: &mut RepOutcome,
         since: Duration,
-    ) -> Result<(), RepError>;
+    ) -> Result<(), BotError>;
 
     /// The own number once, when the first time sync request is due
     /// ([`crate::view::OwnView::time_sync_due`]); the run sends it after the tick.
@@ -112,7 +113,7 @@ pub trait FleetBot: Send + 'static {
 }
 
 /// Makes the REP client of a bot.
-pub type NewClient = Arc<dyn Fn(LoginToken) -> Result<RepClient, RepError> + Send + Sync>;
+pub type NewClient = Arc<dyn Fn(LoginToken) -> Result<RepClient, BotError> + Send + Sync>;
 
 /// Makes bot `n`.
 pub type NewBot<B> = Arc<dyn Fn(usize) -> B + Send + Sync>;
@@ -364,7 +365,7 @@ async fn run_bot<B: FleetBot>(
     http: &Client,
     fleet: &FleetSettings,
     n: usize,
-    new_client: &(dyn Fn(LoginToken) -> Result<RepClient, RepError> + Send + Sync),
+    new_client: &(dyn Fn(LoginToken) -> Result<RepClient, BotError> + Send + Sync),
     mut bot: B,
     hold: Hold,
 ) -> B::Report {
@@ -489,7 +490,7 @@ mod tests {
             _: &mut RepClient,
             _: &mut RepOutcome,
             _: Duration,
-        ) -> Result<(), RepError> {
+        ) -> Result<(), BotError> {
             Ok(())
         }
 
@@ -525,7 +526,7 @@ mod tests {
         let (stop, stopped) = watch::channel(false);
         drop(stop);
         let new_client: NewClient =
-            Arc::new(|_| Err(RepError::Route(crate::route::RouteError::TooShort)));
+            Arc::new(|_| Err(BotError::Route(crate::route::RouteError::TooShort)));
         let started = Instant::now();
         let run = run_fleet(
             &Client::new(),
@@ -553,7 +554,7 @@ mod tests {
         fleet.metrics_urls = Vec::new();
         let (_stop, stopped) = watch::channel(true);
         let new_client: NewClient =
-            Arc::new(|_| Err(RepError::Route(crate::route::RouteError::TooShort)));
+            Arc::new(|_| Err(BotError::Route(crate::route::RouteError::TooShort)));
         let run = tokio::time::timeout(
             WAIT,
             run_fleet(

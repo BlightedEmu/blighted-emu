@@ -21,6 +21,7 @@ nw-login.workspace = true
 nw-messages.workspace = true
 nw-protocol.workspace = true
 nw-reflect.workspace = true
+nw-rep-client.workspace = true
 nw-sim-core.workspace = true
 nw-world.workspace = true
 reqwest.workspace = true

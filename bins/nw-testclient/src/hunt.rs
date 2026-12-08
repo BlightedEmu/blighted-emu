@@ -24,13 +24,14 @@ use nw_reflect::REGISTRATION_STATUS_AUTHORIZED;
 use nw_sim_core::{Ground, Position, yaw_toward};
 use reqwest::Client;
 
+use crate::bot_error::BotError;
 use crate::fleet::{
     BOTS_CONNECTED, BOTS_REGISTERED, BUNDLES_STEADY, BundleClock, FleetBot, FleetRun,
     FleetSettings, NewBot, NewClient, error_kinds, ratio, run_fleet,
 };
 use crate::pair::{Check, INPUT_CHANNEL, SEND_INTERVAL};
 use crate::record_walk::{Mover, WalkGround};
-use crate::rep::{RepClient, RepError};
+use crate::rep::RepClient;
 use crate::udp::RepOutcome;
 use crate::view::CombatView;
 use tokio::sync::watch;
@@ -556,7 +557,7 @@ impl FleetBot for HuntBot {
         client: &mut RepClient,
         outcome: &mut RepOutcome,
         since: Duration,
-    ) -> Result<(), RepError> {
+    ) -> Result<(), BotError> {
         let bundles_before = self.view.bundles();
         for received in outcome.messages.drain(..) {
             match self.view.read(&received) {
@@ -650,13 +651,13 @@ impl FleetBot for HuntBot {
 }
 
 /// Sends `input` as the swarm does: unreliable, on the input channel.
-pub(crate) fn send_input(client: &mut RepClient, input: &ClientInputMsg) -> Result<(), RepError> {
-    client.send_message(
+pub(crate) fn send_input(client: &mut RepClient, input: &ClientInputMsg) -> Result<(), BotError> {
+    Ok(client.send_message(
         INPUT_CHANNEL,
         false,
         RECEIVE_INPUT_FROM_CLIENT_TYPE_INDEX,
         input.encode()?,
-    )
+    )?)
 }
 
 /// Runs every bot and reads the sim metrics before and after.

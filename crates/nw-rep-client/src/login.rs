@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The HTTPS part of the test client (M3 spec section 8): the launcher login, then the game
+//! The HTTPS part of a game client (M3 spec section 8): the launcher login, then the game
 //! routes up to the login queue's signed token, as the game calls them.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
-use nw_login::game::SESSION_PREFIX;
 use nw_protocol::game_api::{
     CHARACTERS_SEGMENT, CreateCharacterReply, CreateCharacterRequest, CreateCharacterRequestBody,
-    GATEWAY_STAGE, GET_LOGIN_INFO_PATH, LoginInfoReply, QUEUE_LOGIN_PATH, WORLDS_PATH,
+    GATEWAY_STAGE, GET_LOGIN_INFO_PATH, LoginInfoReply, QUEUE_LOGIN_PATH, SESSION_PREFIX,
+    WORLDS_PATH,
 };
 use nw_protocol::launcher_api::{
     LOGIN_PATH, LauncherSession, PLAY_PATH, PasswordCredentials, PlayReply, REGISTER_PATH,
@@ -225,6 +225,26 @@ async fn send<T: DeserializeOwned>(
         });
     }
     response.json().await.map_err(http)
+}
+
+/// The host of each of `urls` with `address` and the URL's port: the overrides of a client whose
+/// login and game names point to another machine (a game server behind a relay, or a local
+/// stack under its public names).
+///
+/// # Errors
+///
+/// Returns the URL and the reason when a URL has no host or no port.
+pub fn host_overrides(urls: &[&str], address: IpAddr) -> Result<Vec<(String, SocketAddr)>, String> {
+    urls.iter()
+        .map(|url| {
+            let parsed = reqwest::Url::parse(url).map_err(|error| format!("{url}: {error}"))?;
+            let host = parsed.host_str().ok_or_else(|| format!("{url}: no host"))?;
+            let port = parsed
+                .port_or_known_default()
+                .ok_or_else(|| format!("{url}: no port"))?;
+            Ok((host.to_owned(), SocketAddr::new(address, port)))
+        })
+        .collect()
 }
 
 /// The V3 view of a queue token. Absent JSON values become empty text or 0.

@@ -21,6 +21,7 @@ use nw_sim_core::{Ground, Position};
 use reqwest::Client;
 use tokio::sync::watch;
 
+use crate::bot_error::BotError;
 use crate::fleet::{
     BOTS_CONNECTED, BOTS_REGISTERED, BUNDLES_STEADY, BundleClock, FleetBot, FleetRun,
     FleetSettings, NewBot, NewClient, error_kinds, run_fleet,
@@ -28,7 +29,7 @@ use crate::fleet::{
 use crate::hunt::{planar, send_input};
 use crate::pair::{Check, SEND_INTERVAL};
 use crate::record_walk::{InteractionEnd, Mover, WalkGround};
-use crate::rep::{RepClient, RepError};
+use crate::rep::RepClient;
 use crate::udp::RepOutcome;
 use crate::view::{CombatView, InteractionAnswer};
 
@@ -563,7 +564,7 @@ impl FleetBot for GatherBot {
         client: &mut RepClient,
         outcome: &mut RepOutcome,
         since: Duration,
-    ) -> Result<(), RepError> {
+    ) -> Result<(), BotError> {
         let bundles_before = self.view.bundles();
         for received in outcome.messages.drain(..) {
             match self.view.read(&received) {

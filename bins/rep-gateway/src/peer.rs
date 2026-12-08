@@ -459,7 +459,7 @@ mod tests {
         COOKIE_SECRET_LEN, DtlsClientConfig, DtlsServerConfig, Identity, self_signed_identity,
     };
     use nw_reflect::LoginToken;
-    use nw_testclient::rep::{RepClient, RepEvent};
+    use nw_rep_client::rep::{RepClient, RepEvent};
 
     use super::*;
 

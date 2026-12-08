@@ -1494,6 +1494,76 @@ const fn quat_extra(tag: u8) -> usize {
     count
 }
 
+/// The slayer layers of a state: four slots, each a state, the state number in which it
+/// started and a sequence.
+pub const SLAYER_LAYERS: usize = 4;
+/// The state, started and sequence children of each slayer layer, in layer order (the state and
+/// the sequence prefix-coded, the started number a big-endian `u16`).
+const SLAYER_LAYER_CHILDREN: [[usize; 3]; SLAYER_LAYERS] = [
+    [
+        SLAYER_STATE_CHILD,
+        SLAYER_STARTED_CHILD,
+        SLAYER_SEQUENCE_CHILD,
+    ],
+    [
+        SECOND_SLAYER_STATE_CHILD,
+        SECOND_SLAYER_STARTED_CHILD,
+        SECOND_SLAYER_SEQUENCE_CHILD,
+    ],
+    [
+        THIRD_SLAYER_STATE_CHILD,
+        THIRD_SLAYER_STARTED_CHILD,
+        THIRD_SLAYER_SEQUENCE_CHILD,
+    ],
+    [
+        FOURTH_SLAYER_STATE_CHILD,
+        FOURTH_SLAYER_STARTED_CHILD,
+        FOURTH_SLAYER_SEQUENCE_CHILD,
+    ],
+];
+
+/// The children of one slayer layer that one state sends, as wire values: a child the state
+/// does not send is `None`. Child 16 carries the client's second state plus one; this keeps
+/// it as sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LayerChange {
+    /// The slayer state (prefix-coded).
+    pub state: Option<u64>,
+    /// The state number in which it started (big-endian `u16`).
+    pub started: Option<u16>,
+    /// The slayer sequence (prefix-coded).
+    pub sequence: Option<u64>,
+}
+
+impl LayerChange {
+    /// Whether the state sends any child of the layer.
+    pub const fn is_sent(&self) -> bool {
+        self.state.is_some() || self.started.is_some() || self.sequence.is_some()
+    }
+}
+
+/// What one state's slot-0 children say, as wire values ([`AlcState::slot0_fields`]): the slot
+/// select byte, the children sent, the state number's low byte (`idRel`, child 0) and high byte
+/// (`idAbs`, child 25), the teleport number (child 31), the four slayer layers (children 13 to
+/// 24) and the facing bytes (child 11).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Slot0Fields {
+    /// The first body byte: bit 0 selects slot 0, bit 1 slot 1.
+    pub slot_select: u8,
+    /// The slot-0 children the state sends, in child order.
+    pub sent: Vec<usize>,
+    /// The low byte of the state number.
+    pub number_low: Option<u8>,
+    /// The high byte of the state number, sent on its change.
+    pub number_high: Option<u8>,
+    /// The teleport number: the client puts its player at the server's place when it changes.
+    pub teleport: Option<u8>,
+    /// The slayer layers, in layer order.
+    pub layers: [Option<LayerChange>; SLAYER_LAYERS],
+    /// The facing (`rotation`, a quat: tag byte and its extra bytes).
+    pub rotation: Option<Vec<u8>>,
+}
+
 /// One type 11 member body: its bytes and its position.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AlcState {
@@ -1979,6 +2049,49 @@ impl AlcState {
             .into_iter()
             .map(|(child, range)| (child, self.bytes[range].to_vec()))
             .collect())
+    }
+
+    /// What the slot-0 children of the body say of the state's number, its teleport number,
+    /// its four slayer layers and its facing ([`Slot0Fields`]); the wire values as sent, with
+    /// no meaning added.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MessageError`] when the body does not walk.
+    pub fn slot0_fields(&self) -> Result<Slot0Fields, MessageError> {
+        let slot_select = Reader::new(&self.bytes).u8()?;
+        let children = self.slot0_children()?;
+        let child = |number: usize| {
+            children
+                .iter()
+                .find(|(child, _)| *child == number)
+                .map(|(_, bytes)| bytes.as_slice())
+        };
+        let first_byte = |number: usize| child(number).and_then(|bytes| bytes.first().copied());
+        let prefixed =
+            |number: usize| child(number).and_then(|bytes| Reader::new(bytes).prefixed().ok());
+        let started = |number: usize| {
+            child(number)
+                .and_then(|bytes| bytes.try_into().ok())
+                .map(u16::from_be_bytes)
+        };
+        let layers = SLAYER_LAYER_CHILDREN.map(|[state, started_at, sequence]| {
+            let change = LayerChange {
+                state: prefixed(state),
+                started: started(started_at),
+                sequence: prefixed(sequence),
+            };
+            change.is_sent().then_some(change)
+        });
+        Ok(Slot0Fields {
+            slot_select,
+            sent: children.iter().map(|(child, _)| *child).collect(),
+            number_low: first_byte(ID_REL_CHILD),
+            number_high: first_byte(ID_ABS_CHILD),
+            teleport: first_byte(TELEPORT_CHILD),
+            layers,
+            rotation: child(ROTATION_CHILD).map(<[u8]>::to_vec),
+        })
     }
 
     /// The first state of a player at `place`: both slots with the children and values of the
@@ -4793,5 +4906,75 @@ mod tests {
             Some(time),
         );
         assert_eq!(child(&teleport, SEQUENCE_TIME_REL_CHILD), Some(vec![0x85]));
+    }
+
+    #[test]
+    fn the_slot0_fields_of_a_spawn_are_its_wire_values() {
+        let at = InputPosition::from_metres(10.0, 20.0, 30.0).expect("finite");
+        let stamp = AlcStamp {
+            id: 0x0102,
+            anchor_us: 0,
+            offset_ms: 9,
+        };
+        let started = stamp.id - SPAWN_STARTED_BEFORE;
+        let spawn = AlcState::spawn(CardPlace { anchor: None, at }, stamp).expect("spawn");
+        let fields = spawn.slot0_fields().expect("walks");
+        assert_eq!(fields.slot_select, SLOT_BITS[0] | SLOT_BITS[1]);
+        assert_eq!(
+            fields.sent,
+            SPAWN_SLOT0.map(|(child, _)| child).to_vec(),
+            "every child of the spawn table, in child order"
+        );
+        assert_eq!(
+            (fields.number_low, fields.number_high),
+            (Some(0x02), Some(0x01))
+        );
+        assert_eq!(fields.teleport, Some(SPAWN_TELEPORT));
+        assert_eq!(fields.rotation, Some(vec![0x66, 0xfe]));
+        let layer = |state, sequence| {
+            Some(LayerChange {
+                state: Some(state),
+                started: Some(started),
+                sequence: Some(sequence),
+            })
+        };
+        assert_eq!(
+            fields.layers,
+            [
+                layer(SPAWN_MOVEMENT.0, SPAWN_MOVEMENT.1),
+                layer(45, 0),
+                Some(LayerChange {
+                    state: Some(0),
+                    started: Some(0),
+                    sequence: Some(0),
+                }),
+                Some(LayerChange {
+                    state: Some(0),
+                    started: Some(0),
+                    sequence: Some(0),
+                }),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_state_without_slayer_children_sends_no_layer() {
+        let state =
+            AlcState::at_position(InputPosition::from_metres(1.0, 2.0, 3.0).expect("finite"));
+        let fields = state.slot0_fields().expect("walks");
+        assert_eq!(fields.sent, vec![POS10_CHILD]);
+        assert_eq!(fields.layers, [None; SLAYER_LAYERS]);
+        assert_eq!(
+            (fields.number_low, fields.teleport, fields.rotation),
+            (None, None, None)
+        );
+        assert!(
+            AlcState {
+                bytes: Vec::new(),
+                pos10: None
+            }
+            .slot0_fields()
+            .is_err()
+        );
     }
 }

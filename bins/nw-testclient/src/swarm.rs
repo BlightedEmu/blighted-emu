@@ -14,6 +14,7 @@ use nw_reflect::REGISTRATION_STATUS_AUTHORIZED;
 use nw_sim_core::{Ground, Position};
 use reqwest::Client;
 
+use crate::bot_error::BotError;
 use crate::crossing_state::CrossingCheck;
 use crate::fleet::{
     BOTS_CONNECTED, BOTS_REGISTERED, BUNDLES_STEADY, BundleClock, FleetBot, FleetRun,
@@ -22,7 +23,7 @@ use crate::fleet::{
 use crate::hunt::send_input;
 use crate::pair::Check;
 use crate::record_walk::{Mover, WalkGround};
-use crate::rep::{RepClient, RepError};
+use crate::rep::RepClient;
 use crate::route::{MAX_ROUTE_DURATION, Route, RouteError};
 use crate::sync::{SyncProbe, SyncTrack, quantile};
 use crate::udp::RepOutcome;
@@ -446,7 +447,7 @@ impl FleetBot for Bot {
         client: &mut RepClient,
         outcome: &mut RepOutcome,
         since: Duration,
-    ) -> Result<(), RepError> {
+    ) -> Result<(), BotError> {
         for received in outcome.messages.drain(..) {
             // A message that does not decode is not a position; the checks miss it.
             let Ok(read) = self.view.read(&received) else {

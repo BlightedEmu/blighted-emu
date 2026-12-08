@@ -43,12 +43,6 @@ pub enum RepError {
     /// A registration body did not decode or encode.
     #[error(transparent)]
     Registration(#[from] RegistrationError),
-    /// A game message body cannot be built.
-    #[error(transparent)]
-    Message(#[from] nw_messages::MessageError),
-    /// The route of a walking client cannot be walked.
-    #[error(transparent)]
-    Route(#[from] crate::route::RouteError),
 }
 
 /// Something the caller must know about.
@@ -234,6 +228,23 @@ impl RepClient {
         Ok(())
     }
 
+    /// Queues `payload`, a whole framed client message (`[CRC][length][16 session
+    /// bytes][envelope]`, `nw_reflect::framing`), on a carrier `channel` as it is: no byte of it
+    /// is encoded or changed here. The next poll sends it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RepError::Carrier`] when the carrier is not connected or refuses the message.
+    pub fn send_raw(
+        &mut self,
+        channel: u8,
+        reliable: bool,
+        payload: &[u8],
+    ) -> Result<(), RepError> {
+        self.carrier.send(channel, reliable, payload)?;
+        Ok(())
+    }
+
     /// Closes the carrier; the next poll sends the disconnect.
     ///
     /// # Errors
@@ -267,25 +278,16 @@ impl RepClient {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
-    use std::net::SocketAddr;
-    use std::sync::LazyLock;
-
+mod tests {
     use nw_carrier::receiver::MAX_REGISTRATION_MESSAGE_LEN;
-    use nw_dtls::{COOKIE_SECRET_LEN, DtlsServerConfig, Identity, self_signed_identity};
-    use nw_reflect::{
-        REGISTRATION_RESPONSE_OBSERVED_FLAGS, REGISTRATION_STATUS_AUTHORIZED,
-        decode_client_message, encode_server_messages,
-    };
 
     use super::*;
+    use crate::test_support::{
+        IDENTITY, MTU, START_MS, SharedBuffer, TestServer as Server, authorized, token,
+    };
 
-    const MTU: u32 = 1200;
-    const START_MS: u64 = 10_000;
     const STEP_MS: u64 = 10;
     const ROUNDS: u64 = 300;
-    const SECRET: [u8; COOKIE_SECRET_LEN] = [3; COOKIE_SECRET_LEN];
-    const PEER: &str = "192.0.2.20:50000";
     const PING_BODY: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, 42];
     /// The byte of a message body over the registration limit.
     const LARGE_BYTE: u8 = 5;
@@ -293,93 +295,6 @@ pub(crate) mod tests {
     const OTHER_CHANNEL: u8 = 1;
     const OTHER_TYPE_INDEX: u64 = 446;
     const OTHER_BODY: [u8; 3] = [7, 8, 9];
-    const TEST_NAME: &str = "test-rep";
-    const VALID_DAYS: u32 = 30;
-    /// One server identity for every test (RSA key generation is slow).
-    pub(crate) static IDENTITY: LazyLock<Identity> =
-        LazyLock::new(|| self_signed_identity(TEST_NAME, VALID_DAYS).expect("identity"));
-
-    /// A minimal server: DTLS and the carrier only.
-    struct Server {
-        dtls: DtlsSession,
-        carrier: Connection,
-    }
-
-    impl Server {
-        fn new() -> Self {
-            let config =
-                DtlsServerConfig::new(&IDENTITY.certificate_pem, &IDENTITY.private_key_pem, SECRET)
-                    .expect("server config");
-            let mut carrier = Connection::server(START_MS);
-            carrier.set_receive_limits(ReceiveLimits::REGISTRATION);
-            Self {
-                dtls: DtlsSession::accept(&config, PEER.parse::<SocketAddr>().expect("peer"), MTU)
-                    .expect("accept"),
-                carrier,
-            }
-        }
-
-        fn receive(&mut self, now: u64, datagram: &[u8]) -> Vec<Envelope> {
-            let mut envelopes = Vec::new();
-            for plaintext in self.dtls.receive(datagram).expect("server dtls") {
-                for event in self
-                    .carrier
-                    .receive(now, &plaintext)
-                    .expect("server carrier")
-                {
-                    if let Event::Message(message) = event {
-                        let client =
-                            decode_client_message(&message.payload).expect("client message");
-                        envelopes.push(Envelope::decode(client.envelope).expect("envelope"));
-                    }
-                }
-            }
-            envelopes
-        }
-
-        fn send(&mut self, type_index: u64, body: Vec<u8>) {
-            self.send_on(MESSAGE_CHANNEL, true, type_index, body);
-        }
-
-        fn send_on(&mut self, channel: u8, reliable: bool, type_index: u64, body: Vec<u8>) {
-            let envelope = Envelope::message(TypeId::FileSlot(type_index), body)
-                .encode()
-                .expect("envelope");
-            let payload = encode_server_messages(&[&envelope]).expect("payload");
-            self.carrier
-                .send(channel, reliable, &payload)
-                .expect("send");
-        }
-
-        fn poll(&mut self, now: u64) -> Vec<Vec<u8>> {
-            self.dtls.poll_timer().expect("timer");
-            if self.dtls.is_established() {
-                for datagram in self.carrier.poll(now).expect("carrier poll") {
-                    self.dtls.send(&datagram).expect("dtls send");
-                }
-            }
-            self.dtls.take_transmit()
-        }
-    }
-
-    fn token() -> LoginToken {
-        LoginToken {
-            ticket_id: b"ticket".to_vec(),
-            signature: b"signature".to_vec(),
-            ..LoginToken::default()
-        }
-    }
-
-    /// The gateway's answer to an admitted registration.
-    fn authorized() -> RegistrationResponseMsg {
-        RegistrationResponseMsg {
-            uint32_at_0x8: REGISTRATION_STATUS_AUTHORIZED,
-            uint64: 1,
-            bytes_at_0x18: b"TOKEN".to_vec(),
-            bytes_at_0x38: b"version".to_vec(),
-            bytes_at_0x58: REGISTRATION_RESPONSE_OBSERVED_FLAGS,
-        }
-    }
 
     /// Runs both sides until `done` returns true; returns the client events and server envelopes.
     fn run(
@@ -521,6 +436,45 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_raw_message_arrives_as_it_was_given() {
+        /// Session bytes that are not zero, as a recorded client message carries them.
+        const SESSION: [u8; CLIENT_SESSION_LEN] = [9; CLIENT_SESSION_LEN];
+        let config = DtlsClientConfig::new(&IDENTITY.certificate_pem).expect("client config");
+        let mut client = RepClient::new(&config, MTU, token(), START_MS).expect("client");
+        let mut server = Server::new();
+        let (events, _) = run(
+            &mut client,
+            &mut server,
+            |_, _| {},
+            |events| events.contains(&RepEvent::Connected),
+        );
+        assert_eq!(events.last(), Some(&RepEvent::Connected));
+        let envelope = Envelope::message(TypeId::FileSlot(OTHER_TYPE_INDEX), OTHER_BODY.to_vec())
+            .encode()
+            .expect("envelope");
+        let payload = encode_client_message(&SESSION, &envelope).expect("frame");
+        client
+            .send_raw(OTHER_CHANNEL, false, &payload)
+            .expect("send");
+        let mut received = Vec::new();
+        for round in 0..ROUNDS {
+            let now = START_MS + round * STEP_MS;
+            for datagram in client.poll(now).expect("client poll") {
+                received.extend(server.receive_messages(now, &datagram));
+            }
+            for datagram in server.poll(now) {
+                client.receive(now, &datagram).expect("client receive");
+            }
+        }
+        let raw = received
+            .iter()
+            .find(|message| message.channel == OTHER_CHANNEL)
+            .expect("the raw message");
+        assert!(!raw.reliable);
+        assert_eq!(raw.payload, payload, "byte for byte");
+    }
+
+    #[test]
     fn the_client_echoes_pings() {
         let config = DtlsClientConfig::new(&IDENTITY.certificate_pem).expect("client config");
         let mut client = RepClient::new(&config, MTU, token(), START_MS).expect("client");
@@ -541,21 +495,6 @@ pub(crate) mod tests {
             .find(|envelope| envelope.type_index() == Some(PING_MSG_TYPE_INDEX))
             .expect("echo");
         assert_eq!(echo.body, PING_BODY);
-    }
-
-    /// A writer into a buffer the test keeps.
-    #[derive(Clone, Default)]
-    struct Shared(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-
-    impl std::io::Write for Shared {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().expect("buffer").extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
     }
 
     /// A writer that always fails.
@@ -604,11 +543,11 @@ pub(crate) mod tests {
 
     #[test]
     fn a_ledger_client_records_both_directions() {
-        let buffer = Shared::default();
+        let buffer = SharedBuffer::default();
         let mut client = ledger_client(buffer.clone());
         registered_with(&mut client);
         drop(client);
-        let bytes = buffer.0.lock().expect("buffer").clone();
+        let bytes = buffer.bytes();
         let records = nw_capture::parse_ledger(&bytes).expect("ledger");
         for direction in [nw_capture::SERVER_TO_CLIENT, nw_capture::CLIENT_TO_SERVER] {
             assert!(records.iter().any(|record| record.direction == direction));
@@ -622,11 +561,11 @@ pub(crate) mod tests {
 
     #[test]
     fn the_recorded_ledger_indexes_with_the_login_messages() {
-        let buffer = Shared::default();
+        let buffer = SharedBuffer::default();
         let mut client = ledger_client(buffer.clone());
         registered_with(&mut client);
         drop(client);
-        let bytes = buffer.0.lock().expect("buffer").clone();
+        let bytes = buffer.bytes();
         let index = nw_capture::SessionIndex::build(&bytes);
         assert!(index.failures.is_empty(), "{:?}", index.failures);
         let has = |type_index, direction| {
@@ -655,7 +594,7 @@ pub(crate) mod tests {
     #[test]
     fn a_ledger_slot_goes_to_the_first_client_only() {
         let slot = LedgerSlot::new(Some(nw_capture::LedgerWriter::new(Box::new(
-            Shared::default(),
+            SharedBuffer::default(),
         ))));
         let config = DtlsClientConfig::new(&IDENTITY.certificate_pem).expect("client config");
         let first = slot.give(RepClient::new(&config, MTU, token(), START_MS).expect("client"));

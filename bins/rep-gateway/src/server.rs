@@ -557,8 +557,8 @@ pub(crate) mod tests {
     use nw_login::signature::sign_entry;
     use nw_login::test_support::test_signing_key;
     use nw_reflect::LoginToken;
-    use nw_testclient::rep::RepClient;
-    use nw_testclient::udp::{Hold, RepOutcome, run_rep};
+    use nw_rep_client::rep::RepClient;
+    use nw_rep_client::udp::{Hold, RepOutcome, run_rep};
 
     use nw_carrier::MESSAGE_CHANNEL;
     use nw_reflect::{Envelope, TypeId};

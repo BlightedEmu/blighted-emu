@@ -594,7 +594,7 @@ fn spend_steps(pool: &str, point: &str) -> Vec<Step> {
 }
 
 /// The `!sheet` line of part `part` among `lines`.
-pub(crate) fn sheet_part<'a>(lines: &'a [String], part: &str) -> Option<&'a str> {
+fn sheet_part<'a>(lines: &'a [String], part: &str) -> Option<&'a str> {
     let start = format!("{SHEET_LINE} {part} ");
     lines
         .iter()

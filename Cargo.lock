@@ -3585,6 +3585,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "nw-rep-client"
+version = "0.1.0"
+dependencies = [
+ "nw-capture",
+ "nw-carrier",
+ "nw-common",
+ "nw-dtls",
+ "nw-protocol",
+ "nw-reflect",
+ "reqwest",
+ "serde",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "nw-sim-core"
 version = "0.1.0"
 dependencies = [
@@ -3614,19 +3630,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "nw-tcp-sniff"
-version = "0.1.0"
-dependencies = [
- "clap",
- "hex",
- "nw-common",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
-]
-
-[[package]]
 name = "nw-testclient"
 version = "0.1.0"
 dependencies = [
@@ -3643,6 +3646,7 @@ dependencies = [
  "nw-messages",
  "nw-protocol",
  "nw-reflect",
+ "nw-rep-client",
  "nw-sim-core",
  "nw-world",
  "reqwest",
@@ -4702,6 +4706,7 @@ dependencies = [
  "nw-login",
  "nw-messages",
  "nw-reflect",
+ "nw-rep-client",
  "nw-sim-core",
  "nw-testclient",
  "reqwest",
@@ -4754,6 +4759,25 @@ dependencies = [
  "wasm-bindgen-futures",
  "wasm-streams",
  "web-sys",
+]
+
+[[package]]
+name = "retail-bot"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "nw-capture",
+ "nw-carrier",
+ "nw-common",
+ "nw-dtls",
+ "nw-messages",
+ "nw-reflect",
+ "nw-rep-client",
+ "reqwest",
+ "rustls",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]

@@ -29,6 +29,8 @@ use nw_login::valkey::Valkey;
 use nw_messages::WorldPosition;
 use nw_messages::{BodyCodec, ClientInputMsg, InputPosition, RECEIVE_INPUT_FROM_CLIENT_TYPE_INDEX};
 use nw_reflect::{REGISTRATION_STATUS_AUTHORIZED, REGISTRATION_STATUS_REFUSED};
+use nw_rep_client::login::{CHARACTER_CREATION_PARAMS, WalkSettings, login_token, walk};
+use nw_rep_client::udp::{Hold, run_rep};
 use nw_sim_core::test_support::NoGround;
 use nw_sim_core::{CellGrid, Position};
 use nw_testclient::pair::{
@@ -36,8 +38,6 @@ use nw_testclient::pair::{
     session_with,
 };
 use nw_testclient::route::Route;
-use nw_testclient::udp::{Hold, run_rep};
-use nw_testclient::walk::{WalkSettings, login_token, walk};
 use sim::combat::test_support::test_data;
 use sim::config::{SimConfig, load_sim_config};
 use sim::server::{Databases, LoopSettings, serve as serve_sim};
@@ -172,7 +172,7 @@ impl Edge {
             account: format!("{ACCOUNT_PREFIX}{}", &random[..ACCOUNT_RANDOM_DIGITS]),
             password: PASSWORD.to_owned(),
             character_name: character_name.to_owned(),
-            creation_params: nw_testclient::walk::CHARACTER_CREATION_PARAMS.to_owned(),
+            creation_params: CHARACTER_CREATION_PARAMS.to_owned(),
         }
     }
 }

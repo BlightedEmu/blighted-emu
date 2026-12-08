@@ -22,6 +22,7 @@ use nw_sim_core::{Ground, Position};
 use reqwest::Client;
 use thiserror::Error;
 
+use crate::bot_error::BotError;
 use crate::play::{say_in_area, send_time_sync};
 use crate::record_walk::RecordWalker;
 use crate::rep::{RepClient, RepError};
@@ -330,7 +331,7 @@ pub async fn session_with(
     client: RepClient,
     hold: Duration,
     registration_timeout: Duration,
-    on_tick: impl FnMut(&mut RepClient, &mut RepOutcome, Duration) -> Result<(), RepError>,
+    on_tick: impl FnMut(&mut RepClient, &mut RepOutcome, Duration) -> Result<(), BotError>,
 ) -> Result<Session, PairError> {
     let outcome = run_rep_with(
         gateway,
@@ -356,7 +357,7 @@ struct InGame {
 }
 
 impl InGame {
-    fn tick(&mut self, client: &mut RepClient, outcome: &RepOutcome) -> Result<(), RepError> {
+    fn tick(&mut self, client: &mut RepClient, outcome: &RepOutcome) -> Result<(), BotError> {
         for received in &outcome.messages[self.read..] {
             // A message that does not decode fails the run later, when the session is read.
             let _ = self.view.read(received);
@@ -408,7 +409,7 @@ struct Watcher<'a> {
 }
 
 impl Watcher<'_> {
-    fn tick(&mut self, client: &mut RepClient, outcome: &RepOutcome) -> Result<(), RepError> {
+    fn tick(&mut self, client: &mut RepClient, outcome: &RepOutcome) -> Result<(), BotError> {
         self.in_game.tick(client, outcome)?;
         let view = &self.in_game.view;
         if self.in_game.in_game && self.meeting.place.get().is_none() {
@@ -470,7 +471,7 @@ impl Walker<'_> {
         client: &mut RepClient,
         outcome: &mut RepOutcome,
         since_registration: Duration,
-    ) -> Result<(), RepError> {
+    ) -> Result<(), BotError> {
         self.in_game.tick(client, outcome)?;
         let view = &self.in_game.view;
         let (Some(number), Some(own)) = (view.own_number(), view.own_position()) else {
@@ -540,12 +541,12 @@ impl Walker<'_> {
             return Ok(());
         };
         let body = input.encode()?;
-        client.send_message(
+        Ok(client.send_message(
             INPUT_CHANNEL,
             false,
             RECEIVE_INPUT_FROM_CLIENT_TYPE_INDEX,
             body,
-        )
+        )?)
     }
 }
 

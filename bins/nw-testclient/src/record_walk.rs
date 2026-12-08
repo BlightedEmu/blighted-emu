@@ -54,7 +54,6 @@ use sim::camera::{RecordView, track_input};
 use sim::mob_ai::{PATH_GOAL_SLACK_M, WAYPOINT_REACHED_M, floor_line};
 use sim::mob_path::{PathPlan, PathPool, SearchOptions};
 
-use crate::retail_play::TraceFrame;
 use crate::road_route::road_route;
 
 /// The boom of the bot's camera, m: the 4 m zoom length, one of the client's resting booms
@@ -354,42 +353,6 @@ impl RecordWalker {
         if (server.x - here.x).hypot(server.y - here.y) > SERVER_MOVED_M {
             self.stand_at(server);
         }
-    }
-
-    /// The client's pull-in of its body by `gap` (x, y, height, m;
-    /// [`crate::own_state_check::OwnStateCheck::take_pull`]): it keeps its motion and its way.
-    pub fn pull_in(&mut self, gap: [f32; 3]) {
-        let here = self.body.position();
-        self.body.shift_to(Position {
-            x: here.x + gap[0],
-            y: here.y + gap[1],
-            z: here.z + gap[2],
-        });
-    }
-
-    /// Sends a retail client's record `frame` as its next record ([`crate::retail_play`]): with
-    /// its own counter and the camera moved by `offset` (x, y, height, m). Its body stands at the
-    /// client's place after the record, moved by `offset`; no rule of the bot's moves it. The
-    /// input holds the record and the last one, newest first, as its own frames do. Gives the
-    /// record's counter and the input.
-    pub fn replayed(&mut self, frame: &TraceFrame, offset: [f32; 3]) -> (u16, ClientInputMsg) {
-        let counter = self.counter;
-        let record = frame.input(counter, offset);
-        if let Some([yaw, _]) = record.bit_6 {
-            self.yaw = yaw;
-        }
-        if let Some(at) = frame.body_at(offset) {
-            self.body.stand_at(at);
-            self.track.push(at);
-        }
-        self.last_controls = ClientControls::new(self.device);
-        self.counter = self.counter.wrapping_add(1);
-        let input = ClientInputMsg::history(
-            std::iter::once(record.clone())
-                .chain(self.last.replace(record))
-                .collect(),
-        );
-        (counter, input)
     }
 
     /// The server put the body at `at` (a teleport, a door, an unstuck, a respawn): it stands
@@ -1217,13 +1180,6 @@ impl Mover {
         }
     }
 
-    /// The client's pull-in of its body by `gap` ([`RecordWalker::pull_in`]).
-    pub fn pull_in(&mut self, gap: [f32; 3]) {
-        if let Some(walker) = &mut self.walker {
-            walker.pull_in(gap);
-        }
-    }
-
     /// The server moved its body to `at` (a teleport, a door, an unstuck, a respawn).
     pub fn moved_to(&mut self, at: Position) {
         match &mut self.walker {
@@ -1354,20 +1310,6 @@ impl Mover {
         if station_ends {
             self.close_station();
         }
-    }
-
-    /// Sends a retail client's record `frame` at `since`, its camera and place moved by
-    /// `offset` ([`RecordWalker::replayed`]); `None` before the server placed the body. The
-    /// caller keeps the client's timing.
-    pub fn replay_frame(
-        &mut self,
-        since: Duration,
-        frame: &TraceFrame,
-        offset: [f32; 3],
-    ) -> Option<(u16, ClientInputMsg)> {
-        let walker = self.walker.as_mut()?;
-        self.last_frame = Some(since);
-        Some(walker.replayed(frame, offset))
     }
 
     /// The frame due at `since`: `None` before its time, before the server placed the body, or
@@ -1587,18 +1529,6 @@ mod tests {
         walker.follow_server(far);
         assert_eq!(walker.position(), far);
         assert_eq!(walker.track().last(), Some(&far));
-    }
-
-    #[test]
-    fn a_pull_in_moves_the_body_by_its_gap_and_keeps_its_way() {
-        let mut walker = RecordWalker::new(start(), InputDevice::Keys);
-        let track = walker.track().len();
-        walker.pull_in([0.25, 0.0, 0.5]);
-        let here = walker.position();
-        assert!(
-            (here.x - start().x - 0.25).abs() < 1e-4 && (here.z - start().z - 0.5).abs() < 1e-4
-        );
-        assert_eq!(walker.track().len(), track, "a pull-in is no server move");
     }
 
     /// Flat ground at [`GROUND_M`] with a solid box ([`WALL`]: a wall
@@ -2068,31 +1998,6 @@ mod tests {
             "the block is held"
         );
         assert!(!mover.pressing());
-    }
-
-    /// A retail record goes out with the walker's own counter, and the body stands at the
-    /// client's place after it, moved by the offset, for a keyboard's and a pad's record alike.
-    #[test]
-    fn a_replayed_record_takes_the_walkers_counter_and_the_clients_place() {
-        use crate::retail_play::samples::{FIRST, sample_windows};
-        const OFFSET: [f32; 3] = [10.0, -5.0, 1.0];
-        for device in [InputDevice::Keys, InputDevice::Pad] {
-            let mut window =
-                sample_windows(&[[30, i64::from(FIRST), 1080]; 2], None, &[]).remove(0);
-            window.frames[1].record.flags = Some(device.record_flags());
-            let mut walker = RecordWalker::new(start(), device);
-            let (first, _) = walker.replayed(&window.frames[0], OFFSET);
-            let (second, input) = walker.replayed(&window.frames[1], OFFSET);
-            assert_eq!(first, FIRST_COUNTER, "{device:?}");
-            assert_eq!(second, FIRST_COUNTER + 1, "{device:?}");
-            assert_eq!(input.records[0].u16_after_mask, second);
-            assert_eq!(input.records[0].bit_0, Some(device.record_flags()));
-            assert_eq!(input.records.len(), 2, "the last record again");
-            // The client stood at (1, 2, 3).
-            let body = walker.position();
-            assert!((body.x - 11.0).abs() < 1e-4 && (body.y + 3.0).abs() < 1e-4);
-            assert!((body.z - 4.0).abs() < 1e-4, "{device:?}");
-        }
     }
 
     /// The body moves by the record as the server reads it: the walk key held with forward

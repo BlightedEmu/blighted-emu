@@ -17,7 +17,7 @@ use crate::gather::{GatherNode, GatherSettings};
 use crate::hunt::{HuntSettings, MAX_BOTS_PER_START};
 use crate::route::{Route, RouteError};
 use crate::swarm::SwarmSettings;
-use crate::walk::CHARACTER_CREATION_PARAMS;
+use crate::walk::{CHARACTER_CREATION_PARAMS, host_overrides};
 
 /// Environment prefix of overrides.
 pub const TESTCLIENT_ENV_PREFIX: &str = "NW_TESTCLIENT_";
@@ -198,20 +198,10 @@ impl TestClientConfig {
     ///
     /// Returns the URL and the reason when a URL has no host or no port.
     pub fn host_overrides(&self) -> Result<Vec<(String, SocketAddr)>, String> {
-        let Some(address) = self.connect_address else {
-            return Ok(Vec::new());
-        };
-        [&self.login_url, &self.game_url]
-            .into_iter()
-            .map(|url| {
-                let parsed = reqwest::Url::parse(url).map_err(|error| format!("{url}: {error}"))?;
-                let host = parsed.host_str().ok_or_else(|| format!("{url}: no host"))?;
-                let port = parsed
-                    .port_or_known_default()
-                    .ok_or_else(|| format!("{url}: no port"))?;
-                Ok((host.to_owned(), SocketAddr::new(address, port)))
-            })
-            .collect()
+        self.connect_address.map_or_else(
+            || Ok(Vec::new()),
+            |address| host_overrides(&[&self.login_url, &self.game_url], address),
+        )
     }
 
     /// The walk of `pair`.

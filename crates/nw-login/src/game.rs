@@ -42,8 +42,8 @@ use crate::store::{CharacterStore, GameSessionStore, RateLimiter};
 use crate::time::http_date;
 use nw_common::time::unix_seconds;
 
-/// Path part in front of the game session key: `/s/<session>`.
-pub const SESSION_PREFIX: &str = "/s";
+pub use nw_protocol::game_api::SESSION_PREFIX;
+
 /// File name ending of the channel document.
 pub const CHANNEL_FILE_SUFFIX: &str = ".json";
 /// The client may add dot-separated parts around the channel key (JSON note section 7).

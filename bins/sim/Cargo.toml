@@ -49,7 +49,7 @@ nw-db = { workspace = true, features = ["test-util"] }
 [features]
 # `combat::test_support` and `mob_ai::test_support`: combat rows and a test AI for other
 # crates' tests.
-test-util = ["nw-ai/test-util"]
+test-util = ["nw-ai/test-util", "nw-content/test-util"]
 # Tests that need the Docker Compose NATS and PostgreSQL (`just test-infra`).
 infra = []
 # Tests that read the AI data file of local-data/content (run `content-tool ai-data` first).

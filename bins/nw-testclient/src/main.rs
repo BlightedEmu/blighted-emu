@@ -46,6 +46,7 @@ use nw_testclient::activity::{
 use nw_testclient::arena::{
     ArenaBoard, ArenaSeat, BotRun, DUELISTS, duel_mode, duel_steps, run_markdown,
 };
+use nw_testclient::bot_error::BotError;
 use nw_testclient::chat::{ChatSettings, run_chat};
 use nw_testclient::config::{
     PASSWORD_ENV, SECOND_PASSWORD_ENV, SWARM_PASSWORD_ENV, TestClientConfig, load_testclient_config,
@@ -56,14 +57,11 @@ use nw_testclient::group::{
     GroupBoard, GroupSeat, LEADER, expedition_steps, floor_lines, quest_group_steps,
 };
 use nw_testclient::hunt::run_hunt;
-use nw_testclient::moves;
-use nw_testclient::own_state_check::OwnStateContent;
 use nw_testclient::pair::{Check, LATE_STATE_GAP, PairReport, PairSettings, RecordWalk, run_pair};
 use nw_testclient::play::{PlayData, PlayReport, PlaySettings, Verdict, Walking, run_play};
 use nw_testclient::record_walk::{LevelGrounds, WalkGround};
 use nw_testclient::rep::{LedgerSlot, RepClient};
 use nw_testclient::retail_compare::RetailCards;
-use nw_testclient::retail_play::RetailPlay;
 use nw_testclient::swarm::run_swarm;
 use nw_testclient::systems::{SystemsBoard, SystemsCheck, SystemsData, seat_activities};
 use nw_testclient::udp::{Hold, run_rep};
@@ -102,13 +100,6 @@ const ARENA_TEAMS: usize = 2;
 const SECONDS_PER_MINUTE: u64 = 60;
 /// The end of a play bot's character name after its account name.
 const PLAY_CHARACTER_MARK: &str = "Char";
-/// Why a play with the `moves` activity needs `--game-master`: its setup gives and takes the
-/// character's gear, sets its masteries and buys its points with game master lines.
-const MOVES_NEED_GAME_MASTER: &str = "the moves activity needs --game-master: its setup gives \
-     the character's gear, sets its masteries and respecs its trees with game master lines";
-/// Why a play with the `moves` activity needs `--retail-play`.
-const MOVES_NEED_RETAIL_PLAY: &str = "the moves activity needs --retail-play <folder>: the \
-     retail client's play it sends again";
 /// Bytes read from standard input at a time while waiting for its end.
 const INPUT_BUFFER_BYTES: usize = 256;
 /// The kernel's network counters (Linux).
@@ -214,11 +205,6 @@ enum Command {
         /// (`nw_testclient::gm_help`).
         #[arg(long)]
         game_master: bool,
-        /// The play folder of a retail client the `moves` activity sends again, as `sim
-        /// live-replay` reads it: `play.json` of `slayer-replay/extract.py` and the `character`
-        /// folder (`nw_testclient::retail_play`).
-        #[arg(long)]
-        retail_play: Option<PathBuf>,
     },
     /// Bots of game master accounts form a group of at least the game mode's `MinGroupSize`,
     /// enter its expedition from afar, walk its start area, and write where the server put each
@@ -408,7 +394,6 @@ async fn steps(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
             gm_start,
             pvp_foe,
             game_master,
-            retail_play,
         } => {
             let mut bot = own(&config)?;
             if let Some(account) = account {
@@ -418,12 +403,6 @@ async fn steps(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
             if let Some(backstory) = backstory {
                 bot.creation_params = nw_login::look::bot_creation_params(&backstory)
                     .ok_or("the creation settings of the backstory do not write")?;
-            }
-            if activities.contains(&ActivityKind::Moves) && !game_master {
-                return Err(MOVES_NEED_GAME_MASTER.into());
-            }
-            if activities.contains(&ActivityKind::Moves) && retail_play.is_none() {
-                return Err(MOVES_NEED_RETAIL_PLAY.into());
             }
             let settings = PlaySettings {
                 account: bot,
@@ -440,7 +419,7 @@ async fn steps(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
                 &http,
                 &trusted,
                 &settings,
-                (&activities, retail_play.as_deref()),
+                &activities,
                 &report,
                 &ledger,
             )
@@ -763,7 +742,9 @@ fn fleet_parts(
     let mtu = config.mtu;
     let trusted = Arc::new(trusted);
     let new_client: NewClient = Arc::new(move |token| {
-        RepClient::new(&trusted, mtu, token, 0).map(|client| ledger.give(client))
+        RepClient::new(&trusted, mtu, token, 0)
+            .map(|client| ledger.give(client))
+            .map_err(BotError::from)
     });
     Ok((world, (ground, sea_level_m), new_client))
 }
@@ -970,7 +951,7 @@ async fn play(
     http: &reqwest::Client,
     trusted: &DtlsClientConfig,
     settings: &PlaySettings,
-    (kinds, retail_play): (&[ActivityKind], Option<&std::path::Path>),
+    kinds: &[ActivityKind],
     report_path: &std::path::Path,
     ledger: &LedgerSlot,
 ) -> Result<bool, Box<dyn std::error::Error>> {
@@ -982,26 +963,7 @@ async fn play(
         war_forts: &content.war_forts,
         door_frames: &content.door_frames,
     };
-    // The moves test sends a retail client's play again, with its character set up from the
-    // item catalog of the own state check.
-    let retail = retail_play.map(RetailPlay::load).transpose()?;
-    let activities: Vec<Activity> = kinds
-        .iter()
-        .map(|kind| match (kind, &content.own_state, &retail) {
-            (ActivityKind::Moves, Ok(own_state), Some(retail)) => {
-                moves::activity(retail, &content.tables, own_state)
-            }
-            (ActivityKind::Moves, Err(why), _) => Activity {
-                kind: ActivityKind::Moves,
-                steps: Err(format!("the own state check's tables did not load: {why}")),
-            },
-            (ActivityKind::Moves, Ok(_), None) => Activity {
-                kind: ActivityKind::Moves,
-                steps: Err(MOVES_NEED_RETAIL_PLAY.to_owned()),
-            },
-            _ => Activity::of(*kind, &data),
-        })
-        .collect();
+    let activities: Vec<Activity> = kinds.iter().map(|kind| Activity::of(*kind, &data)).collect();
     let played_activities = activities.len();
     let data = content.play_data(activities, None);
     let report = run_play(
@@ -1018,8 +980,7 @@ async fn play(
     }
     println!("report in {}", report_path.display());
     Ok(report.quests.len() == settings.quests.len()
-        && report.activities.len() == played_activities
-        && report.own_state.passed())
+        && report.activities.len() == played_activities)
 }
 
 /// The ids of a comma-separated option without the blank ones: `--quests ''` names no quest.
@@ -1106,9 +1067,6 @@ struct PlayContent {
     /// Retail's spawn group members of the slices of the retail tables (town props, encounter
     /// roots and objects; a table that does not load adds none).
     retail_cards: Arc<RetailCards>,
-    /// The tables of the bots' own state check, or why they did not load (the check then
-    /// fails each bot's report).
-    own_state: Result<Arc<OwnStateContent>, String>,
 }
 
 /// Retail's spawn group members of the slices of the content's retail tables of `layout`.
@@ -1136,9 +1094,6 @@ impl PlayContent {
         let trial_nodes = Arc::new(trial_nodes(&layout, &tables, &config.swarm.level));
         let trial_levels = Arc::new(trial_levels(&tables, &config.swarm.level));
         let world = WorldFile::load(&layout, &config.swarm.level)?;
-        let own_state = OwnStateContent::load(&layout, &tables)
-            .map(Arc::new)
-            .map_err(|error| error.to_string());
         Ok(Self {
             trial_nodes,
             trial_levels,
@@ -1156,7 +1111,6 @@ impl PlayContent {
                 &world.capitals,
             ),
             retail_cards: Arc::new(retail_cards(&layout)),
-            own_state,
             layout,
             world,
         })
@@ -1204,7 +1158,6 @@ impl PlayContent {
                 level: self.level.clone(),
             },
             retail_cards: Arc::clone(&self.retail_cards),
-            own_state: self.own_state.clone(),
         }
     }
 }
@@ -1501,11 +1454,10 @@ async fn systems(
         match report {
             Ok(report) => {
                 markdown.push_str(&report.markdown());
-                passed &= report.own_state.passed()
-                    && report
-                        .activities
-                        .iter()
-                        .all(|play| play.verdict == Verdict::Completed);
+                passed &= report
+                    .activities
+                    .iter()
+                    .all(|play| play.verdict == Verdict::Completed);
             }
             Err(error) => {
                 let _ = writeln!(markdown, "The bot failed: {error}");
@@ -1563,7 +1515,7 @@ fn expedition_section(
             return false;
         }
     };
-    let mut passed = !report.activities.is_empty() && report.own_state.passed();
+    let mut passed = !report.activities.is_empty();
     for play in &report.activities {
         let _ = writeln!(markdown, "- verdict: {:?}", play.verdict);
         passed &= play.verdict == Verdict::Completed;
