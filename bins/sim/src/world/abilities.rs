@@ -7718,6 +7718,60 @@ mod tests {
                 }
             }
 
+            /// The ice gauntlet's heavy held from its press plays 24 records and the held key's
+            /// charge starts in the next, with no rest and no light between, with keyboard and
+            /// controller. Observed (retail own ledgers of the pinned build, 15 of 15): the heavy
+            /// `Ability_IceMagic_Heavy` (1,030 ms, ended by `IfFragmentDone` 0.2 s before its
+            /// end) went on to `Attack_Start_Charge_UpperBody` 24 records after its start. Ours
+            /// went on at 25 (live 2026-12-09); the client took over and cast a light.
+            #[test]
+            fn a_held_ice_gauntlet_key_charges_right_after_each_heavy_and_casts_no_light() {
+                const HEAVY: &str = "Ability_IceMagic_Heavy";
+                const LIGHT: &str = "Ability_IceMagic_Primary";
+                const CHARGE: &str = "Attack_Start_Charge_UpperBody";
+                /// The upper layer.
+                const UPPER: u8 = 1;
+                /// Two heavies and their charges.
+                const HOLD_RECORDS: usize = 120;
+                /// The retail records of the heavy, its start record the first.
+                const HEAVY_RECORDS: usize = 24;
+                for device in [InputDevice::Keys, InputDevice::Pad] {
+                    let mut driven = Driven::new(RETAIL, &[Armed::of(ICE_GAUNTLET, &[])]);
+                    driven.device = device;
+                    driven.frame_s = CLIENT_FRAME_S;
+                    driven.press(CLICK, None);
+                    let mut upper = Vec::new();
+                    for _ in 0..HOLD_RECORDS {
+                        driven.read(&[]);
+                        let play = driven
+                            .player()
+                            .slayer
+                            .cage_plays()
+                            .iter()
+                            .find(|play| play.layer == UPPER)
+                            .map(|play| play.fragment.clone())
+                            .unwrap_or_default();
+                        upper.push(play);
+                    }
+                    assert!(
+                        !upper.iter().any(|fragment| fragment == LIGHT),
+                        "{device:?}: no light while held: {upper:?}"
+                    );
+                    let start = (1..upper.len())
+                        .find(|&at| upper[at] == HEAVY && upper[at - 1] != HEAVY)
+                        .unwrap_or_else(|| panic!("{device:?}: a heavy: {upper:?}"));
+                    let end = start + HEAVY_RECORDS;
+                    assert!(
+                        upper[start..end].iter().all(|fragment| fragment == HEAVY),
+                        "{device:?}: the heavy plays {HEAVY_RECORDS} records: {upper:?}"
+                    );
+                    assert!(
+                        upper[end].eq_ignore_ascii_case(CHARGE),
+                        "{device:?}: the charge starts right after the heavy: {upper:?}"
+                    );
+                }
+            }
+
             /// The kit's weapons fire as the retail items of their item class: a kit weapon fires
             /// spread shots ([`Weapon::spread_shot`]) when the weapon rows of the items of its
             /// class do ([`WeaponRow::spread_shot`]: `RangedAttackProfile` `Blunderbuss`), and

@@ -593,6 +593,11 @@ struct Running {
     /// record that started it, so the fragment's time counts that record's frame
     /// ([`RunnerState::record_start_us`], [`Running::fragment_elapsed_ms`]).
     fragment_us: u64,
+    /// The runner clock its layer state started at, microseconds: the start the client gets
+    /// ([`LayerPlay::started_ms`]). The record of its install or of its fragment switch, as its
+    /// fragment's; an action a transition clip asked for plays its fragment from the clip's
+    /// record and starts its state in the record after ([`TransitionAsk`]).
+    layer_start_us: u64,
     /// How its fragment's end is read: a hit reaction's (`SetReactionFragment`) reaches it,
     /// every other passes it ([`FragmentEnd`]).
     fragment_end: FragmentEnd,
@@ -802,6 +807,46 @@ pub struct RunnerState {
     /// The entries that a transition clip asked for in this record, each with the layer and
     /// state the asking action played in ([`CageRunner::install`]).
     handed_states: Vec<(usize, (u8, u8))>,
+    /// The actions that a transition clip on a key asked for in the record before: each starts
+    /// in this record ([`TransitionAsk`]).
+    transition_asks: Vec<TransitionAsk>,
+    /// The entries that start in this record by a transition clip of the record before, each
+    /// with the start of the clip's record: their fragment plays from it ([`TransitionAsk`]).
+    handed_clips_us: Vec<(usize, u64)>,
+}
+
+/// An action that a transition clip on a key asked for ([`CageRunner::key_clip`]). In the clip's
+/// record the asking action plays on, and its layer shows the asked action's fragment in the
+/// asking action's state and start; the asked action starts in the record after, as the asking
+/// action stops. Observed (retail own ledgers, layer 1): the hatchet's
+/// `Throw_ReadyWeapon_UpperBody` to `Hatchet_AimThrow_FullBody` on `attack_primary`, 753 of 757
+/// throws changed the sequence first and the state and start in the record after;
+/// `Bow_Reload_UpperBody` to `Bow_Shoot` on `aim_shoot_release`, 1,033 of 1,060; to
+/// `Bow_AimChargeShoot_SubState` on `aim_shoot_hold`, 25 of 25. Every clip on a virtual input, an
+/// ability move or no input changed all three in one record (the bow's and musket's reloads, the
+/// staffs' abilities, the jumps' landings: none of about 18,000 in two records). Observed
+/// (client trace, live 2026-12-09, records 3925 and 3926): the client showed the throw in the
+/// ready's state 35 in the click record and started state 32 in the record after; ours started
+/// state 32 in the click record, and the client took over. Inferred: the client reads a key
+/// event in its controller update, after the record's action update, and a virtual input or an
+/// ability move before it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TransitionAsk {
+    /// The asking action.
+    asker: usize,
+    /// The asked action.
+    next: usize,
+    /// The asked action's fragment, which the asking action's layer shows in the clip's record.
+    fragment: String,
+    /// The layer and state the asking action played in ([`RunnerState::handed_states`]).
+    layer_state: Option<(u8, u8)>,
+    /// The asking action is a step of an ability that hands it on ([`RunnerState::handed_on`]).
+    hands_on_step: bool,
+    /// The start of the clip's record, microseconds: the asked action's fragment plays from it.
+    /// Observed (client trace, live 2026-12-09, records 3925 to 3943): the throw clicked in
+    /// record 3925 started state 32 in 3926 and went back to the ready in 3943, 18 records after
+    /// the click; retail's ready came 17 records after the throw's state start in 28 of 31.
+    clip_us: u64,
 }
 
 /// A status effect change a running action asks of the character (`ModifyStatusEffects`).
@@ -1730,7 +1775,12 @@ impl CageRunner {
             fragment: fragment.played,
             state_fragment: fragment.state,
             case_state,
-            fragment_us: state.record_start_us,
+            fragment_us: state
+                .handed_clips_us
+                .iter()
+                .find(|(to, _)| *to == entry)
+                .map_or(state.record_start_us, |&(_, clip_us)| clip_us),
+            layer_start_us: state.record_start_us,
             fragment_end: FragmentEnd::Passed,
             row: None,
             sequence: None,
@@ -1952,6 +2002,7 @@ impl CageRunner {
             .is_some();
         running.fragment = fragment;
         running.fragment_us = started_us;
+        running.layer_start_us = started_us;
         running.fragment_end = FragmentEnd::Passed;
         running.row = None;
         running.sequence = None;
@@ -1994,6 +2045,7 @@ impl CageRunner {
         state.records = state.records.saturating_add(1);
         state.handed_on.clear();
         state.handed_states.clear();
+        state.handed_clips_us.clear();
         self.read_ability_keys(state, frame);
         state.kept = std::mem::take(&mut state.wishes);
         state.exiting.clear();
@@ -2180,6 +2232,50 @@ impl CageRunner {
             .collect()
     }
 
+    /// The transition clip `transition` acts on a key event: its condition tests a key that is
+    /// no virtual input ([`PlayerCage::virtual_inputs`]) and does not test it under a `Not`
+    /// ([`TransitionAsk`]).
+    fn key_clip(&self, transition: &FragmentTransition) -> bool {
+        fn tests_key(runner: &CageRunner, condition: &Condition) -> bool {
+            match condition {
+                Condition::All(parts) | Condition::Any(parts) => {
+                    parts.iter().any(|part| tests_key(runner, part))
+                }
+                Condition::Input(input) => runner.virtual_input(&input.name).is_none(),
+                _ => false,
+            }
+        }
+        transition
+            .condition
+            .as_ref()
+            .is_some_and(|condition| tests_key(self, condition))
+    }
+
+    /// The asking action of `ask` finishes and its asked action is asked for in this record,
+    /// with the asking action's layer state, ability step and clip record.
+    fn hand_on(
+        state: &mut RunnerState,
+        ask: &TransitionAsk,
+        asked: &mut Vec<usize>,
+        finished: &mut Vec<usize>,
+    ) {
+        if let Some(index) = state
+            .running
+            .iter()
+            .position(|running| running.entry == ask.asker)
+        {
+            finished.push(index);
+        }
+        asked.push(ask.next);
+        state.handed_clips_us.push((ask.next, ask.clip_us));
+        if let Some(layer_state) = ask.layer_state {
+            state.handed_states.push((ask.next, layer_state));
+        }
+        if ask.hands_on_step {
+            state.handed_on.push((ask.next, ask.asker));
+        }
+    }
+
     /// Step 1 ([`CageRunner`]): the actions that finish, the fragments that switch; the
     /// entries the transition clips ask for, and the entries whose deactivation finished them.
     /// The queue skips a finished entry in the record (Observed, findings 6.2 steps 2 and 3,
@@ -2203,7 +2299,13 @@ impl CageRunner {
         let mut asked = Vec::new();
         let mut ended = Vec::new();
         let mut finished = Vec::new();
+        for ask in std::mem::take(&mut state.transition_asks) {
+            Self::hand_on(state, &ask, &mut asked, &mut finished);
+        }
         for index in 0..state.running.len() {
+            if finished.contains(&index) {
+                continue;
+            }
             match self.reinstall_of(state, frame, index) {
                 Reinstall::Leave => {}
                 Reinstall::InPlace => self.reset_activities(state, frame, index),
@@ -2287,7 +2389,7 @@ impl CageRunner {
                     &clip_world
                 }
             };
-            let switch = row
+            let switched = row
                 .transitions
                 .iter()
                 .enumerate()
@@ -2297,7 +2399,8 @@ impl CageRunner {
                             || newly_buffered.contains(at)
                             || holds(transition, instant_world(transition)))
                 })
-                .map(|(_, transition)| &transition.to);
+                .map(|(_, transition)| transition);
+            let switch = switched.map(|transition| &transition.to);
             let next_fragment = match switch {
                 Some(TransitionTo::Fragment(fragment)) => Some((
                     fragment.clone(),
@@ -2334,18 +2437,24 @@ impl CageRunner {
                 }
             } else if let Some(next) = next_action {
                 if let Some(next) = next {
-                    asked.push(next);
-                    finished.push(index);
-                    if let Some(layer_state) = self.slayer_state(&running) {
-                        state.handed_states.push((next, layer_state));
-                    }
                     // A step of an ability hands the ability on to the action its transition clip
                     // asks for in its own list (the great axe's `GreatAxe_Engage` to its swings);
                     // an action of another list is no step of it (`Musket_PowderBurn` to the
                     // firearms list's `Firearm_ReadyWeapon`).
-                    if running.is_step() && self.order[next].list == self.order[running.entry].list
-                    {
-                        state.handed_on.push((next, running.entry));
+                    let hands_on_step = running.is_step()
+                        && self.order[next].list == self.order[running.entry].list;
+                    let ask = TransitionAsk {
+                        asker: running.entry,
+                        next,
+                        fragment: self.action(next).fragment.clone(),
+                        layer_state: self.slayer_state(&running),
+                        hands_on_step,
+                        clip_us: state.record_start_us,
+                    };
+                    if switched.is_some_and(|transition| self.key_clip(transition)) {
+                        state.transition_asks.push(ask);
+                    } else {
+                        Self::hand_on(state, &ask, &mut asked, &mut finished);
                     }
                 }
             } else if deactivated || done {
@@ -2359,6 +2468,8 @@ impl CageRunner {
                 }
             }
         }
+        finished.sort_unstable();
+        finished.dedup();
         for index in finished.into_iter().rev() {
             self.stop(state, frame, index);
         }
@@ -3172,9 +3283,15 @@ impl CageRunner {
         let mut plays: Vec<LayerPlay> = Vec::new();
         for running in &mut state.running {
             running.row = self.row_index(running.entry, &running.fragment, &tags, running.row);
+            // An asking action shows the fragment its transition clip asked for ([`TransitionAsk`]).
+            let shown = state
+                .transition_asks
+                .iter()
+                .find(|ask| ask.asker == running.entry)
+                .map_or(&running.fragment, |ask| &ask.fragment);
             running.sequence = self
                 .slayer
-                .sequence_for(played_fragment(&running.fragment), &tags)
+                .sequence_for(played_fragment(shown), &tags)
                 .or(running.sequence);
             let Some((layer, slayer_state)) = self.slayer_state(running) else {
                 continue;
@@ -3183,8 +3300,8 @@ impl CageRunner {
                 layer,
                 state: slayer_state,
                 sequence: running.sequence,
-                fragment: running.fragment.clone(),
-                started_ms: clock_ms(running.fragment_us),
+                fragment: shown.clone(),
+                started_ms: clock_ms(running.layer_start_us),
             };
             match plays.iter_mut().find(|own| own.layer == layer) {
                 Some(own) => *own = play,
@@ -4829,13 +4946,13 @@ mod tests {
         while !state.running.is_empty() {
             runner.step(&mut state, &frame(&[], &[], &engine));
         }
-        // It stops in the first record that starts at or past 0.533 s
-        // ([`FragmentEnd::Passed`]): its time at the record's end is a frame more.
+        // It stops in the first record whose end passes 0.533 s ([`FragmentEnd::Passed`] with
+        // an exit offset).
         let played = span_ms(started, state.clock_us);
-        let stop_ms = LENGTH_MS - UNNAMED_EXIT_OFFSET_MS + FRAME_MS;
+        let stop_ms = LENGTH_MS - UNNAMED_EXIT_OFFSET_MS;
         assert!(
-            (stop_ms..stop_ms + FRAME_MS).contains(&played),
-            "it stops in the first record that starts past 0.533 s: {played}"
+            (stop_ms + 1..=stop_ms + FRAME_MS).contains(&played),
+            "it stops in the first record whose end passes 0.533 s: {played}"
         );
     }
 
@@ -4914,12 +5031,12 @@ mod tests {
             cleared,
             "the clear put out the navigation tags while it played"
         );
-        // It ends in the first record that starts at or past 0.2 s before the end of its
-        // sprint row ([`FragmentEnd::Passed`]): its time at the record's end is a frame more.
+        // It ends in the first record whose end passes 0.2 s before the end of its sprint row
+        // ([`FragmentEnd::Passed`] with an exit offset).
         let played = span_ms(started, state.clock_us);
-        let stop_ms = SPRINT_ROW_MS - UNNAMED_EXIT_OFFSET_MS + FRAME_MS;
+        let stop_ms = SPRINT_ROW_MS - UNNAMED_EXIT_OFFSET_MS;
         assert!(
-            (stop_ms..stop_ms + FRAME_MS).contains(&played),
+            (stop_ms + 1..=stop_ms + FRAME_MS).contains(&played),
             "it ends 0.2 s before the end of its sprint row: {played}"
         );
     }
@@ -6963,9 +7080,106 @@ mod tests {
         );
     }
 
+    /// A transition clip's record shows the asked action's fragment in the asking action's
+    /// state and start; the asked action starts in its own state in the record after
+    /// ([`TransitionAsk`]). Retail (own ledgers, layer 1): the hatchet's ready pose to its throw
+    /// changed the sequence first and the state and start later in 753 of 757 throws.
+    #[test]
+    fn a_transition_clip_shows_its_fragment_in_the_asking_state_and_starts_the_action_after() {
+        const READY: &str = "Throw_ReadyWeapon_UpperBody";
+        const THROW: &str = "Throw_Primary_Upperbody";
+        const READY_KEY: &str = "aim_draw_active_virtual";
+        const THROW_KEY: &str = "attack_primary";
+        const READY_STATE: u8 = 35;
+        const THROW_STATE: u8 = 32;
+        const READY_SEQUENCE: u32 = 0;
+        const THROW_SEQUENCE: u32 = 1;
+        const READY_RECORDS: usize = 5;
+        let ready = action(READY, READY, Condition::Input(InputTest::named(READY_KEY)));
+        let throw = action(THROW, THROW, Condition::Not(Box::new(Condition::True)));
+        let ready_row = FragmentRow {
+            transitions: vec![FragmentTransition {
+                to: TransitionTo::Action(THROW.to_owned()),
+                input: None,
+                condition: Some(Condition::Input(InputTest::named(THROW_KEY))),
+                start_ms: 0,
+                end_ms: None,
+                buffer_start_ms: None,
+                locked_key: None,
+            }],
+            ..row(READY, 0, true)
+        };
+        let cage = one_list(
+            vec![ready, throw],
+            &["Throw", "Throw"],
+            vec![ready_row, row(THROW, ATTACK_MS, false)],
+            Vec::new(),
+        );
+        let fragment = |name: &str| SlayerFragment {
+            name: name.to_owned(),
+            entries: vec![Vec::new()],
+        };
+        let recipe = |name: &str| SlayerRecipe {
+            name: Some(name.to_owned()),
+            ..SlayerRecipe::default()
+        };
+        let slayer = PlayerSlayer::new(SlayerTable {
+            fragments: vec![fragment(READY), fragment(THROW)],
+            sequences: vec![recipe(READY), recipe(THROW)],
+            ..SlayerTable::default()
+        });
+        let states = FragmentStates {
+            fragments: vec![
+                body_state(READY, READY_STATE),
+                body_state(THROW, THROW_STATE),
+            ],
+        };
+        let runner = CageRunner::new(Arc::new(cage), Arc::new(slayer), Arc::new(states));
+        let engine = NoEngine;
+        let mut state = RunnerState::default();
+        let mut ready_plays = Vec::new();
+        for _ in 0..READY_RECORDS {
+            ready_plays = runner.step(&mut state, &frame(&[READY_KEY], &[], &engine));
+        }
+        let ready_play = ready_plays
+            .iter()
+            .find(|play| play.layer == 0)
+            .cloned()
+            .expect("ready plays");
+        assert_eq!(
+            (ready_play.state, ready_play.sequence),
+            (READY_STATE, Some(READY_SEQUENCE))
+        );
+        let click = runner.step(&mut state, &frame(&[READY_KEY, THROW_KEY], &[], &engine));
+        let click_play = click
+            .iter()
+            .find(|play| play.layer == 0)
+            .expect("click plays");
+        assert_eq!(
+            (click_play.state, click_play.sequence, click_play.started_ms),
+            (READY_STATE, Some(THROW_SEQUENCE), ready_play.started_ms),
+            "the click record shows the throw in the ready's state and start"
+        );
+        assert_eq!(running_names(&runner, &state), [READY]);
+        let after_start_ms = state.now_ms();
+        let after = runner.step(&mut state, &frame(&[], &[], &engine));
+        let after_play = after
+            .iter()
+            .find(|play| play.layer == 0)
+            .expect("after plays");
+        assert_eq!(
+            (after_play.state, after_play.sequence, after_play.started_ms),
+            (THROW_STATE, Some(THROW_SEQUENCE), after_start_ms),
+            "the throw starts in its own state in the record after"
+        );
+        assert_eq!(running_names(&runner, &state), [THROW]);
+    }
+
     /// The hatchet's aim and throw ([`CageRunner::start`]): the attack key on the aim clip asks
-    /// for the throw, whose start sets `Aim` and clears the key; the swing, which needs the key
-    /// and no `Aim`, does not start beside it. Both devices press the attack key.
+    /// for the throw, which starts in the record after the click ([`TransitionAsk`]) and sets
+    /// `Aim` and clears the key; the swing, which needs the key and no `Aim`, starts neither in
+    /// the click record (the aim still runs) nor beside the throw. Both devices press the
+    /// attack key.
     #[test]
     fn an_action_a_clip_asks_for_starts_first_and_its_changes_stop_the_others() {
         const UPPER_BODY: &str = "UpperBody";
@@ -7043,8 +7257,14 @@ mod tests {
             runner.step(&mut state, &frame(&[AIM_KEY, attack_key], &[], &engine));
             assert_eq!(
                 running_names(&runner, &state),
+                [AIMING],
+                "{device}: the aim plays on in the click record and the key does not swing"
+            );
+            runner.step(&mut state, &frame(&[AIM_KEY], &[], &engine));
+            assert_eq!(
+                running_names(&runner, &state),
                 [THROW],
-                "{device}: the key throws and does not swing"
+                "{device}: the throw starts in the record after the click"
             );
             assert_eq!(state.tags(), [AIM_TAG], "{device}: the throw keeps the aim");
         }

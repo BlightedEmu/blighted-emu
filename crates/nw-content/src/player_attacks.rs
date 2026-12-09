@@ -885,12 +885,21 @@ impl Stance {
     /// plays none of them. A fired hit names the list action that plays its fragment
     /// (`Firearm_ReadyWeapon`), not the aim state that names the stance's shot
     /// (`Firearm_AimShoot_SubState`), and the hip and aimed shots of a blunderbuss share one
-    /// damage row: only the fragment tells the shots apart.
-    pub fn fired_shot(&self, fired: &BasicAttack) -> Option<&BasicAttack> {
+    /// damage row: only the fragment tells the shots apart. The shot keeps `fired`'s damage row
+    /// and hit: the fragment row of the tags that fired it (`player_rifle.adb`, build 25810808:
+    /// the `GenericTagC` rows of `Firearm_Shoot_HipFire` and `Firearm_Shoot_Primary_UpperBody`
+    /// that Powder Burn's load arms hit with `Musket_Damage_PowderBurn`, the plain rows with
+    /// `MusketAttack_Hipfire` and `MusketAttack1`).
+    pub fn fired_shot(&self, fired: &BasicAttack) -> Option<BasicAttack> {
         [&self.aimed, &self.aimed_charged, &self.light]
             .into_iter()
             .flatten()
             .find(|shot| shot.fragment.eq_ignore_ascii_case(&fired.fragment))
+            .map(|shot| BasicAttack {
+                damage_row: fired.damage_row.clone(),
+                hit: fired.hit.clone(),
+                ..shot.clone()
+            })
     }
 
     /// The attack that an attack of `kind` in combo step `step` plays: with the right-click held
@@ -1254,9 +1263,10 @@ mod tests {
         );
     }
 
-    /// A fired shot plays the stance's shot of its fragment, whatever its list action and its
-    /// damage row: the blunderbuss's hip and aimed shots share `Blunderbuss_Primary_Attack`, and
-    /// the cage row of its aimed fragment names the aim's ready action.
+    /// A fired shot plays the stance's shot of its fragment, whatever its list action: the
+    /// blunderbuss's hip and aimed shots share `Blunderbuss_Primary_Attack`, and the cage row of
+    /// its aimed fragment names the aim's ready action. It keeps its own damage row (the musket's
+    /// hip shot armed by Powder Burn).
     #[test]
     fn a_fired_shot_plays_the_stance_shot_of_its_fragment() {
         const ROW: &str = "Blunderbuss_Primary_Attack";
@@ -1276,7 +1286,7 @@ mod tests {
         };
         assert_eq!(
             gun.fired_shot(&shot("Firearm_ReadyWeapon", AIMED_FRAGMENT)),
-            Some(&aimed),
+            Some(aimed),
             "the aimed fragment"
         );
         assert_eq!(
@@ -1284,8 +1294,21 @@ mod tests {
                 "Firearm_Shoot_HipFire_FullBody",
                 &HIP_FRAGMENT.to_ascii_lowercase()
             )),
-            Some(&hip),
+            Some(hip.clone()),
             "the hip fragment, in any case"
+        );
+        const ARMED_ROW: &str = "Musket_Damage_PowderBurn";
+        let armed = BasicAttack {
+            damage_row: ARMED_ROW.to_owned(),
+            ..shot("Firearm_Shoot_HipFire_FullBody", HIP_FRAGMENT)
+        };
+        assert_eq!(
+            gun.fired_shot(&armed),
+            Some(BasicAttack {
+                damage_row: ARMED_ROW.to_owned(),
+                ..hip
+            }),
+            "the damage row of the fired row"
         );
         assert_eq!(
             gun.fired_shot(&shot("Firearm_Gunbutt", "Firearm_Gunbutt")),

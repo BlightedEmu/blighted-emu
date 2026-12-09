@@ -222,11 +222,13 @@ impl FragmentRow {
     /// every CAGE action is built without the automatic blend-out (flag `0x2`,
     /// `FUN_142a5e5d0`).
     pub fn done_at(&self, time: FragmentTime, exit_offset_ms: u32, end: FragmentEnd) -> bool {
-        let time_ms = match end {
-            FragmentEnd::Passed => time.at_record_start_ms,
-            FragmentEnd::Reached => time.at_record_end_ms,
+        let exit_offset_ms = u64::from(exit_offset_ms);
+        let done = match end {
+            FragmentEnd::Passed if exit_offset_ms == 0 => time.at_record_start_ms >= self.length_ms,
+            FragmentEnd::Passed => time.at_record_end_ms + exit_offset_ms > self.length_ms,
+            FragmentEnd::Reached => time.at_record_end_ms + exit_offset_ms >= self.length_ms,
         };
-        !self.loops && time_ms + u64::from(exit_offset_ms) >= self.length_ms
+        !self.loops && done
     }
 }
 
@@ -245,8 +247,15 @@ pub struct FragmentTime {
 /// its scope may have; a transition shorter than a frame moves only an end on a frame edge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FragmentEnd {
-    /// The time at the start of the record reaches the end: an action's own fragment, done in
-    /// the record after the one whose time reaches its end. Observed (live 2026-12-08, replay
+    /// An action's own fragment. With no exit offset, the time at the start of the record
+    /// reaches the end: done in the record after the one whose time reaches its end. With an
+    /// exit offset, the time at the end of the record passes the end less the offset: done in
+    /// the record whose time passes it, which is the record after on a frame edge. Observed
+    /// (retail own ledgers of the pinned build, 15 of 15, seqmine `attackseq3`): the ice
+    /// gauntlet's heavy `Ability_IceMagic_Heavy` (1,030 ms less 0.2 s, 24.9 frames) went on to
+    /// the held key's charge 24 records after its start; ours, which read the time at the start
+    /// of the record, went on at 25, the client took over and cast a light (live 2026-12-09).
+    /// Observed (live 2026-12-08, replay
     /// `test-20261208c`, the client's first records): the great sword's sheathe (1,000 ms less
     /// 0.2 s, 24 frames) rested 24 records after its start, the hatchet's (600 ms less 0.2 s)
     /// 12, the hatchet's draw (833 ms, 25 frames) 25, the great sword's (1,467 ms, 44 frames)
@@ -758,24 +767,31 @@ mod tests {
         let done_ms = length - u64::from(EXIT_OFFSET_MS);
         for end in [FragmentEnd::Reached, FragmentEnd::Passed] {
             assert!(!fragment.done_at(time(done_ms - 1), EXIT_OFFSET_MS, end));
-            assert!(fragment.done_at(time(done_ms), EXIT_OFFSET_MS, end));
+            assert!(fragment.done_at(time(done_ms + 1), EXIT_OFFSET_MS, end));
             assert!(fragment.done_at(time(length), 0, end));
             assert!(!fragment.done_at(time(length - 1), 0, end));
         }
+        // On the end less the offset: a hit reaction is done, an action's own fragment passes
+        // it a record later.
+        assert!(fragment.done_at(time(done_ms), EXIT_OFFSET_MS, FragmentEnd::Reached));
+        assert!(!fragment.done_at(time(done_ms), EXIT_OFFSET_MS, FragmentEnd::Passed));
     }
 
-    /// An action's own fragment is done once its time at the start of a record reaches its end
-    /// less its offset, on a frame edge and off one; a hit reaction's once its time at the end
-    /// of a record does. In 1/30 s records after the start record: the life staff's 1,230 ms
-    /// heavy cast in record 37, the fire staff's 1,100 ms one in record 33, the run's
-    /// `Nav_Stop` (733 ms less 0.2 s) in record 16; the shake `unarmed_r0_f` (567 ms) in
-    /// record 16.
+    /// An action's own fragment with no offset is done once its time at the start of a record
+    /// reaches its end; with an offset once its time at the end of a record passes its end
+    /// less the offset; a hit reaction's once its time at the end of a record reaches its end.
+    /// In 1/30 s records after the start record: the life staff's 1,230 ms heavy cast in
+    /// record 37, the fire staff's 1,100 ms one in record 33, the run's `Nav_Stop` (733 ms
+    /// less 0.2 s) in record 16, the ice gauntlet's heavy (1,030 ms less 0.2 s) in record 24,
+    /// the great sword's sheathe (1,000 ms less 0.2 s) in record 24, the hatchet's (600 ms
+    /// less 0.2 s) in record 12, the sprint's `Nav_Stop` (1,500 ms less 0.2 s) in record 39;
+    /// the shake `unarmed_r0_f` (567 ms) in record 16.
     #[test]
     fn an_actions_fragment_is_done_in_the_record_after_its_time_reaches_its_end() {
         /// The client's records in a second, and a second, ms.
         const RECORDS_PER_S: u64 = 30;
         const SECOND_MS: u64 = 1_000;
-        const NAV_STOP_EXIT_OFFSET_MS: u32 = 200;
+        const EXIT_OFFSET_MS: u32 = 200;
         const SHAKE_MS: u64 = 567;
         const SHAKE_RECORDS: u64 = 16;
         let start_ms = |records: u64| (records * SECOND_MS + RECORDS_PER_S / 2) / RECORDS_PER_S;
@@ -785,10 +801,16 @@ mod tests {
         };
         let list = smite_list();
         let mut fragment = list.fragment("Smite").expect("fragment").clone();
+        // The life and fire staffs' heavy casts (live), retail's run stop, the ice gauntlet's
+        // heavy (retail), the great sword's and the hatchet's sheathes and the sprint stop (live).
         for (length_ms, offset_ms, records) in [
             (1_230, 0, 37),
             (1_100, 0, 33),
-            (733, NAV_STOP_EXIT_OFFSET_MS, 16),
+            (733, EXIT_OFFSET_MS, 16),
+            (1_030, EXIT_OFFSET_MS, 24),
+            (1_000, EXIT_OFFSET_MS, 24),
+            (600, EXIT_OFFSET_MS, 12),
+            (1_500, EXIT_OFFSET_MS, 39),
         ] {
             fragment.length_ms = length_ms;
             let passed = FragmentEnd::Passed;
