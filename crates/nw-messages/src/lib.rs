@@ -28,6 +28,7 @@ pub mod connected;
 pub mod containers;
 pub mod contracts;
 pub mod cooldowns;
+pub mod correction;
 pub mod crafting_state;
 pub mod day_phase;
 pub mod door;

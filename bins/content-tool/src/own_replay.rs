@@ -21,8 +21,8 @@ use nw_content::layout::ContentLayout;
 use nw_content::mob_prefabs::ASSET_ID_LEN;
 use nw_content::player_attacks::{BasicAttack, Stance};
 use nw_content::player_sequences::PlayerSequences;
+use nw_messages::correction::CorrectionLimits;
 use nw_messages::{BodyCodec, ClientInputMsg, InputRecord, RECEIVE_INPUT_FROM_CLIENT_TYPE_INDEX};
-use nw_sim_core::correction::CorrectionLimits;
 use nw_sim_core::{
     AmongCharacters, CharacterBody, Ground, LevelGround, MountPaces, Position, TrackedBody,
 };

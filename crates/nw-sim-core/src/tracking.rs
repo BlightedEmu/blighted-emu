@@ -113,9 +113,9 @@ use crate::character::{
     Character, CharacterInput, Intent, MountPaces, Posture, SPRINT_SPEED_MPS, swim_floor_at,
     wall_between, yaw_axes,
 };
-use crate::correction::CorrectionLimits;
 use crate::equip_load::EquipLoad;
 use crate::movement::{Ground, Position};
+use nw_messages::correction::CorrectionLimits;
 use nw_world::collision_index::MAX_WALKABLE_SLOPE_DEG;
 
 /// How far the server's body may be from the camera's body and stay, m: the own place's step on

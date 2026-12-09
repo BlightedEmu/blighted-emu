@@ -11,7 +11,6 @@ pub mod camera_check;
 pub mod cells;
 pub mod character;
 pub mod combat;
-pub mod correction;
 pub mod equip_load;
 pub mod footing;
 pub mod grid;
