@@ -382,6 +382,12 @@ const MAX_INPUT_FRAME_S: f32 = 0.05;
 /// holds it on. While one runs, the right-click is a block and the body takes the block pace
 /// ([`nw_sim_core::Character::set_blocks_not_aims`]).
 const BLOCK_ACTIONS: [&str; 2] = ["Block_UpperBody", "Block_Continue_UpperBody"];
+/// The unstuck's kneel (`playeractions_cheat.actionlist`): the move keys do not move the body
+/// while it runs. Retail (capture `unstuck`, own ledger): the player held the four move keys from
+/// 2.8 s to 8.5 s after the request, the body moved 0.3 m, and the move came at 10.09 s; no
+/// retail capture has an unstuck cancel. The grid's `Traversal` to `Nav` rule waits for a
+/// `CanTransition` marker, which the kneel's fragment lacks.
+const KNEEL_ACTION: &str = "Unstuck_Teleport";
 /// The player action that plays `Idle` on the base layer (`playeractions_*.actionlist`). Live
 /// replay `test-20261208c`: it ran in 2,928 of the 2,929 records whose base layer played `Idle`
 /// and in none of the others.
@@ -2766,6 +2772,15 @@ impl SimWorld {
                     .collect::<Vec<_>>(),
                 "runner layers"
             );
+            // The unstuck's kneel holds the body (live 2026-12-09 02:14 UTC, patched client
+            // trace: the client stood still through the kneel while ours walked it 4 m by the
+            // keys, and the corrections pulled the client after it).
+            if self
+                .cage_runner
+                .runs(player.slayer.cage_state(), KNEEL_ACTION)
+            {
+                input.character.intent = input.character.intent.without_moves();
+            }
             // An ability's aim view (Penetrating Shot's aim, Rain of Arrows' targeting) moves the
             // camera to its own boom with no right-click ([`abilities::AbilityRun::aims`]), and
             // walks the body: the game's `Stand_Walk` row (1.65 m/s) holds with the

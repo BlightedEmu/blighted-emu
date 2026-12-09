@@ -3264,7 +3264,17 @@ mod tests {
     /// The own `slayerSequenceId` children of a standing player's own states over ten records,
     /// after `start` set its travel state (its position, and the time the wait ends).
     fn own_sequences_while(start: impl FnOnce(&mut TravelState, Position, u64)) -> Vec<Vec<u8>> {
-        use crate::world::tests::{alc_children, camera_record, runner_world, standing, states_of};
+        own_run_while(&crate::world::tests::standing(), start).0
+    }
+
+    /// The own `slayerSequenceId` children of a player's own states over ten records with the
+    /// keys `controls` held, after `start` set its travel state (its position, and the time the
+    /// wait ends), and how far its body moved.
+    fn own_run_while(
+        controls: &nw_messages::ClientControls,
+        start: impl FnOnce(&mut TravelState, Position, u64),
+    ) -> (Vec<Vec<u8>>, f32) {
+        use crate::world::tests::{alc_children, camera_record, runner_world, states_of};
         /// The own `slayerSequenceId` child.
         const SEQUENCE_CHILD: usize = 15;
         const FIRST: u16 = 40;
@@ -3297,7 +3307,7 @@ mod tests {
         let mut now = NOW;
         let mut sequences = Vec::new();
         for counter in FIRST..FIRST + RECORDS {
-            let record = camera_record(counter, at, view, [0.0; 2], &standing(), &standing());
+            let record = camera_record(counter, at, view, [0.0; 2], controls, controls);
             let _ = world.move_from_input(&a, &[record], now);
             now += FRAME_MS;
             let out = tick(&mut world, now);
@@ -3308,7 +3318,31 @@ mod tests {
                     .map(|(_, bytes)| bytes),
             );
         }
-        sequences
+        let end = world
+            .world
+            .get::<Body>(entity)
+            .expect("body")
+            .motion
+            .position();
+        (sequences, (end.x - at.x).hypot(end.y - at.y))
+    }
+
+    /// The unstuck's kneel holds the body against the move keys (retail capture `unstuck`: the
+    /// four move keys held from 2.8 s to 8.5 s after the request moved the body 0.3 m); with no
+    /// wait the same keys run.
+    #[test]
+    fn an_unstuck_kneel_holds_the_body_against_the_move_keys() {
+        /// Ten records of a run from a stand cover more than this.
+        const RUN_M: f32 = 0.5;
+        /// The kneel moves the body less than this.
+        const STILL_M: f32 = 0.01;
+        let running = crate::world::tests::running();
+        let (_, kneeling_m) = own_run_while(&running, |travel, _, due_ms| {
+            travel.unstuck_due_ms = Some(due_ms);
+        });
+        let (_, free_m) = own_run_while(&running, |_, _, _| {});
+        assert!(free_m > RUN_M, "the keys run with no wait: {free_m} m");
+        assert!(kneeling_m < STILL_M, "the kneel holds: {kneeling_m} m");
     }
 
     #[test]

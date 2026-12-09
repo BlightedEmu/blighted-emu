@@ -702,6 +702,20 @@ pub struct Intent {
 }
 
 impl Intent {
+    /// This intent with no move: no direction key, stick, jump or dodge; the toggles and the
+    /// held block and walk keys stay.
+    #[must_use]
+    pub const fn without_moves(self) -> Self {
+        Self {
+            forward: 0,
+            right: 0,
+            jump: false,
+            dodge: false,
+            stick: None,
+            ..self
+        }
+    }
+
     /// This intent with the left stick `stick` (`None` at rest): its move replaces the keys',
     /// and its axes stand in for the direction keys where the rules ask for a key (back,
     /// block, dodge): an axis with at least [`STICK_AXIS_SHARE`] of the tilt.
