@@ -90,6 +90,18 @@
             {
               "check": "A settlement well has no solid in the open world collision: not done. At the Prydwen well the server found a step-up onto a small box beside it and played the step-up over and over, so the client's well pull stopped (live 2026-12-08). Why the well's own slice brings no solid: Unknown.",
               "proof": "none"
+            },
+            {
+              "check": "Placed card slices stand where the client shows them (2026-12-09, tests): house plots, crafting station buildings, the settlement station tiers and lights had no solid at their card place; the sim now moves and turns each card's slice to it, as for the trading post.",
+              "proof": "tests"
+            },
+            {
+              "check": "A top too high to step up with open space under it (a supply cart's table, a rail over a deck) stops the body (2026-12-09, tests): before, the body walked on under it and the server pulled the client into it.",
+              "proof": "tests"
+            },
+            {
+              "check": "Open world encounter slices (barrels, carts at quest places) have no solid at their spawner place: not done; no live record proves the client shows them solid.",
+              "proof": "none"
             }
           ]
         },
@@ -206,6 +218,10 @@
             {
               "check": "Nobody has set up a new server from these files alone yet.",
               "proof": "none"
+            },
+            {
+              "check": "Server logs stay under a size cap on the PC and the game VM (2026-12-09, tests): an hourly timer compresses old log sets, deletes the oldest over 4 GB (the three newest stay), rolls a running log over 2 GB and compresses idle client traces.",
+              "proof": "tests"
             }
           ]
         },
@@ -1291,6 +1307,22 @@
             {
               "check": "A body that walks or runs off an edge turns to the keys' way at 50 degrees a second in the fall, as retail (2026-12-09, tests with keyboard and controller). Retail own falls (400 off an edge, keys turned 20 degrees or more): a turn cap of 40 to 50 degrees a second left a mean gap of 10 degrees to retail's way; a turn at once, the server's rule before, 22. Live 2026-12-09: the client's body turned 1.66 degrees a record in a fall, the server took the keys' way at once and landed up to 0.7 m away, so the player was pulled after jumps off stairs and ledges. The rule for a controller stick is inferred from the keys. Test: `a_body_falling_off_an_edge_turns_to_the_keys_at_the_fall_rate_with_keyboard_and_controller`.",
               "proof": "tests"
+            },
+            {
+              "check": "Reading a note or talking keeps a sheathed weapon away; the inventory and prone draw it again (2026-12-09, tests), as retail.",
+              "proof": "tests"
+            },
+            {
+              "check": "A jump goes to the fall about 1.5 s after it starts on retail (230 of 230); ours at 0.5 s: not done (the jump rows and their landing rule are not in the content yet).",
+              "proof": "none"
+            },
+            {
+              "check": "Walking off an edge: ours starts the fall 1 to 4 records before the client; not done (no single retail rule found).",
+              "proof": "none"
+            },
+            {
+              "check": "The fall after a sprint off an edge plays the forward fall; the sprint after a climb plays the sprint, not its start: not done.",
+              "proof": "none"
             }
           ]
         },
@@ -2240,6 +2272,30 @@
             {
               "check": "The musket shot after Powder Burn hits with the Powder Burn damage (2026-12-09, tests on the real tables). Live 2026-12-09: the load armed the shot, the server picked the armed shot, but then sent the plain hip shot's damage, so the ability did nothing.",
               "proof": "tests"
+            },
+            {
+              "check": "The ice and void gauntlets' light, charge and heavy play the plain strafe on the body (2026-12-09, tests): retail never plays the attack strafe there (2,928 of 2,928 retail records); ours did, the client took it over and a held heavy cast a light after it.",
+              "proof": "tests"
+            },
+            {
+              "check": "A fragment step in one state keeps its layer start (2026-12-09, tests): musket and bow reload, ready and aimed shot, as retail does in 1,283 of 1,283 steps.",
+              "proof": "tests"
+            },
+            {
+              "check": "A tag set during a record starts the action that waits on it in that record (2026-12-09, tests): the musket hip aim starts two records after the shot, as retail (27 of 27).",
+              "proof": "tests"
+            },
+            {
+              "check": "The bow hip aim starts one record after the shot on retail (247 of 247); ours starts it a record later: not done (the client rule is Unknown).",
+              "proof": "none"
+            },
+            {
+              "check": "The fire staff flamethrower's heavy aim body rows and the ice wind chill outro's strafe still differ from the client: not done.",
+              "proof": "none"
+            },
+            {
+              "check": "The musket's range is the data's 125 m (2026-12-09, code): retail shots hit up to 94 m; the live shots flew about 61 m.",
+              "proof": "code"
             }
           ]
         },
@@ -4159,6 +4215,10 @@
             {
               "check": "The recall and shrine travel kneel again since the slayer movement engine (2026-12-08, tests): the game's fast travel animation plays as the unstuck kneel, as before the engine. Bug: the engine sent the retail fast travel animation, which the client does not play, over its own kneel. Open: the network icon after a recall is Unknown.",
               "proof": "tests"
+            },
+            {
+              "check": "Inn beds and chairs (2026-12-09, tests): hold E lies down or sits with the object's own animation and a move key gets up; before, the server did not answer the request and the client rubber banded in a stuck animation.",
+              "proof": "tests"
             }
           ]
         },
@@ -5753,7 +5813,7 @@
     }
   ],
   "nextSteps": [
-    "**Live check of the 2026-12-09 evening fixes (tests only):** climb walls and ledges with W held and then sprint (no pull at the start, no fall at the end, the sprint goes on); run off stairs and ledges and turn the camera in the fall (no pull at the landing); spam hatchet aimed throws and bow shots (aim and hip fire); enter the Lost Legacy soul trial. Count the take-overs and pulls with the client trace on.",
+    "**Live check of the 2026-12-09 night fixes (tests only):** hold the ice gauntlet heavy while strafing (no light after the heavy); musket and bow reload, ready and hip fire; lie on an inn bed and get up; read a note and talk with the weapon sheathed (it stays away); walk into a supply cart table and a deck rail (no clip); jump on a deck ramp. Count the take-overs and pulls with the client trace on.",
     "**Live check of the 2026-12-09 afternoon fixes (tests only):** walk into, around and through the Monarch's Bluffs trading post (no fall through the floor, no invisible wall, no walking through walls); press musket R, then shoot a mob (the shot must burn). Count the take-overs with the client trace on.",
     "**Live check of the 2026-12-09 held heavy fix (tests only):** hold the heavy attack with the life staff, fire staff, ice gauntlet and void gauntlet; no light cast may come between two heavies. Count the take-overs with the client trace on.",
     "**Live check of the 2026-12-08 night fixes (tests only):** hold the heavy attack with the life staff, fire staff, ice gauntlet and void gauntlet (no charge step on the held key, no fall back to light attacks); musket stance (`F`) aim with no jerk; musket trap (`Q`) on open ground must land and trigger; unstuck (`H`) with the move keys held (no move); jump onto stone (no rise into it). Count the take-overs with the client trace on.",
@@ -6177,5 +6237,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-09",
-  "lastCommit": "b1b0878a"
+  "lastCommit": "b6a76650"
 }
