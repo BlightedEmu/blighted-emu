@@ -1223,6 +1223,50 @@
             {
               "check": "Open (live 2026-12-08, client trace): after a short sprint the walk stop picks another animation than the client, and some dodges play on the server while the client stands. Causes not read yet.",
               "proof": "none"
+            },
+            {
+              "check": "A held attack key takes no transition clip that has a key lockout (`SingleActivationKeyLockout`); only a new press does, as on the client. This keeps the staff, ice gauntlet, void gauntlet, flail, greatsword and great axe heavy chains in step with the client (2026-12-08, tests).",
+              "proof": "tests"
+            },
+            {
+              "check": "A step that a transition clip starts, whose fragment retail never started, plays in the layer state of the action that started it (the musket stance aim; 2026-12-08, tests).",
+              "proof": "tests"
+            },
+            {
+              "check": "The unstuck kneel holds the body still while the move keys are held, as retail did (2026-12-08, tests).",
+              "proof": "tests"
+            },
+            {
+              "check": "A body in the air lands only on a top near its feet, not on a stone top more than a step above them (2026-12-08, tests).",
+              "proof": "tests"
+            },
+            {
+              "check": "A falling shot that meets no body and no solid comes down on the terrain under its arc, so the musket trap toss lands and places its trap (2026-12-08, tests).",
+              "proof": "tests"
+            },
+            {
+              "check": "Open (live 2026-12-08, client trace): after a bow hip shot the server walks with the hip aim walk and the client goes back to the plain walk in the same frame. Cause not known yet.",
+              "proof": "none"
+            },
+            {
+              "check": "Open (live 2026-12-08, client trace): fast hatchet throws fight with the client's own throw steps (ready, aim, throw), and the server throws on every click. Cause not known yet.",
+              "proof": "none"
+            },
+            {
+              "check": "Open (live 2026-12-08): the musket powder burn plays no animation; its upper-body step has no retail state, and the retail ability row names a number that the current tables do not match.",
+              "proof": "none"
+            },
+            {
+              "check": "Open (live 2026-12-08): the wall grab picks the high mantle where the client picks the low one. The client measures the wall height in code that is not read yet.",
+              "proof": "none"
+            },
+            {
+              "check": "Open (live 2026-12-08): the body can walk through the trading post wall in town. Cause not known yet.",
+              "proof": "none"
+            },
+            {
+              "check": "Open (live 2026-12-08, client trace): after the unstuck and a jump, the server holds a strafe while the client starts a sprint, about 30 take-overs. Cause not known yet.",
+              "proof": "none"
             }
           ]
         },
@@ -5661,6 +5705,7 @@
     }
   ],
   "nextSteps": [
+    "**Live check of the 2026-12-08 night fixes (tests only):** hold the heavy attack with the life staff, fire staff, ice gauntlet and void gauntlet (no charge step on the held key, no fall back to light attacks); musket stance (`F`) aim with no jerk; musket trap (`Q`) on open ground must land and trigger; unstuck (`H`) with the move keys held (no move); jump onto stone (no rise into it). Count the take-overs with the client trace on.",
     "**Live check of the 2026-12-08 evening movement fixes (tests only):** in town, sprint, jump, dodge and use abilities with the client trace on. Dodge out of a sprint (the sprint must come back with no snap), stand at a crafting station and walk away, and climb the town wall. Then count the take-overs again against the 777 of the 2026-12-08 play.",
     "**Live check of the town wall climb (2026-12-08, tests only):** sprint into the town wall that pulled the player back. The climb must start with no jump, the hands must not reach too high, and after the landing the sprint must go on with W held (no stuck run start).",
     "**Retail bot: a window it can judge.** The retail bot (`retail-bot run`) sends a recorded retail play as it was sent and sets our server's answers against retail's. Its first live run (2026-12-08) could not be judged: the slayer layers differ at the start and no game master command sets them. Next: pick a retail window that starts idle, or add a game master command that sets the start state, then run it and read the first difference.",
@@ -5766,6 +5811,7 @@
     "**Anti-cheat, next steps.**\n\n- Deploy order: global migration 0011 and world migrations 0050 to 0052, then the sims, director and social service, then the admin site, then its `[staff]` config section.\n- Live check: use a teleporter, check in at an inn, open town storage and move items, respawn at a shrine, and fight as normal; each must still work.\n- Send a player report from the game client and look at it on the admin site staff page.\n- Test the flag score with bots on a bad connection."
   ],
   "done": [
+    "Night fixes (2026-12-08, tests): a held attack key no longer takes key-locked steps, the musket stance aim keeps its upper-body state, the unstuck kneel holds the body, a body in the air lands only near its feet, and the musket trap toss lands on open ground. The rain of arrows hits once in the game data; it has no damage over time.",
     "Retail bot (2026-12-08, tests and one live run): `retail-bot` sends a recorded retail play to our server as it was sent and judges our answers against retail's. The old test bot parts that followed the server's own movement, and the `sim live-replay` tool, are removed. Their scores are not proof.",
     "Game pad strafe (2026-12-08, tests): with the pad's strafe camera option on and a drawn weapon, the stick now strafes as the keys do, so a side sprint reversed after a short stop plays the sprint 180 turn.",
     "Chat wait setting (2026-12-08, tests): the 72 hour chat wait for new accounts is now `chat_probation_hours` in `config/world-director.toml`, with a comment that says what it does. The default 0 turns it off; 72 gives the retail wait. Staff never wait.",
@@ -6075,5 +6121,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-08",
-  "lastCommit": "fba8cf89"
+  "lastCommit": "bbedfa72"
 }
