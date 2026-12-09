@@ -1275,6 +1275,22 @@
             {
               "check": "The client patch leaves the client's own place correction limits at retail's: 0.01 m while moving, 0.3 m over the ground at rest (2026-12-09, tests). The 0.5 m limits of 2026-12-01 did not stop the cast and sheathe restarts and hid smaller gaps; they are gone. The server's `player pull` log line uses the retail rule, so every gap the retail client corrects shows.",
               "proof": "tests"
+            },
+            {
+              "check": "Open: after a climb with the forward key held, the client sprints and the server runs a strafe start; the client then restarts its sprint start each record and the server takes it over each time, so the player stands in the sprint start pose until the key is let go (live 2026-12-09). Which condition keeps the server's sprint off is not known yet.",
+              "proof": "none"
+            },
+            {
+              "check": "Open: at a town wall the client stopped about 0.8 m before the wall's face and the server walked on to the face; from its lower and nearer place the server picked the high climb where the client picked the low one (live 2026-12-09). What stopped the client is not in the server's level collision.",
+              "proof": "none"
+            },
+            {
+              "check": "Open: the watchtower tents of Monarch's Bluffs are solid for the server and the client's jumps pass through them, so the server pulls the player back (live 2026-12-09). Which collision layer the client leaves out is not known yet.",
+              "proof": "none"
+            },
+            {
+              "check": "Open: closing a campfire's crafting menu leaves the server's player crouched (live 2026-12-09). The camp station `Camp1` has no animation tag in the station table, so the server plays the crafting loop's default version, which sets crouch; the client stood. The tag the client uses is not known yet.",
+              "proof": "none"
             }
           ]
         },
@@ -2204,6 +2220,18 @@
             {
               "check": "A flying spell (the life staff's light orb and the other projectile spells) flies to the point under the crosshair, as arrows and bullets do (2026-12-08, tests with the live numbers). Before, it flew along the camera's angles from the body's middle and hit the floor 8 m out, short of a mob 14.7 m away. A shot that touches a body before the floor now stops at the body.",
               "proof": "tests"
+            },
+            {
+              "check": "A held staff or gauntlet heavy casts no light between heavies (2026-12-09, tests on the real tables, keyboard and controller). Live 2026-12-09: with the key held, the server ended the life staff's heavy cast one record before the client and started the next charge in the cast's last record, where the client rests its upper body one record first; the client took over, lost the held key for one record and cast a light. Now an action's own end reads its time at the start of the record, and an upper-body action that ends stops after the record's queue.",
+              "proof": "tests"
+            },
+            {
+              "check": "Open: the ice gauntlet's heavy started one record later on the client than on the server in one live hold (2026-12-09); the cause is not known yet.",
+              "proof": "none"
+            },
+            {
+              "check": "Open: Musket R (Powder Burn) shows no animation, the bow twitches when the left button is spammed, and the hatchet's throw release glitches in the hand (live 2026-12-09); not looked at yet.",
+              "proof": "none"
             }
           ]
         },
@@ -5713,6 +5741,7 @@
     }
   ],
   "nextSteps": [
+    "**Live check of the 2026-12-09 held heavy fix (tests only):** hold the heavy attack with the life staff, fire staff, ice gauntlet and void gauntlet; no light cast may come between two heavies. Count the take-overs with the client trace on.",
     "**Live check of the 2026-12-08 night fixes (tests only):** hold the heavy attack with the life staff, fire staff, ice gauntlet and void gauntlet (no charge step on the held key, no fall back to light attacks); musket stance (`F`) aim with no jerk; musket trap (`Q`) on open ground must land and trigger; unstuck (`H`) with the move keys held (no move); jump onto stone (no rise into it). Count the take-overs with the client trace on.",
     "**Live check of the 2026-12-08 evening movement fixes (tests only):** in town, sprint, jump, dodge and use abilities with the client trace on. Dodge out of a sprint (the sprint must come back with no snap), stand at a crafting station and walk away, and climb the town wall. Then count the take-overs again against the 777 of the 2026-12-08 play.",
     "**Live check of the town wall climb (2026-12-08, tests only):** sprint into the town wall that pulled the player back. The climb must start with no jump, the hands must not reach too high, and after the landing the sprint must go on with W held (no stuck run start).",
@@ -5819,6 +5848,7 @@
     "**Anti-cheat, next steps.**\n\n- Deploy order: global migration 0011 and world migrations 0050 to 0052, then the sims, director and social service, then the admin site, then its `[staff]` config section.\n- Live check: use a teleporter, check in at an inn, open town storage and move items, respawn at a shrine, and fight as normal; each must still work.\n- Send a player report from the game client and look at it on the admin site staff page.\n- Test the flag score with bots on a bad connection."
   ],
   "done": [
+    "Held heavy casts (2026-12-09, tests): a staff or gauntlet heavy held from its press no longer casts a light between heavies. The server ended the life staff's heavy one record early and started the next charge in the cast's last record; the client rests its upper body one record first, took over and lost the held key.",
     "Retail correction limits back (2026-12-09, tests): the client patch no longer raises the client's own place correction limits to 0.5 m, and the server's pull log uses the retail client's rule (0.01 m while moving, 0.3 m at rest). Live traces from 2026-12-01 to 2026-12-09 come from a client with the 0.5 m limits.",
     "Night fixes (2026-12-08, tests): a held attack key no longer takes key-locked steps, the musket stance aim keeps its upper-body state, the unstuck kneel holds the body, a body in the air lands only near its feet, and the musket trap toss lands on open ground. The rain of arrows hits once in the game data; it has no damage over time.",
     "Retail bot (2026-12-08, tests and one live run): `retail-bot` sends a recorded retail play to our server as it was sent and judges our answers against retail's. The old test bot parts that followed the server's own movement, and the `sim live-replay` tool, are removed. Their scores are not proof.",
@@ -6130,5 +6160,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-09",
-  "lastCommit": "78d9dcc5"
+  "lastCommit": "b1b0878a"
 }
