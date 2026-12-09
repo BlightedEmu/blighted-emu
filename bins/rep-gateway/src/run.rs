@@ -15,6 +15,7 @@ use nw_login::store::StoreError;
 use nw_login::valkey::Valkey;
 
 use crate::config::{GatewayConfig, GatewayConfigError, load_gateway_config};
+use crate::ledger::ClientLedgers;
 use crate::server::{Gateway, serve as serve_udp, with_round_trip_buckets};
 use crate::workers::{ConnectionCount, bind_workers};
 use crate::world::BusWorld;
@@ -67,6 +68,15 @@ pub enum RunError {
     /// No random bytes for the cookie secret.
     #[error("no random bytes: {0}")]
     Random(getrandom::Error),
+    /// The client ledger folder cannot be made.
+    #[error("client ledger folder {path} failed")]
+    ClientLedgers {
+        /// Folder.
+        path: String,
+        /// Cause.
+        #[source]
+        source: std::io::Error,
+    },
 }
 
 fn read_file(path: &Path) -> Result<Vec<u8>, RunError> {
@@ -121,6 +131,19 @@ async fn serve_async(config: GatewayConfig, key: SigningKey) -> Result<(), RunEr
         workers = config.workers,
         "serving UDP"
     );
+    let client_ledgers = config
+        .client_ledger_dir
+        .as_deref()
+        .map(|dir| {
+            ClientLedgers::create(dir).map_err(|source| RunError::ClientLedgers {
+                path: dir.display().to_string(),
+                source,
+            })
+        })
+        .transpose()?;
+    if let Some(dir) = &config.client_ledger_dir {
+        tracing::info!(dir = %dir.display(), "client ledgers on");
+    }
     let gateway = Gateway {
         dtls: Arc::new(dtls),
         store,
@@ -131,6 +154,7 @@ async fn serve_async(config: GatewayConfig, key: SigningKey) -> Result<(), RunEr
         limits: config.worker_limits(),
         connections: ConnectionCount::new(config.limits.max_connections),
         world,
+        client_ledgers,
     };
     let mut workers = tokio::task::JoinSet::new();
     for (worker, (socket, events)) in (0_u16..).zip(sockets.into_iter().zip(events)) {

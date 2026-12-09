@@ -63,6 +63,11 @@ pub struct GatewayConfig {
     pub max_resumes_in_flight: usize,
     /// Connection limits and timers; the counts are shared out over the workers.
     pub limits: GatewayLimits,
+    /// The client ledger switch: when set, each connection writes its plain carrier datagrams
+    /// to its own capture ledger in this folder ([`crate::ledger`]). Not set (the default): no
+    /// ledger.
+    #[serde(default)]
+    pub client_ledger_dir: Option<PathBuf>,
 }
 
 /// `[limits]`.
@@ -167,6 +172,13 @@ impl GatewayConfig {
         if self.max_resumes_in_flight == 0 {
             return invalid("max_resumes_in_flight", "must be above 0");
         }
+        if self
+            .client_ledger_dir
+            .as_ref()
+            .is_some_and(|dir| dir.as_os_str().is_empty())
+        {
+            return invalid("client_ledger_dir", "must not be empty when set");
+        }
         Ok(())
     }
 
@@ -219,6 +231,7 @@ pub(crate) mod tests {
     fn committed_example_config_is_valid() {
         let config = committed();
         assert_eq!(config.limits.ping_interval_ms, 1000);
+        assert_eq!(config.client_ledger_dir, None, "the client ledgers are off");
         assert_eq!(config.peer_settings().mtu, config.mtu);
         let link = config.world_link();
         assert_eq!(link.world_id, config.world_id);
@@ -277,5 +290,14 @@ pub(crate) mod tests {
         let mut config = committed();
         config.udp_buffer_bytes = 0;
         assert!(config.validate().is_err());
+        let mut config = committed();
+        config.client_ledger_dir = Some(PathBuf::new());
+        assert!(matches!(
+            config.validate(),
+            Err(GatewayConfigError::Invalid {
+                key: "client_ledger_dir",
+                ..
+            })
+        ));
     }
 }

@@ -8,7 +8,7 @@
 #
 # Any key here can also be set with an environment variable: NW_GATEWAY_ and the key in
 # capitals. Join the keys of a section with "__", for example
-# NW_GATEWAY_LIMITS__MAX_CONNECTIONS=500. Every key is required.
+# NW_GATEWAY_LIMITS__MAX_CONNECTIONS=500. Every key is required, except client_ledger_dir.
 
 # The public UDP address and port. Players must reach it. The rep_address of this world's
 # [[world]] in config/edge.toml must point here, with the public IP address of this machine.
@@ -56,6 +56,12 @@ udp_buffer_bytes = 4194304
 # The most players of a lost sim that may wait at one time for the director to move them to
 # another sim.
 max_resumes_in_flight = 64
+# The client ledgers, for tests only. When set, each connection writes all its game packets
+# (after decryption) to its own file in this folder, in the capture ledger format:
+# <start time in ms>-<connection id>.ledger.bin. The files hold the player's messages: keep the
+# folder in local-data/ and never put it in git. Not set: no file. Leave it unset on a public
+# server. To turn it on for one run, set NW_GATEWAY_CLIENT_LEDGER_DIR.
+# client_ledger_dir = "local-data/scratch-work/client-ledgers"
 
 # Limits that keep the gateway safe from too much traffic.
 [limits]

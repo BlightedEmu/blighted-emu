@@ -14,6 +14,7 @@ hex.workspace = true
 metrics.workspace = true
 metrics-exporter-prometheus = { workspace = true, features = ["http-listener"] }
 nw-bus.workspace = true
+nw-capture.workspace = true
 nw-carrier.workspace = true
 nw-common.workspace = true
 nw-dtls.workspace = true
@@ -32,7 +33,7 @@ nw-content.workspace = true
 nw-db = { workspace = true, features = ["test-util"] }
 nw-login = { workspace = true, features = ["test-util"] }
 nw-messages.workspace = true
-nw-rep-client.workspace = true
+nw-rep-client = { workspace = true, features = ["test-util"] }
 nw-sim-core = { workspace = true, features = ["test-util"] }
 nw-testclient.workspace = true
 reqwest.workspace = true

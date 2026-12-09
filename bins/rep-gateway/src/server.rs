@@ -23,6 +23,7 @@ use uuid::Uuid;
 
 use crate::config::GatewayLimits;
 use crate::events::EventReceiver;
+use crate::ledger::ClientLedgers;
 use crate::peer::{Peer, PeerError, PeerEvent, PeerSettings};
 use crate::registration::{Admission, Refusal, TicketClaims, check_ticket};
 use crate::workers::{ConnectionCount, first_connection};
@@ -123,6 +124,8 @@ pub struct Gateway<Q, W> {
     pub connections: ConnectionCount,
     /// The world the players join.
     pub world: W,
+    /// The client ledgers, when the switch is on.
+    pub client_ledgers: Option<ClientLedgers>,
 }
 
 /// A ticket check result for one connection: address, connection id, result.
@@ -277,14 +280,23 @@ impl<Q: QueueStore, W: World> Loop<Q, W> {
                 return;
             }
         };
+        let peer = Peer::new(
+            self.next_connection,
+            session,
+            self.gateway.peer_settings,
+            now,
+        );
+        let ledger = self
+            .gateway
+            .client_ledgers
+            .as_ref()
+            .and_then(|ledgers| ledgers.open(self.next_connection));
         self.peers.insert(
             address,
-            Peer::new(
-                self.next_connection,
-                session,
-                self.gateway.peer_settings,
-                now,
-            ),
+            match ledger {
+                Some(ledger) => peer.with_ledger(ledger),
+                None => peer,
+            },
         );
         self.connections.insert(self.next_connection, address);
         self.next_connection += 1;
@@ -627,6 +639,18 @@ pub(crate) mod tests {
         world: W,
         events: Vec<EventReceiver>,
     ) -> SocketAddr {
+        spawn_recording_workers(store, world_id, limits, world, events, None).await
+    }
+
+    /// [`spawn_workers`] with the client ledgers `client_ledgers`.
+    async fn spawn_recording_workers<Q: QueueStore, W: World>(
+        store: Q,
+        world_id: Uuid,
+        limits: GatewayLimits,
+        world: W,
+        events: Vec<EventReceiver>,
+        client_ledgers: Option<ClientLedgers>,
+    ) -> SocketAddr {
         let gateway = Gateway {
             dtls: Arc::new(
                 DtlsServerConfig::new(&IDENTITY.certificate_pem, &IDENTITY.private_key_pem, SECRET)
@@ -646,6 +670,7 @@ pub(crate) mod tests {
             connections: ConnectionCount::new(limits.max_connections),
             limits,
             world,
+            client_ledgers,
         };
         let loopback = LOOPBACK.parse().expect("address");
         let sockets = bind_workers(loopback, events.len(), TEST_BUFFER_BYTES).expect("bind");
@@ -673,6 +698,36 @@ pub(crate) mod tests {
         limits: GatewayLimits,
         (world, events): (TestWorld, EventReceiver),
     ) -> (SocketAddr, LoginToken) {
+        let (world_id, store, token) = live_ticket();
+        (
+            spawn_gateway(store, world_id, limits, world, events).await,
+            token,
+        )
+    }
+
+    /// [`start_with`] the client ledgers `client_ledgers`.
+    async fn start_recording(
+        limits: GatewayLimits,
+        (world, events): (TestWorld, EventReceiver),
+        client_ledgers: ClientLedgers,
+    ) -> (SocketAddr, LoginToken) {
+        let (world_id, store, token) = live_ticket();
+        (
+            spawn_recording_workers(
+                store,
+                world_id,
+                limits,
+                world,
+                vec![events],
+                Some(client_ledgers),
+            )
+            .await,
+            token,
+        )
+    }
+
+    /// A new world id, a store with one live ticket for it, and the token of that ticket.
+    fn live_ticket() -> (Uuid, Records, LoginToken) {
         let world_id = Uuid::new_v4();
         let record = EntryRecord {
             ticket_id: Uuid::new_v4().to_string(),
@@ -693,10 +748,7 @@ pub(crate) mod tests {
             .lock()
             .expect("lock")
             .insert(record.ticket_id.clone(), record);
-        (
-            spawn_gateway(store, world_id, limits, world, events).await,
-            token,
-        )
+        (world_id, store, token)
     }
 
     /// [`start_with`] an accepting world.
@@ -749,6 +801,36 @@ pub(crate) mod tests {
             .expect("again");
         assert_eq!(again.status, Some(REGISTRATION_STATUS_REFUSED));
         assert!(again.closed_by_server);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn each_connection_writes_its_own_client_ledger_when_the_switch_is_on() {
+        let dir = tempfile::tempdir().expect("dir");
+        let ledgers = ClientLedgers::create(dir.path()).expect("ledgers");
+        let (gateway, token) = start_recording(LIMITS, accepting(), ledgers).await;
+        for _ in 0..2 {
+            run_rep(gateway, client(token.clone()), Hold::For(HOLD), WAIT)
+                .await
+                .expect("run");
+        }
+        let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(dir.path())
+            .expect("list")
+            .map(|entry| entry.expect("entry").path())
+            .collect();
+        files.sort();
+        assert_eq!(files.len(), 2, "{files:?}");
+        let mut contexts = Vec::new();
+        for file in &files {
+            let bytes = std::fs::read(file).expect("read");
+            let spans = nw_capture::connections(&bytes).expect("connections");
+            assert_eq!(spans.len(), 1, "{}", file.display());
+            let records = nw_capture::parse_ledger(&bytes).expect("parse");
+            for direction in [nw_capture::CLIENT_TO_SERVER, nw_capture::SERVER_TO_CLIENT] {
+                assert!(records.iter().any(|record| record.direction == direction));
+            }
+            contexts.push(spans[0].id.context);
+        }
+        assert_ne!(contexts[0], contexts[1], "one context per connection");
     }
 
     #[tokio::test(flavor = "multi_thread")]

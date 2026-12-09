@@ -10,6 +10,7 @@
 use std::collections::VecDeque;
 use std::time::SystemTime;
 
+use nw_capture::{CLIENT_TO_SERVER, SERVER_TO_CLIENT};
 use nw_carrier::{
     CarrierError, Connection, ConnectionState, Event, MESSAGE_CHANNEL, Message, ReceiveLimits,
 };
@@ -22,6 +23,7 @@ use nw_reflect::{
 };
 use thiserror::Error;
 
+use crate::ledger::ConnectionLedger;
 use crate::registration::{Admission, Refusal, TicketClaims, response};
 
 /// Length of the rate window.
@@ -162,6 +164,8 @@ pub struct Peer {
     window_start_ms: u64,
     window_count: u32,
     held: Vec<HeldMessages>,
+    /// The client ledger of this connection, when the switch is on.
+    ledger: Option<ConnectionLedger>,
 }
 
 impl Peer {
@@ -182,6 +186,32 @@ impl Peer {
             window_start_ms: now_ms,
             window_count: 0,
             held: Vec::new(),
+            ledger: None,
+        }
+    }
+
+    /// This connection with every plain carrier datagram written to `ledger`: the client's
+    /// after DTLS decryption, the gateway's before DTLS encryption.
+    #[must_use]
+    pub fn with_ledger(mut self, ledger: ConnectionLedger) -> Self {
+        self.ledger = Some(ledger);
+        self
+    }
+
+    /// Whether the connection still writes its ledger (a write error stops it; the connection
+    /// goes on).
+    pub fn records_ledger(&self) -> bool {
+        self.ledger.is_some()
+    }
+
+    /// Runs `write` on the ledger, when there is one. A write error stops the ledger.
+    fn write_ledger(&mut self, write: impl FnOnce(&mut ConnectionLedger) -> std::io::Result<()>) {
+        let Some(ledger) = &mut self.ledger else {
+            return;
+        };
+        if let Err(error) = write(ledger) {
+            tracing::warn!(connection = self.id, %error, "the client ledger stops");
+            self.ledger = None;
         }
     }
 
@@ -235,6 +265,7 @@ impl Peer {
         }
         let mut events = Vec::new();
         for plaintext in plaintexts {
+            self.write_ledger(|ledger| ledger.record(CLIENT_TO_SERVER, &plaintext));
             for event in self.carrier.receive(now_ms, &plaintext)? {
                 match event {
                     Event::Message(message) => {
@@ -443,9 +474,11 @@ impl Peer {
         }
         if self.dtls.is_established() {
             for datagram in self.carrier.poll(now_ms)? {
+                self.write_ledger(|ledger| ledger.record(SERVER_TO_CLIENT, &datagram));
                 self.dtls.send(&datagram)?;
             }
         }
+        self.write_ledger(ConnectionLedger::flush);
         Ok(self.dtls.take_transmit())
     }
 }
@@ -460,6 +493,7 @@ mod tests {
     };
     use nw_reflect::LoginToken;
     use nw_rep_client::rep::{RepClient, RepEvent};
+    use nw_rep_client::test_support::SharedBuffer;
 
     use super::*;
 
@@ -911,6 +945,98 @@ mod tests {
                 .any(|event| matches!(event, RepEvent::Closed { .. }))
         );
         assert!(peer.is_finished());
+    }
+
+    /// A ledger output that refuses every write.
+    struct Broken;
+
+    impl std::io::Write for Broken {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("disk full"))
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The datagrams of one direction of a ledger, in order.
+    fn ledger_datagrams(bytes: &[u8], direction: u32) -> Vec<Vec<u8>> {
+        nw_capture::parse_ledger(bytes)
+            .expect("ledger")
+            .iter()
+            .filter(|record| record.direction == direction)
+            .map(|record| record.datagram.to_vec())
+            .collect()
+    }
+
+    #[test]
+    fn the_peer_ledger_holds_what_the_client_sent_and_got() {
+        let (client, peer) = sides(SETTINGS);
+        let client_out = SharedBuffer::default();
+        let peer_out = SharedBuffer::default();
+        let mut client =
+            client.with_ledger(nw_capture::LedgerWriter::new(Box::new(client_out.clone())));
+        let mut peer = peer.with_ledger(ConnectionLedger::new(
+            CONNECTION_ID,
+            Box::new(peer_out.clone()),
+        ));
+        let entry = record();
+        let (_, _, now) = run(&mut client, &mut peer, START_MS, Ok(entry), |events| {
+            events.contains(&RepEvent::Pinged)
+        });
+        client
+            .send_message(INPUT_CHANNEL, false, INPUT_TYPE_INDEX, BODY.to_vec())
+            .expect("send");
+        let (_, peer_events, _) = run(&mut client, &mut peer, now, Ok(entry), |_| false);
+        assert!(
+            peer_events
+                .iter()
+                .any(|event| matches!(event, PeerEvent::ClientMessage { .. }))
+        );
+        assert!(peer.records_ledger());
+        let client_bytes = client_out.bytes();
+        let peer_bytes = peer_out.bytes();
+        for direction in [CLIENT_TO_SERVER, SERVER_TO_CLIENT] {
+            let ours = ledger_datagrams(&peer_bytes, direction);
+            assert!(!ours.is_empty(), "direction {direction}");
+            assert_eq!(ours, ledger_datagrams(&client_bytes, direction));
+        }
+        let spans = nw_capture::connections(&peer_bytes).expect("connections");
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].id.context, CONNECTION_ID);
+        let read = nw_capture::connection_messages(&peer_bytes, spans[0].id).expect("messages");
+        assert!(read.failures.is_empty());
+        let sent: Vec<Option<u64>> = read
+            .messages
+            .iter()
+            .filter(|message| message.direction == CLIENT_TO_SERVER)
+            .map(|message| {
+                let client = decode_client_message(&message.payload).expect("client message");
+                Envelope::decode(client.envelope)
+                    .expect("envelope")
+                    .type_index()
+            })
+            .collect();
+        assert_eq!(
+            sent.first(),
+            Some(&Some(REGISTRATION_REQUEST_V3_MSG_TYPE_INDEX))
+        );
+        assert!(sent.contains(&Some(INPUT_TYPE_INDEX)));
+    }
+
+    #[test]
+    fn a_ledger_that_cannot_write_stops_and_the_connection_goes_on() {
+        let (mut client, peer) = sides(SETTINGS);
+        let mut peer = peer.with_ledger(ConnectionLedger::new(CONNECTION_ID, Box::new(Broken)));
+        assert!(peer.records_ledger());
+        let entry = record();
+        let (events, _, _) = run(&mut client, &mut peer, START_MS, Ok(entry), |events| {
+            events.contains(&RepEvent::Pinged)
+        });
+        assert!(!peer.records_ledger());
+        assert_eq!(status(&events), Some(REGISTRATION_STATUS_AUTHORIZED));
+        assert!(peer.is_registered());
     }
 
     #[test]
