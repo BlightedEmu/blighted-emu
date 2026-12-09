@@ -821,11 +821,21 @@ pub(super) fn ground_along(
     range_m: f32,
     ground: impl Fn(f32, f32) -> Option<f32>,
 ) -> Option<f32> {
+    ground_along_path(range_m, ground, |along_m| point_on(from, line, along_m))
+}
+
+/// How far along `path` (the place `along_m` metres along it, in the ground plane) the ground
+/// is met within `range_m`, in steps of [`GROUND_STEP_M`]; `None` when the path stays above it.
+pub(super) fn ground_along_path(
+    range_m: f32,
+    ground: impl Fn(f32, f32) -> Option<f32>,
+    path: impl Fn(f32) -> Position,
+) -> Option<f32> {
     let steps = (range_m / GROUND_STEP_M).ceil() as u32;
     (1..=steps)
         .map(|step| (step as f32 * GROUND_STEP_M).min(range_m))
         .find(|along| {
-            let at = point_on(from, line, *along);
+            let at = path(*along);
             ground(at.x, at.y).is_some_and(|height| at.z <= height)
         })
 }

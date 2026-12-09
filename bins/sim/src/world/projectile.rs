@@ -45,7 +45,7 @@ use super::SimWorld;
 use super::attack::{Aim, Pace};
 use super::hit_shape::PLAYER_CAPSULE;
 use super::mob_timeline::yaw_toward;
-use super::turrets::{GROUND_STEP_M, body_on_line, ground_along, point_on};
+use super::turrets::{GROUND_STEP_M, body_on_line, ground_along_path, point_on};
 use crate::combat::{AttackOutcome, AttackRefusal};
 use crate::mobs::{Capsule, spawn_index};
 
@@ -305,9 +305,37 @@ pub(super) fn muzzle_of(from: Position) -> Position {
     }
 }
 
+/// How far along `path` (the place `along_m` metres along it, in the ground plane) it enters
+/// the terrain within `range_m`: the walk ([`ground_along_path`]) finds the step under the
+/// terrain, and halving the step before it finds the entry point; `None` when the path stays
+/// above it.
+fn terrain_entry_along(
+    ground: &dyn Ground,
+    range_m: f32,
+    path: impl Fn(f32) -> Position,
+) -> Option<f32> {
+    let under = |along_m: f32| {
+        let at = path(along_m);
+        ground
+            .height_at(at.x, at.y)
+            .is_some_and(|height| at.z <= height)
+    };
+    let along_m = ground_along_path(range_m, |x, y| ground.height_at(x, y), &path)?;
+    let (mut above_m, mut below_m) = ((along_m - GROUND_STEP_M).max(0.0), along_m);
+    for _ in 0..TERRAIN_HALVINGS {
+        let middle_m = (above_m + below_m) * HALF;
+        if under(middle_m) {
+            below_m = middle_m;
+        } else {
+            above_m = middle_m;
+        }
+    }
+    Some(below_m)
+}
+
 /// Where the look of a camera at `camera` along `look` first meets the level within
 /// `range_m` of the camera: a solid of its structures ([`Ground::first_solid`]) or the terrain
-/// ([`ground_along`]), whichever is nearer; `None` when it meets neither. The one rule for the
+/// ([`terrain_entry_along`]), whichever is nearer; `None` when it meets neither. The one rule for the
 /// level under the crosshair: the shots' point ([`SimWorld::crosshair_point`]) and the area
 /// spells' place ([`super::abilities`]) both take it.
 pub(super) fn look_meets_level(
@@ -318,26 +346,8 @@ pub(super) fn look_meets_level(
 ) -> Option<Position> {
     let end = point_on(camera, look, range_m);
     let solid = ground.first_solid(camera, end).map(|(at, _)| at);
-    let under = |along_m: f32| {
-        let at = point_on(camera, look, along_m);
-        ground
-            .height_at(at.x, at.y)
-            .is_some_and(|height| at.z <= height)
-    };
-    let terrain =
-        ground_along(camera, look, range_m, |x, y| ground.height_at(x, y)).map(|along_m| {
-            // The walk's step under the terrain: halve the step before it to the entry point.
-            let (mut above_m, mut below_m) = ((along_m - GROUND_STEP_M).max(0.0), along_m);
-            for _ in 0..TERRAIN_HALVINGS {
-                let middle_m = (above_m + below_m) * HALF;
-                if under(middle_m) {
-                    below_m = middle_m;
-                } else {
-                    above_m = middle_m;
-                }
-            }
-            point_on(camera, look, below_m)
-        });
+    let terrain = terrain_entry_along(ground, range_m, |along_m| point_on(camera, look, along_m))
+        .map(|along_m| point_on(camera, look, along_m));
     let from_camera = |at: &Position| {
         let (dx, dy, dz) = (at.x - camera.x, at.y - camera.y, at.z - camera.z);
         dx * dx + dy * dy + dz * dz
@@ -503,9 +513,30 @@ impl SimWorld {
                 flight_s: flight_time_to(shot, stop.along_m),
             };
         }
-        body.map_or(ShotEnd::Free, |(target, flight_s, _)| ShotEnd::Body {
-            target,
-            flight_s,
+        if let Some(body) = body {
+            let (target, flight_s, _) = body;
+            return ShotEnd::Body { target, flight_s };
+        }
+        // A projectile that meets nothing comes down on the terrain along its arc: the level
+        // stop sees only the structures' solids. Observed (live 2026-12-09 02:07:24 and
+        // 02:08:11 UTC): two musket trap tosses (20 m/s, fall 20 m/s², 4 s) over open ground
+        // ended nowhere, and no trap landed.
+        if shot.flight.is_none() {
+            return ShotEnd::Free;
+        }
+        terrain_entry_along(self.ground.as_ref(), way_m, |along_m| {
+            point_along(shot, muzzle, aim, along_m)
+        })
+        .map_or(ShotEnd::Free, |along_m| {
+            let at = point_along(shot, muzzle, aim, along_m);
+            ShotEnd::Level {
+                stop: LevelStop {
+                    at,
+                    along_m,
+                    entity: None,
+                },
+                flight_s: flight_time_to(shot, along_m),
+            }
         })
     }
 
@@ -1098,6 +1129,52 @@ pub(super) mod tests {
             world.shot_stop(&short, (FROM, NORTH), None, &[]),
             ShotEnd::Free,
             "the wall is beyond its reach"
+        );
+    }
+
+    /// The speed and the fall of [`TOSS`].
+    const TOSS_SPEED_MPS: f32 = 20.0;
+    const TOSS_FALL_MPS2: f32 = 20.0;
+    /// The musket's trap toss (`Musket_Trap_Toss_DMG`: 100 m, radius 0.33; 20 m/s, fall
+    /// 20 m/s², 4 s).
+    const TOSS: Shot = Shot::projectile(
+        100.0,
+        0.33,
+        Flight {
+            base_speed_mps: TOSS_SPEED_MPS,
+            extra_speed_mps: 0.0,
+            time_for_max_speed_s: 0.1,
+            gravity_mps2: TOSS_FALL_MPS2,
+            lifetime_s: 4.0,
+        },
+    );
+
+    /// A falling shot that meets no body and no solid comes down on the terrain under its arc
+    /// (live 2026-12-09: two trap tosses over open ground ended nowhere and placed no trap); a
+    /// level one that stays over the terrain ends nowhere.
+    #[test]
+    fn a_falling_shot_that_meets_nothing_ends_on_the_terrain_under_its_arc() {
+        let world = wall_world();
+        let south = AimLine {
+            yaw: std::f32::consts::PI,
+            pitch: 0.0,
+        };
+        let ShotEnd::Level { stop, flight_s } = world.shot_stop(&TOSS, (FROM, south), None, &[])
+        else {
+            panic!("the toss lands");
+        };
+        assert_eq!(stop.entity, None, "on the terrain: {stop:?}");
+        assert!(stop.at.z.abs() < 0.01, "at the terrain's height: {stop:?}");
+        let fall_s = (2.0 * muzzle_of(FROM).z / TOSS_FALL_MPS2).sqrt();
+        assert!((flight_s - fall_s).abs() < 0.01, "{flight_s} s");
+        assert!(
+            (stop.along_m - TOSS_SPEED_MPS * fall_s).abs() < 0.1,
+            "{stop:?}"
+        );
+        assert_eq!(
+            world.shot_stop(&BOLT, (FROM, south), None, &[]),
+            ShotEnd::Free,
+            "the bolt does not fall"
         );
     }
 
