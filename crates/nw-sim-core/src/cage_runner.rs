@@ -165,6 +165,12 @@ const ALIAS_STATUS_TEST: &str = "IfAliasStatus";
 /// The grid alias of the aim actions (the hatchet's `Hatchet_AimThrow_SubState` aim layer, state
 /// 45).
 const AIM_ALIAS: &str = "Aim";
+/// The grid alias of the upper-body attacks (the gauntlets' and staffs' light, charge and heavy,
+/// the void gauntlet's abilities).
+const UPPER_BODY_ATTACK_ALIAS: &str = "UpperBodyAttack";
+/// The tag the attack actions set as they start and take off at their `CanTransition` marker
+/// or as they stop.
+const ATTACK_ACTION_TAG: &str = "AttackAction";
 /// The fragments whose sequences the client plays for an action's fragment, by the action's
 /// fragment. Observed: the jump actions (`playeractions_traversal.actionlist`) name `Jump` and
 /// `Jump_Diagonal`, and no game data file names `JumpV2` in place of them; yet the retail census
@@ -3290,14 +3296,19 @@ impl CageRunner {
     /// Step 5: the layers that play. Each running action plays the row and the sequence of the
     /// tag state, or the ones it played in the record before while none holds
     /// ([`Self::row_index`]), and keeps them for the record after ([`Running::row`],
-    /// [`Running::sequence`]).
+    /// [`Running::sequence`]); the body layer reads the tag state of [`Self::body_row_tags`].
     fn layers(&self, state: &mut RunnerState, frame: &CageFrame<'_>) -> Vec<LayerPlay> {
         let drawn_frame = Self::drawn_hand_frame(state, frame);
         let frame = drawn_frame.as_ref().unwrap_or(frame);
-        let tags = self.tag_state(&state.tags, &state.frame_tags_out, frame);
+        let all_tags = self.tag_state(&state.tags, &state.frame_tags_out, frame);
+        let body_tags = self.body_row_tags(&state.running, &all_tags);
         let mut plays: Vec<LayerPlay> = Vec::new();
         for running in &mut state.running {
-            running.row = self.row_index(running.entry, &running.fragment, &tags, running.row);
+            let on_body = self
+                .slayer_state(running)
+                .is_some_and(|(layer, _)| layer == BODY_LAYER);
+            let tags = if on_body { &body_tags } else { &all_tags };
+            running.row = self.row_index(running.entry, &running.fragment, tags, running.row);
             // An asking action shows the fragment its transition clip asked for ([`TransitionAsk`]).
             let shown = state
                 .transition_asks
@@ -3306,7 +3317,7 @@ impl CageRunner {
                 .map_or(&running.fragment, |ask| &ask.fragment);
             running.sequence = self
                 .slayer
-                .sequence_for(played_fragment(shown), &tags)
+                .sequence_for(played_fragment(shown), tags)
                 .or(running.sequence);
             let Some((layer, slayer_state)) = self.slayer_state(running) else {
                 continue;
@@ -3333,6 +3344,59 @@ impl CageRunner {
         if !upper_cleared && !plays.iter().any(|play| play.layer == UPPER_LAYER) {
             plays.push(LayerPlay {
                 layer: UPPER_LAYER,
+    /// Whether the running action `running` has [`ATTACK_ACTION_TAG`] set by a tag activity
+    /// that is on and whose start change is made.
+    fn sets_attack_action(running: &Running) -> bool {
+        running.tags_on.iter().flatten().any(|on| {
+            on.started
+                && on.case.as_ref().is_some_and(|case| {
+                    case.on_enter == TagChange::Set
+                        && case.tag.eq_ignore_ascii_case(ATTACK_ACTION_TAG)
+                })
+        })
+    }
+
+    /// The tags the body layer's row and sequence choice reads from the tag state `tags`: all of
+    /// them, but [`ATTACK_ACTION_TAG`] while only running actions of grid alias
+    /// [`UPPER_BODY_ATTACK_ALIAS`] set it. Every other reader (the upper-body layer, the
+    /// conditions) keeps the tag.
+    ///
+    /// Observed (retail own records, `seqmine-2026-11-17/attackseq3`): no body row with
+    /// `AttackAction` played in 2,928 of 2,928 own records while an `UpperBodyAttack` action
+    /// that sets the tag played (the ice gauntlet's `Ability_IceMagic_Primary` 1,267 and
+    /// `Ability_IceMagic_Heavy` 79; `Attack_Primary_Upperbody_C1` and `_C2` and the void
+    /// gauntlet's `DecayingOrb`, `EssenceRupture` and `DrainingTether` 1,582). Each of the 175
+    /// body strafe starts seen while the ice charge (119), light (53) or heavy (3) played was the
+    /// plain `Strafe_MagicGauntlet_Ice` (wire `1522`), up to 31 records after the attack's start,
+    /// never `Strafe_MagicGauntlet_Ice_AttackAction` (`1108`). Observed
+    /// (patched client trace, live play 2026-12-09, records 6567 to 7405): the client's own body
+    /// layer played the plain strafe (`1521`) through the ice charge and light, and the
+    /// `AttackAction` strafe (`1107`) only after the server's take-over. Observed: retail played
+    /// `1108` while `Ability_IceMagic_IceStorm_Cast` (grid alias `Aim`) played under
+    /// `IceMagic_IceStorm` (93 own records). Inferred: the mechanism, as the lists set the tag
+    /// as each action starts and take it off only at a `CanTransition` marker, which these
+    /// fragments do not have; the client code that keeps the tag from the body layer is
+    /// Unknown. Open: `Ability_IceMagic_WindChill_Outro` (alias `Aim`) played the plain strafe
+    /// in 65 of 65 retail starts, where this rule keeps `1108`.
+    fn body_row_tags<'t>(&self, running: &[Running], tags: &[&'t str]) -> Vec<&'t str> {
+        let upper_attack = |running: &&Running| {
+            self.alias_of[running.entry].is_some_and(|alias| {
+                self.cage.aliases[alias].eq_ignore_ascii_case(UPPER_BODY_ATTACK_ALIAS)
+            })
+        };
+        let (upper_setters, other_setters): (Vec<&Running>, Vec<&Running>) = running
+            .iter()
+            .filter(|running| Self::sets_attack_action(running))
+            .partition(upper_attack);
+        if upper_setters.is_empty() || !other_setters.is_empty() {
+            return tags.to_vec();
+        }
+        tags.iter()
+            .copied()
+            .filter(|tag| !tag.eq_ignore_ascii_case(ATTACK_ACTION_TAG))
+            .collect()
+    }
+
                 state: UPPER_REST_STATE,
                 sequence: None,
                 fragment: String::new(),
@@ -7850,3 +7914,173 @@ mod tests {
         );
     }
 }
+
+    /// The upper-body attack of [`attack_action_runner`] (grid alias `UpperBodyAttack`).
+    const UPPER_ATTACK: &str = "Upper_Attack";
+    /// The aim cast of [`attack_action_runner`] (grid alias `Aim`, as `IceMagic_IceStorm_Cast`).
+    const AIM_CAST: &str = "Aim_Cast";
+    /// The aim cast's key.
+    const CAST_KEY: &str = "cast";
+    /// The upper-body scope of the attack and the cast.
+    const UPPER_BODY_SCOPE: &str = "UpperBody";
+    /// The upper-body states of the attack and the cast.
+    const UPPER_ATTACK_STATE: u8 = 32;
+    const AIM_CAST_STATE: u8 = 35;
+    /// The length of the attack's and the cast's fragments, ms: longer than the records a test
+    /// reads.
+    const UPPER_MS: u64 = 2_000;
+    /// The slayer sequences of [`attack_action_runner`], counted from 0.
+    const PLAIN_STRAFE: u32 = 0;
+    const ATTACK_ACTION_STRAFE: u32 = 1;
+    const ATTACK_ACTION_UPPER: u32 = 3;
+    /// The records a held attack key is read for.
+    const HELD_RECORDS: usize = 10;
+
+    /// A runner of a body strafe that always runs (grid alias `Nav`), an upper-body attack on
+    /// [`ATTACK_KEY`] (grid alias [`UPPER_BODY_ATTACK_ALIAS`]) and an aim cast on [`CAST_KEY`]
+    /// (grid alias [`AIM_ALIAS`]). The attack and the cast set [`ATTACK_ACTION_TAG`] as they
+    /// start and take it off as they stop; the strafe and the attack have a plain row and an
+    /// `AttackAction` row, as `Strafe` and the ice gauntlet's attacks have
+    /// (`player_magicgauntlet_ice.adb`, build 25810808).
+    fn attack_action_runner() -> CageRunner {
+        let sets_attack_action = |name: &str, fragment: &str, key: &str| ListAction {
+            tag_activities: vec![TagActivity {
+                condition: Condition::True,
+                resets: false,
+                cases: Vec::new(),
+                default: Some(TagCase {
+                    tag: ATTACK_ACTION_TAG.to_owned(),
+                    on_enter: TagChange::Set,
+                    on_exit: TagChange::Unset,
+                    delay_ms: 0,
+                }),
+            }],
+            ..action(name, fragment, Condition::Input(InputTest::named(key)))
+        };
+        let upper = |fragment: &str| FragmentRow {
+            scopes: vec![UPPER_BODY_SCOPE.to_owned()],
+            ..row(fragment, UPPER_MS, false)
+        };
+        let cage = one_list(
+            vec![
+                action("Nav", STRAFE, Condition::True),
+                sets_attack_action(UPPER_ATTACK, ATTACK, ATTACK_KEY),
+                sets_attack_action(AIM_CAST, AIM_CAST, CAST_KEY),
+            ],
+            &["Nav", UPPER_BODY_ATTACK_ALIAS, AIM_ALIAS],
+            vec![row(STRAFE, 0, true), upper(ATTACK), upper(AIM_CAST)],
+            Vec::new(),
+        );
+        let fragment = |name: &str, rows: &[&[&str]]| SlayerFragment {
+            name: name.to_owned(),
+            entries: rows
+                .iter()
+                .map(|tags| tags.iter().map(|tag| (*tag).to_owned()).collect())
+                .collect(),
+        };
+        let recipe = |name: &str, tags: &[&str]| SlayerRecipe {
+            name: Some(
+                [&[name][..], tags]
+                    .concat()
+                    .join(SEQUENCE_NAME_SEPARATOR),
+            ),
+            tags: tags.iter().map(|tag| (*tag).to_owned()).collect(),
+            ..SlayerRecipe::default()
+        };
+        let slayer = PlayerSlayer::new(SlayerTable {
+            fragments: vec![
+                fragment(STRAFE, &[&[], &[ATTACK_ACTION_TAG]]),
+                fragment(ATTACK, &[&[], &[ATTACK_ACTION_TAG]]),
+                fragment(AIM_CAST, &[&[]]),
+            ],
+            sequences: vec![
+                recipe(STRAFE, &[]),
+                recipe(STRAFE, &[ATTACK_ACTION_TAG]),
+                recipe(ATTACK, &[]),
+                recipe(ATTACK, &[ATTACK_ACTION_TAG]),
+                recipe(AIM_CAST, &[]),
+            ],
+            ..SlayerTable::default()
+        });
+        let upper_state = |fragment: &str, state: u8| FragmentState {
+            layer: UPPER_LAYER,
+            ..body_state(fragment, state)
+        };
+        let states = FragmentStates {
+            fragments: vec![
+                body_state(STRAFE, MOVE_STATE),
+                upper_state(ATTACK, UPPER_ATTACK_STATE),
+                upper_state(AIM_CAST, AIM_CAST_STATE),
+            ],
+        };
+        CageRunner::new(Arc::new(cage), Arc::new(slayer), Arc::new(states))
+    }
+
+    /// The sequence `plays` gives layer `layer`.
+    fn layer_sequence(plays: &[LayerPlay], layer: u8) -> Option<u32> {
+        plays
+            .iter()
+            .find(|play| play.layer == layer)
+            .and_then(|play| play.sequence)
+    }
+
+    /// While only an upper-body attack sets `AttackAction`, the body strafe plays its plain row
+    /// and the attack its `AttackAction` row, and the conditions read the tag on
+    /// ([`CageRunner::body_row_tags`]): the ice gauntlet's held charge (the key held) and its
+    /// light (one press), as retail plays them (`Strafe_MagicGauntlet_Ice`, wire `1522`, in
+    /// 2,928 of 2,928 own records of these attacks).
+    #[test]
+    fn an_upper_body_attack_keeps_attack_action_out_of_the_body_row_only() {
+        let runner = attack_action_runner();
+        let engine = NoEngine;
+        for (case, held) in [("held charge", true), ("light", false)] {
+            let mut state = RunnerState::default();
+            let strafe = runner.step(&mut state, &frame(&[], &[], &engine));
+            assert_eq!(layer_sequence(&strafe, BODY_LAYER), Some(PLAIN_STRAFE));
+            for record in 0..HELD_RECORDS {
+                let inputs: &[&str] = if held || record == 0 {
+                    &[ATTACK_KEY]
+                } else {
+                    &[]
+                };
+                let read = frame(inputs, &[], &engine);
+                let plays = runner.step(&mut state, &read);
+                assert_eq!(
+                    running_names(&runner, &state),
+                    ["Nav", UPPER_ATTACK],
+                    "{case}, record {record}"
+                );
+                assert_eq!(
+                    layer_sequence(&plays, BODY_LAYER),
+                    Some(PLAIN_STRAFE),
+                    "{case}, record {record}: the body strafe plays its plain row"
+                );
+                assert_eq!(
+                    layer_sequence(&plays, UPPER_LAYER),
+                    Some(ATTACK_ACTION_UPPER),
+                    "{case}, record {record}: the upper body reads the tag"
+                );
+                assert!(
+                    RunnerWorld::of(&runner, &state, &read).tag(ATTACK_ACTION_TAG),
+                    "{case}, record {record}: the conditions read the tag"
+                );
+            }
+        }
+    }
+
+    /// An aim cast (grid alias `Aim`) that sets `AttackAction` gives the body strafe its
+    /// `AttackAction` row, as retail plays `Strafe_MagicGauntlet_Ice_AttackAction` (wire `1108`)
+    /// under `Ability_IceMagic_IceStorm_Cast` ([`CageRunner::body_row_tags`]).
+    #[test]
+    fn an_aim_cast_keeps_attack_action_in_the_body_row() {
+        let runner = attack_action_runner();
+        let engine = NoEngine;
+        let mut state = RunnerState::default();
+        runner.step(&mut state, &frame(&[], &[], &engine));
+        let plays = runner.step(&mut state, &frame(&[CAST_KEY], &[], &engine));
+        assert_eq!(running_names(&runner, &state), ["Nav", AIM_CAST]);
+        assert_eq!(
+            layer_sequence(&plays, BODY_LAYER),
+            Some(ATTACK_ACTION_STRAFE)
+        );
+    }
