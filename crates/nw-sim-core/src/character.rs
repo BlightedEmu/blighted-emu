@@ -3369,7 +3369,13 @@ impl Character {
     /// One record in the air: up by `rise`, pulled down by `gravity`, and onto the floor of
     /// `ground` when it reaches it. Where no floor is known at all (no height data), it stays at
     /// its height: nothing says it may fall. Gives the rise after the record, or `None` when it
-    /// landed.
+    /// landed. A floor counts only up to [`STEP_UP_M`] over the feet (the higher of the feet
+    /// before and after the record): a top higher than that is the side of an obstacle, not a
+    /// floor the body reaches. Observed (patched client trace, live 2026-12-09 02:13 UTC, a
+    /// ledge jump in a town): the server body rose 1.0 m and 1.2 m onto a stone top in two
+    /// records while the client stayed 0.6 m lower, and the corrections put the client's body
+    /// into the stone; the structures' floor search looks [`FLOOR_SEARCH_ABOVE_M`] over the
+    /// feet it is given.
     fn fly(
         &self,
         next: &mut Position,
@@ -3379,7 +3385,8 @@ impl Character {
         ground: &(impl Ground + ?Sized),
     ) -> Option<f32> {
         next.z += rise * dt_s - gravity * dt_s * dt_s / 2.0;
-        match ground.floor_at(next.x, next.y, self.position.z) {
+        let feet_m = self.position.z.max(next.z);
+        match ground.floor_at(next.x, next.y, feet_m + STEP_UP_M - FLOOR_SEARCH_ABOVE_M) {
             Some(floor) if next.z <= floor => {
                 next.z = floor;
                 None
@@ -3671,6 +3678,49 @@ mod tests {
             (character.position().z - character.position().x).abs() < CLOSE,
             "on the ramp"
         );
+    }
+
+    /// A body in the air over a stone top lands on it only when its feet come near the top:
+    /// a top more than a step over the feet is the stone's side (live 2026-12-09, a ledge jump
+    /// put the server body 1.2 m up onto a top in one record, and the client into the stone).
+    #[test]
+    fn a_body_in_the_air_lands_only_on_a_top_near_its_feet() {
+        /// The stone's top, 1.2 m over the ground: within the structures' floor search of a
+        /// body on the ground.
+        const TOP_M: f32 = 1.2;
+        /// The stone stands east of this line.
+        const EDGE_X: f32 = 1.0;
+        struct Stone;
+        impl Ground for Stone {
+            fn height_at(&self, _: f32, _: f32) -> Option<f32> {
+                Some(0.0)
+            }
+            fn floor_at(&self, x: f32, _: f32, z: f32) -> Option<f32> {
+                Some(if x >= EDGE_X && TOP_M <= z + FLOOR_SEARCH_ABOVE_M {
+                    TOP_M
+                } else {
+                    0.0
+                })
+            }
+        }
+        let over_the_stone = |feet_m: f32| {
+            let character = Character::new(Position {
+                z: feet_m,
+                ..origin()
+            });
+            let mut next = Position {
+                x: EDGE_X,
+                z: feet_m,
+                ..origin()
+            };
+            let rise = character.fly(&mut next, JUMP_SPEED_MPS, GRAVITY_MPS2, DT, &Stone);
+            (rise, next.z)
+        };
+        let (rise, z) = over_the_stone(0.0);
+        assert!(rise.is_some(), "a body just off the ground flies on");
+        assert!(z < TOP_M - STEP_UP_M, "not on the top: {z}");
+        let (rise, z) = over_the_stone(1.0);
+        assert_eq!((rise, z), (None, TOP_M), "feet near the top land on it");
     }
 
     #[test]
