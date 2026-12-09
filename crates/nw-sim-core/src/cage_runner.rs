@@ -307,7 +307,12 @@ const RESOLVE_PASSES: usize = 5;
 /// after it once. `IdlePoseTransition_StandToCrouch` comes before `ToggleCrouch` in the walk's
 /// vector order (findings, section 6.2 step 3) and starts only on the `Crouch_Desired` that
 /// `ToggleCrouch` sets as it starts, so one walk starts it a record late. Inferred: a second
-/// walk in the record; the client code that walks again is Unknown.
+/// walk in the record; the client code that walks again is Unknown. A walk whose activities
+/// changed a tag is followed by one more too. Observed (shared retail captures, 2026-12-09): a
+/// hip shot's `EnableAiming` marker sets `HipAim`, and the aim layer that waits on it started
+/// in the marker's record: the blunderbuss marker at 0 ms gave the aim at the shot record 901
+/// of 901, the musket marker at 67 ms two records after the shot 27 of 27; ours read the tag
+/// a record later.
 const RECORD_WALKS: usize = 2;
 
 /// The CAGE inputs of the ability keys' presses, by key (Observed: the client's input actions
@@ -2092,11 +2097,12 @@ impl CageRunner {
             let queue = self.queue(state, frame, &asked, &finished);
             let started = self.start(state, frame, &queue, &asked);
             self.activities(state, frame);
-            if !started {
+            if !started && state.tags == tags_before {
                 break;
             }
             asked.clear();
             finished.clone_from(&state.exiting);
+            let tags_before = state.tags.clone();
         }
         self.stop_played_out(state, frame);
         state.damage = None;
@@ -4688,6 +4694,48 @@ mod tests {
         let plays_step = |fragment: &str| {
             let cooldown = ListAction {
                 ability: Some(AbilityUse {
+    /// A tag that a running action's activity sets in a record starts the action that waits on
+    /// it in that record ([`RECORD_WALKS`]): the musket hip shot's `EnableAiming` marker sets
+    /// `HipAim` 67 ms in, and retail starts the aim layer two records after the shot (27 of 27).
+    #[test]
+    fn an_action_waiting_on_a_tag_a_running_action_sets_late_starts_in_that_record() {
+        const AIM: &str = "HipAim_Layer";
+        const HIP_AIM: &str = "HipAim";
+        const MOST_RECORDS: usize = 10;
+        let shot = ListAction {
+            tag_activities: vec![TagActivity {
+                condition: Condition::True,
+                resets: false,
+                cases: Vec::new(),
+                default: Some(TagCase {
+                    delay_ms: DELAY_MS,
+                    ..set(HIP_AIM)
+                }),
+            }],
+            ..action(HELPER, "", Condition::True)
+        };
+        let aim = action(AIM, AIM, Condition::Tag(HIP_AIM.to_owned()));
+        let runner = runner_of(one_list(
+            vec![shot, aim],
+            &[HELPER, AIM],
+            vec![row(AIM, ATTACK_MS, false)],
+            Vec::new(),
+        ));
+        let mut state = RunnerState::default();
+        let engine = NoEngine;
+        for _ in 0..MOST_RECORDS {
+            runner.step(&mut state, &frame(&[], &[], &engine));
+            if state.tags().iter().any(|tag| tag == HIP_AIM) {
+                assert!(
+                    running_names(&runner, &state).iter().any(|name| name == AIM),
+                    "the aim starts in the record its tag came on"
+                );
+                return;
+            }
+        }
+        panic!("the delayed tag never came on");
+    }
+
                     starts_cooldowns: vec![BERSERK.to_owned()],
                     ..AbilityUse::default()
                 }),
