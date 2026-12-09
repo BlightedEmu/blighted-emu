@@ -778,7 +778,8 @@ impl SlayerTrack {
     }
 
     /// The first-slot state its newest start plays in and the seconds into that state's
-    /// sequence: what its body does, for the pull line ([`super::SimWorld::move_from_input`]).
+    /// sequence: what its body does, for the tests.
+    #[cfg(test)]
     pub(super) fn played(&self) -> (Option<u64>, f32) {
         (self.played_state, self.body_seconds())
     }

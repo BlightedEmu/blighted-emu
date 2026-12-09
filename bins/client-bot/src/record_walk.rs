@@ -1493,7 +1493,7 @@ mod tests {
             let off = (seen.x - body.x).hypot(seen.y - body.y);
             assert!(
                 off < CAMERA_CLOSE_M,
-                "camera body {seen:?}, server place {body:?}"
+                "the body under the camera {seen:?}, server place {body:?}"
             );
             assert!(
                 (seen.z - body.z).abs() < CAMERA_CLOSE_M,

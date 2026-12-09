@@ -1,16 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Replays the client input of retail tutorial captures through the sim's own movement of the
-//! player ([`nw_sim_core::TrackedBody`], with the sim's reading of each input record:
-//! [`sim::camera`]) over the level's ground, and compares the body with retail's own place.
+//! Replays the client input of retail captures through the sim's own movement of the player
+//! ([`nw_sim_core::TrackedBody`], with the sim's reading of each input record: [`sim::camera`])
+//! over the level's ground, by the keys alone, and compares its motion with retail's own place
+//! ([`key_windows`]).
 //!
 //! Retail's server runs the client's own character controller, so its own place is where the
-//! client stands. The share of compared places past [`MEASURE_GAP_M`] is the replay's own measure
-//! of the gap (not a client limit: the retail client corrects past
-//! [`CorrectionLimits::RETAIL`]); the share past the retail full-correction distance is how often
-//! our server would snap the client.
-//!
-//! Open-loop: a server move of retail (a step of more than [`SERVER_MOVE_M`] between two own
-//! places) puts the body at retail's new place, as the sim does with its own moves.
+//! client stands. A body moved by the keys alone drifts from it over a long run (small errors
+//! add up, and nothing pulls it back), so the replay compares short windows: each starts at
+//! retail's own place and gives the error of the body's motion against retail's.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -19,73 +16,26 @@ use nw_capture::{CLIENT_TO_SERVER, Decoder, ledger_records};
 use nw_content::creature_animations::CreatureAnimations;
 use nw_content::layout::ContentLayout;
 use nw_content::mob_prefabs::ASSET_ID_LEN;
+use nw_content::mounts::MountStaminaRules;
 use nw_content::player_attacks::{BasicAttack, Stance};
 use nw_content::player_sequences::PlayerSequences;
-use nw_messages::correction::CorrectionLimits;
-use nw_messages::{BodyCodec, ClientInputMsg, InputRecord, RECEIVE_INPUT_FROM_CLIENT_TYPE_INDEX};
+use nw_messages::{
+    BodyCodec, ClientInputMsg, InputRecord, MountState, RECEIVE_INPUT_FROM_CLIENT_TYPE_INDEX,
+};
 use nw_sim_core::{
     AmongCharacters, CharacterBody, Ground, LevelGround, MountPaces, Position, TrackedBody,
 };
 use nw_world::WorldFile;
+use sim::world::MountDash;
 
 use crate::ai_trace::{MobTrace, MountSample, PlayerSample, trace_ledger};
 use crate::ftue_entities::read_ledger;
 
-/// The replay's own gap measure, m: the share of compared places past it is held under each
-/// ledger's cap, the caps of 2026-09-24 measured at this distance. Not a client limit.
-pub const MEASURE_GAP_M: f32 = 0.5;
 /// A step of retail's own place longer than this between two states is a server move, m (the
 /// fastest own movement, a mount's sprint, covers well under it in one state).
 pub const SERVER_MOVE_M: f32 = 8.0;
-/// The longest gap from an input to the next retail own place that the replay compares, ms (an
-/// own state goes out every tick, 33 ms; a longer gap is a load or a cutscene).
-pub const MAX_ANSWER_MS: u64 = 100;
 /// Half of the input counter's range: a counter newer than the last read lies within it.
 const COUNTER_HALF_RANGE: u16 = 0x8000;
-
-/// One compared place.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Compared {
-    /// Ms from the first ledger record.
-    pub time_ms: u64,
-    /// Retail's own place.
-    pub retail: Position,
-    /// The replayed body.
-    pub body: Position,
-    /// The record's camera gave the body ([`nw_sim_core::Tracked::consistent`]).
-    pub camera: bool,
-}
-
-impl Compared {
-    /// The distance on the ground plane, m.
-    pub fn horizontal_m(&self) -> f32 {
-        self.body.horizontal_distance(self.retail)
-    }
-
-    /// The height difference, m (positive: the body is higher).
-    pub fn height_m(&self) -> f32 {
-        self.body.z - self.retail.z
-    }
-}
-
-/// The summary of a replay.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ReplaySummary {
-    /// Places compared.
-    pub compared: usize,
-    /// Server moves of retail.
-    pub server_moves: usize,
-    /// Horizontal error, m: median, 90th and 99th percentile.
-    pub horizontal_m: [f32; 3],
-    /// Height error (absolute), m: median, 90th and 99th percentile.
-    pub height_m: [f32; 3],
-    /// Share of places whose distance (3D) passes [`MEASURE_GAP_M`].
-    pub past_measure_share: f32,
-    /// Share of places whose distance (3D) passes the retail client's full-correction distance.
-    pub snapped_share: f32,
-    /// Share of places whose record's camera gave nothing.
-    pub no_camera_share: f32,
-}
 
 /// The client input records of the ledger `bytes`, oldest first, each read once, with the time
 /// of the message that carried it (ms from the first ledger record).
@@ -127,97 +77,73 @@ pub fn input_records(bytes: &[u8]) -> Vec<(u64, InputRecord, sim::camera::Record
     out
 }
 
-/// A ride of the replay: retail's own mount states and the mount's speeds. The body gets on and
-/// off as retail's `m_isMounted` says, and dashes as retail's dash flag says.
+/// A ride of the replay: retail's own mount states and the mount's speeds and stamina. The body
+/// gets on and off as retail's `m_isMounted` says; the dash comes from the keys
+/// ([`Self::states`]).
 #[derive(Debug, Clone, Copy)]
 pub struct Riding<'a> {
     /// Retail's own mount states, in time order.
     pub samples: &'a [MountSample],
     /// The speeds of the mount retail rode.
     pub paces: MountPaces,
+    /// The stamina of the mount retail rode.
+    pub stamina: MountStaminaRules,
 }
 
-/// Replays `records` over `ground` with the sea at `sea_level_m` against retail's own places
-/// `retail` (in time order), on the mount of `riding` when retail rode; gives every compared
-/// place.
-pub fn replay(
-    records: &[(u64, InputRecord, sim::camera::RecordView)],
-    retail: &[PlayerSample],
-    moves: &KeyMoves,
-    mobs: &MobBodies,
-    riding: Option<Riding<'_>>,
-    ground: &(impl Ground + ?Sized),
-    sea_level_m: f32,
-) -> (Vec<Compared>, usize) {
-    let mut applied = KeyMovesApplied::default();
-    let place = |sample: &PlayerSample| Position {
-        x: sample.position[0],
-        y: sample.position[1],
-        z: sample.position[2],
-    };
-    let Some(first) = retail.first() else {
-        return (Vec::new(), 0);
-    };
-    let mut body = TrackedBody::new(place(first));
-    let mut next = 0;
-    let mut last_retail = place(first);
-    let mut compared = Vec::new();
-    let mut server_moves = 0;
-    let mut next_mount = 0;
-    for (time_ms, record, view) in records {
-        if let Some(riding) = riding {
-            while let Some(sample) = riding
-                .samples
-                .get(next_mount)
-                .filter(|sample| sample.time_ms <= *time_ms)
-            {
-                match sample.mounted {
-                    Some(true) if !body.is_mounted() => body.mount(riding.paces),
-                    Some(false) => body.dismount(),
-                    _ => {}
-                }
-                if let Some(dashing) = sample.dashing
-                    && body.is_mounted()
+/// A rider at one input record.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RideState {
+    /// On the mount.
+    pub mounted: bool,
+    /// The mount dashes.
+    pub dashing: bool,
+}
+
+impl Riding<'_> {
+    /// The rider at each of `records`: on the mount as retail's own mount state says, the dash
+    /// by the records' keys and the mount stamina as the server runs them
+    /// ([`sim::world::MountDash`]), one tick per record of its frame time. The stamina drains
+    /// while the record's keys or stick move the body (the server: while the body moves).
+    pub fn states(
+        &self,
+        records: &[(u64, InputRecord, sim::camera::RecordView)],
+    ) -> Vec<RideState> {
+        let mut dash = MountDash::default();
+        let mut change = MountState::default();
+        let mut mounted = false;
+        let mut next = 0;
+        records
+            .iter()
+            .map(|(time_ms, record, view)| {
+                while let Some(sample) = self
+                    .samples
+                    .get(next)
+                    .filter(|sample| sample.time_ms <= *time_ms)
                 {
-                    body.set_mount_dash(dashing);
+                    match sample.mounted {
+                        Some(true) if !mounted => {
+                            mounted = true;
+                            dash.mount_up(self.stamina, &mut change);
+                        }
+                        Some(false) if mounted => {
+                            mounted = false;
+                            dash.get_off();
+                        }
+                        _ => {}
+                    }
+                    next += 1;
                 }
-                next_mount += 1;
-            }
-        }
-        let characters = mobs.at(*time_ms);
-        let ground = &AmongCharacters {
-            ground,
-            characters: &characters,
-        };
-        moves.apply_before(&mut applied, *time_ms, &mut body, ground, sea_level_m);
-        // Retail's places up to this input: a server move puts the body there.
-        while next < retail.len() && retail[next].time_ms <= *time_ms {
-            let at = place(&retail[next]);
-            if at.horizontal_distance(last_retail) > SERVER_MOVE_M {
-                body.stand_at(at);
-                server_moves += 1;
-            }
-            last_retail = at;
-            next += 1;
-        }
-        let Some(input) = sim::camera::track_input(record, *view, false) else {
-            continue;
-        };
-        let tracked = body.record(input, ground, sea_level_m);
-        let answer = retail.get(next).filter(|sample| {
-            sample.time_ms.saturating_sub(*time_ms) <= MAX_ANSWER_MS
-                && place(sample).horizontal_distance(last_retail) <= SERVER_MOVE_M
-        });
-        if let Some(answer) = answer {
-            compared.push(Compared {
-                time_ms: answer.time_ms,
-                retail: place(answer),
-                body: tracked.position,
-                camera: tracked.consistent,
-            });
-        }
+                let moving = sim::camera::track_input(record, *view, false)
+                    .is_some_and(|input| input.character.intent.moves());
+                dash.read_keys(record, mounted, &mut change);
+                dash.tick(view.frame_s(), moving, mounted, &mut change);
+                RideState {
+                    mounted,
+                    dashing: dash.dashing(),
+                }
+            })
+            .collect()
     }
-    (compared, server_moves)
 }
 
 /// What the client did in a keys-only window ([`key_windows`]).
@@ -231,6 +157,8 @@ pub enum Motion {
     Acting,
     /// The body swam.
     Swimming,
+    /// The body rode a mount.
+    Riding,
 }
 
 /// One keys-only window: how the server's character moved by retail's keys alone, against how
@@ -610,15 +538,21 @@ impl MobBodies {
 /// The server's character against retail's own controller. Each window starts `window_ms` of
 /// warm-up earlier at retail's own place, so the character is at speed when the window opens;
 /// then the window compares the character's motion with retail's, both by retail's input records
-/// alone (no camera), the key's `moves` moving it (attacks by their animations, charges holding
-/// it). Retail's server ran
-/// the client's own controller, so a controller that is the client's moves as retail's place
-/// did. Windows with a server move are left out.
+/// alone (the keys and the look direction), the key's `moves` moving it (attacks by their
+/// animations, charges holding it), on the mount of `riding` when retail rode. Retail's server
+/// ran the client's own controller, so a controller that is the client's moves as retail's place
+/// did. Windows with a server move, and windows in which the body got on or off its mount, are
+/// left out.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the run's parts, each read once per window"
+)]
 pub fn key_windows(
     records: &[(u64, InputRecord, sim::camera::RecordView)],
     retail: &[PlayerSample],
     moves: &KeyMoves,
     mobs: &MobBodies,
+    riding: Option<Riding<'_>>,
     ground: &(impl Ground + ?Sized),
     sea_level_m: f32,
     window_ms: u64,
@@ -635,6 +569,7 @@ pub fn key_windows(
     };
     let motion_of = |from: Position, to: Position| [to.x - from.x, to.y - from.y, to.z - from.z];
     let mut windows = Vec::new();
+    let rides = riding.map_or_else(Vec::new, |riding| riding.states(records));
     let (Some(first_ms), Some(last_ms)) = (
         records.first().map(|(time_ms, ..)| *time_ms),
         records.last().map(|(time_ms, ..)| *time_ms),
@@ -656,18 +591,32 @@ pub fn key_windows(
             continue;
         };
         let first = records.partition_point(|(time_ms, ..)| *time_ms < warm_ms);
+        let first_ride = rides.get(first..).unwrap_or_default();
         let mut body = TrackedBody::new(warm_at);
         let mut body_begin = warm_at;
         let (mut keys, mut acted, mut swam) = (false, false, false);
+        let (mut rode, mut walked) = (false, false);
         let mut applied = moves.from(warm_ms);
-        for (time_ms, record, view) in records[first..]
+        for (index, (time_ms, record, view)) in records[first..]
             .iter()
             .take_while(|(time_ms, ..)| *time_ms < end_ms)
+            .enumerate()
         {
-            let Some(mut input) = sim::camera::track_input(record, *view, false) else {
+            if let (Some(riding), Some(ride)) = (riding, first_ride.get(index)) {
+                match (ride.mounted, body.is_mounted()) {
+                    (true, false) => body.mount(riding.paces),
+                    (false, true) => body.dismount(),
+                    _ => {}
+                }
+                if ride.mounted {
+                    body.set_mount_dash(ride.dashing);
+                }
+            }
+            let Some(input) = sim::camera::track_input(record, *view, false) else {
                 continue;
             };
-            input.view = None;
+            let mounted = body.is_mounted();
+            (rode, walked) = (rode || mounted, walked || !mounted);
             let characters = mobs.at(*time_ms);
             let ground = AmongCharacters {
                 ground,
@@ -690,12 +639,14 @@ pub fn key_windows(
                 body_begin = body.position();
             }
         }
-        if !moved {
-            let motion = match (swam, acted, keys) {
-                (true, ..) => Motion::Swimming,
-                (false, true, _) => Motion::Acting,
-                (false, false, true) => Motion::Walking,
-                (false, false, false) => Motion::Still,
+        let got_on_or_off = rode && walked;
+        if !(moved || got_on_or_off) {
+            let motion = match (rode, swam, acted, keys) {
+                (true, ..) => Motion::Riding,
+                (false, true, ..) => Motion::Swimming,
+                (false, false, true, _) => Motion::Acting,
+                (false, false, false, true) => Motion::Walking,
+                (false, false, false, false) => Motion::Still,
             };
             windows.push(KeyWindow {
                 start_ms,
@@ -707,48 +658,6 @@ pub fn key_windows(
         warm_ms = start_ms;
     }
     windows
-}
-
-/// The summary of `compared`.
-pub fn summarize(compared: &[Compared], server_moves: usize) -> ReplaySummary {
-    let percentiles = |mut values: Vec<f32>| {
-        values.sort_by(f32::total_cmp);
-        let at = |share: f32| {
-            #[allow(
-                clippy::cast_precision_loss,
-                clippy::cast_possible_truncation,
-                clippy::cast_sign_loss,
-                reason = "an index into tens of thousands of places"
-            )]
-            let index = ((values.len().saturating_sub(1)) as f32 * share) as usize;
-            values.get(index).copied().unwrap_or(f32::NAN)
-        };
-        [at(0.5), at(0.9), at(0.99)]
-    };
-    let distance = |place: &Compared| place.horizontal_m().hypot(place.height_m());
-    #[allow(clippy::cast_precision_loss, reason = "counts of tens of thousands")]
-    let share = |limit: f32| {
-        compared
-            .iter()
-            .filter(|place| distance(place) > limit)
-            .count() as f32
-            / compared.len().max(1) as f32
-    };
-    ReplaySummary {
-        compared: compared.len(),
-        server_moves,
-        horizontal_m: percentiles(compared.iter().map(Compared::horizontal_m).collect()),
-        height_m: percentiles(
-            compared
-                .iter()
-                .map(|place| place.height_m().abs())
-                .collect(),
-        ),
-        past_measure_share: share(MEASURE_GAP_M),
-        snapped_share: share(CorrectionLimits::RETAIL.full_m),
-        no_camera_share: compared.iter().filter(|place| !place.camera).count() as f32
-            / compared.len().max(1) as f32,
-    }
 }
 
 /// The ground of `level` of the content of `layout`, as the sim builds it, and the sea level
@@ -831,48 +740,40 @@ mod tests {
         values.get(index).copied().unwrap_or(f32::NAN)
     }
     const TUTORIAL_LEVEL: &str = "ftue_v2";
-    /// The report's time windows, ms.
-    const WINDOW_MS: u64 = 10_000;
-    const MS_PER_SECOND: u64 = 1_000;
-    const PERCENT: f32 = 100.0;
-    /// The tutorial ship's deck lies above this height, m (the deck at 89.3 m, the sea at 20 m).
-    const SHIP_DECK_ABOVE_M: f32 = 80.0;
-    /// The tutorial level lies west of this x, m; the open world (the start beach at 9,600 m) east.
-    const TUTORIAL_WEST_OF_M: f32 = 2_000.0;
-    /// Whether a retail place lies in a part of the run.
-    type InPart = fn(Position) -> bool;
-    /// The parts of a tutorial run the report sums apart.
-    const PARTS: [(&str, InPart); 3] = [
-        ("ship", |at| {
-            at.x < TUTORIAL_WEST_OF_M && at.z > SHIP_DECK_ABOVE_M
-        }),
-        ("sea and beach", |at| {
-            at.x < TUTORIAL_WEST_OF_M && at.z <= SHIP_DECK_ABOVE_M
-        }),
-        ("open world", |at| at.x >= TUTORIAL_WEST_OF_M),
-    ];
+    /// One second of keys, after one second of warm-up: long enough to show speed,
+    /// acceleration and turning.
+    const WINDOW_MS: u64 = 1_000;
+    /// The most error of one motion's windows, m: median and 90th percentile.
+    type MotionLimit = (Motion, [f32; 2]);
     /// The retail captures of the tutorial (a new character, ship to beach), each with the most
-    /// share of its places the replay may have past [`MEASURE_GAP_M`] in each of [`PARTS`] (the result of
-    /// 2026-09-24 plus 0.02; `None`: the run has no such part). Lower one when a change brings
-    /// the share down; a change that passes one is a step back.
-    const LEDGERS: [(&str, [Option<f32>; 3]); 2] = [
+    /// error of its windows' motion by the keys and the attacks' motion, per motion: the result
+    /// of 2026-12-09 by the keys alone plus 0.02. Lower one when a change brings the error down;
+    /// a change that passes one is a step back.
+    const LEDGERS: [(&str, [MotionLimit; 4]); 2] = [
         (
             "local-data/captures/own/newchar-retail-2026-09-18/ledger.bin",
-            [Some(0.93), Some(0.47), Some(0.38)],
+            [
+                (Motion::Still, [0.02, 4.40]),
+                (Motion::Walking, [0.21, 0.97]),
+                (Motion::Acting, [1.12, 3.70]),
+                (Motion::Swimming, [0.02, 1.37]),
+            ],
         ),
         (
             "local-data/captures/own/newchar-linux-2026-09-12/ledger.bin",
-            [Some(0.41), Some(0.54), None],
+            [
+                (Motion::Still, [0.02, 0.02]),
+                (Motion::Walking, [0.29, 1.49]),
+                (Motion::Acting, [0.46, 2.08]),
+                (Motion::Swimming, [0.02, 0.29]),
+            ],
         ),
     ];
 
     #[test]
     fn the_server_character_follows_retail_keys_like_the_client_controller() {
-        /// One second of keys, after one second of warm-up: short enough that the camera is not
-        /// needed, long enough to show speed, acceleration and turning.
-        const WINDOW_MS: u64 = 1_000;
         let (ground, sea) = level_ground(&repo_layout(), TUTORIAL_LEVEL);
-        for ((ledger, _), sword_until_ms) in LEDGERS.into_iter().zip(SWORD_UNTIL_MS) {
+        for ((ledger, limits), sword_until_ms) in LEDGERS.into_iter().zip(SWORD_UNTIL_MS) {
             let Run {
                 retail,
                 records,
@@ -884,11 +785,14 @@ mod tests {
                 &retail,
                 &KeyMoves::default(),
                 &MobBodies::default(),
+                None,
                 &ground,
                 sea,
                 WINDOW_MS,
             );
-            let windows = key_windows(&records, &retail, &moves, &mobs, &ground, sea, WINDOW_MS);
+            let windows = key_windows(
+                &records, &retail, &moves, &mobs, None, &ground, sea, WINDOW_MS,
+            );
             println!(
                 "{ledger}: {} windows, {} attacks, {} charge holds",
                 windows.len(),
@@ -919,26 +823,31 @@ mod tests {
                     quantile(&errors, NINETIETH)
                 );
             }
-            for motion in [
-                Motion::Still,
-                Motion::Walking,
-                Motion::Acting,
-                Motion::Swimming,
-            ] {
+            assert!(!windows.is_empty(), "{ledger}: no windows");
+            for (motion, [most_median, most_ninetieth]) in limits {
                 let mut horizontal: Vec<f32> = windows
                     .iter()
                     .filter(|window| window.motion == motion)
                     .map(KeyWindow::error_m)
                     .collect();
                 horizontal.sort_by(f32::total_cmp);
-                println!(
-                    "  {motion:?}: {} windows, error after 1 s median {:.2} m, 90% {:.2} m",
-                    horizontal.len(),
+                let (median, ninetieth) = (
                     quantile(&horizontal, MEDIAN),
-                    quantile(&horizontal, NINETIETH)
+                    quantile(&horizontal, NINETIETH),
+                );
+                println!(
+                    "  {motion:?}: {} windows, error after 1 s median {median:.2} m, 90% {ninetieth:.2} m",
+                    horizontal.len()
+                );
+                assert!(
+                    median < most_median,
+                    "{ledger}, {motion:?}: median {median} m (under {most_median})"
+                );
+                assert!(
+                    ninetieth < most_ninetieth,
+                    "{ledger}, {motion:?}: 90th percentile {ninetieth} m (under {most_ninetieth})"
                 );
             }
-            assert!(!windows.is_empty(), "{ledger}: no windows");
         }
     }
 
@@ -956,9 +865,18 @@ mod tests {
         const HORSE: &str = "Mount_Horse_1";
         /// Riding after the mount quest's 500 (its success event).
         const RIDING_EXPERIENCE: u32 = 500;
-        /// The ride's errors with the rider's camera model: 1.11 m and 0.07 m (median).
-        const RIDDEN_MEDIAN_M: f32 = 1.5;
-        const RIDDEN_HEIGHT_MEDIAN_M: f32 = 0.2;
+        /// The most error of the ridden windows' motion, m (median, 90th percentile): the result
+        /// of 2026-12-09 by the keys alone (0.43 m and 1.23 m) plus 0.02. Lower them when a
+        /// change brings the error down; a change that passes one is a step back. Not built yet,
+        /// and seen in the worst windows as heading errors of 6 to 8 degrees: the mount's turn
+        /// rates (`<Surface>TurnRate*`, unit Unknown).
+        const RIDDEN_MEDIAN_M: f32 = 0.45;
+        const RIDDEN_NINETIETH_M: f32 = 1.25;
+        /// The most height error of the ridden windows' motion, m (median): the result of
+        /// 2026-12-09 (0.09 m) plus 0.02.
+        const RIDDEN_HEIGHT_MEDIAN_M: f32 = 0.11;
+        /// The worst windows the report prints.
+        const WORST: usize = 10;
         let layout = repo_layout();
         let bundle = ContentBundle::load(&layout).expect("bundle");
         let mounts = MountRules::from_tables(&bundle.tables);
@@ -977,12 +895,12 @@ mod tests {
         let bytes = read_ledger(&repo().join(LEDGER)).expect("ledger");
         let trace = trace_ledger(&bytes, &[]);
         let records = input_records(&bytes);
-        let paces = MountPaces::of(movement);
         let riding = Riding {
             samples: &trace.player_mount,
-            paces,
+            paces: MountPaces::of(movement),
+            stamina: movement.stamina,
         };
-        let (compared, moves) = replay(
+        let windows = key_windows(
             &records,
             &trace.player,
             &KeyMoves::default(),
@@ -990,97 +908,47 @@ mod tests {
             Some(riding),
             &ground,
             sea,
+            WINDOW_MS,
         );
-        let mounted_at = |time_ms: u64| {
-            trace
-                .player_mount
-                .iter()
-                .take_while(|sample| sample.time_ms <= time_ms)
-                .filter_map(|sample| sample.mounted)
-                .last()
-                .unwrap_or(false)
-        };
-        let (ridden, walked): (Vec<Compared>, Vec<Compared>) =
-            compared.iter().partition(|place| mounted_at(place.time_ms));
-        let ridden_summary = summarize(&ridden, moves);
-        println!("rank {rank}, ridden: {ridden_summary:?}");
-        println!("walked: {:?}", summarize(&walked, 0));
-        assert!(!ridden.is_empty(), "the ride is compared");
-        // The walking camera model held a rider 2.0 m up and 2.69 m behind (median).
-        assert!(
-            ridden_summary.horizontal_m[0] < RIDDEN_MEDIAN_M,
-            "ridden median {} m",
-            ridden_summary.horizontal_m[0]
+        let mut ridden: Vec<&KeyWindow> = windows
+            .iter()
+            .filter(|window| window.motion == Motion::Riding)
+            .collect();
+        ridden.sort_by(|a, b| b.error_m().total_cmp(&a.error_m()));
+        let errors: Vec<f32> = ridden.iter().rev().map(|window| window.error_m()).collect();
+        let (median, ninetieth) = (quantile(&errors, MEDIAN), quantile(&errors, NINETIETH));
+        let mut heights: Vec<f32> = ridden
+            .iter()
+            .map(|window| (window.body[2] - window.retail[2]).abs())
+            .collect();
+        heights.sort_by(f32::total_cmp);
+        let height_median = quantile(&heights, MEDIAN);
+        println!(
+            "rank {rank}: {} ridden windows, error after 1 s median {median:.2} m, 90% {ninetieth:.2} m, height median {height_median:.2} m",
+            ridden.len()
         );
-        assert!(
-            ridden_summary.height_m[0] < RIDDEN_HEIGHT_MEDIAN_M,
-            "ridden height median {} m",
-            ridden_summary.height_m[0]
-        );
-    }
-
-    #[test]
-    fn the_tutorial_own_movement_replays_against_retail() {
-        let (ground, sea) = level_ground(&repo_layout(), TUTORIAL_LEVEL);
-        for ((ledger, most_past_measure), sword_until_ms) in LEDGERS.into_iter().zip(SWORD_UNTIL_MS)
-        {
-            let Run {
-                retail, records, ..
-            } = run_of(ledger, sword_until_ms);
-            // The sim moves the body by the keys and the camera: not by the attacks' animations,
-            // not among the mobs' bodies (the measure of both: the key windows).
-            let (compared, moves) = replay(
-                &records,
-                &retail,
-                &KeyMoves::default(),
-                &MobBodies::default(),
-                None,
-                &ground,
-                sea,
+        for window in ridden.iter().take(WORST) {
+            println!(
+                "  {:>7} ms: retail {:>6.2} {:>6.2} {:>5.2}, body {:>6.2} {:>6.2} {:>5.2}, error {:.2} m",
+                window.start_ms,
+                window.retail[0],
+                window.retail[1],
+                window.retail[2],
+                window.body[0],
+                window.body[1],
+                window.body[2],
+                window.error_m()
             );
-            let summary = summarize(&compared, moves);
-            println!("{ledger}: {summary:?}");
-            for window in compared.chunk_by(|a, b| a.time_ms / WINDOW_MS == b.time_ms / WINDOW_MS) {
-                let window_summary = summarize(window, 0);
-                let first = window[0];
-                println!(
-                    "  {:>4} s at ({:.0}, {:.0}, {:.1}): h {:.2}/{:.2} m, z {:.2} m, past the measure gap {:.0}%",
-                    first.time_ms / MS_PER_SECOND,
-                    first.retail.x,
-                    first.retail.y,
-                    first.retail.z,
-                    window_summary.horizontal_m[0],
-                    window_summary.horizontal_m[1],
-                    window_summary.height_m[0],
-                    window_summary.past_measure_share * PERCENT
-                );
-            }
-            for ((part, bounds), most) in PARTS.into_iter().zip(most_past_measure) {
-                let inside: Vec<Compared> = compared
-                    .iter()
-                    .filter(|place| bounds(place.retail))
-                    .copied()
-                    .collect();
-                let part_summary = summarize(&inside, 0);
-                println!("  {part}: {part_summary:?}");
-                if let Some(most) = most {
-                    assert!(
-                        part_summary.past_measure_share <= most,
-                        "{ledger}, {part}: {} of the places are past the measure gap (at most {most})",
-                        part_summary.past_measure_share
-                    );
-                }
-            }
-            let mut worst: Vec<&Compared> = compared.iter().collect();
-            worst.sort_by(|a, b| {
-                b.horizontal_m()
-                    .hypot(b.height_m())
-                    .total_cmp(&a.horizontal_m().hypot(a.height_m()))
-            });
-            for place in worst.iter().take(10) {
-                println!("  worst {place:?}");
-            }
-            assert!(summary.compared > 0, "{ledger}: nothing compared");
         }
+        assert!(!ridden.is_empty(), "the ride is compared");
+        assert!(median < RIDDEN_MEDIAN_M, "ridden median {median} m");
+        assert!(
+            ninetieth < RIDDEN_NINETIETH_M,
+            "ridden 90th percentile {ninetieth} m"
+        );
+        assert!(
+            height_median < RIDDEN_HEIGHT_MEDIAN_M,
+            "ridden height median {height_median} m"
+        );
     }
 }

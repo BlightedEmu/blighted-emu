@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The client's camera and keys of each input record, for the server's own movement of the
-//! player ([`nw_sim_core::TrackedBody`], movement study 2026-09-20).
+//! The client's keys, look direction and camera point of each input record. The keys and the
+//! look direction move the player's body ([`nw_sim_core::TrackedBody`], movement study
+//! 2026-09-20); the camera point only aims (the aim's ray), it never places the body.
 //!
 //! The client sends its newest record first and writes each record against the record before it
 //! in the message, the newer one (`FUN_142a28f30` passes the previous record to the record writer
@@ -11,7 +12,7 @@
 
 use nw_messages::client_input::INPUT_FRAME_S;
 use nw_messages::{InputRecord, LookDir};
-use nw_sim_core::{CameraView, CharacterInput, Intent, Position, TrackInput};
+use nw_sim_core::{CharacterInput, Intent, Position, TrackInput};
 
 /// The camera, view and frame time of one record, after the fields it left out.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -91,18 +92,8 @@ pub fn track_input(
             yaw,
             dt_s: seen.frame_s(),
         },
-        view: seen
-            .camera
-            .map(|camera| CameraView::new(camera, look.yaw, look.pitch)),
-        boom_key: record.boom_key_pressed(),
         // A press or hold of the attack key acts too: the server starts the press start and the
-        // charge from it, and the camera rises with the pose (live 2026-11-18: a held heavy
-        // charge lifted the camera's body 1.8 m and the body stood up there for the others).
-        // So does a held ability key: its ability's camera leaves the boom (live 2026-11-19,
-        // log live-2026-11-19e, a spear ability held from counter 8469: the camera came in from
-        // a 7.0 m boom to 1.13 m at the same height, its body stood 2.6 m above the floor, and
-        // from the first movement key at 8472 the body took that height for minutes, as a floor
-        // the level lacks; the slayer input came only at 8479).
+        // charge from it. So does a held ability key.
         action_started: record.slayer_input().is_some() || record.ability_key().is_some() || {
             let attack = record.attack_key();
             attack.pressed || attack.held
@@ -164,7 +155,7 @@ mod tests {
     }
 
     #[test]
-    fn a_record_gives_the_keys_the_view_and_the_camera() {
+    fn a_record_gives_the_keys_and_the_view() {
         // Retail running forward (clean running capture): the forward key's hold set.
         let record = keys_record(&[ClientKey::Forward], &[ClientKey::Forward]);
         let seen = RecordView {
@@ -186,16 +177,12 @@ mod tests {
         );
         assert!((input.character.dt_s - INPUT_FRAME_S).abs() < f32::EPSILON);
         assert!((input.character.yaw - 2.5).abs() < f32::EPSILON);
-        assert!(input.view.is_some());
-        assert!(!input.boom_key && !input.action_started);
+        assert!(!input.action_started);
         let no_camera = RecordView {
             camera: None,
             ..seen
         };
-        assert_eq!(
-            track_input(&record, no_camera, false).expect("a view").view,
-            None
-        );
+        assert_eq!(track_input(&record, no_camera, false), Some(input));
         let point_only = RecordView { view: None, ..seen };
         assert_eq!(track_input(&record, point_only, false), None);
     }
@@ -220,9 +207,8 @@ mod tests {
     }
 
     #[test]
-    fn a_held_attack_key_acts_for_the_camera() {
-        // Live 2026-11-18: a held heavy charge lifted the camera's body 1.8 m, and with no action
-        // the body took that height.
+    fn a_held_attack_key_starts_an_action() {
+        // The server starts the press start and the heavy charge from a press or a hold.
         const ATTACK: &[ClientKey] = &[ClientKey::Attack];
         let seen = RecordView {
             frame_s: None,
@@ -243,9 +229,9 @@ mod tests {
     }
 
     #[test]
-    fn a_held_ability_key_acts_for_the_camera() {
-        // Live 2026-11-19 (live-2026-11-19e, counters 8469 to 8479): a held ability key brought
-        // the camera in to 1.13 m with no action, and the body took the camera's height.
+    fn a_held_ability_key_starts_an_action() {
+        // Live 2026-11-19 (live-2026-11-19e, counters 8469 to 8479): the slayer input of a held
+        // ability key came 10 records after the key.
         let seen = RecordView {
             frame_s: None,
             view: Some(LookDir {

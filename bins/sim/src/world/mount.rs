@@ -121,6 +121,171 @@ enum Due {
     Ride(u32),
 }
 
+/// A rider's mount stamina and dash, by its keys alone: the dash key (the dodge key) holds or
+/// toggles the dash, the stamina drains while it dashes on the move and regenerates after its
+/// delay, and a jump sets the delay. The server runs it for each player ([`PlayerMount`]); the
+/// own-movement replay of retail captures (`content-tool`) runs the same.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MountDash {
+    stamina: f32,
+    stamina_max: f32,
+    /// Seconds left before the stamina regenerates.
+    regen_delay_s: f32,
+    regen_rate: f32,
+    drain_rate: f32,
+    /// The stamina rules of the mount ridden last.
+    stamina_rules: Option<MountStaminaRules>,
+    /// The dash key toggles the dash (6268).
+    dash_toggle: bool,
+    /// The dash is toggled on.
+    auto_dash: bool,
+    /// The dash key in the newest record.
+    dash_held: bool,
+    /// The jump key in the newest record.
+    jump_held: bool,
+    dashing: bool,
+    /// The body moved in the last tick.
+    moving: bool,
+}
+
+impl Default for MountDash {
+    /// A player's at login: the login card's stamina and rates, no dash.
+    fn default() -> Self {
+        Self {
+            stamina: LOGIN_STAMINA,
+            stamina_max: LOGIN_STAMINA,
+            regen_delay_s: 0.0,
+            regen_rate: LOGIN_STAMINA_RATE,
+            drain_rate: LOGIN_STAMINA_RATE,
+            stamina_rules: None,
+            dash_toggle: false,
+            auto_dash: false,
+            dash_held: false,
+            jump_held: false,
+            dashing: false,
+            moving: false,
+        }
+    }
+}
+
+impl MountDash {
+    /// Whether the mount dashes.
+    pub const fn dashing(&self) -> bool {
+        self.dashing
+    }
+
+    /// The rider gets on a mount with the stamina `rules` of its movement row; the changed own
+    /// children go into `change`.
+    pub fn mount_up(&mut self, rules: MountStaminaRules, change: &mut MountState) {
+        self.stamina_rules = Some(rules);
+        let max = rules.max as f32;
+        if max != self.stamina_max {
+            self.stamina_max = max;
+            self.stamina = self.stamina.min(max);
+            change.stamina_max = Some(max);
+            change.stamina = Some(self.stamina);
+        }
+        self.regen_rate = rules.regen_rate as f32;
+        self.drain_rate = rules.drain_rate as f32;
+        change.regen_rate = Some(self.regen_rate);
+        change.drain_rate = Some(self.drain_rate);
+    }
+
+    /// The rider gets off: the dash ends.
+    pub const fn get_off(&mut self) {
+        self.dashing = false;
+        self.auto_dash = false;
+    }
+
+    /// Reads the dash and jump keys of `record`: a dash press toggles the dash in toggle mode,
+    /// else the key holds it; a jump press of a rider (`riding`) sets the jump's regen delay
+    /// (into `change`).
+    pub fn read_keys(&mut self, record: &InputRecord, riding: bool, change: &mut MountState) {
+        let held = record.dodging();
+        if self.dash_toggle && held && !self.dash_held {
+            self.auto_dash = !self.auto_dash;
+        }
+        self.dash_held = held;
+        let jumping = record.move_keys().jump;
+        if jumping && !self.jump_held && riding {
+            self.regen_delay_s = self.regen_delay_s.max(JUMP_REGEN_DELAY_S);
+            change.regen_delay = Some(self.regen_delay_s);
+        }
+        self.jump_held = jumping;
+    }
+
+    /// The dash the rider asks for: the toggle in toggle mode, else the held key.
+    const fn wants_dash(&self) -> bool {
+        if self.dash_toggle {
+            self.auto_dash
+        } else {
+            self.dash_held
+        }
+    }
+
+    /// One tick of `dt_s` seconds of a body that `moving`, `riding` or not: the dash starts and
+    /// ends (`MountDash`: from [`DASH_MIN_STAMINA`] up, until the stamina is 0 or the key lets
+    /// go) and drains the stamina on the move (Observed: retail flags 0x05, a dash at full
+    /// stamina, for 8 s before the rider ran); without a dash the stamina regenerates after its
+    /// delay. The changed own children go into `change`. Gives whether the dash changed.
+    pub fn tick(&mut self, dt_s: f32, moving: bool, riding: bool, change: &mut MountState) -> bool {
+        self.moving = moving;
+        let was_dashing = self.dashing;
+        self.dashing = riding
+            && self.wants_dash()
+            && if self.dashing {
+                self.stamina > 0.0
+            } else {
+                self.stamina >= DASH_MIN_STAMINA
+            };
+        if self.dashing {
+            if moving {
+                self.stamina = (self.stamina - self.drain_rate * dt_s).max(0.0);
+                change.stamina = Some(self.stamina);
+            }
+            if self.stamina <= 0.0 {
+                self.dashing = false;
+                self.auto_dash = false;
+                self.regen_delay_s = self.exhaustion_delay_s();
+                change.regen_delay = Some(self.regen_delay_s);
+            }
+        } else if self.regen_delay_s > 0.0 {
+            self.regen_delay_s = (self.regen_delay_s - dt_s).max(0.0);
+            change.regen_delay = Some(self.regen_delay_s);
+        } else if self.stamina < self.stamina_max {
+            self.stamina = (self.stamina + self.regen_rate * dt_s).min(self.stamina_max);
+            change.stamina = Some(self.stamina);
+        }
+        self.dashing != was_dashing
+    }
+
+    /// The regen delay after the stamina ran out or a hit took some: the mount's
+    /// `StaminaHitRegenDelay` (Inferred: retail's delay was 1.0 s after each exhaustion and each
+    /// stamina loss, the row's only delay, and the jump's `PayMountStaminaCost RegenDelay` 1).
+    fn exhaustion_delay_s(&self) -> f32 {
+        self.stamina_rules
+            .map_or(0.0, |rules| rules.hit_regen_delay_s as f32)
+    }
+
+    /// A hit of `share` of the rider's health: its stamina cost (`StaminaLightHitCost` from
+    /// `StaminaLightHitThreshold`, `StaminaHeavyHitCost` from `StaminaHeavyHitThreshold`) and
+    /// the regen delay, into `change`. Gives whether the stamina ran out.
+    fn hit(&mut self, share: f64, change: &mut MountState) -> bool {
+        let Some(rules) = self.stamina_rules else {
+            return false;
+        };
+        let cost = rules.hit_cost(share) as f32;
+        if cost <= 0.0 {
+            return false;
+        }
+        self.stamina = (self.stamina - cost).max(0.0);
+        self.regen_delay_s = self.exhaustion_delay_s();
+        change.stamina = Some(self.stamina);
+        change.regen_delay = Some(self.regen_delay_s);
+        self.stamina <= 0.0
+    }
+}
+
 /// A player's mount state.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct PlayerMount {
@@ -137,27 +302,10 @@ pub(super) struct PlayerMount {
     cooldown_end_ns: u64,
     /// The summon authorization as the client has it.
     authorization: SummonAuthorization,
-    stamina: f32,
-    stamina_max: f32,
-    /// Seconds left before the stamina regenerates.
-    regen_delay_s: f32,
-    regen_rate: f32,
-    drain_rate: f32,
-    /// The stamina rules of the mount ridden last.
-    stamina_rules: Option<MountStaminaRules>,
+    /// The mount stamina and the dash.
+    dash: MountDash,
     /// The fastest speed of the mount ridden now, m/s.
     top_speed_mps: f32,
-    /// The dash key toggles the dash (6268).
-    dash_toggle: bool,
-    /// The dash is toggled on.
-    auto_dash: bool,
-    /// The dash key in the newest record.
-    dash_held: bool,
-    /// The jump key in the newest record.
-    jump_held: bool,
-    dashing: bool,
-    /// The body moved in the last tick.
-    moving: bool,
     /// The walk key gives the slow walk (6271).
     slow_walk: bool,
     /// The mount choice window is open (6066).
@@ -198,11 +346,11 @@ impl PlayerMount {
             riding,
             should_ride,
             summon_overdue: overdue,
-            dashing: self.dashing,
-            dash_toggle: self.dash_toggle,
+            dashing: self.dash.dashing,
+            dash_toggle: self.dash.dash_toggle,
             slow_walk: self.slow_walk,
             changing_mount: self.changing_mount,
-            stamina: f64::from(self.stamina),
+            stamina: f64::from(self.dash.stamina),
             type_crc,
         }
     }
@@ -247,19 +395,8 @@ impl PlayerMount {
             cooldown_end_ms: now_ms.saturating_add(left_ms),
             cooldown_end_ns,
             authorization: SummonAuthorization::default(),
-            stamina: LOGIN_STAMINA,
-            stamina_max: LOGIN_STAMINA,
-            regen_delay_s: 0.0,
-            regen_rate: LOGIN_STAMINA_RATE,
-            drain_rate: LOGIN_STAMINA_RATE,
-            stamina_rules: None,
+            dash: MountDash::default(),
             top_speed_mps: 0.0,
-            dash_toggle: false,
-            auto_dash: false,
-            dash_held: false,
-            jump_held: false,
-            dashing: false,
-            moving: false,
             slow_walk: false,
             changing_mount: false,
             last_counter: None,
@@ -309,10 +446,10 @@ impl PlayerMount {
         GhostMount {
             mount_id,
             flags: RemoteFlags::of(
-                self.dashing,
-                self.dashing && self.moving,
-                self.stamina,
-                self.stamina_max,
+                self.dash.dashing,
+                self.dash.dashing && self.dash.moving,
+                self.dash.stamina,
+                self.dash.stamina_max,
             )
             .0,
             dye: self.dye_of(mount_id),
@@ -344,11 +481,11 @@ impl PlayerMount {
             in_exclusion_volume: Some(false),
             summon_authorization: Some(self.authorization),
             persistent: (!self.customized.is_empty()).then(|| self.persistent()),
-            stamina: Some(self.stamina),
-            stamina_max: Some(self.stamina_max),
-            regen_delay: Some(self.regen_delay_s),
-            regen_rate: Some(self.regen_rate),
-            drain_rate: Some(self.drain_rate),
+            stamina: Some(self.dash.stamina),
+            stamina_max: Some(self.dash.stamina_max),
+            regen_delay: Some(self.dash.regen_delay_s),
+            regen_rate: Some(self.dash.regen_rate),
+            drain_rate: Some(self.dash.drain_rate),
             max_multiplier: Some(NEUTRAL_MULTIPLIER),
             regen_multiplier: Some(NEUTRAL_MULTIPLIER),
             mount_id: Some(self.selected.unwrap_or_default()),
@@ -423,27 +560,15 @@ impl PlayerMount {
     /// fastest speed is `top_speed_mps`.
     fn mount_up(&mut self, mount_id: u32, rules: MountStaminaRules, top_speed_mps: f32) {
         self.phase = Phase::Mounted { mount_id };
-        self.stamina_rules = Some(rules);
         self.top_speed_mps = top_speed_mps;
-        let max = rules.max as f32;
-        if max != self.stamina_max {
-            self.stamina_max = max;
-            self.stamina = self.stamina.min(max);
-            self.change.stamina_max = Some(max);
-            self.change.stamina = Some(self.stamina);
-        }
-        self.regen_rate = rules.regen_rate as f32;
-        self.drain_rate = rules.drain_rate as f32;
+        self.dash.mount_up(rules, &mut self.change);
         self.change.mounted = Some(true);
-        self.change.regen_rate = Some(self.regen_rate);
-        self.change.drain_rate = Some(self.drain_rate);
     }
 
     /// It gets off its mount; the next summon waits until `end_ms`, `end_ns` on the wire.
     fn get_off(&mut self, end_ms: u64, end_ns: u64) {
         self.phase = Phase::Idle;
-        self.dashing = false;
-        self.auto_dash = false;
+        self.dash.get_off();
         self.change.mounted = Some(false);
         self.cool_down(end_ms, end_ns);
         self.authorize(SummonAuthorization::default());
@@ -462,90 +587,22 @@ impl PlayerMount {
             return None;
         }
         self.last_counter = Some(counter);
-        let held = record.dodging();
-        if self.dash_toggle && held && !self.dash_held {
-            self.auto_dash = !self.auto_dash;
-        }
-        self.dash_held = held;
-        let jumping = record.move_keys().jump;
-        if jumping && !self.jump_held && self.riding().is_some() {
-            self.regen_delay_s = self.regen_delay_s.max(JUMP_REGEN_DELAY_S);
-            self.change.regen_delay = Some(self.regen_delay_s);
-        }
-        self.jump_held = jumping;
+        let riding = self.riding().is_some();
+        self.dash.read_keys(record, riding, &mut self.change);
         Some(self.phase)
     }
 
-    /// The dash the rider asks for: the toggle in toggle mode, else the held key.
-    const fn wants_dash(&self) -> bool {
-        if self.dash_toggle {
-            self.auto_dash
-        } else {
-            self.dash_held
-        }
-    }
-
-    /// One tick of `dt_s` seconds for a body that `moving`: the dash starts and ends
-    /// (`MountDash`: from [`DASH_MIN_STAMINA`] up, until the stamina is 0 or the key lets go)
-    /// and drains the stamina on the move (Observed: retail flags 0x05, a dash at full stamina,
-    /// for 8 s before the rider ran); without a dash the stamina regenerates after its delay.
-    /// Gives whether the dash changed.
+    /// One tick of `dt_s` seconds for a body that `moving` ([`MountDash::tick`]). Gives whether
+    /// the dash changed.
     fn tick(&mut self, dt_s: f32, moving: bool) -> bool {
-        self.moving = moving;
-        let was_dashing = self.dashing;
         let riding = self.riding().is_some();
-        self.dashing = riding
-            && self.wants_dash()
-            && if self.dashing {
-                self.stamina > 0.0
-            } else {
-                self.stamina >= DASH_MIN_STAMINA
-            };
-        if self.dashing {
-            if moving {
-                self.stamina = (self.stamina - self.drain_rate * dt_s).max(0.0);
-                self.change.stamina = Some(self.stamina);
-            }
-            if self.stamina <= 0.0 {
-                self.dashing = false;
-                self.auto_dash = false;
-                self.regen_delay_s = self.exhaustion_delay_s();
-                self.change.regen_delay = Some(self.regen_delay_s);
-            }
-        } else if self.regen_delay_s > 0.0 {
-            self.regen_delay_s = (self.regen_delay_s - dt_s).max(0.0);
-            self.change.regen_delay = Some(self.regen_delay_s);
-        } else if self.stamina < self.stamina_max {
-            self.stamina = (self.stamina + self.regen_rate * dt_s).min(self.stamina_max);
-            self.change.stamina = Some(self.stamina);
-        }
-        self.dashing != was_dashing
+        self.dash.tick(dt_s, moving, riding, &mut self.change)
     }
 
-    /// The regen delay after the stamina ran out or a hit took some: the mount's
-    /// `StaminaHitRegenDelay` (Inferred: retail's delay was 1.0 s after each exhaustion and each
-    /// stamina loss, the row's only delay, and the jump's `PayMountStaminaCost RegenDelay` 1).
-    fn exhaustion_delay_s(&self) -> f32 {
-        self.stamina_rules
-            .map_or(0.0, |rules| rules.hit_regen_delay_s as f32)
-    }
-
-    /// A hit of `share` of the rider's health: its stamina cost (`StaminaLightHitCost` from
-    /// `StaminaLightHitThreshold`, `StaminaHeavyHitCost` from `StaminaHeavyHitThreshold`) and
-    /// the regen delay. Gives whether the stamina ran out.
+    /// A hit of `share` of the rider's health ([`MountDash::hit`]). Gives whether the stamina
+    /// ran out.
     fn hit(&mut self, share: f64) -> bool {
-        let Some(rules) = self.stamina_rules else {
-            return false;
-        };
-        let cost = rules.hit_cost(share) as f32;
-        if cost <= 0.0 {
-            return false;
-        }
-        self.stamina = (self.stamina - cost).max(0.0);
-        self.regen_delay_s = self.exhaustion_delay_s();
-        self.change.stamina = Some(self.stamina);
-        self.change.regen_delay = Some(self.regen_delay_s);
-        self.stamina <= 0.0
+        self.dash.hit(share, &mut self.change)
     }
 }
 
@@ -596,7 +653,7 @@ impl SimWorld {
         match call {
             MountClientMsg::CompleteSummon { .. } => self.complete_summon(entity, now_ms),
             MountClientMsg::DashToggle { toggle, .. } => {
-                self.with_mount(entity, |mount| mount.dash_toggle = toggle);
+                self.with_mount(entity, |mount| mount.dash.dash_toggle = toggle);
             }
             MountClientMsg::SlowWalk { slow_walk, .. } => {
                 if let Some(mut player) = self.world.get_mut::<Player>(entity) {
@@ -712,7 +769,7 @@ impl SimWorld {
             player.mount.clear_ended_cooldown(now_ms);
             let [vx, vy] = player.tracked.velocity();
             if player.mount.tick(dt_s, vx.hypot(vy) > 0.0) {
-                player.tracked.set_mount_dash(player.mount.dashing);
+                player.tracked.set_mount_dash(player.mount.dash.dashing);
             }
             let swimming = player.tracked.is_swimming();
             match player.mount.phase {
@@ -1425,62 +1482,62 @@ mod tests {
             (Some(true), Some(10.0), Some(20.0))
         );
         // Held dash on the move: 20 per second.
-        mount.dash_held = true;
+        mount.dash.dash_held = true;
         assert!(mount.tick(TICK_S, true), "the dash starts");
-        assert!((mount.stamina - (100.0 - 20.0 * TICK_S)).abs() < CLOSE);
+        assert!((mount.dash.stamina - (100.0 - 20.0 * TICK_S)).abs() < CLOSE);
         assert_eq!(
             RemoteFlags(mount.remote().flags),
             RemoteFlags(RemoteFlags::DASHING | RemoteFlags::DASH_VFX)
         );
         // Dashing in place drains nothing.
-        let before = mount.stamina;
+        let before = mount.dash.stamina;
         assert!(!mount.tick(TICK_S, false));
-        assert_eq!(mount.stamina, before);
+        assert_eq!(mount.dash.stamina, before);
         // Until empty: the dash ends with the regen delay.
-        while mount.stamina > 0.0 {
+        while mount.dash.stamina > 0.0 {
             mount.tick(TICK_S, true);
         }
-        assert!(!mount.dashing);
-        assert!((mount.regen_delay_s - 1.0).abs() < CLOSE);
+        assert!(!mount.dash.dashing);
+        assert!((mount.dash.regen_delay_s - 1.0).abs() < CLOSE);
         assert_eq!(mount.remote().flags, RemoteFlags::STAMINA_EMPTY);
         let empty = state_of(&mount.take_own_member(false).expect("change"));
         assert_eq!((empty.stamina, empty.regen_delay), (Some(0.0), Some(1.0)));
         // The held key does not start the dash again below 15.
         assert!(!mount.tick(TICK_S, true));
-        assert!(!mount.dashing);
+        assert!(!mount.dash.dashing);
         // One second of delay, then 10 per second.
-        mount.dash_held = false;
+        mount.dash.dash_held = false;
         for _ in 0..31 {
             mount.tick(TICK_S, true);
         }
-        assert_eq!(mount.regen_delay_s, 0.0);
-        let before = mount.stamina;
+        assert_eq!(mount.dash.regen_delay_s, 0.0);
+        let before = mount.dash.stamina;
         mount.tick(TICK_S, true);
-        assert!((mount.stamina - before - 10.0 * TICK_S).abs() < CLOSE);
+        assert!((mount.dash.stamina - before - 10.0 * TICK_S).abs() < CLOSE);
     }
 
     #[test]
     fn the_toggle_mode_keeps_the_dash_on_without_the_key() {
         let mut mount = rider();
-        mount.dash_toggle = true;
-        mount.auto_dash = true;
+        mount.dash.dash_toggle = true;
+        mount.dash.auto_dash = true;
         assert!(mount.tick(TICK_S, true));
-        assert!(mount.dashing);
-        mount.auto_dash = false;
+        assert!(mount.dash.dashing);
+        mount.dash.auto_dash = false;
         assert!(mount.tick(TICK_S, true));
-        assert!(!mount.dashing);
+        assert!(!mount.dash.dashing);
     }
 
     #[test]
     fn hits_take_stamina_by_their_share_and_empty_it() {
         let mut mount = rider();
         assert!(!mount.hit(0.005), "below the light threshold");
-        assert_eq!(mount.stamina, 100.0);
+        assert_eq!(mount.dash.stamina, 100.0);
         assert!(!mount.hit(0.05));
-        assert_eq!(mount.stamina, 75.0);
-        assert!((mount.regen_delay_s - 1.0).abs() < CLOSE);
+        assert_eq!(mount.dash.stamina, 75.0);
+        assert!((mount.dash.regen_delay_s - 1.0).abs() < CLOSE);
         assert!(!mount.hit(0.2));
-        assert_eq!(mount.stamina, 25.0);
+        assert_eq!(mount.dash.stamina, 25.0);
         assert!(mount.hit(0.2), "a heavy hit empties it");
     }
 
@@ -1618,20 +1675,20 @@ mod tests {
     #[test]
     fn a_jump_on_the_mount_sets_the_regen_delay_once_per_press() {
         let mut mount = rider();
-        mount.regen_delay_s = 0.0;
+        mount.dash.regen_delay_s = 0.0;
         mount.read_keys(&record(1, JUMP, UP));
-        assert_eq!(mount.regen_delay_s, JUMP_REGEN_DELAY_S);
+        assert_eq!(mount.dash.regen_delay_s, JUMP_REGEN_DELAY_S);
         assert_eq!(mount.change.regen_delay, Some(JUMP_REGEN_DELAY_S));
         mount.tick(0.5, true);
-        let waited = mount.regen_delay_s;
+        let waited = mount.dash.regen_delay_s;
         mount.read_keys(&record(2, JUMP, JUMP));
-        assert_eq!(mount.regen_delay_s, waited, "a held key is one jump");
+        assert_eq!(mount.dash.regen_delay_s, waited, "a held key is one jump");
         mount.read_keys(&record(3, UP, JUMP));
         mount.read_keys(&record(4, JUMP, UP));
-        assert_eq!(mount.regen_delay_s, JUMP_REGEN_DELAY_S, "a new press");
+        assert_eq!(mount.dash.regen_delay_s, JUMP_REGEN_DELAY_S, "a new press");
         let mut walker = PlayerMount::of(&PlayerMounts::default(), 0, 0);
         walker.read_keys(&record(1, JUMP, UP));
-        assert_eq!(walker.regen_delay_s, 0.0, "only a rider");
+        assert_eq!(walker.dash.regen_delay_s, 0.0, "only a rider");
     }
 
     #[test]
@@ -1641,21 +1698,21 @@ mod tests {
             mount_id: LION_BASIC,
         });
         assert_eq!(mount.read_keys(&record(5, DASH, UP)), riding);
-        assert!(mount.wants_dash(), "the held key dashes");
+        assert!(mount.dash.wants_dash(), "the held key dashes");
         assert_eq!(
             mount.read_keys(&record(5, DASH, UP)),
             None,
             "a record read before"
         );
-        mount.dash_toggle = true;
+        mount.dash.dash_toggle = true;
         mount.read_keys(&record(6, UP, DASH));
         mount.read_keys(&record(7, DASH, UP));
-        assert!(mount.wants_dash(), "a press toggles the dash on");
+        assert!(mount.dash.wants_dash(), "a press toggles the dash on");
         mount.read_keys(&record(8, DASH, DASH));
-        assert!(mount.wants_dash(), "holding it changes nothing");
+        assert!(mount.dash.wants_dash(), "holding it changes nothing");
         mount.read_keys(&record(9, UP, DASH));
         mount.read_keys(&record(10, DASH, UP));
-        assert!(!mount.wants_dash(), "the next press toggles it off");
+        assert!(!mount.dash.wants_dash(), "the next press toggles it off");
     }
 
     /// A sim with one horse that the achievements unlock, and its player.
@@ -2360,7 +2417,7 @@ mod tests {
                     .tracked
                     .is_mounted()
             );
-            assert_eq!(mount_of(&mut world).regen_rate, 10.0);
+            assert_eq!(mount_of(&mut world).dash.regen_rate, 10.0);
             let limit = world.move_limits_of(entity).max_speed_mps;
             assert!(
                 limit > world.settings.limits.max_speed_mps,
@@ -2625,7 +2682,7 @@ mod tests {
             let entity = world.player_by_number(PLAYER).expect("player");
             // A heavy hit, then a second one: the stamina is gone and the rider gets off.
             world.mount_hit(entity, 30.0, 100.0, false, start + u64::from(SUMMON_MS));
-            assert_eq!(mount_of(&mut world).stamina, 50.0);
+            assert_eq!(mount_of(&mut world).dash.stamina, 50.0);
             world.mount_hit(entity, 30.0, 100.0, false, start + u64::from(SUMMON_MS));
             let off = ticked(&mut world, start + u64::from(SUMMON_MS) + TICK_MS);
             assert!(

@@ -789,8 +789,7 @@ const NO_CLOCK_STAMP: AlcStamp = AlcStamp {
     offset_ms: SPAWN_STATE_MS,
 };
 
-/// How far the own state numbers run ahead of the client's input counter while the client's
-/// camera moves the body, records (our choice: the middle of the 110 to 148 records our
+/// How far the own state numbers run ahead of the client's input counter, records (our choice: the middle of the 110 to 148 records our
 /// clock-numbered states ran ahead in run 12). Retail numbers each own state with the client's
 /// newest record, and its client corrects its own player to an own place so numbered and runs
 /// its newer records again from there: every gap between the server's movement and the client's

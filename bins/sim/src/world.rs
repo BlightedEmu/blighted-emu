@@ -53,8 +53,8 @@ use nw_sim_core::cage_runner::CageRunner;
 use nw_sim_core::equip_load::EQUIP_LOAD_SLOTS;
 use nw_sim_core::{
     AmongCharacters, CellBounds, CellGrid, CellOwners, Dice, Footing, Ground, GroundCheck, Health,
-    Interest, LevelGround, MobState, Motion, MotionState, MoveLimits, MoveRefusal, Position,
-    PullLog, Seen, SpatialGrid, StartBeach, TrackedBody, at_rest, at_tutorial_exit, pull_gap,
+    Interest, LevelGround, MobState, Motion, MotionState, MoveLimits, MoveRefusal, Position, Seen,
+    SpatialGrid, StartBeach, TrackedBody, at_tutorial_exit,
 };
 use nw_world::collision_index::CollisionIndex;
 use thiserror::Error;
@@ -234,6 +234,7 @@ pub use attack::{
 };
 pub use gathering::GATHER_REACH_M;
 pub use gm_chat::{GmChat, answer_lines};
+pub use mount::MountDash;
 pub use war_fight::CAPTURE_RADIUS_M as WAR_CAPTURE_RADIUS_M;
 
 use attack::{PendingMobSwing, PlayerSwing, Vitals};
@@ -258,28 +259,6 @@ use nw_protocol::store_api::StoreTable;
 
 /// Degrees in a full turn.
 const FULL_TURN_DEG: f32 = 360.0;
-
-/// How long a bow's or a gun's camera glides back out to its boom after the aim's release, ms
-/// (Observed in the retail tutorial musket aims: from 1 m back to 5 m in about 0.6 s; the
-/// 2026-11-18 replay chose 0.7 s).
-const AIM_CAMERA_OUT_MS: u64 = 700;
-
-/// Until when (input clock, ms) the camera of a record at `clock_ms` is on or gliding off an aim's
-/// boom, after a hold until `until_ms`: from a record that holds the aim (`aiming`) to
-/// [`AIM_CAMERA_OUT_MS`] after the last one; `None` once the camera carries the body again.
-fn aim_camera_hold(until_ms: Option<u64>, aiming: bool, clock_ms: u64) -> Option<u64> {
-    if aiming {
-        return Some(clock_ms.saturating_add(AIM_CAMERA_OUT_MS));
-    }
-    until_ms.filter(|until| clock_ms < *until)
-}
-
-/// Whether the camera of `record` is on an aim's own boom: a drawn bow or gun (`weapon_aims`)
-/// held at the right-click (the block bit), or in an ability's aim view (`ability_aims`,
-/// [`abilities::AbilityRun::aims`]).
-fn camera_aims(weapon_aims: bool, record: &InputRecord, ability_aims: bool) -> bool {
-    weapon_aims && (record.blocking() || ability_aims)
-}
 
 /// How far a player's input clock may fall behind the sim's clock, ms (our choice, near retail's
 /// stamp age: in the 2026-11-18 timing study of 398 ledgers retail stamped another player's
@@ -394,13 +373,10 @@ const TRAVERSAL_ACTIONS: [(&str, Traversal); 3] = [
     ("StepUp", Traversal::StepUp),
 ];
 
-/// The weapon in a player's hand as one record of its moves reads it: the stance of the item
-/// and whether it is out (the attack key changes that from its own record on, before the hand
+/// The weapon in a player's hand as one record of its moves reads it: whether it is out (the attack key changes that from its own record on, before the hand
 /// does; the player's actions change the hand itself: [`Gear::take_hands`]).
 #[derive(Debug, Clone, Copy)]
 struct HandWeapon {
-    /// The weapon stance key of the item ([`nw_content::combat::WeaponRow::stance`]).
-    stance: u32,
     /// The weapon is out.
     drawn: bool,
 }
@@ -411,8 +387,8 @@ impl HandWeapon {
     /// of it in `combat`.
     fn of(combat: &nw_content::combat::CombatData, gear: &Gear) -> Option<Self> {
         let (item, _) = gear.main_weapon()?;
+        combat.weapon_of_item(item)?;
         Some(Self {
-            stance: combat.weapon_of_item(item)?.stance,
             drawn: gear.drawn().is_some() && !gear.sheathes(),
         })
     }
@@ -666,10 +642,6 @@ pub struct WorldSettings {
     /// Tutorial sims: the beach every new character goes to (`start_beach`); `None`: a random
     /// one.
     pub start_beach: Option<StartBeach>,
-    /// Whether the client's camera moves and lifts a player's body (`player_body_from_camera`,
-    /// [`TrackedBody::set_body_from_camera`]); `false`: the keys, the actions' motion and the
-    /// level's floors alone do.
-    pub player_body_from_camera: bool,
 }
 
 /// Fewest players for which the bundle step uses more than one thread; below that, starting
@@ -986,11 +958,8 @@ struct Player {
     phasing_left_ms: Option<u64>,
     /// Whether the server moved the player: its next own state moves it ([`OwnTeleport`]).
     moved: bool,
-    /// Its body as the server moves it from its client's keys, held to the client's camera
-    /// ([`Self::move_from_input`]).
+    /// Its body as the server moves it from its client's keys ([`Self::move_from_input`]).
     tracked: TrackedBody,
-    /// When the pulls of its client were last written down ([`Self::move_from_input`]).
-    pull_log: PullLog,
     /// The counter of the newest input record its body moved by.
     input_counter: Option<u16>,
     /// The server time its input records may still move its body by ([`InputTime`]).
@@ -999,9 +968,6 @@ struct Player {
     stop_sync: StopSync,
     /// The client's time of that record on the sim's clock ([`input_clock_after`]).
     input_clock_ms: Option<u64>,
-    /// Until when (its input clock, ms) its camera is on or gliding off the short boom of a bow's
-    /// or a gun's aim, and carries no body ([`Self::move_from_input`]).
-    aim_camera_until_ms: Option<u64>,
     /// The number of its ALC states from that counter ([`StateNumber`]).
     state_number: Option<StateNumber>,
     /// The ALC fields frozen when its state moved on to its number at the tick
@@ -2502,8 +2468,9 @@ impl SimWorld {
 
     /// Moves the player of `connection` by the new records of its input `records` (newest first,
     /// as the client sends them), received at `now_ms`: the server moves the body by each
-    /// record's keys and holds it to the record's camera ([`nw_sim_core::TrackedBody`],
-    /// [`crate::camera`]), then checks the place ([`Self::move_to`]). A record not newer than the
+    /// record's keys, its actions' motion and the level's physics ([`nw_sim_core::TrackedBody`];
+    /// the record's camera gives only the look direction, [`crate::camera`]), then checks the
+    /// place ([`Self::move_to`]). A record not newer than the
     /// last one read is an old copy. While the inventory camera holds the client's camera, the
     /// records move nothing (retail held the player still). A record with no view angles moves
     /// nothing: the server never takes a body's place from the client. Only a test build moves a
@@ -2581,16 +2548,6 @@ impl SimWorld {
             .as_ref()
             .and_then(|gear| HandWeapon::of(&combat, gear));
         let mut swaps = 0_usize;
-        // A drawn bow or gun aims at the right-click; its camera moves to its own boom. Observed
-        // (retail, a still player, the camera's move along the view in the 0.6 s after the aim
-        // key went down, median): blunderbuss 4.76 m (19 aims, 27 ledgers), bow 4.83 m (123) and
-        // musket 4.70 m (56, 88 ledgers); the block of a melee weapon 0.00 m (18).
-        let aims = weapon.is_some_and(|weapon| {
-            weapon.drawn
-                && combat
-                    .stance(weapon.stance)
-                    .is_some_and(|stance| stance.aimed.is_some())
-        });
         if let Some(load) = player.gear.as_ref().and_then(|gear| {
             self.content.equip_load(
                 EQUIP_LOAD_SLOTS
@@ -2606,8 +2563,6 @@ impl SimWorld {
             .status_effects
             .control(&self.content.status_effects)
             .no_sprint;
-        let body_from_camera = self.settings.player_body_from_camera;
-        player.tracked.set_body_from_camera(body_from_camera);
         if player.tracked.position() != server_at {
             // The server moved the player, or kept it at its last good place.
             player.tracked.stand_at(server_at);
@@ -2783,31 +2738,6 @@ impl SimWorld {
             // `AimDownSightsAbility` mark as with the walk key.
             let ability_aims = player.abilities.aims();
             input.character.intent.walk |= ability_aims;
-            // The aim of a bow or a gun moves the camera in to a 1 m boom and back out at its
-            // release with no zoom key (Observed, retail tutorial musket aims: boom 1.00 m,
-            // quartiles 0.99 to 1.08, in over about 0.3 s and out over about 0.6 s). The camera
-            // check read the glide as body motion along the view: while the aim is held and for
-            // [`AIM_CAMERA_OUT_MS`] after, the keys alone move the body (camera body study
-            // 2026-11-18, retail tutorial replay: aim standing 2.46/3.99 m off, median/90th
-            // percentile, to 0.41/1.39 m; aim moving 3.61/3.99 to 1.38/1.40 m; freeing the boom
-            // as a zoom key does gave 2.38/7.30 and 2.50/7.26 m). An ability's aim view holds the
-            // camera so too (live 2026-11-19, client trace: Penetrating Shot's aim moved the
-            // camera from 7.0 to 1.03 m and back, Rain of Arrows' targeting to 4.4 m, with no
-            // right-click; the camera check moved the body instead, up to 5.9 m from the still
-            // client, and the next shots flew from there).
-            let clock_ms = player.input_clock_ms.unwrap_or(now_ms);
-            player.aim_camera_until_ms = aim_camera_hold(
-                player.aim_camera_until_ms,
-                camera_aims(aims, record, ability_aims),
-                clock_ms,
-            );
-            if player.aim_camera_until_ms.is_some() {
-                input.view = None;
-            }
-            // A cutscene's or a video's camera shows the scene, not the player: it carries nothing.
-            if player.flow.camera_in_scene() {
-                input.view = None;
-            }
             // A drawn weapon faces the camera: the body strafes, and the automatic step-up
             // climbs only what it moves into facing it ([`nw_sim_core::Character::set_faces_camera`]).
             player
@@ -2883,10 +2813,8 @@ impl SimWorld {
             }
             let intent = input.character.intent;
             // One line per record: the client's keys and actions against the server's body
-            // and the camera's body, to find where the two part (live 2026-11-17: other
-            // players saw each other at the wrong place and with the wrong animations), with the
-            // camera and the boom the check holds (live 2026-11-18: swings missed a boar the
-            // player stood behind; the camera body's error along the view needs both), and the
+            // (live 2026-11-17: other players saw each other at the wrong place and with the
+            // wrong animations), the record's camera and view (the aim's ray), and the
             // record's input words, so a test can replay a live run's inputs as they came (live
             // 2026-11-19: the bow abilities' replay had to rebuild most input bits from the
             // other fields), its mask and its scaled stick bytes (live 2026-11-22: a game pad
@@ -2894,9 +2822,8 @@ impl SimWorld {
             // record's frame time and the weapon in hand, so a replay of the player's script
             // runner knows them (design note `2026-12-01-server-led-movement-rules.md`, section 35),
             // and its record flags (the runner's game pad and camera lock tests read them).
-            // The camera and the view are the record's own, also while the aim holds the camera
-            // (`camera_held`): a log without the view in aimed records holds no aim (2026-12-03:
-            // 906 aimed records of a live play with a bow).
+            // The camera and the view are the record's own: a log without the view in aimed
+            // records holds no aim (2026-12-03: 906 aimed records of a live play with a bow).
             tracing::debug!(
                 player = player.number,
                 counter,
@@ -2917,77 +2844,24 @@ impl SimWorld {
                 attack = ?record.attack_key(),
                 action = ?record.slayer_input(),
                 body = ?tracked.position,
-                camera_body = ?tracked.camera_body,
-                resynced = tracked.resynced,
                 camera = ?seen.camera,
-                camera_held = input.view.is_none(),
                 view_yaw = seen.view.map(|view| view.yaw),
                 view_pitch = seen.view.map(|view| view.pitch),
-                boom_m = player.tracked.camera_boom_m(),
                 inputs = ?record.slots.values,
                 mask = record.mask,
                 flags = record.bit_0,
                 stick_bytes = ?record.slots.bytes,
                 "input record"
             );
-            // Where the server's body and its client's most likely place (the camera's body,
-            // as evidence) part by a gap the retail client corrects
-            // ([`nw_sim_core::tracking::pull_gap`]), the server's own place pulls the client:
-            // one line a second per player, the probe of a gap between
-            // the server's movement and the client's (its keys, its slayer state, the floors
-            // under both bodies and the wall between them).
-            let resting = at_rest(player.tracked.velocity(), tracked.on_floor);
-            if let Some(client_at) = tracked.camera_body
-                && let Some(gap) = pull_gap(tracked.position, client_at, resting)
-                && let Some(left_out) = player.pull_log.pulled(now_ms)
-            {
-                let (slayer_state, slayer_s) = player.slayer.played();
-                let floor_under = |at: Position| ground.floor_at(at.x, at.y, at.z);
-                tracing::info!(
-                    player = player.number,
-                    counter,
-                    body_from_camera,
-                    body = ?tracked.position,
-                    client = ?client_at,
-                    horizontal_m = gap.horizontal_m,
-                    height_m = gap.height_m,
-                    resting,
-                    left_out,
-                    forward = intent.forward,
-                    right = intent.right,
-                    stick = ?intent.stick,
-                    jump = intent.jump,
-                    dodge = intent.dodge,
-                    block = intent.block,
-                    attack = ?record.attack_key(),
-                    slayer_state,
-                    slayer_s,
-                    on_floor = tracked.on_floor,
-                    swimming = player.tracked.is_swimming(),
-                    mounted = player.tracked.is_mounted(),
-                    body_floor = ?floor_under(tracked.position),
-                    client_floor = ?floor_under(client_at),
-                    wall = ?nw_sim_core::character::wall_between(
-                        &ground,
-                        tracked.position,
-                        client_at
-                    ),
-                    "player pull"
-                );
-            }
             // The server's place wins. A client whose own states are not numbered with its input
             // counter never takes the server's place by itself, so the server gives it the
             // body's place each time the body comes to rest after a move. The rule reads the
             // server's own body only, no client data.
-            if !body_from_camera
-                && tracked.on_floor
-                && player.stop_sync.came_to_rest(tracked.position)
-            {
+            if tracked.on_floor && player.stop_sync.came_to_rest(tracked.position) {
                 came_to_rest = Some(tracked.position);
             }
-            // A body the physics leads stands where the server put it: its floor is a walked
-            // one with or without a camera that fits it.
-            if (tracked.consistent || !body_from_camera) && tracked.on_floor {
+            // The body stands where the server put it: its floor is a walked one.
+            if tracked.on_floor {
                 walked.push(tracked.position);
             }
             next = Some(tracked.position);
@@ -6073,12 +5947,10 @@ impl SimWorld {
                     move_facing: None,
                     push: None,
                     tracked: TrackedBody::new(motion.position()),
-                    pull_log: PullLog::default(),
                     input_counter: None,
                     input_time: InputTime::default(),
                     stop_sync: StopSync::default(),
                     input_clock_ms: None,
-                    aim_camera_until_ms: None,
                     state_number: None,
                     state_snapshot: None,
                     view: None,
@@ -7928,16 +7800,8 @@ mod tests {
             max_gm_spawn: MAX_GM_SPAWN,
             closed_queues: crate::config::ClosedQueues::default(),
             start_beach: Some(StartBeach::MonarchsBluffs),
-            player_body_from_camera: std::env::var(BODY_FROM_CAMERA_VARIABLE).as_deref()
-                == Ok(BODY_FROM_CAMERA_ON),
         }
     }
-
-    /// The test worlds move a player's body by its keys and the level alone, as the committed
-    /// config, unless this variable is [`BODY_FROM_CAMERA_ON`]: then its camera moves it too
-    /// (`player_body_from_camera`), so the sim's tests run in both modes.
-    const BODY_FROM_CAMERA_VARIABLE: &str = "NW_TEST_BODY_FROM_CAMERA";
-    const BODY_FROM_CAMERA_ON: &str = "1";
 
     /// The GM spawn limit of the test worlds (the committed config's).
     pub(super) const MAX_GM_SPAWN: u32 = 50;
@@ -11852,51 +11716,6 @@ mod tests {
         world
     }
 
-    /// Camera body study 2026-11-18: a bow's or a gun's aim moves the camera to a 1 m boom and
-    /// back; while it is held and for [`AIM_CAMERA_OUT_MS`] after, the keys alone move the body.
-    /// The right-click and a controller's block button set the same block bit.
-    #[test]
-    fn an_aim_holds_the_camera_off_the_body_until_its_glide_out_ends() {
-        const AIM_AT_MS: u64 = 1_000;
-        const RELEASE_AT_MS: u64 = 1_500;
-        for device in [InputDevice::Keys, InputDevice::Pad] {
-            let record = block_record(1, device);
-            let held = aim_camera_hold(None, record.blocking(), AIM_AT_MS);
-            assert_eq!(
-                held,
-                Some(AIM_AT_MS + AIM_CAMERA_OUT_MS),
-                "{device:?}: the aim holds it"
-            );
-        }
-        let held = aim_camera_hold(None, true, RELEASE_AT_MS);
-        let gliding = aim_camera_hold(held, false, RELEASE_AT_MS + AIM_CAMERA_OUT_MS - 1);
-        assert!(gliding.is_some(), "the glide out");
-        assert_eq!(
-            aim_camera_hold(gliding, false, RELEASE_AT_MS + AIM_CAMERA_OUT_MS),
-            None,
-            "the camera carries the body again"
-        );
-        assert_eq!(aim_camera_hold(None, false, AIM_AT_MS), None, "no aim");
-    }
-
-    /// Live 2026-11-19, client trace: Penetrating Shot's aim and Rain of Arrows' targeting moved
-    /// the camera to their own booms with no right-click, and the body slid up to 5.9 m from the
-    /// still client. An ability's aim view holds the camera as the right-click does.
-    #[test]
-    fn an_ability_aim_holds_the_camera_as_the_right_click_does() {
-        let plain = InputRecord::default();
-        assert!(
-            camera_aims(true, &block_record(1, InputDevice::Keys), false),
-            "the right-click"
-        );
-        assert!(camera_aims(true, &plain, true), "an ability's aim view");
-        assert!(!camera_aims(true, &plain, false), "no aim");
-        assert!(
-            !camera_aims(false, &block_record(1, InputDevice::Keys), true),
-            "no drawn bow or gun: a block, not an aim"
-        );
-    }
-
     /// Input record `counter` of a `device` player that presses block, with no camera.
     fn block_record(counter: u16, device: InputDevice) -> InputRecord {
         let at_rest = ClientControls::new(device);
@@ -15713,78 +15532,69 @@ mod tests {
         );
     }
 
-    /// The camera is the client's data. With the body from the camera, a client that moves its
-    /// camera to the side carries its body there; with `player_body_from_camera` off the body
-    /// goes by its keys alone, and its moves pass the movement checks.
+    /// The camera is the client's data: a client that moves its camera to the side does not
+    /// carry its body there. The body goes by its keys alone, and its moves pass the movement
+    /// checks.
     #[test]
-    fn a_body_not_from_the_camera_is_not_carried_by_a_moved_camera() {
+    fn a_moved_camera_does_not_carry_the_body() {
         const EAST: LookDir = LookDir {
             yaw: -std::f32::consts::FRAC_PI_2,
             pitch: 0.2,
         };
         const RECORDS: u16 = 40;
-        /// The records that teach the camera check its boom before the camera leaves.
+        /// The records before the camera leaves the body.
         const STEADY_RECORDS: u16 = 10;
         /// The camera's step to the north in each record after that, m.
         const CAMERA_STEP_M: f32 = 0.3;
-        let north_of_its_keys = |body_from_camera: bool| {
-            let mut world = world_of(
-                "sim-a",
-                WorldSettings {
-                    player_body_from_camera: body_from_camera,
-                    ..settings(MANY, MAX_PLAYERS)
+        /// The most the body may stand north of its keys' place, m.
+        const KEYS_PLACE_SLACK_M: f32 = 0.05;
+        let mut world = world_of("sim-a", settings(MANY, MAX_PLAYERS));
+        let a = connection(1);
+        join(&mut world, 1, CELL_M / 2.0);
+        let entity = world.by_connection[&a];
+        let start = world
+            .world
+            .get::<Body>(entity)
+            .expect("body")
+            .motion
+            .position();
+        let mut client = nw_sim_core::Character::new(start);
+        let mut camera_north_m = 0.0;
+        let mut last = start;
+        for counter in 1..=RECORDS {
+            client.step(
+                nw_sim_core::CharacterInput {
+                    intent: nw_sim_core::Intent::of_keys(true, false, false, false),
+                    yaw: EAST.yaw,
+                    dt_s: f32::from(attack::INPUT_RECORD_MS) / 1_000.0,
                 },
+                &NoGround,
+                OCEAN_LEVEL_M,
             );
-            let a = connection(1);
-            join(&mut world, 1, CELL_M / 2.0);
-            let entity = world.by_connection[&a];
-            let start = world
-                .world
-                .get::<Body>(entity)
-                .expect("body")
-                .motion
-                .position();
-            let mut client = nw_sim_core::Character::new(start);
-            let mut camera_north_m = 0.0;
-            let mut last = start;
-            for counter in 1..=RECORDS {
-                client.step(
-                    nw_sim_core::CharacterInput {
-                        intent: nw_sim_core::Intent::of_keys(true, false, false, false),
-                        yaw: EAST.yaw,
-                        dt_s: f32::from(attack::INPUT_RECORD_MS) / 1_000.0,
-                    },
-                    &NoGround,
-                    OCEAN_LEVEL_M,
-                );
-                if counter > STEADY_RECORDS {
-                    camera_north_m += CAMERA_STEP_M;
-                }
-                let shown = Position {
-                    y: client.position().y + camera_north_m,
-                    ..client.position()
-                };
-                let before = if counter == 1 { standing() } else { running() };
-                let record =
-                    camera_record(counter, shown, EAST, client.velocity(), &running(), &before);
-                let arrived =
-                    NOW + ONE_SECOND_MS + u64::from(counter) * u64::from(attack::INPUT_RECORD_MS);
-                let (result, body) = world
-                    .move_from_input(&a, &[record], arrived)
-                    .expect("a new record");
-                assert!(
-                    body_from_camera || result.is_ok(),
-                    "record {counter}: {result:?}"
-                );
-                last = body;
+            if counter > STEADY_RECORDS {
+                camera_north_m += CAMERA_STEP_M;
             }
-            assert!(last.x > start.x + 1.0, "it ran east: {last:?}");
-            last.y - client.position().y
-        };
-        let carried_m = north_of_its_keys(true);
-        assert!(carried_m > 1.0, "the check sees the fault: {carried_m} m");
-        let led_m = north_of_its_keys(false);
-        assert!(led_m.abs() < 0.05, "{led_m} m north of its keys");
+            let shown = Position {
+                y: client.position().y + camera_north_m,
+                ..client.position()
+            };
+            let before = if counter == 1 { standing() } else { running() };
+            let record =
+                camera_record(counter, shown, EAST, client.velocity(), &running(), &before);
+            let arrived =
+                NOW + ONE_SECOND_MS + u64::from(counter) * u64::from(attack::INPUT_RECORD_MS);
+            let (result, body) = world
+                .move_from_input(&a, &[record], arrived)
+                .expect("a new record");
+            assert!(result.is_ok(), "record {counter}: {result:?}");
+            last = body;
+        }
+        assert!(last.x > start.x + 1.0, "it ran east: {last:?}");
+        let north_m = last.y - client.position().y;
+        assert!(
+            north_m.abs() < KEYS_PLACE_SLACK_M,
+            "{north_m} m north of its keys"
+        );
     }
 
     #[test]
@@ -15890,9 +15700,11 @@ mod tests {
             client.position().x < mob_at.x,
             "the client ran past the mob"
         );
+        /// How far the push-out may leave the capsules overlapped, m.
+        const OVERLAP_SLACK_M: f32 = 0.05;
         let touching = world.mobs.capsule(mob).radius_m + nw_sim_core::character::PLAYER_RADIUS_M;
         assert!(
-            closest > touching - nw_sim_core::tracking::FOLLOW_STEP_M,
+            closest > touching - OVERLAP_SLACK_M,
             "the body stops at the capsules' touch ({touching} m), closest {closest} m"
         );
     }
@@ -15954,11 +15766,11 @@ mod tests {
             let outgoing = tick(&mut world, now);
             placed.push(has_place(&states_of(&world, &outgoing.messages, &a, 1)));
         }
-        // A body the keys alone move stands still in the record of the press (the start lag of
+        // The body stands still in the record of the press (the start lag of
         // `nw_sim_core::Character`, retail 0.02 m): its run's places start one state later.
-        let first_moved = usize::from(!world.settings.player_body_from_camera);
+        const FIRST_MOVED_STATE: usize = 1;
         assert!(
-            placed[first_moved..usize::from(RUN_STATES)]
+            placed[FIRST_MOVED_STATE..usize::from(RUN_STATES)]
                 .iter()
                 .all(|placed| *placed),
             "every state of the run: {placed:?}"
