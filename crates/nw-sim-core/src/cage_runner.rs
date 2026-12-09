@@ -133,6 +133,22 @@ const AIM_LAYER: u8 = 2;
 const UPPER_REST_STATE: u8 = 44;
 /// The full-body layer.
 const BODY_LAYER: u8 = 0;
+/// The full-body states of the jump (`JumpV2`, `Jump_Standing`, `Jump_Strafe`) and of the fall
+/// (`Fall`), counted from 0 (`combat/fragment-states.json`; the client's script registers them
+/// as 13 and 12: `FUN_141ddf9b0`, `FUN_141ddf890`).
+const JUMP_STATE: u8 = 13;
+const FALL_STATE: u8 = 12;
+/// How long a fall right after a jump keeps showing the jump on the full-body layer, ms from
+/// the jump's start ([`CageRunner::hold_jump_through_fall`]). Observed (retail own ledgers,
+/// `seqmine-2026-11-17`): a jump went to `Fall` 1,516 to 1,551 ms after its start in 230 of 230
+/// (median 1,533), and every landing from a jump came before that (`Land_SprintV2`,
+/// `Land_Sprint_Diagonal`, `Land`, `Land_Roll`: 3,347 of 3,347 by 1,567 ms). The action lists
+/// start `Fall_From_Jump` at 500 ms (the `Jump` rows' transition clip); live 2026-12-09
+/// (records 1902 and 3446) the server sent the fall about 460 ms after the jump and the client,
+/// still in its own `JumpV2`, was taken over to it. The client's fall state code tests whether
+/// it came from the jump state (`FUN_1423eff80` compares the state before with the jump state's
+/// member, script + 0xb90). Inferred: the script keeps the jump's sequence through that fall.
+const JUMP_FALL_HOLD_MS: u64 = 1_533;
 /// The full-body states in which the upper-body layer with no action plays no state at all,
 /// not [`UPPER_REST_STATE`]: death (0), swim (5), mount up (19) and the station and other
 /// interactions (23). Observed (retail census of the own states, 725 ledgers of
@@ -826,6 +842,21 @@ pub struct RunnerState {
     /// The entries that start in this record by a transition clip of the record before, each
     /// with the start of the clip's record: their fragment plays from it ([`TransitionAsk`]).
     handed_clips_us: Vec<(usize, u64)>,
+    /// The jump a fall right after it shows ([`CageRunner::hold_jump_through_fall`]).
+    jump_hold: JumpHold,
+}
+
+/// What a fall right after a jump shows on the full-body layer
+/// ([`CageRunner::hold_jump_through_fall`]).
+#[derive(Debug, Clone, Default, PartialEq)]
+enum JumpHold {
+    /// No jump came right before.
+    #[default]
+    None,
+    /// The jump's play, which the newest record showed.
+    Jump(LayerPlay),
+    /// The fall plays from this runner time, ms: the record its hold ended in.
+    Fall(u64),
 }
 
 /// An action that a transition clip on a key asked for ([`CageRunner::key_clip`]). In the clip's
@@ -3450,7 +3481,38 @@ impl CageRunner {
             });
         }
         plays.sort_by_key(|play| play.layer);
+        Self::hold_jump_through_fall(state, &mut plays);
         plays
+    }
+
+    /// A fall right after a jump keeps showing the jump's full-body play until
+    /// [`JUMP_FALL_HOLD_MS`] after the jump's start; from then the fall plays from that record.
+    /// A landing or any other state ends the hold at once.
+    fn hold_jump_through_fall(state: &mut RunnerState, plays: &mut [LayerPlay]) {
+        let now_ms = state.now_ms();
+        let Some(body) = plays.iter_mut().find(|play| play.layer == BODY_LAYER) else {
+            state.jump_hold = JumpHold::None;
+            return;
+        };
+        if body.state == JUMP_STATE {
+            state.jump_hold = JumpHold::Jump(body.clone());
+            return;
+        }
+        if body.state != FALL_STATE {
+            state.jump_hold = JumpHold::None;
+            return;
+        }
+        match &state.jump_hold {
+            JumpHold::Jump(jump) if now_ms.saturating_sub(jump.started_ms) < JUMP_FALL_HOLD_MS => {
+                *body = jump.clone();
+            }
+            JumpHold::Jump(_) => {
+                body.started_ms = now_ms;
+                state.jump_hold = JumpHold::Fall(now_ms);
+            }
+            JumpHold::Fall(started_ms) => body.started_ms = *started_ms,
+            JumpHold::None => {}
+        }
     }
 }
 
@@ -4593,6 +4655,59 @@ mod tests {
         );
         assert!(cooldowns(&effects).is_empty());
         assert!(!state.plays_ability_step());
+    }
+
+    /// A fall right after a jump shows the jump until [`JUMP_FALL_HOLD_MS`] after the jump's
+    /// start, then plays from that record, with that one start in every record after; a landing
+    /// ends the hold, and a fall after it is no jump's. Live 2026-12-09 (records 1888 to 1904):
+    /// the jump `JumpV2_2H_Melee_ForwardNav` (807) went to `Fall_2H_Melee_ForwardNav` (4587)
+    /// 460 ms in and the client, still in its jump, was taken over.
+    #[test]
+    fn a_fall_right_after_a_jump_shows_the_jump_until_the_retail_fall_time() {
+        const LAND_STATE: u8 = 11;
+        const JUMP_SEQUENCE: u32 = 807;
+        const FALL_SEQUENCE: u32 = 4587;
+        const LAND_SEQUENCE: u32 = 788;
+        const FALL_FROM_JUMP_MS: u64 = 500;
+        const LANDING_MS: u64 = 700;
+        const LATER_MS: u64 = 1_600;
+        const US_PER_MS: u64 = 1_000;
+        fn play(state: u8, sequence: u32, started_ms: u64) -> LayerPlay {
+            LayerPlay {
+                layer: BODY_LAYER,
+                state,
+                sequence: Some(sequence),
+                fragment: String::new(),
+                started_ms,
+            }
+        }
+        fn shown(state: &mut RunnerState, now_ms: u64, body: &LayerPlay) -> LayerPlay {
+            state.clock_us = now_ms * US_PER_MS;
+            let mut plays = vec![body.clone()];
+            CageRunner::hold_jump_through_fall(state, &mut plays);
+            plays.remove(0)
+        }
+        let jump = play(JUMP_STATE, JUMP_SEQUENCE, 0);
+        let fall = play(FALL_STATE, FALL_SEQUENCE, FALL_FROM_JUMP_MS);
+        let mut state = RunnerState::default();
+        assert_eq!(shown(&mut state, 0, &jump), jump);
+        assert_eq!(shown(&mut state, FALL_FROM_JUMP_MS, &fall), jump);
+        assert_eq!(shown(&mut state, JUMP_FALL_HOLD_MS - 1, &fall), jump);
+        let after = shown(&mut state, JUMP_FALL_HOLD_MS, &fall);
+        assert_eq!(
+            (after.state, after.sequence, after.started_ms),
+            (FALL_STATE, Some(FALL_SEQUENCE), JUMP_FALL_HOLD_MS)
+        );
+        assert_eq!(
+            shown(&mut state, LATER_MS, &fall).started_ms,
+            JUMP_FALL_HOLD_MS,
+            "the fall keeps one start"
+        );
+        let land = play(LAND_STATE, LAND_SEQUENCE, LANDING_MS);
+        let mut state = RunnerState::default();
+        shown(&mut state, 0, &jump);
+        assert_eq!(shown(&mut state, LANDING_MS, &land), land);
+        assert_eq!(shown(&mut state, LATER_MS, &fall), fall);
     }
 
     /// A fragment switch in the same layer state keeps the layer start, and one into another
