@@ -1999,6 +1999,10 @@ impl CageRunner {
 
     /// The running action at `index` goes on with `fragment` on `scopes` from the runner time:
     /// its clips and its buffered transitions start again with it ([`AbilityEffect::Fragment`]).
+    /// Its layer start moves only when the switch changes its layer state. Observed (retail
+    /// captures, 2026-12-09): a fragment step in one state kept the layer start in 1,283 of
+    /// 1,283 matched steps (`Reload_Start` to `Reload_Finish` 896 of 896); the live client kept
+    /// it where ours sent a new one (2026-12-09 17:0x UTC, records 9636 and 10193).
     fn switch_fragment(
         &self,
         state: &mut RunnerState,
@@ -2007,13 +2011,10 @@ impl CageRunner {
         scopes: Vec<String>,
     ) {
         let started_us = state.record_start_us;
+        let state_before = self.slayer_state(&state.running[index]);
         let running = &mut state.running[index];
         running.state_fragment.clone_from(&fragment);
         running.case_state = None;
-    /// Its layer start moves only when the switch changes its layer state. Observed (retail
-    /// captures, 2026-12-09): a fragment step in one state kept the layer start in 1,283 of
-    /// 1,283 matched steps (`Reload_Start` to `Reload_Finish` 896 of 896); the live client kept
-    /// it where ours sent a new one (2026-12-09 17:0x UTC, records 9636 and 10193).
         running.fragment_step = Self::fragment_cooldowns(self.action(running.entry), &fragment)
             .next()
             .is_some();
@@ -2024,7 +2025,6 @@ impl CageRunner {
         }
         running.fragment_end = FragmentEnd::Passed;
         running.row = None;
-        let state_before = self.slayer_state(&state.running[index]);
         running.sequence = None;
         running.scopes = scopes;
         running.clips_ms = None;
@@ -2102,13 +2102,13 @@ impl CageRunner {
         for _ in 0..RECORD_WALKS {
             let queue = self.queue(state, frame, &asked, &finished);
             let started = self.start(state, frame, &queue, &asked);
+            let tags_before = state.tags.clone();
             self.activities(state, frame);
             if !started && state.tags == tags_before {
                 break;
             }
             asked.clear();
             finished.clone_from(&state.exiting);
-            let tags_before = state.tags.clone();
         }
         self.stop_played_out(state, frame);
         state.damage = None;
@@ -3339,57 +3339,6 @@ impl CageRunner {
         }
     }
 
-    /// Step 5: the layers that play. Each running action plays the row and the sequence of the
-    /// tag state, or the ones it played in the record before while none holds
-    /// ([`Self::row_index`]), and keeps them for the record after ([`Running::row`],
-    /// [`Running::sequence`]); the body layer reads the tag state of [`Self::body_row_tags`].
-    fn layers(&self, state: &mut RunnerState, frame: &CageFrame<'_>) -> Vec<LayerPlay> {
-        let drawn_frame = Self::drawn_hand_frame(state, frame);
-        let frame = drawn_frame.as_ref().unwrap_or(frame);
-        let all_tags = self.tag_state(&state.tags, &state.frame_tags_out, frame);
-        let body_tags = self.body_row_tags(&state.running, &all_tags);
-        let mut plays: Vec<LayerPlay> = Vec::new();
-        for running in &mut state.running {
-            let on_body = self
-                .slayer_state(running)
-                .is_some_and(|(layer, _)| layer == BODY_LAYER);
-            let tags = if on_body { &body_tags } else { &all_tags };
-            running.row = self.row_index(running.entry, &running.fragment, tags, running.row);
-            // An asking action shows the fragment its transition clip asked for ([`TransitionAsk`]).
-            let shown = state
-                .transition_asks
-                .iter()
-                .find(|ask| ask.asker == running.entry)
-                .map_or(&running.fragment, |ask| &ask.fragment);
-            running.sequence = self
-                .slayer
-                .sequence_for(played_fragment(shown), tags)
-                .or(running.sequence);
-            let Some((layer, slayer_state)) = self.slayer_state(running) else {
-                continue;
-            };
-            let play = LayerPlay {
-                layer,
-                state: slayer_state,
-                sequence: running.sequence,
-                fragment: shown.clone(),
-                started_ms: clock_ms(running.layer_start_us),
-            };
-            match plays.iter_mut().find(|own| own.layer == layer) {
-                Some(own) => *own = play,
-                None => plays.push(play),
-            }
-        }
-        let upper_cleared = plays.iter().any(|play| {
-            play.layer == BODY_LAYER
-                && (UPPER_CLEARED_BODY_STATES.contains(&play.state)
-                    || play
-                        .fragment
-                        .eq_ignore_ascii_case(UPPER_CLEARED_BODY_FRAGMENT))
-        });
-        if !upper_cleared && !plays.iter().any(|play| play.layer == UPPER_LAYER) {
-            plays.push(LayerPlay {
-                layer: UPPER_LAYER,
     /// Whether the running action `running` has [`ATTACK_ACTION_TAG`] set by a tag activity
     /// that is on and whose start change is made.
     fn sets_attack_action(running: &Running) -> bool {
@@ -3443,6 +3392,57 @@ impl CageRunner {
             .collect()
     }
 
+    /// Step 5: the layers that play. Each running action plays the row and the sequence of the
+    /// tag state, or the ones it played in the record before while none holds
+    /// ([`Self::row_index`]), and keeps them for the record after ([`Running::row`],
+    /// [`Running::sequence`]); the body layer reads the tag state of [`Self::body_row_tags`].
+    fn layers(&self, state: &mut RunnerState, frame: &CageFrame<'_>) -> Vec<LayerPlay> {
+        let drawn_frame = Self::drawn_hand_frame(state, frame);
+        let frame = drawn_frame.as_ref().unwrap_or(frame);
+        let all_tags = self.tag_state(&state.tags, &state.frame_tags_out, frame);
+        let body_tags = self.body_row_tags(&state.running, &all_tags);
+        let mut plays: Vec<LayerPlay> = Vec::new();
+        for running in &mut state.running {
+            let on_body = self
+                .slayer_state(running)
+                .is_some_and(|(layer, _)| layer == BODY_LAYER);
+            let tags = if on_body { &body_tags } else { &all_tags };
+            running.row = self.row_index(running.entry, &running.fragment, tags, running.row);
+            // An asking action shows the fragment its transition clip asked for ([`TransitionAsk`]).
+            let shown = state
+                .transition_asks
+                .iter()
+                .find(|ask| ask.asker == running.entry)
+                .map_or(&running.fragment, |ask| &ask.fragment);
+            running.sequence = self
+                .slayer
+                .sequence_for(played_fragment(shown), tags)
+                .or(running.sequence);
+            let Some((layer, slayer_state)) = self.slayer_state(running) else {
+                continue;
+            };
+            let play = LayerPlay {
+                layer,
+                state: slayer_state,
+                sequence: running.sequence,
+                fragment: shown.clone(),
+                started_ms: clock_ms(running.layer_start_us),
+            };
+            match plays.iter_mut().find(|own| own.layer == layer) {
+                Some(own) => *own = play,
+                None => plays.push(play),
+            }
+        }
+        let upper_cleared = plays.iter().any(|play| {
+            play.layer == BODY_LAYER
+                && (UPPER_CLEARED_BODY_STATES.contains(&play.state)
+                    || play
+                        .fragment
+                        .eq_ignore_ascii_case(UPPER_CLEARED_BODY_FRAGMENT))
+        });
+        if !upper_cleared && !plays.iter().any(|play| play.layer == UPPER_LAYER) {
+            plays.push(LayerPlay {
+                layer: UPPER_LAYER,
                 state: UPPER_REST_STATE,
                 sequence: None,
                 fragment: String::new(),
@@ -4595,6 +4595,60 @@ mod tests {
         assert!(!state.plays_ability_step());
     }
 
+    /// A fragment switch in the same layer state keeps the layer start, and one into another
+    /// state starts it in the switch record ([`CageRunner::switch_fragment`]). Observed (retail
+    /// captures, 2026-12-09): `Firearm_Reload_Start` to `Firearm_Reload_Finish` kept the layer
+    /// start in 896 of 896 steps.
+    #[test]
+    fn a_fragment_switch_keeps_the_layer_start_only_in_the_same_state() {
+        const FINISH: &str = "Attack_Finish";
+        const OTHER: &str = "Attack_Other_State";
+        const RECORDS_BEFORE_SWITCH: usize = 3;
+        let attack = action(
+            ATTACK,
+            ATTACK,
+            Condition::Input(InputTest::named(ATTACK_KEY)),
+        );
+        let runner = CageRunner::new(
+            Arc::new(one_list(
+                vec![attack],
+                &[ATTACK],
+                vec![
+                    row(ATTACK, ATTACK_MS, false),
+                    row(FINISH, ATTACK_MS, false),
+                    row(OTHER, ATTACK_MS, false),
+                ],
+                Vec::new(),
+            )),
+            Arc::new(slayer()),
+            Arc::new(FragmentStates {
+                fragments: vec![
+                    body_state(ATTACK, ATTACK_STATE),
+                    body_state(FINISH, ATTACK_STATE),
+                    body_state(OTHER, IDLE_STATE),
+                ],
+            }),
+        );
+        let engine = NoEngine;
+        let mut state = RunnerState::default();
+        runner.step(&mut state, &frame(&[ATTACK_KEY], &[], &engine));
+        let installed_us = state.running[0].layer_start_us;
+        for _ in 0..RECORDS_BEFORE_SWITCH {
+            runner.step(&mut state, &frame(&[], &[], &engine));
+        }
+        runner.switch_fragment(&mut state, 0, FINISH.to_owned(), vec![FULL_BODY.to_owned()]);
+        assert_eq!(
+            state.running[0].layer_start_us, installed_us,
+            "a switch in the same state keeps the start"
+        );
+        runner.switch_fragment(&mut state, 0, OTHER.to_owned(), vec![FULL_BODY.to_owned()]);
+        assert_eq!(
+            state.running[0].layer_start_us, state.record_start_us,
+            "a switch into another state starts it in the switch record"
+        );
+        assert_ne!(state.record_start_us, installed_us);
+    }
+
     /// A walk that started an action is followed by one more in the record ([`RECORD_WALKS`]):
     /// `IdlePoseTransition_StandToCrouch` comes before `ToggleCrouch` in the walk and starts on
     /// the `Crouch_Desired` that `ToggleCrouch` sets as it starts, and retail plays the
@@ -4638,6 +4692,48 @@ mod tests {
             .filter(|effect| matches!(effect, AbilityEffect::Started { .. }))
             .count();
         assert_eq!(started, 2, "each action starts once");
+    }
+
+    /// A tag that a running action's activity sets in a record starts the action that waits on
+    /// it in that record ([`RECORD_WALKS`]): the musket hip shot's `EnableAiming` marker sets
+    /// `HipAim` 67 ms in, and retail starts the aim layer two records after the shot (27 of 27).
+    #[test]
+    fn an_action_waiting_on_a_tag_a_running_action_sets_late_starts_in_that_record() {
+        const AIM: &str = "HipAim_Layer";
+        const HIP_AIM: &str = "HipAim";
+        const MOST_RECORDS: usize = 10;
+        let shot = ListAction {
+            tag_activities: vec![TagActivity {
+                condition: Condition::True,
+                resets: false,
+                cases: Vec::new(),
+                default: Some(TagCase {
+                    delay_ms: DELAY_MS,
+                    ..set(HIP_AIM)
+                }),
+            }],
+            ..action(HELPER, "", Condition::True)
+        };
+        let aim = action(AIM, AIM, Condition::Tag(HIP_AIM.to_owned()));
+        let runner = runner_of(one_list(
+            vec![shot, aim],
+            &[HELPER, AIM],
+            vec![row(AIM, ATTACK_MS, false)],
+            Vec::new(),
+        ));
+        let mut state = RunnerState::default();
+        let engine = NoEngine;
+        for _ in 0..MOST_RECORDS {
+            runner.step(&mut state, &frame(&[], &[], &engine));
+            if state.tags().iter().any(|tag| tag == HIP_AIM) {
+                assert!(
+                    running_names(&runner, &state).iter().any(|name| name == AIM),
+                    "the aim starts in the record its tag came on"
+                );
+                return;
+            }
+        }
+        panic!("the delayed tag never came on");
     }
 
     /// An action that a record's first walk starts starts its cooldown; the second walk reads it
@@ -4726,60 +4822,6 @@ mod tests {
         };
         let runner = runner_of(one_list(
             vec![performing],
-    /// A fragment switch in the same layer state keeps the layer start, and one into another
-    /// state starts it in the switch record ([`CageRunner::switch_fragment`]). Observed (retail
-    /// captures, 2026-12-09): `Firearm_Reload_Start` to `Firearm_Reload_Finish` kept the layer
-    /// start in 896 of 896 steps.
-    #[test]
-    fn a_fragment_switch_keeps_the_layer_start_only_in_the_same_state() {
-        const FINISH: &str = "Attack_Finish";
-        const OTHER: &str = "Attack_Other_State";
-        const RECORDS_BEFORE_SWITCH: usize = 3;
-        let attack = action(
-            ATTACK,
-            ATTACK,
-            Condition::Input(InputTest::named(ATTACK_KEY)),
-        );
-        let runner = CageRunner::new(
-            Arc::new(one_list(
-                vec![attack],
-                &[ATTACK],
-                vec![
-                    row(ATTACK, ATTACK_MS, false),
-                    row(FINISH, ATTACK_MS, false),
-                    row(OTHER, ATTACK_MS, false),
-                ],
-                Vec::new(),
-            )),
-            Arc::new(slayer()),
-            Arc::new(FragmentStates {
-                fragments: vec![
-                    body_state(ATTACK, ATTACK_STATE),
-                    body_state(FINISH, ATTACK_STATE),
-                    body_state(OTHER, IDLE_STATE),
-                ],
-            }),
-        );
-        let engine = NoEngine;
-        let mut state = RunnerState::default();
-        runner.step(&mut state, &frame(&[ATTACK_KEY], &[], &engine));
-        let installed_us = state.running[0].layer_start_us;
-        for _ in 0..RECORDS_BEFORE_SWITCH {
-            runner.step(&mut state, &frame(&[], &[], &engine));
-        }
-        runner.switch_fragment(&mut state, 0, FINISH.to_owned(), vec![FULL_BODY.to_owned()]);
-        assert_eq!(
-            state.running[0].layer_start_us, installed_us,
-            "a switch in the same state keeps the start"
-        );
-        runner.switch_fragment(&mut state, 0, OTHER.to_owned(), vec![FULL_BODY.to_owned()]);
-        assert_eq!(
-            state.running[0].layer_start_us, state.record_start_us,
-            "a switch into another state starts it in the switch record"
-        );
-        assert_ne!(state.record_start_us, installed_us);
-    }
-
             &[ATTACK],
             vec![row(ATTACK, ATTACK_MS, false)],
             Vec::new(),
@@ -4819,48 +4861,6 @@ mod tests {
         let plays_step = |fragment: &str| {
             let cooldown = ListAction {
                 ability: Some(AbilityUse {
-    /// A tag that a running action's activity sets in a record starts the action that waits on
-    /// it in that record ([`RECORD_WALKS`]): the musket hip shot's `EnableAiming` marker sets
-    /// `HipAim` 67 ms in, and retail starts the aim layer two records after the shot (27 of 27).
-    #[test]
-    fn an_action_waiting_on_a_tag_a_running_action_sets_late_starts_in_that_record() {
-        const AIM: &str = "HipAim_Layer";
-        const HIP_AIM: &str = "HipAim";
-        const MOST_RECORDS: usize = 10;
-        let shot = ListAction {
-            tag_activities: vec![TagActivity {
-                condition: Condition::True,
-                resets: false,
-                cases: Vec::new(),
-                default: Some(TagCase {
-                    delay_ms: DELAY_MS,
-                    ..set(HIP_AIM)
-                }),
-            }],
-            ..action(HELPER, "", Condition::True)
-        };
-        let aim = action(AIM, AIM, Condition::Tag(HIP_AIM.to_owned()));
-        let runner = runner_of(one_list(
-            vec![shot, aim],
-            &[HELPER, AIM],
-            vec![row(AIM, ATTACK_MS, false)],
-            Vec::new(),
-        ));
-        let mut state = RunnerState::default();
-        let engine = NoEngine;
-        for _ in 0..MOST_RECORDS {
-            runner.step(&mut state, &frame(&[], &[], &engine));
-            if state.tags().iter().any(|tag| tag == HIP_AIM) {
-                assert!(
-                    running_names(&runner, &state).iter().any(|name| name == AIM),
-                    "the aim starts in the record its tag came on"
-                );
-                return;
-            }
-        }
-        panic!("the delayed tag never came on");
-    }
-
                     starts_cooldowns: vec![BERSERK.to_owned()],
                     ..AbilityUse::default()
                 }),
