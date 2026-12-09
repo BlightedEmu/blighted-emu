@@ -88,6 +88,9 @@ struct Ammo {
     time_ns: u64,
 }
 
+/// A bag slot for [`Gear::unequip`] that asks for the first free one.
+pub(super) const ANY_BAG_SLOT: u32 = u32::MAX;
+
 /// The paperdoll slots an item of `kind` may go into; an item that is not worn goes into a
 /// slot that does not show (amulet, ring, quick slots).
 fn fits(kind: Option<EquipSlot>, slot_id: u32) -> bool {
@@ -455,8 +458,11 @@ impl Gear {
     }
 
     /// Wears a new stack of one `item` in paperdoll slot `slot_id`; the item worn there goes
-    /// into the bag (refused when the bag is full).
+    /// into the bag (refused when the bag is full, or when the item does not go into that slot).
     pub(super) fn wear_new(&mut self, item: &KitItem, slot_id: u32) -> Result<(), EquipRefusal> {
+        if !fits(item.slot, slot_id) {
+            return Err(EquipRefusal::WrongSlot);
+        }
         if self.worn_item(slot_id).is_some() && !self.bag_has_room() {
             return Err(EquipRefusal::BagFull);
         }
@@ -1037,7 +1043,7 @@ impl Gear {
     }
 
     /// Takes off the worn item of paperdoll slot `slot_id` into bag slot `bag_slot`, or the first
-    /// free one when that is taken or out of range (`u32::MAX`: any).
+    /// free one when that is taken or out of range ([`ANY_BAG_SLOT`]: any).
     pub(super) fn unequip(&mut self, slot_id: u32, bag_slot: u32) -> Result<(), EquipRefusal> {
         if self.worn_item(slot_id).is_none() {
             return Err(EquipRefusal::NotWorn);
@@ -2775,7 +2781,6 @@ pub(crate) mod tests {
     #[test]
     fn weapons_swap_slots_and_the_picked_one_is_in_the_hand() {
         const SECOND_OPTION: u32 = slot::MAIN_HAND_OPTION_1 + 1;
-        const ANY_BAG_SLOT: u32 = u32::MAX;
         const EMPTY: [u8; RAW_ID_LEN] = [0; RAW_ID_LEN];
         let kits = kits();
         let mut gear = Gear::starter(&kits, CHARACTER, Some(BACKSTORY)).expect("gear");

@@ -8,12 +8,12 @@ use std::sync::Arc;
 
 use crate::mobs::ring;
 use bevy_ecs::component::Component;
-use nw_bus::{AdminAction, AdminCommand, AdminReply, ConnectionRef, Point};
+use nw_bus::{AdminAction, AdminCommand, AdminReply, ConnectionRef, ITEM_INDEX_PREFIX, Point};
 use nw_formats::objectstream::lowercase_crc32;
 use nw_world::records::VitalsSpawn;
 
 use super::attack::Vitals;
-use super::gear::{ItemReason, unix_ns};
+use super::gear::{ANY_BAG_SLOT, EquipRefusal, ItemReason, unix_ns};
 use super::{Placement, Player, QuestRefusal, SimWorld};
 
 /// How far above a GM teleport's asked point a floor may be and still be the one it lands on
@@ -58,6 +58,13 @@ impl SimWorld {
             } => self.give_item(*entity, item, *quantity),
             AdminAction::TakeItem { entity, item } => self.admin_take_item(*entity, item),
             AdminAction::GearUp { entity } => self.gear_up(*entity),
+            AdminAction::WearItem {
+                entity,
+                item,
+                slot,
+                gear_score,
+            } => self.wear_item(*entity, item, *slot, *gear_score),
+            AdminAction::TakeOff { entity, slot } => self.take_off(*entity, *slot),
             AdminAction::StartQuest { entity, objective } => {
                 match self.start_quest(*entity, objective, now_ms) {
                     Ok(()) => AdminReply::Done,
@@ -390,6 +397,62 @@ impl SimWorld {
             }
         }
         AdminReply::Done
+    }
+
+    fn wear_item(&mut self, entity: u64, item: &str, slot_id: u32, gear_score: u32) -> AdminReply {
+        let Some(target) = self.player_by_number(entity) else {
+            return AdminReply::NotMine;
+        };
+        let content = Arc::clone(&self.content);
+        let found = match item.strip_prefix(ITEM_INDEX_PREFIX) {
+            Some(index) => index
+                .parse()
+                .ok()
+                .and_then(|index| content.kits.item_at(index)),
+            None => content.kits.item(item),
+        };
+        let Some(mut worn) = found.cloned() else {
+            return AdminReply::Failed {
+                reason: format!("no item {item}"),
+            };
+        };
+        worn.gear_score = content
+            .item_rolls
+            .clamp_gear_score(&worn.item_id, gear_score);
+        let Some(mut player) = self.world.get_mut::<Player>(target) else {
+            return AdminReply::NotMine;
+        };
+        let Some(gear) = player.gear.as_mut() else {
+            return AdminReply::Failed {
+                reason: NO_BAG.to_owned(),
+            };
+        };
+        match gear.wear_new(&worn, slot_id) {
+            Ok(()) => AdminReply::Done,
+            Err(refusal) => AdminReply::Failed {
+                reason: format!("{} not worn in slot {slot_id}: {refusal:?}", worn.item_id),
+            },
+        }
+    }
+
+    fn take_off(&mut self, entity: u64, slot_id: u32) -> AdminReply {
+        let Some(target) = self.player_by_number(entity) else {
+            return AdminReply::NotMine;
+        };
+        let Some(mut player) = self.world.get_mut::<Player>(target) else {
+            return AdminReply::NotMine;
+        };
+        let Some(gear) = player.gear.as_mut() else {
+            return AdminReply::Failed {
+                reason: NO_BAG.to_owned(),
+            };
+        };
+        match gear.unequip(slot_id, ANY_BAG_SLOT) {
+            Ok(()) | Err(EquipRefusal::NotWorn) => AdminReply::Done,
+            Err(refusal) => AdminReply::Failed {
+                reason: format!("slot {slot_id} not taken off: {refusal:?}"),
+            },
+        }
     }
 
     fn admin_take_item(&mut self, entity: u64, item_id: &str) -> AdminReply {
@@ -925,6 +988,82 @@ mod tests {
                 .any(|(_, item)| item == "MysticArchetypeChest"),
             "an item without a better one of its kind stays worn"
         );
+    }
+
+    #[test]
+    fn wear_puts_a_named_item_in_its_slot_and_take_off_puts_it_in_the_bag() {
+        use nw_content::item_rolls::{ItemRollRow, ItemRolls};
+        use nw_content::perks::PerkTable;
+        use nw_messages::paperdoll::slot;
+
+        use crate::player_content::PlayerContent;
+        use crate::world::gear::Gear;
+        use crate::world::gear::tests::{BACKSTORY, CHARACTER, SWORD, kits_with};
+
+        const LONGSWORD: &str = "Infix_Enrage_1hLongsword";
+        const TOP: u32 = 800;
+        const ASKED: u32 = 900;
+        let mut world = admitted();
+        let kits = kits_with(&[(LONGSWORD, "Weapon+EquippableMainHand+Sword+Melee")]);
+        world.content = Arc::new(PlayerContent {
+            kits: kits.clone(),
+            item_rolls: ItemRolls::build(
+                [ItemRollRow {
+                    item_id: LONGSWORD.to_owned(),
+                    max_gear_score: TOP,
+                    ..ItemRollRow::default()
+                }],
+                PerkTable::default(),
+            ),
+            ..PlayerContent::default()
+        });
+        let entity = world.player_by_number(PLAYER).expect("player");
+        world.world.get_mut::<Player>(entity).expect("player").gear =
+            Some(Gear::starter(&kits, CHARACTER, Some(BACKSTORY)).expect("kit"));
+        let index = kits.item(LONGSWORD).expect("long sword").item_index;
+        let wear = |item: String, slot: u32| {
+            command(AdminAction::WearItem {
+                entity: PLAYER,
+                item,
+                slot,
+                gear_score: ASKED,
+            })
+        };
+        assert!(
+            matches!(
+                world.admin(&wear(LONGSWORD.to_owned(), slot::CHEST), NOW),
+                AdminReply::Failed { .. }
+            ),
+            "a sword does not go on the chest"
+        );
+        assert_eq!(
+            world.admin(&wear(format!("#{index}"), slot::MAIN_HAND_OPTION_1), NOW),
+            AdminReply::Done
+        );
+        {
+            let player = world.world.get::<Player>(entity).expect("player");
+            let gear = player.gear.as_ref().expect("gear");
+            assert_eq!(
+                gear.main_weapon(),
+                Some((LONGSWORD, TOP)),
+                "worn by its client index, at the item's top gear score"
+            );
+            assert_eq!(gear.bag_count(SWORD), 1, "the kit sword went into the bag");
+        }
+        let take_off = command(AdminAction::TakeOff {
+            entity: PLAYER,
+            slot: slot::MAIN_HAND_OPTION_1,
+        });
+        assert_eq!(world.admin(&take_off, NOW), AdminReply::Done);
+        assert_eq!(
+            world.admin(&take_off, NOW),
+            AdminReply::Done,
+            "an empty slot stays empty"
+        );
+        let player = world.world.get::<Player>(entity).expect("player");
+        let gear = player.gear.as_ref().expect("gear");
+        assert_eq!(gear.main_weapon(), None);
+        assert_eq!(gear.bag_count(LONGSWORD), 1);
     }
 
     #[test]

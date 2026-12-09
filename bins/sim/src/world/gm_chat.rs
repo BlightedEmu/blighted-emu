@@ -109,7 +109,7 @@ struct Verb {
 }
 
 /// Every command, in the order of `!help`.
-const VERBS: [Verb; 34] = [
+const VERBS: [Verb; 36] = [
     Verb {
         name: "help",
         usage: "!help",
@@ -271,6 +271,34 @@ const VERBS: [Verb; 34] = [
             target(words, 0).map(|(_, target)| Command::Change {
                 target,
                 change: Change::GearUp,
+            })
+        },
+    },
+    Verb {
+        name: "wear",
+        usage: "!wear <item id | #item index> <slot id> <gear score> [player]",
+        read: |words| {
+            let (words, target) = target(words, 3)?;
+            Some(Command::Change {
+                target,
+                change: Change::Wear {
+                    item: words[0].to_owned(),
+                    slot: number(words[1])?,
+                    gear_score: number(words[2])?,
+                },
+            })
+        },
+    },
+    Verb {
+        name: "takeoff",
+        usage: "!takeoff <slot id> [player]",
+        read: |words| {
+            let (words, target) = target(words, 1)?;
+            Some(Command::Change {
+                target,
+                change: Change::TakeOff {
+                    slot: number(words[0])?,
+                },
             })
         },
     },
@@ -633,6 +661,15 @@ enum Change {
         item: String,
     },
     GearUp,
+    /// An item id, or `#` and a client item index, worn in a paperdoll slot.
+    Wear {
+        item: String,
+        slot: u32,
+        gear_score: u32,
+    },
+    TakeOff {
+        slot: u32,
+    },
     Quest {
         objective: String,
     },
@@ -669,6 +706,17 @@ impl Change {
             },
             Self::Take { item } => AdminAction::TakeItem { entity, item },
             Self::GearUp => AdminAction::GearUp { entity },
+            Self::Wear {
+                item,
+                slot,
+                gear_score,
+            } => AdminAction::WearItem {
+                entity,
+                item,
+                slot,
+                gear_score,
+            },
+            Self::TakeOff { slot } => AdminAction::TakeOff { entity, slot },
             Self::Quest { objective } => AdminAction::StartQuest { entity, objective },
             Self::ResetQuest { objective } => AdminAction::ResetQuest { entity, objective },
         }
@@ -1479,6 +1527,30 @@ pub(super) mod tests {
                     item: "IronIngotT2".to_owned(),
                     quantity: 5,
                 },
+            }))
+        );
+        assert_eq!(
+            read("!wear #1207 24 125"),
+            Some(Ok(Command::Change {
+                target: Target::Sender,
+                change: Change::Wear {
+                    item: "#1207".to_owned(),
+                    slot: 24,
+                    gear_score: 125,
+                },
+            }))
+        );
+        assert_eq!(
+            read("!wear 1hSwordT1 24"),
+            Some(Err(
+                "Usage: !wear <item id | #item index> <slot id> <gear score> [player]".to_owned()
+            ))
+        );
+        assert_eq!(
+            read("!takeoff 27 Bob"),
+            Some(Ok(Command::Change {
+                target: Target::Named("Bob".to_owned()),
+                change: Change::TakeOff { slot: 27 },
             }))
         );
         assert_eq!(

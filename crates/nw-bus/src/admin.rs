@@ -8,6 +8,9 @@ use uuid::Uuid;
 use crate::id::BusId;
 use crate::message::{Point, StaffHolds};
 
+/// Before a number in [`AdminAction::WearItem`]'s item: the number is a client item index.
+pub const ITEM_INDEX_PREFIX: char = '#';
+
 /// One GM command.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AdminCommand {
@@ -204,6 +207,24 @@ pub enum AdminAction {
         coins: u64,
         /// Item ids and counts, taken from the bag.
         items: Vec<(String, u32)>,
+    },
+    /// Wears a new item in one paperdoll slot; the item worn there goes into the bag.
+    WearItem {
+        /// The player.
+        entity: u64,
+        /// The item: its id, or [`ITEM_INDEX_PREFIX`] and its client item index.
+        item: String,
+        /// The paperdoll slot id (`nw_messages::paperdoll::slot`).
+        slot: u32,
+        /// Its gear score, within the item's own range.
+        gear_score: u32,
+    },
+    /// Takes the item worn in one paperdoll slot off into the bag; an empty slot stays empty.
+    TakeOff {
+        /// The player.
+        entity: u64,
+        /// The paperdoll slot id.
+        slot: u32,
     },
 }
 

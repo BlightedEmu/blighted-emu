@@ -662,6 +662,7 @@ The client has no menu or console command for its GM calls, so a game master typ
 | `!kick <player>` | Saves the player and closes its connection |
 | `!give <item id> <quantity> [player]` / `!take <item id> [player]` | Puts items in the bag, or takes every stack of one item |
 | `!gearup [player]` | Wears, for each worn item, the best item of its kind (same item classes, no fixed gear score) at its highest gear score; the old item goes into the bag |
+| `!wear <item id \| #item index> <slot id> <gear score> [player]` / `!takeoff <slot id> [player]` | Wears a new item in one paperdoll slot at a gear score (within the item's range), or takes the slot's item off into the bag; the retail bot's setup dresses its character with them |
 | `!quest <objective id> [player]` | Starts a quest |
 | `!questreset <objective id> [player]` | Resets a running or done quest so it can be taken again from its first step: its progress, its done mark and the achievements it set go (items and rewards stay; the journal shows it as done until the next login) |
 | `!queststate <objective id> [player]` | Says whether the quest runs (and each step it waits on), waits for its turn-in, is done, or was not taken (and why no NPC offers it) |
