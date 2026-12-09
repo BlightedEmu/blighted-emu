@@ -13,7 +13,9 @@
 //!
 //! [`candidates`] splits a connection's 1589 inputs into runs (a gap over [`RUN_GAP_MS`] or a
 //! level load ends a run) and checks each run as a window. A run refused at a message after its
-//! first input also gives its clean head: the run up to the last input before that message.
+//! first input also gives its clean head: the run up to the last input before that message. A
+//! run that does not start settled ([`SETTLED_MS`]) also gives its settled tail: the run from
+//! its first input with a settled start.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -32,6 +34,11 @@ use crate::rewrite::{EchoKind, MessageClass, class_of, client_message};
 /// A gap between two 1589 inputs longer than this ends a run (my choice: the client sends an
 /// input about every 33 ms while it plays; a longer gap is a pause or a loading screen).
 pub const RUN_GAP_MS: u64 = 1_000;
+/// A window start is settled when the own first slayer layer (state and sequence) and the
+/// place have not changed for this long before it (my choice: a stop of the client's
+/// locomotion lasts less; the setup cannot set a layer that is in a move, so only a start at
+/// rest can match).
+pub const SETTLED_MS: u64 = 2_000;
 /// Digits after the point of a distance.
 const METRE_DIGITS: usize = 1;
 /// What a line writes for a value it does not have.
@@ -276,6 +283,33 @@ pub struct Candidate {
     pub own_moved_m: Option<f32>,
     /// Whether the ledger holds the own `ClientAddEntryMsg` (the login) before the window.
     pub login_in_ledger: bool,
+    /// Whether the window starts settled ([`SETTLED_MS`]).
+    pub settled: bool,
+}
+
+/// The times at which the own first layer (state and sequence) or the place took a new value,
+/// in time order (`states` in time order).
+fn change_times(states: &[OwnState]) -> Vec<u64> {
+    let mut out = Vec::new();
+    let mut last = None;
+    for state in states {
+        let layer = state.kept.layers[0];
+        let key = (layer.state, layer.sequence, state.kept.place);
+        if last.as_ref() != Some(&key) {
+            out.push(state.time_ms);
+            last = Some(key);
+        }
+    }
+    out
+}
+
+/// Whether `time_ms` is a settled start: its own state values are [`SETTLED_MS`] old or more
+/// (`changes` from [`change_times`]).
+fn settled_at(changes: &[u64], time_ms: u64) -> bool {
+    let before = changes.partition_point(|change| *change <= time_ms);
+    changes[..before]
+        .last()
+        .is_some_and(|change| time_ms - change >= SETTLED_MS)
 }
 
 /// The candidate windows of one connection (`messages` in ledger order; `states`, its own
@@ -289,6 +323,7 @@ pub fn candidates(
         .iter()
         .find(|message| message.direction == SERVER_TO_CLIENT && adds_own_entry(message))
         .map(|message| message.time_ms);
+    let changes = change_times(states);
     let candidate = |window: Window| Candidate {
         connection,
         window,
@@ -297,6 +332,7 @@ pub fn candidates(
             .zip(place_at(states, window.to_ms))
             .map(|(from, to)| distance_m(from, to)),
         login_in_ledger: login_ms.is_some_and(|login| login < window.from_ms),
+        settled: settled_at(&changes, window.from_ms),
     };
     let mut out = Vec::new();
     for run in input_runs(messages) {
@@ -312,11 +348,24 @@ pub fn candidates(
                 .copied(),
             _ => None,
         };
+        let settled_from = (!whole.settled)
+            .then(|| {
+                run.iter()
+                    .copied()
+                    .find(|input_ms| settled_at(&changes, *input_ms))
+            })
+            .flatten();
         out.push(whole);
         if let Some(to_ms) = head_end {
             out.push(candidate(Window {
                 from_ms: run[0],
                 to_ms,
+            }));
+        }
+        if let Some(from_ms) = settled_from {
+            out.push(candidate(Window {
+                from_ms,
+                to_ms: run[run.len() - 1],
             }));
         }
     }
@@ -372,7 +421,7 @@ fn write_lines(out: &mut String, ledger: &str, candidates: &[Candidate]) -> std:
     writeln!(
         out,
         "ledger\tcontext\tconnection\tstart_ms\tend_ms\tinputs\town moved m\tattack presses\t\
-         login in ledger\tother client types\treject reason"
+         login in ledger\tsettled start\tother client types\treject reason"
     )?;
     for candidate in candidates {
         let (inputs, attacks, others, reason) = match &candidate.check {
@@ -395,19 +444,20 @@ fn write_lines(out: &mut String, ledger: &str, candidates: &[Candidate]) -> std:
         );
         writeln!(
             out,
-            "{ledger}\t{}\t{}\t{}\t{}\t{inputs}\t{moved}\t{attacks}\t{}\t{others}\t{reason}",
+            "{ledger}\t{}\t{}\t{}\t{}\t{inputs}\t{moved}\t{attacks}\t{}\t{}\t{others}\t{reason}",
             candidate.connection.context,
             candidate.connection.number,
             candidate.window.from_ms,
             candidate.window.to_ms,
-            if candidate.login_in_ledger {
-                "yes"
-            } else {
-                "no"
-            },
+            yes_no(candidate.login_in_ledger),
+            yes_no(candidate.settled),
         )?;
     }
     Ok(())
+}
+
+fn yes_no(value: bool) -> &'static str {
+    if value { "yes" } else { "no" }
 }
 
 /// The client types other than 1589 as `type x count` items.
@@ -508,6 +558,32 @@ mod tests {
             text.lines().nth(1).expect("a line").ends_with("\t-"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn a_run_that_starts_in_a_move_gives_its_settled_tail() {
+        const INPUTS: u64 = SETTLED_MS / STEP_MS + 5;
+        let mut ledger = TestLedger::default();
+        ledger.server(&[first_state()]);
+        for _ in 0..INPUTS {
+            ledger.client(&SESSION, &[input_envelope(ENTITY)]);
+        }
+        let (id, messages, states) = read(&ledger);
+        let found = candidates(id, &messages, &states);
+        assert_eq!(found.len(), 2, "the run and its settled tail");
+        assert!(
+            !found[0].settled,
+            "the first input comes right after the state"
+        );
+        let tail = &found[1];
+        assert!(tail.settled);
+        assert_eq!(tail.window.to_ms, found[0].window.to_ms);
+        assert_eq!(
+            tail.window.from_ms - states[0].time_ms,
+            SETTLED_MS,
+            "the first input with a settled start"
+        );
+        assert!(tail.check.is_ok());
     }
 
     #[test]

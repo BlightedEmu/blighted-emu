@@ -471,7 +471,9 @@ impl Player {
             },
             Phase::Settle { until_ms } => {
                 if now_ms >= until_ms {
-                    self.notes.start_differs = self.script.retail_start.differences(&self.ours);
+                    let precheck = self.script.retail_start.precheck(&self.ours);
+                    self.notes.start_differs = precheck.differs;
+                    self.notes.start_notes = precheck.notes;
                     self.notes.zero_ms = Some(now_ms);
                     self.phase = Phase::Window {
                         zero_ms: now_ms,

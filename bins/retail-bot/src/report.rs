@@ -73,6 +73,8 @@ pub struct RunNotes {
     pub cannot_yet: Vec<String>,
     /// The start fields that differ (design 2.4); the run is then not judged.
     pub start_differs: Vec<String>,
+    /// The start differences that do not stop the judge (design 2.4).
+    pub start_notes: Vec<String>,
     /// The bot's window zero (Unix milliseconds); `None` when the window was not played.
     pub zero_ms: Option<u64>,
     /// The recorded messages sent.
@@ -114,6 +116,9 @@ fn write_run(out: &mut String, notes: &RunNotes, judged: Option<Judged<'_>>) -> 
             "START DIFFERS	{}	not judged (design 2.4): the lines below are shown only",
             notes.start_differs.join("; ")
         )?;
+    }
+    for note in &notes.start_notes {
+        writeln!(out, "start note	{note}")?;
     }
     for line in &notes.gm_lines {
         writeln!(out, "gm line sent	{line}")?;
@@ -416,6 +421,7 @@ mod tests {
         const TYPE_INDEX: u64 = 998;
         let notes = RunNotes {
             start_differs: vec!["L0 state: retail Some(1), ours Some(2)".to_owned()],
+            start_notes: vec!["input throttle".to_owned()],
             held: vec![Held {
                 record: Some(4),
                 type_index: TYPE_INDEX,
@@ -432,6 +438,7 @@ mod tests {
         let text = render_run(&notes, None);
         let lines: Vec<&str> = text.lines().collect();
         assert!(lines[1].starts_with("START DIFFERS\tL0 state"), "{text}");
+        assert_eq!(lines[2], "start note\tinput throttle");
         assert!(text.contains("held\trecord 4\ttype 998\tthrottle\n"));
         assert!(text.contains("echo\trecord 5\ttype 998\tretail 1\tours 2\n"));
         assert!(text.ends_with("not judged\tthe window was not played\n"));

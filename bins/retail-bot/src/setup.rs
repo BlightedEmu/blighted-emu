@@ -5,25 +5,30 @@
 //! [`StartReader`] keeps what one side's server sent of the own player up to a time: the own
 //! state ([`crate::own_state`]), the level ([`ProgressionState`], type 899), the weapon
 //! masteries and the other categorical progressions ([`CategoricalProgressionState`], type 911),
-//! the health ([`VitalsState`]) and the level map ([`LevelInfoChangedMsg`], type 1635). The
+//! the health ([`VitalsState`]), the worn items ([`PaperdollState`], type 3183) and the level
+//! map ([`LevelInfoChangedMsg`], type 1635). The
 //! retail side gives the setup ([`StartReader::setup`]: the GM lines and one "cannot yet" line
 //! per item no GM line matches); both sides give the precheck ([`StartReader::differences`]).
 //!
 //! The GM lines are those of the sim's chat commands (`bins/sim/src/world/gm_chat.rs`):
-//! `!level <level>` (one-based), `!tp <x> <y> <z>` (`f32` numbers) and `!heal` (full health).
+//! `!level <level>` (one-based), `!wear #<item index> <slot id> <gear score>`,
+//! `!takeoff <slot id>`, `!tp <x> <y> <z>` (`f32` numbers) and `!heal` (full health).
 
 use std::fmt::Write as _;
 
 use nw_capture::{RawMessage, SERVER_TO_CLIENT};
+use nw_messages::correction::CorrectionLimits;
 use nw_messages::{
-    BodyCodec, CategoricalProgressionState, InputPosition, LEVEL_INFO_CHANGED_MSG_TYPE_INDEX,
-    LevelInfoChangedMsg, MasteryEntry, MemberState, ProgressionState, ReplicatedList,
-    SLAYER_LAYERS, VitalsState,
+    BodyCodec, CategoricalProgressionState, InputPosition, ItemRecord,
+    LEVEL_INFO_CHANGED_MSG_TYPE_INDEX, LevelInfoChangedMsg, MasteryEntry, MemberState,
+    PaperdollState, ProgressionState, ReplicatedList, SLAYER_LAYERS, VitalsState,
 };
 use nw_reflect::Envelope;
 
 use crate::judge::distance_m;
-use crate::own_state::{KeptState, OwnStateReader, Unread, own_members, server_envelopes};
+use crate::own_state::{
+    KeptState, OwnStateReader, THROTTLE_BIT, Unread, own_members, server_envelopes,
+};
 
 /// The one-based level of a zero-based level 0: retail sends the level only above 0
 /// (`nw_messages::progression`, `ProgressionState::login_at_level`), so a side whose server
@@ -35,13 +40,16 @@ const METRE_DIGITS: usize = 3;
 pub const CANNOT_YET: &str = "cannot yet: ";
 
 /// The setup items that no GM line matches, whatever the ledger holds (design 2.3).
-const NO_GM_COMMAND: [&str; 5] = [
+const NO_GM_COMMAND: [&str; 3] = [
     "tree picks and pool points (3681, 185): no GM command",
     "attributes (129): no GM command",
-    "worn gear (3183): `!give` puts an item in the bag only, it does not wear it",
-    "perks and gear score of the items: no GM command",
     "stamina, mana, stance and slayer layers: no GM command; the precheck compares the layers",
 ];
+/// The item index of an empty paperdoll slot (`nw_messages::items::ItemRecord`: 0 is no item).
+const NO_ITEM: u32 = 0;
+/// Before the item index in a `!wear` line (`bins/sim/src/world/gm_chat.rs`,
+/// `nw_bus::ITEM_INDEX_PREFIX`).
+const ITEM_INDEX_PREFIX: char = '#';
 /// The faction: the state (3152) has no `nw-messages` reader (`faction_state.rs` writes it
 /// only), so the retail faction cannot be read for `!faction`.
 const FACTION_CANNOT_YET: &str = "faction (3152): no nw-messages reader of the state";
@@ -116,6 +124,80 @@ fn apply<T: Copy>(list: &mut Vec<T>, sent: Option<&ReplicatedList<T>>) -> Result
     Ok(())
 }
 
+/// The worn items, as the last paperdoll states left them: the visible slots (public child)
+/// and their items (owner child) are parallel lists, as are the hidden slots and items.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Worn {
+    seen: bool,
+    visible_slots: Vec<u32>,
+    visible_items: Vec<ItemRecord>,
+    hidden_slots: Vec<u32>,
+    hidden_items: Vec<ItemRecord>,
+}
+
+impl Worn {
+    fn add(&mut self, state: &PaperdollState) -> Result<(), String> {
+        self.seen = true;
+        if let Some(owner) = &state.owner {
+            apply(&mut self.visible_items, owner.visible_items.as_ref())?;
+            apply(&mut self.hidden_slots, owner.hidden_slots.as_ref())?;
+            apply(&mut self.hidden_items, owner.hidden_items.as_ref())?;
+        }
+        if let Some(public) = &state.public {
+            apply(&mut self.visible_slots, public.visible_slots.as_ref())?;
+        }
+        Ok(())
+    }
+
+    /// The GM lines that dress a character as these items: per visible slot a `!wear` of its
+    /// item at its gear score, or a `!takeoff` of an empty slot; plus one "cannot yet" line per
+    /// item with rolled perks and one for the hidden items.
+    fn setup(&self, setup: &mut Setup) {
+        if !self.seen {
+            setup.cannot("worn items: no paperdoll state before the start".to_owned());
+            return;
+        }
+        if self.visible_slots.len() != self.visible_items.len() {
+            setup.cannot(format!(
+                "worn items: {} visible slots for {} items",
+                self.visible_slots.len(),
+                self.visible_items.len()
+            ));
+            return;
+        }
+        for (slot_id, item) in self.visible_slots.iter().zip(&self.visible_items) {
+            if item.item_index == NO_ITEM {
+                setup.gm_lines.push(format!("!takeoff {slot_id}"));
+                continue;
+            }
+            setup.gm_lines.push(format!(
+                "!wear {ITEM_INDEX_PREFIX}{} {slot_id} {}",
+                item.item_index, item.gear_score
+            ));
+            if item.perks.iter().any(|perk| *perk != 0) {
+                setup.cannot(format!(
+                    "perks {:?} of item {ITEM_INDEX_PREFIX}{} in slot {slot_id}: `!wear` gives \
+                     the item's own fixed perks only",
+                    item.perks, item.item_index
+                ));
+            }
+        }
+        let hidden: Vec<String> = self
+            .hidden_slots
+            .iter()
+            .zip(&self.hidden_items)
+            .filter(|(_, item)| item.item_index != NO_ITEM)
+            .map(|(slot_id, item)| format!("{ITEM_INDEX_PREFIX}{} in {slot_id}", item.item_index))
+            .collect();
+        if !hidden.is_empty() {
+            setup.cannot(format!(
+                "hidden slots (jewellery, tools, quick slots): {}; not set",
+                hidden.join(", ")
+            ));
+        }
+    }
+}
+
 /// What one side's server sent of the own player so far.
 #[derive(Debug, Default)]
 pub struct StartReader {
@@ -125,6 +207,7 @@ pub struct StartReader {
     health: Option<f32>,
     health_max: Option<f32>,
     masteries: Masteries,
+    worn: Worn,
     map: Option<LevelMap>,
     unread: Vec<Unread>,
 }
@@ -175,6 +258,7 @@ impl StartReader {
                 MemberState::Progression(progression) => self.add_progression(progression),
                 MemberState::Vitals(vitals) => self.add_vitals(vitals),
                 MemberState::CategoricalProgression(state) => self.masteries.add(state)?,
+                MemberState::Paperdoll(state) => self.worn.add(state)?,
                 _ => {}
             }
         }
@@ -225,6 +309,7 @@ impl StartReader {
             Some(level) => setup.gm_lines.push(format!("!level {level}")),
             None => setup.cannot("level: no progression state before the start".to_owned()),
         }
+        self.worn.setup(&mut setup);
         match self.own().and_then(|own| own.place) {
             Some(place) => {
                 setup
@@ -280,14 +365,14 @@ impl StartReader {
         setup
     }
 
-    /// The start fields of `ours` that differ from this side's (design 2.4): the own state's
-    /// layer states and sequences (their start times count on each side's own clock), its place,
-    /// its movement flags, and the level map.
-    pub fn differences(&self, ours: &Self) -> Vec<String> {
-        let mut out = Vec::new();
+    /// The precheck of `ours` against this side's start (design 2.4): the own state's layer
+    /// states and sequences (their start times count on each side's own clock), its place, its
+    /// movement flags, and the level map.
+    pub fn precheck(&self, ours: &Self) -> Precheck {
+        let mut out = Precheck::default();
         match (self.own(), ours.own()) {
             (Some(retail), Some(our)) => own_differences(retail, our, &mut out),
-            (retail, our) => out.push(format!(
+            (retail, our) => out.differs.push(format!(
                 "own state: retail {}, ours {}",
                 presence(retail.is_some()),
                 presence(our.is_some())
@@ -295,7 +380,7 @@ impl StartReader {
         }
         let name = |map: Option<&LevelMap>| map.map(|map| map.name.clone());
         if name(self.map()) != name(ours.map()) {
-            out.push(format!(
+            out.differs.push(format!(
                 "level map: retail {:?}, ours {:?}",
                 name(self.map()),
                 name(ours.map())
@@ -309,39 +394,82 @@ fn presence(present: bool) -> &'static str {
     if present { "has one" } else { "has none" }
 }
 
-fn own_differences(retail: &KeptState, ours: &KeptState, out: &mut Vec<String>) {
+/// The result of the precheck (design 2.4).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Precheck {
+    /// The start fields that differ: the window is not judged.
+    pub differs: Vec<String>,
+    /// The start differences that do not stop the judge, shown in the report: a place gap the
+    /// retail client keeps at rest, and the input throttle, a session flag of the server.
+    pub notes: Vec<String>,
+}
+
+fn own_differences(retail: &KeptState, ours: &KeptState, out: &mut Precheck) {
     for layer in 0..SLAYER_LAYERS {
         let (left, right) = (retail.layers[layer], ours.layers[layer]);
         if left.state != right.state {
-            out.push(format!(
+            out.differs.push(format!(
                 "L{layer} state: retail {:?}, ours {:?}",
                 left.state, right.state
             ));
         }
         if left.sequence != right.sequence {
-            out.push(format!(
+            out.differs.push(format!(
                 "L{layer} sequence: retail {:?}, ours {:?}",
                 left.sequence, right.sequence
             ));
         }
     }
     if retail.place != ours.place {
-        let gap = retail
-            .place
-            .zip(ours.place)
-            .map(|(left, right)| format!("{:.METRE_DIGITS$}", distance_m(left, right)));
-        out.push(format!(
-            "place: retail {}, ours {}, gap {} m",
-            place_text(retail.place),
-            place_text(ours.place),
-            gap.as_deref().unwrap_or("-")
-        ));
+        place_difference(retail.place, ours.place, out);
     }
-    if retail.data_bits != ours.data_bits {
-        out.push(format!(
+    let movement_bits = |state: &KeptState| state.data_bits.map(|bits| bits & !THROTTLE_BIT);
+    if movement_bits(retail) != movement_bits(ours) {
+        out.differs.push(format!(
             "data bits: retail {:?}, ours {:?}",
             retail.data_bits, ours.data_bits
         ));
+    }
+    if retail.throttled() != ours.throttled() {
+        out.notes.push(format!(
+            "input throttle (data bit 5): retail {:?}, ours {:?}: a session flag of the server, \
+             a lead to study, not a setup gap",
+            retail.throttled(),
+            ours.throttled()
+        ));
+    }
+}
+
+/// A place gap the retail client keeps at rest (within its idle limits, no correction:
+/// `FUN_144870090`, [`CorrectionLimits::RETAIL`]) is a note; any other place difference stops
+/// the judge.
+fn place_difference(
+    retail: Option<InputPosition>,
+    ours: Option<InputPosition>,
+    out: &mut Precheck,
+) {
+    let line = format!(
+        "place: retail {}, ours {}",
+        place_text(retail),
+        place_text(ours)
+    );
+    let Some((left, right)) = retail.zip(ours) else {
+        out.differs.push(line);
+        return;
+    };
+    let ground_m = (left.x - right.x).hypot(left.y - right.y);
+    let height_m = (left.z() - right.z()).abs();
+    let gap = format!(
+        "{line}, gap {:.METRE_DIGITS$} m (ground {ground_m:.METRE_DIGITS$} m, height \
+         {height_m:.METRE_DIGITS$} m)",
+        distance_m(left, right)
+    );
+    let limits = CorrectionLimits::RETAIL;
+    if ground_m <= limits.idle_horizontal_m && height_m <= limits.idle_vertical_m {
+        out.notes
+            .push(format!("{gap}: within the retail client's rest limits"));
+    } else {
+        out.differs.push(gap);
     }
 }
 
@@ -495,7 +623,13 @@ mod tests {
         ledger.server(&[OwnAlc::default().bundle_envelope()]);
         let setup = start_of(&ledger, 0).setup();
         assert!(setup.gm_lines.is_empty());
-        for item in ["level:", "place:", "health:", "weapon masteries:"] {
+        for item in [
+            "level:",
+            "worn items:",
+            "place:",
+            "health:",
+            "weapon masteries:",
+        ] {
             assert!(
                 setup.cannot_yet.iter().any(|line| line.starts_with(item)),
                 "{item}"
@@ -570,30 +704,107 @@ mod tests {
     }
 
     #[test]
-    fn the_precheck_names_each_field_that_differs() {
-        let mut retail = TestLedger::default();
-        retail.server(&[OwnAlc {
-            body_state: Some(2),
-            data_bits: Some(1),
-            ..OwnAlc::default()
+    fn worn_items_give_wear_and_take_off_lines() {
+        use nw_messages::{PaperdollOwner, PaperdollPublic, paperdoll::slot};
+
+        const SWORD_INDEX: u32 = 1207;
+        const SWORD_SCORE: u32 = 125;
+        const RING_INDEX: u32 = 88;
+        const RING_SLOT: u32 = 7;
+        const PERK: u32 = 41;
+        fn full<T>(elements: Vec<T>) -> Option<ReplicatedList<T>> {
+            Some(ReplicatedList::Full(FullList {
+                version: Some(VERSION),
+                elements,
+            }))
         }
-        .bundle_envelope()]);
-        let retail = start_of(&retail, u64::MAX);
-        assert!(retail.differences(&retail).is_empty(), "the same start");
-        let mut ours = TestLedger::default();
-        ours.server(&[OwnAlc {
-            body_state: Some(3),
-            data_bits: Some(1),
-            ..OwnAlc::default()
-        }
-        .bundle_envelope()]);
-        let ours = start_of(&ours, u64::MAX);
+        let sword = ItemRecord {
+            item_index: SWORD_INDEX,
+            gear_score: SWORD_SCORE,
+            ..ItemRecord::default()
+        };
+        let state = PaperdollState {
+            owner: Some(PaperdollOwner {
+                visible_items: full(vec![
+                    sword,
+                    ItemRecord {
+                        perks: [PERK, 0, 0, 0, 0],
+                        ..sword
+                    },
+                    ItemRecord::default(),
+                ]),
+                hidden_slots: full(vec![RING_SLOT]),
+                hidden_items: full(vec![ItemRecord {
+                    item_index: RING_INDEX,
+                    ..ItemRecord::default()
+                }]),
+                ..PaperdollOwner::default()
+            }),
+            public: Some(PaperdollPublic {
+                visible_slots: full(vec![
+                    slot::MAIN_HAND_OPTION_1,
+                    slot::MAIN_HAND_OPTION_2,
+                    slot::OFF_HAND_OPTION_1,
+                ]),
+                ..PaperdollPublic::default()
+            }),
+        };
+        let mut worn = Worn::default();
+        worn.add(&state).expect("paperdoll");
+        let mut setup = Setup::default();
+        worn.setup(&mut setup);
         assert_eq!(
-            retail.differences(&ours),
-            ["L0 state: retail Some(2), ours Some(3)"]
+            setup.gm_lines,
+            [
+                format!("!wear #{SWORD_INDEX} 24 {SWORD_SCORE}"),
+                format!("!wear #{SWORD_INDEX} 25 {SWORD_SCORE}"),
+                "!takeoff 27".to_owned()
+            ]
         );
+        assert_eq!(setup.cannot_yet.len(), 2, "{setup:?}");
+        assert!(setup.cannot_yet[0].contains("in slot 25"));
+        assert!(setup.cannot_yet[1].contains(&format!("#{RING_INDEX} in {RING_SLOT}")));
+    }
+
+    #[test]
+    fn the_precheck_names_each_field_that_differs() {
+        const NEAR_M: f32 = 0.2;
+        const FAR_M: f32 = 1.0;
+        let start = |body_state, data_bits, place: InputPosition| {
+            let mut ledger = TestLedger::default();
+            ledger.server(&[bundle(vec![BundleMember {
+                component: OWN_ALC_KEY,
+                state: MemberState::Alc(AlcState::at_position(place)),
+            }])]);
+            ledger.server(&[OwnAlc {
+                body_state: Some(body_state),
+                data_bits: Some(data_bits),
+                ..OwnAlc::default()
+            }
+            .bundle_envelope()]);
+            start_of(&ledger, u64::MAX)
+        };
+        let moved = |metres: f32| {
+            let at = place();
+            InputPosition::from_metres(at.x + metres, at.y, at.z()).expect("finite")
+        };
+        let retail = start(2, 1, place());
         assert_eq!(
-            retail.differences(&StartReader::default()),
+            retail.precheck(&retail),
+            Precheck::default(),
+            "the same start"
+        );
+        let ours = start(3, 1 | THROTTLE_BIT, moved(NEAR_M));
+        let precheck = retail.precheck(&ours);
+        assert_eq!(precheck.differs, ["L0 state: retail Some(2), ours Some(3)"]);
+        assert_eq!(precheck.notes.len(), 2, "{precheck:?}");
+        assert!(precheck.notes[0].ends_with("within the retail client's rest limits"));
+        assert!(precheck.notes[1].starts_with("input throttle"));
+        let far = retail.precheck(&start(2, 1, moved(FAR_M)));
+        assert_eq!(far.differs.len(), 1, "{far:?}");
+        assert!(far.differs[0].starts_with("place:"));
+        assert_eq!(
+            retail.precheck(&StartReader::default()).differs,
             ["own state: retail has one, ours has none"]
         );
     }
