@@ -763,6 +763,26 @@ Those remain the property of their respective owners and are used here only for 
 
 Blighted Emu is not affiliated with, endorsed by, or connected to Amazon Games or Amazon.com, Inc. New World and New World: Aeternum are trademarks of their respective owners. This is an independent, community-built implementation based on reverse engineering and the work of the New World emulation and preservation community. It is provided for educational and game-preservation purposes only.
 
+### Run your own server
+
+You are welcome to run your own server, fork this project and change it. The AGPL-3.0-or-later (`LICENSE`) asks one thing in return: keep the code open.
+
+- If you run a changed version as a server that players connect to, offer those players the full source of the version that runs, at no charge. A public fork with your changes does this.
+- If you share a copy (source or programs), share the full source with it, under the same licence, and keep the copyright and licence notices.
+- Say what you changed and when. A public git history does this.
+
+Because your changes are open under the same licence, any fix you make can come back to this project and to every other server.
+
+### Give back
+
+Every server runs on the same code, so one fix helps all of them. Please:
+
+- report the bugs you find: [open an issue](https://github.com/BlightedEmu/blighted-emu/issues);
+- send your fixes as a pull request against the `dev` branch (see [CONTRIBUTING.md](CONTRIBUTING.md));
+- link back to this project from your fork or server page.
+
+The project comes with no warranty (see `LICENSE`).
+
 ---
 
 <sub>This project was moved from a private repository to GitHub. During the move, some of the commit history was changed, so some commit dates and the order of some commits are not exact.</sub>
