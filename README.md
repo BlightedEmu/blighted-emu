@@ -784,6 +784,10 @@ Every server runs on the same code, so one fix helps all of them. Please:
 
 The project comes with no warranty (see `LICENSE`).
 
+## Thanks
+
+Special thanks to ratbuddy and kyza for their guidance on player movement.
+
 ---
 
 <sub>This project was moved from a private repository to GitHub. During the move, some of the commit history was changed, so some commit dates and the order of some commits are not exact.</sub>
