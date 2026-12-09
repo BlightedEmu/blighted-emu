@@ -2806,20 +2806,30 @@ impl CageRunner {
     }
 
     /// The activities pass ([`CageRunner::activities`]) of the running action at `index`.
+    ///
+    /// The tag activities' conditions see the hands the pass's state activities leave: a slot
+    /// that a `Sheathe` of the pass puts away reads sheathed to `IfItemSheathed`
+    /// ([`RunnerWorld::sheathing`]). The lists' sheathe rule (`CommittedInteraction`,
+    /// `InteractionAnimation`, `Inventory` and the other interactions) sets `AutoUnsheathe` as the
+    /// action starts only while the weapon is not sheathed, by the same condition as its
+    /// `Sheathe`; read after the `Sheathe`, it sets `KeepWeaponSheathed` instead. Observed (retail
+    /// captures): a lore read (`MOUNT-cap4` 60.846 s, `MSQ11-lv45` 525.050 s) and a talk
+    /// (`12-6_pillageship` 165.850 s, `12a_msq_07` 302.153 s) with the weapon drawn left it put
+    /// away; the inventory (`9401_tutorialfood` 36.336 s, `12a_msq_03_vaulttutorial` 56.562 s)
+    /// drew it again (its own `AutoUnsheathe` on exit), and a change to prone draws it again
+    /// (client trace 2026-12-03; its rule also holds for a drawn weapon that is not a rifle).
+    /// Observed (live 2026-12-09, a lore read, records 3487 and 4456): the client did not draw,
+    /// the server drew from the `AutoUnsheathe` of the start and took the client over. The order
+    /// in the client is Inferred: the activities tick is `FUN_142a689f0` (vtable slot 0x70),
+    /// whose order cannot be read (findings `2026-12-03-cage-engine.md`). Unknown: the live
+    /// client drew after a camp's `CraftingStationInteraction` (2026-12-07, own state of record
+    /// 4003), whose rule is the same; no retail capture shows a camp.
     fn activities_of(&self, state: &mut RunnerState, frame: &CageFrame<'_>, index: usize) {
         let action = self.action(state.running[index].entry);
-        let (mut tags_now, mut states_now, clears_now) = {
+        let (mut states_now, clears_now) = {
             let world = RunnerWorld::of(self, state, frame).of_running(index);
             let running = &state.running[index];
             (
-                On::next(
-                    &action.tag_activities,
-                    &running.tags_on,
-                    state.clock_us,
-                    |activity| activity.condition.holds_in(&world),
-                    |activity| activity.case_in(&world).cloned(),
-                    |case| u64::from(case.delay_ms),
-                ),
                 On::next(
                     &action.state_activities,
                     &running.states_on,
@@ -2833,6 +2843,43 @@ impl CageRunner {
                     .iter()
                     .map(|clear| clear.condition.holds_in(&world))
                     .collect::<Vec<bool>>(),
+            )
+        };
+        let state_changes =
+            On::changes(&state.running[index].states_on, &mut states_now, state.clock_us);
+        let sheathing: Vec<String> = state_changes
+            .iter()
+            .filter_map(|(case, enter)| match case {
+                StateCase::Sheathe {
+                    slot,
+                    sheathe,
+                    on_enter,
+                    on_exit,
+                } => {
+                    let sheathes = match if *enter { on_enter } else { on_exit } {
+                        TagChange::Set => *sheathe,
+                        TagChange::Unset => !*sheathe,
+                        TagChange::Keep => false,
+                    };
+                    sheathes.then(|| {
+                        resolve_slot(slot, state.active_slot, state.weapon_option.as_deref())
+                            .to_owned()
+                    })
+                }
+                _ => None,
+            })
+            .collect();
+        let mut tags_now = {
+            let world = RunnerWorld::of(self, state, frame)
+                .of_running(index)
+                .with_sheathing(&sheathing);
+            On::next(
+                &action.tag_activities,
+                &state.running[index].tags_on,
+                state.clock_us,
+                |activity| activity.condition.holds_in(&world),
+                |activity| activity.case_in(&world).cloned(),
+                |case| u64::from(case.delay_ms),
             )
         };
         let clears_before =
@@ -2870,7 +2917,6 @@ impl CageRunner {
         running.casts_on = clips.casts_on;
         running.clips_ms = Some(clips.clips_ms);
         running.charge_taken = clips.charge_taken;
-        let state_changes = On::changes(&running.states_on, &mut states_now, state.clock_us);
         running.tags_on = tags_now;
         running.states_on = states_now;
         state.cooldowns_started.extend(clips.cooldowns);
@@ -3477,6 +3523,10 @@ struct RunnerWorld<'r> {
     /// `Land_Sprint_Diagonal` on its `CanTransition` marker (100 ms, grid rule `Land` to `Nav`)
     /// one record after the server in 5 of 5 landings, and each of those made a take-over.
     clips_us: u64,
+    /// The slots (resolved, as [`RunnerState::sheathed`] holds them) that the state activities
+    /// of the activities pass put away: `IfItemSheathed` reads them sheathed for the pass's tag
+    /// activities ([`CageRunner::activities_of`]).
+    sheathing: &'r [String],
 }
 
 impl<'r> RunnerWorld<'r> {
@@ -3488,7 +3538,13 @@ impl<'r> RunnerWorld<'r> {
             own: None,
             presses_only: false,
             clips_us: state.record_start_us,
+            sheathing: &[],
         }
+    }
+
+    /// The same world, where the slots `sheathing` read sheathed ([`RunnerWorld::sheathing`]).
+    const fn with_sheathing(self, sheathing: &'r [String]) -> Self {
+        Self { sheathing, ..self }
     }
 
     /// The world of the controller update and of the readers after the record: its marker
@@ -3840,7 +3896,12 @@ impl CageWorld for RunnerWorld<'_> {
                 self.state.active_slot,
                 self.state.weapon_option.as_deref(),
             );
-            return self.state.sheathed.iter().any(|own| own == slot);
+            return self
+                .state
+                .sheathed
+                .iter()
+                .chain(self.sheathing)
+                .any(|own| own == slot);
         }
         if test.name == CAN_INTERACT_TEST {
             return !self.state.interactor_disabled;
@@ -6277,6 +6338,138 @@ mod tests {
         );
     }
 
+    /// The four retail results of the lists' sheathe rule with the weapon drawn: a lore read
+    /// and a talk (`CommittedInteraction`) leave it put away, the inventory and a change to
+    /// prone draw it again ([`CageRunner::activities_of`]). The start's `AutoUnsheathe` needs
+    /// the weapon not sheathed, as its `Sheathe` does; prone's also holds for a drawn weapon that
+    /// is not unarmed; the inventory sets it again on exit.
+    #[test]
+    fn a_start_s_sheathe_comes_before_its_tag_conditions_as_the_retail_draws_show() {
+        const AUTO_UNSHEATHE: &str = "AutoUnsheathe";
+        const KEEP_SHEATHED: &str = "KeepWeaponSheathed";
+        const UNARMED: &str = "Unarmed";
+        const READ_KEY: &str = "read";
+        const PRONE_KEY: &str = "prone";
+        const INVENTORY_KEY: &str = "inventory";
+        let sheathed = || engine_test(SHEATHED_TEST, &[(SLOT_ALIAS_ATTRIBUTE, SLOT)]);
+        let drawn = || Condition::Not(Box::new(sheathed()));
+        let sheathe = StateActivity {
+            condition: drawn(),
+            resets: false,
+            cases: Vec::new(),
+            default: Some(StateCase::Sheathe {
+                slot: SLOT.to_owned(),
+                sheathe: true,
+                on_enter: TagChange::Set,
+                on_exit: TagChange::Keep,
+            }),
+        };
+        let keep = |tag: &str, on_enter: TagChange, on_exit: TagChange| TagCase {
+            tag: tag.to_owned(),
+            on_enter,
+            on_exit,
+            delay_ms: 0,
+        };
+        let tag_when = |condition: Condition, case: TagCase| TagActivity {
+            condition,
+            resets: false,
+            cases: Vec::new(),
+            default: Some(case),
+        };
+        let start_rule = || {
+            vec![
+                tag_when(
+                    sheathed(),
+                    keep(KEEP_SHEATHED, TagChange::Set, TagChange::Keep),
+                ),
+                tag_when(
+                    drawn(),
+                    keep(AUTO_UNSHEATHE, TagChange::Set, TagChange::Keep),
+                ),
+            ]
+        };
+        let read = ListAction {
+            tag_activities: start_rule(),
+            state_activities: vec![sheathe.clone()],
+            ..action("Read", "", Condition::Input(InputTest::named(READ_KEY)))
+        };
+        let inventory = ListAction {
+            tag_activities: [
+                start_rule(),
+                vec![tag_when(
+                    Condition::True,
+                    keep(AUTO_UNSHEATHE, TagChange::Keep, TagChange::Set),
+                )],
+            ]
+            .concat(),
+            state_activities: vec![sheathe.clone()],
+            deactivation: Some(Condition::Not(Box::new(Condition::Input(
+                InputTest::named(INVENTORY_KEY),
+            )))),
+            ..action(
+                "Inventory",
+                "",
+                Condition::Input(InputTest::named(INVENTORY_KEY)),
+            )
+        };
+        let prone = ListAction {
+            tag_activities: vec![tag_when(
+                Condition::Any(vec![
+                    drawn(),
+                    Condition::Not(Box::new(Condition::Tag(UNARMED.to_owned()))),
+                ]),
+                keep(AUTO_UNSHEATHE, TagChange::Set, TagChange::Keep),
+            )],
+            state_activities: vec![sheathe],
+            ..action("Prone", "", Condition::Input(InputTest::named(PRONE_KEY)))
+        };
+        let cage = one_list(
+            vec![read, inventory, prone],
+            &["Read", "Inventory", "Prone"],
+            Vec::new(),
+            Vec::new(),
+        );
+        let (slayer, states) = (slayer(), states());
+        let runner = CageRunner::new(Arc::new(cage), Arc::new(slayer), Arc::new(states));
+        let engine = NoEngine;
+        let pressed = |key: &str| CageFrame {
+            drawn: true,
+            ..frame(&[key], &[], &engine)
+        };
+        let has = |state: &RunnerState, tag: &str| state.tags().iter().any(|own| own == tag);
+        for key in [READ_KEY, INVENTORY_KEY] {
+            let mut state = RunnerState::standing();
+            runner.step(&mut state, &pressed(key));
+            assert!(
+                !has(&state, AUTO_UNSHEATHE),
+                "{key}: the start's sheathe comes first, no draw is asked"
+            );
+            assert!(
+                has(&state, KEEP_SHEATHED),
+                "{key}: the weapon stays put away"
+            );
+        }
+        let mut state = RunnerState::standing();
+        runner.step(&mut state, &pressed(PRONE_KEY));
+        assert!(
+            has(&state, AUTO_UNSHEATHE),
+            "prone: a drawn weapon that is not unarmed is drawn again"
+        );
+        let mut state = RunnerState::standing();
+        runner.step(&mut state, &pressed(INVENTORY_KEY));
+        runner.step(
+            &mut state,
+            &CageFrame {
+                drawn: false,
+                ..frame(&[], &[], &engine)
+            },
+        );
+        assert!(
+            has(&state, AUTO_UNSHEATHE),
+            "the inventory asks for the draw as it ends"
+        );
+    }
+
     #[test]
     fn a_sheathe_step_goes_to_the_gear_and_the_gear_s_own_changes_set_the_slots() {
         const INTERACT_KEY: &str = "interact";
@@ -7913,7 +8106,6 @@ mod tests {
             state.tags
         );
     }
-}
 
     /// The upper-body attack of [`attack_action_runner`] (grid alias `UpperBodyAttack`).
     const UPPER_ATTACK: &str = "Upper_Attack";
@@ -8084,3 +8276,4 @@ mod tests {
             Some(ATTACK_ACTION_STRAFE)
         );
     }
+}
