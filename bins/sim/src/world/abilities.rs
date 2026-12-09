@@ -7976,9 +7976,8 @@ mod tests {
                 }
             }
 
-            /// A drawn blunderbuss's right button is its aim, as a bow's and a musket's: its
-            /// camera moves to the aim's boom ([`SimWorld::move_from_input`]), no block starts
-            /// ([`SimWorld::stamina_input`]) and its aimed shot's action plays. Retail (27
+            /// A drawn blunderbuss's right button is its aim, as a bow's and a musket's: no block
+            /// starts ([`SimWorld::stamina_input`]) and its aimed shot's action plays. Retail (27
             /// ledgers): 1,046 of 1,118 downs of a drawn blunderbuss's aim key started its aim
             /// within 1 s, 70 nothing and 2 a block (a swap to a staff); no block started with
             /// it drawn. A still player's camera moved 4.76 m along the view (median, 19 aims)
@@ -7995,10 +7994,6 @@ mod tests {
                     let mut played = BTreeSet::new();
                     for _ in 0..AIM_RECORDS {
                         driven.read(&[]);
-                        assert!(
-                            driven.player().aim_camera_until_ms.is_some(),
-                            "{device:?}: the camera on the aim's boom"
-                        );
                         let blocks = driven
                             .world
                             .world

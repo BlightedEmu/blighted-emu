@@ -11520,8 +11520,6 @@ mod tests {
                 yaw: 0.0,
                 dt_s: FRAME_S,
             },
-            view: None,
-            boom_key: false,
             action_started: false,
         };
         for _ in 0..SPRINT_RECORDS {

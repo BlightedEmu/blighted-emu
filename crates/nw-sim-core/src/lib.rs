@@ -31,7 +31,7 @@ pub mod way_search;
 
 pub use among::{AmongCharacters, CharacterBody};
 pub use brain::{BrainAction, ChaseBrain, ChaseSettings, Gait, MobState, Seen, walk_within};
-pub use camera_check::{CameraBody, CameraCheck, CameraView};
+pub use camera_check::CameraView;
 pub use cells::{
     CellGrid, CellGridError, CellId, CellOwners, MAX_CELLS, assign_columns, level_bounds,
 };
@@ -57,4 +57,4 @@ pub use new_player::{
 };
 pub use steering::{Mover, Steering, turn_toward, yaw_gap, yaw_toward};
 pub use tick::{DueTicks, TICKS_PER_SECOND, TickClock};
-pub use tracking::{PullGap, PullLog, TrackInput, Tracked, TrackedBody, at_rest, pull_gap};
+pub use tracking::{TrackInput, Tracked, TrackedBody};

@@ -919,11 +919,7 @@ pub fn world_parts(config: &SimConfig, level: &LoadedLevel) -> Result<WorldParts
     );
     let own_state_lead = config.own_state_lead_records();
     crate::world::set_own_state_lead(own_state_lead);
-    tracing::info!(
-        own_state_lead,
-        body_from_camera = config.player_body_from_camera,
-        "own state numbers"
-    );
+    tracing::info!(own_state_lead, "own state numbers");
     let world = config.world_settings(
         level_bounds(&world_file.level),
         world_file.level.ocean_level,

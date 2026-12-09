@@ -905,7 +905,7 @@
               "proof": "tests"
             },
             {
-              "check": "The server alone places the player's body: the camera gives it no place (config, 2026-12-01). Played live once without the camera body: standing still the client made no correction; sprint, crouch and crawl speeds were the same on server and client, starts and stops within about 5 cm, the largest gap in a fight 0.2 to 0.4 m. Open, seen in the same play: the animation states of some actions differ from the client's own and show as flips (a crouch with a drawn weapon, a kneeling ability, abilities whose later steps the server does not send).",
+              "check": "The server alone places the player's body: the camera gives it no place (config, 2026-12-01; since 2026-12-09 the sim has no camera body at all, and the old config key `player_body_from_camera` makes it refuse to start). Played live once without the camera body: standing still the client made no correction; sprint, crouch and crawl speeds were the same on server and client, starts and stops within about 5 cm, the largest gap in a fight 0.2 to 0.4 m. Open, seen in the same play: the animation states of some actions differ from the client's own and show as flips (a crouch with a drawn weapon, a kneeling ability, abilities whose later steps the server does not send).",
               "proof": "tests"
             },
             {
@@ -1379,7 +1379,7 @@
               "proof": "tests"
             },
             {
-              "check": "A controller player's body follows its camera smoothly and does not float (tests only, 2026-11-17): a pad's camera body is noisy while it moves (back and forth in 7.3 % of its moving records against 1.4 % with keys, and once 3.9 m above flat ground). The body now takes a quarter of the way to the camera in a record, and a pad's move finds no floor the level lacks.",
+              "check": "Removed 2026-12-09 with the camera body: the server never moves the body toward the camera. Before: a controller player's body follows its camera smoothly and does not float (tests only, 2026-11-17): a pad's camera body is noisy while it moves (back and forth in 7.3 % of its moving records against 1.4 % with keys, and once 3.9 m above flat ground). The body now takes a quarter of the way to the camera in a record, and a pad's move finds no floor the level lacks.",
               "proof": "tests"
             },
             {
@@ -1451,7 +1451,7 @@
               "proof": "tests"
             },
             {
-              "check": "A controller player's body keeps its camera boom while it moves (tests only, 2026-11-19): a pad's move went a quarter of the way to the camera's body from where the record began and dropped the stick's own step, so the body ran three records of its speed behind its client and the camera check shortened the boom toward it (replay of the retail tutorial with the moves as a pad's stick: 4.0 to 2.75 m in 10 s, a still block 0.98 m off). The quarter now starts from the stick's step: a still block 0.01 m off, a walk 0.27 m instead of 0.40 m in the tutorial and 0.26 m instead of 0.52 m in 11 open-world ledgers, as with keys.",
+              "check": "Removed 2026-12-09 with the camera body: the server never moves the body toward the camera. Before: a controller player's body keeps its camera boom while it moves (tests only, 2026-11-19): a pad's move went a quarter of the way to the camera's body from where the record began and dropped the stick's own step, so the body ran three records of its speed behind its client and the camera check shortened the boom toward it (replay of the retail tutorial with the moves as a pad's stick: 4.0 to 2.75 m in 10 s, a still block 0.98 m off). The quarter now starts from the stick's step: a still block 0.01 m off, a walk 0.27 m instead of 0.40 m in the tutorial and 0.26 m instead of 0.52 m in 11 open-world ledgers, as with keys.",
               "proof": "tests"
             },
             {
@@ -4253,7 +4253,7 @@
               "proof": "tests"
             },
             {
-              "check": "A rider's server body keeps the floor (its saddle camera is 3.91 m up, a walker's 1.685 m), steps at its mount's speed (the walking 0.36 m a record held it at 7.2 m/s) and its camera trails 0.45 s (Inferred fit): retail Hermit's Rally replay 1.11 m off (median), before 2.95 m and 2.0 m up.",
+              "check": "A rider's server body moves by the keys alone, never by the camera (2026-12-09, tests): the mount's speeds on its surface, and the dash by the dash key and the mount stamina as the server runs them. Retail Hermit's Rally in 1 s windows from retail's own place: 0.43 m off (median), 1.23 m (90 %), 0.09 m in height. Before, the replay guard measured the old camera body and the dash came from no key: 3.62 m off. Open: the mount's turn rates.",
               "proof": "tests"
             },
             {
@@ -5859,9 +5859,12 @@
     "**Quest object tracker ranges, proximity and shared whole gathers (2026-11-13): live check (tests only).**\n\n- Live: walk into a proximity quest object of a running quest (the 99C coffins): its event counts, the object is depleted for the player and its tracker entry leaves at 100 m; break Grace's nodules and walk away.",
     "**Turret use ownership and capture point shots (2026-11-13): live check (tests only).**\n\n- Live, war: use a fort turret: the other players see the user as its owner; shoot at a capture point: the shot stops there.\n- Live, Outpost Rush: use a turret: its ownership shows the user's company; let the outpost change hands: the company stays.",
     "**Content folder layout (2026-11-16):** log in and play on the game VM, and run one admin site Apply with a design file on the new layout.",
-    "**Anti-cheat, next steps.**\n\n- Deploy order: global migration 0011 and world migrations 0050 to 0052, then the sims, director and social service, then the admin site, then its `[staff]` config section.\n- Live check: use a teleporter, check in at an inn, open town storage and move items, respawn at a shrine, and fight as normal; each must still work.\n- Send a player report from the game client and look at it on the admin site staff page.\n- Test the flag score with bots on a bad connection."
+    "**Anti-cheat, next steps.**\n\n- Deploy order: global migration 0011 and world migrations 0050 to 0052, then the sims, director and social service, then the admin site, then its `[staff]` config section.\n- Live check: use a teleporter, check in at an inn, open town storage and move items, respawn at a shrine, and fight as normal; each must still work.\n- Send a player report from the game client and look at it on the admin site staff page.\n- Test the flag score with bots on a bad connection.",
+    "**Mount turn rates:** the server's rider turns at once. The game data gives each surface turn rates at the mount's slow, middle and top speed, for keys and for a game pad (`OnRoadTurnRateAtMaxSpeed` and the others); their unit is not known yet. The worst ridden windows of the retail ride replay show heading errors of 6 to 8 degrees."
   ],
   "done": [
+    "No camera body (2026-12-09, tests): the sim no longer has a body from the camera, no switch and no test mode. The camera gives only the look direction (key-relative moves and the aim). Removed: the camera check's boom solve, the follow, the camera floors, the aim camera hold, the boom keys and the pull log's camera estimate. The config key `player_body_from_camera` is refused: the sim does not start with it, so the VM's `sim.toml` must lose the key with the new binary. The tutorial replay guard is now keys-only 1 s windows (walk 0.19 and 0.27 m off at the median, 0.95 and 1.47 m at 90 %); the whole-run replay by the keys alone drifts (27.8 m median) and is gone.",
+    "Mounted movement guard by the keys (2026-12-09, tests): the retail ride replay no longer measures the old camera body. It runs the keys alone from retail's own place in 1 s windows, and the mount's dash comes from the dash key and the mount stamina by the server's own code. The ride is 0.43 m off (median) and 1.23 m (90 %); the old measure said 3.62 m.",
     "Held heavy casts (2026-12-09, tests): a staff or gauntlet heavy held from its press no longer casts a light between heavies. The server ended the life staff's heavy one record early and started the next charge in the cast's last record; the client rests its upper body one record first, took over and lost the held key.",
     "Retail correction limits back (2026-12-09, tests): the client patch no longer raises the client's own place correction limits to 0.5 m, and the server's pull log uses the retail client's rule (0.01 m while moving, 0.3 m at rest). Live traces from 2026-12-01 to 2026-12-09 come from a client with the 0.5 m limits.",
     "Night fixes (2026-12-08, tests): a held attack key no longer takes key-locked steps, the musket stance aim keeps its upper-body state, the unstuck kneel holds the body, a body in the air lands only near its feet, and the musket trap toss lands on open ground. The rain of arrows hits once in the game data; it has no damage over time.",

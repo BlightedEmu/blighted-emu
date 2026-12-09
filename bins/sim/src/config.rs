@@ -269,20 +269,9 @@ pub struct SimConfig {
     /// tests it); `false` turns it off.
     #[serde(default = "default_mob_walk_map")]
     pub mob_walk_map: bool,
-    /// Whether the client's camera moves and lifts a player's body
-    /// (`nw_sim_core::TrackedBody::set_body_from_camera`). `false`: the server moves the body by
-    /// the keys, the actions' motion and the level's floors alone, the camera gives only the
-    /// view's direction and the aim, and the server's own place pulls a client that stands
-    /// elsewhere (each pull is a `player pull` log line at info level). Off by default since 2026-12-01
-    /// (the project owner's order: the camera is client data, the server alone places the
-    /// body); `true` turns the camera's body back on (findings note 2026-12-01, server-led
-    /// player body, for the measure of both modes).
-    #[serde(default = "default_player_body_from_camera")]
-    pub player_body_from_camera: bool,
     /// How far the own state numbers run ahead of the client's input counter, records
-    /// ([`Self::own_state_lead_records`]). Left out: 0 (retail's numbering, the client corrects
-    /// its own player to the server's place) when the camera does not move the body, 128 (the
-    /// client never takes the server's place) when it does.
+    /// ([`Self::own_state_lead_records`]). Left out: 0, retail's numbering: the client corrects
+    /// its own player to the server's place.
     #[serde(default)]
     pub own_state_lead: Option<u16>,
     /// The beach a new character goes to after the tutorial (a tutorial sim reads it). Left
@@ -408,23 +397,11 @@ const fn default_mob_walk_map() -> bool {
 
 impl SimConfig {
     /// How far the own state numbers run ahead of the client's input counter, records: the
-    /// file's `own_state_lead`, else retail's 0 for a body the server alone places and the free
-    /// lead for a body from the camera.
+    /// file's `own_state_lead`, else retail's 0.
     pub fn own_state_lead_records(&self) -> u16 {
         self.own_state_lead
-            .unwrap_or(if self.player_body_from_camera {
-                crate::world::OWN_STATE_LEAD_FREE
-            } else {
-                crate::world::OWN_STATE_LEAD_RETAIL
-            })
+            .unwrap_or(crate::world::OWN_STATE_LEAD_RETAIL)
     }
-}
-
-/// Whether the client's camera moves a player's body when the file does not say.
-const DEFAULT_PLAYER_BODY_FROM_CAMERA: bool = false;
-
-const fn default_player_body_from_camera() -> bool {
-    DEFAULT_PLAYER_BODY_FROM_CAMERA
 }
 
 /// `[admin]` (admin tools spec section 5).
@@ -632,7 +609,6 @@ impl SimConfig {
             max_gm_spawn: self.admin.max_gm_spawn,
             closed_queues: ClosedQueues::of(&self.closed_queues),
             start_beach: self.start_beach.beach(),
-            player_body_from_camera: self.player_body_from_camera,
             world_id: self.world_id,
         })
     }
@@ -769,26 +745,35 @@ pub(crate) mod tests {
     /// The fixed dice seed of the tests.
     const TEST_SEED: u64 = 1;
 
-    /// The content folder comes from `NW_CONTENT_DIR` now; the old key is refused.
-    #[test]
-    fn an_old_content_dir_key_is_refused() {
+    /// Asserts that the committed config with the old key line `old_line` before it does not
+    /// load, and that the committed config alone does.
+    fn assert_old_key_refused(old_line: &str) {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(COMMITTED_CONFIG);
         let committed = std::fs::read_to_string(path).expect("committed config");
         let dir = std::env::temp_dir().join(format!("sim-config-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("dir");
         let old = dir.join("sim.toml");
-        std::fs::write(
-            &old,
-            format!("content_dir = \"local-data/content\"\n{committed}"),
-        )
-        .expect("write");
+        std::fs::write(&old, format!("{old_line}\n{committed}")).expect("write");
         let loaded = load_sim_config(&old);
         let same = dir.join("same.toml");
         std::fs::write(&same, &committed).expect("write");
         let same_loaded = load_sim_config(&same);
         std::fs::remove_dir_all(&dir).expect("clean");
-        assert!(loaded.is_err());
+        assert!(loaded.is_err(), "{old_line}");
         assert!(same_loaded.is_ok(), "the copy without the key loads");
+    }
+
+    /// The content folder comes from `NW_CONTENT_DIR` now; the old key is refused.
+    #[test]
+    fn an_old_content_dir_key_is_refused() {
+        assert_old_key_refused("content_dir = \"local-data/content\"");
+    }
+
+    /// The camera never places a player's body (the project owner's order of 2026-12-09): the
+    /// old key of the camera body is refused, so a sim with an old config does not start.
+    #[test]
+    fn an_old_camera_body_key_is_refused() {
+        assert_old_key_refused("player_body_from_camera = false");
     }
 
     /// The committed config names no start beach (a random one), and an operator can name one.
@@ -831,34 +816,18 @@ pub(crate) mod tests {
     fn the_own_states_take_retail_s_numbers_while_the_server_places_the_body() {
         let mut config = committed();
         // The committed file names retail's lead: the server alone places the body (the
-        // project owner's order of 2026-12-01, after a live try without the camera body).
+        // project owner's order of 2026-12-01).
         assert_eq!(
             config.own_state_lead_records(),
             crate::world::OWN_STATE_LEAD_RETAIL
         );
         config.own_state_lead = None;
-        config.player_body_from_camera = false;
         assert_eq!(
             config.own_state_lead_records(),
             crate::world::OWN_STATE_LEAD_RETAIL
         );
-        config.player_body_from_camera = true;
-        assert_eq!(
-            config.own_state_lead_records(),
-            crate::world::OWN_STATE_LEAD_FREE
-        );
         config.own_state_lead = Some(7);
         assert_eq!(config.own_state_lead_records(), 7);
-    }
-
-    /// A config that leaves the key out leaves the player's body to the server, and so does the
-    /// committed config (the project owner's order of 2026-12-01: the camera never places the
-    /// body; the key in the file, or `NW_SIM_PLAYER_BODY_FROM_CAMERA` as for every key:
-    /// `nw_common::config`).
-    #[test]
-    fn the_player_body_is_the_server_s_unless_the_config_gives_it_to_the_camera() {
-        assert!(!default_player_body_from_camera());
-        assert!(!committed().player_body_from_camera);
     }
 
     /// The committed config keeps every queued mode open (the catacombs run is complete from
