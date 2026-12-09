@@ -1457,7 +1457,10 @@ mod tests {
         let collision = FileRef::level(COLLISION, TUTORIAL_LEVEL);
         assert_eq!(collision.key(), "collision/ftue_v2");
         let keys = |file: &FileRef| file.input_keys(&layout).unwrap();
-        assert_eq!(keys(&collision), ["world/ftue_v2", "water/ftue_v2"]);
+        assert_eq!(
+            keys(&collision),
+            ["world/ftue_v2", "water/ftue_v2", "town-props", "town-stations"]
+        );
         let catacombs = FileRef::level(COLLISION, CATACOMB_LEVEL);
         assert_eq!(keys(&catacombs), ["mob-prefabs", "bundle"]);
         assert!(keys(&FileRef::build(MOB_PREFABS)).is_empty());
