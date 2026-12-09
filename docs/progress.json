@@ -1165,7 +1165,7 @@
               "proof": "tests"
             },
             {
-              "check": "Open: hatchet aimed throws with fast clicks replay the throw animation about 4 times a second (live 2026-12-08). The client leaves the throw one record after a correction from the server, and each later correction plays the throw again. Cause Unknown.",
+              "check": "Open: hatchet aimed throws with fast clicks replay the throw animation about 4 times a second (live 2026-12-08). The 2026-12-09 fix of the throw's start record (see Ranged and magic) is the inferred cause; a live check is open.",
               "proof": "none"
             },
             {
@@ -1217,8 +1217,8 @@
               "proof": "tests"
             },
             {
-              "check": "Open (live 2026-12-08, client trace): the server's mantle moves the body evenly over half a second and the client's clip climbs for about a second, so after a town wall the server is about 1 m ahead and falls where the client stands. Next: read the mantle clips' own root motion.",
-              "proof": "none"
+              "check": "A mantle moves the body as retail climbs did (2026-12-09, tests with keyboard and controller). Retail own climbs (60 low, 40 high) rose the same share of the wall in each record and went on by the clip's own root motion; the speed of the press went on for the first three records only. The server now reads the clip's root (`unarmed_mantle_low`, `unarmed_mantle_high`) and that rise, and the climb ends where the action lists end the mantle, with the body on the top. Before, the server rose evenly over half a second (live 2026-12-09: 0.14 m a record where the client rose 0.4 m), so the client was pulled back at the start, and the server ended 0.5 to 1.1 m past the client and fell off the top. Tests: `a_low_mantle_rises_and_goes_on_as_retail_climbs_did`, `a_mantle_ends_where_the_runner_ends_its_action_on_the_top`.",
+              "proof": "tests"
             },
             {
               "check": "Open (live 2026-12-08, client trace): in the town, some server jumps do not rise at all while the client jumps 0.5 to 0.8 m, and some go lower than the client's. Cause Unknown; the town's collision is the first place to look.",
@@ -1253,10 +1253,6 @@
               "proof": "none"
             },
             {
-              "check": "Open (live 2026-12-08, client trace): fast hatchet throws fight with the client's own throw steps (ready, aim, throw), and the server throws on every click. Cause not known yet.",
-              "proof": "none"
-            },
-            {
               "check": "Open (live 2026-12-08): the musket powder burn plays no animation; its upper-body step has no retail state, and the retail ability row names a number that the current tables do not match.",
               "proof": "none"
             },
@@ -1265,8 +1261,8 @@
               "proof": "none"
             },
             {
-              "check": "Open (live 2026-12-08): the body can walk through the trading post wall in town. Cause not known yet.",
-              "proof": "none"
+              "check": "The trading post building in town stands as the client shows it (2026-12-09, tests on the real collision). Live 2026-12-09: the server used the level's octagonal platform, while the client shows the finished trading post building, turned 22 degrees. So the server held the body 0.53 m under the client inside (the fall through the floor), stopped it on rails the client does not have (the invisible wall), and let it pass where the client has walls. The collision now holds that building, and the server puts it at each of the 13 trading posts with its retail turn.",
+              "proof": "tests"
             },
             {
               "check": "Open (live 2026-12-08, client trace): after the unstuck and a jump, the server holds a strafe while the client starts a sprint, about 30 take-overs. Cause not known yet.",
@@ -1291,6 +1287,10 @@
             {
               "check": "Open: closing a campfire's crafting menu leaves the server's player crouched (live 2026-12-09). The camp station `Camp1` has no animation tag in the station table, so the server plays the crafting loop's default version, which sets crouch; the client stood. The tag the client uses is not known yet.",
               "proof": "none"
+            },
+            {
+              "check": "A body that walks or runs off an edge turns to the keys' way at 50 degrees a second in the fall, as retail (2026-12-09, tests with keyboard and controller). Retail own falls (400 off an edge, keys turned 20 degrees or more): a turn cap of 40 to 50 degrees a second left a mean gap of 10 degrees to retail's way; a turn at once, the server's rule before, 22. Live 2026-12-09: the client's body turned 1.66 degrees a record in a fall, the server took the keys' way at once and landed up to 0.7 m away, so the player was pulled after jumps off stairs and ledges. The rule for a controller stick is inferred from the keys. Test: `a_body_falling_off_an_edge_turns_to_the_keys_at_the_fall_rate_with_keyboard_and_controller`.",
+              "proof": "tests"
             }
           ]
         },
@@ -2230,8 +2230,16 @@
               "proof": "none"
             },
             {
-              "check": "Open: Musket R (Powder Burn) shows no animation, the bow twitches when the left button is spammed, and the hatchet's throw release glitches in the hand (live 2026-12-09); not looked at yet.",
+              "check": "A click that an action list answers with a new action shows the new animation in the record of the click and starts the new action in the next record, as retail (2026-12-09, tests). Retail own records: hatchet ready to throw 753 of 757, bow reload to shot 1,033 of 1,060, the aimed charge shot 25 of 25; moves on other keys start in one record, as before. Before, the server started the throw one record before the client, so the client went back to the ready pose and the server took it over. Test: `a_transition_clip_shows_its_fragment_in_the_asking_state_and_starts_the_action_after`.",
+              "proof": "tests"
+            },
+            {
+              "check": "Open: the bow twitches when the left button is spammed (live 2026-12-09). The server starts the hip aim on the upper body 2 records after the hip shot; retail started it 1 record after in 249 of 249 own shots, and the client takes over and rests between shots. The game's hip aim waits for a mark 67 ms into the shot; how retail starts the aim one record after is **Unknown**.",
               "proof": "none"
+            },
+            {
+              "check": "The musket shot after Powder Burn hits with the Powder Burn damage (2026-12-09, tests on the real tables). Live 2026-12-09: the load armed the shot, the server picked the armed shot, but then sent the plain hip shot's damage, so the ability did nothing.",
+              "proof": "tests"
             }
           ]
         },
@@ -4693,6 +4701,10 @@
             {
               "check": "Live: a player enters the Lost Legacy trial at its door, ends its steps and comes back.",
               "proof": "none"
+            },
+            {
+              "check": "Open: at the Lost Legacy trial door retail answered the entry in 12 ms; ours waited 5.7 s for a free instance sim (2026-12-08), and the client then cancelled its entry. The client's time limit for that answer is **Unknown**. A live try of the 2026-12-08 door fixes is open.",
+              "proof": "none"
             }
           ]
         },
@@ -5741,6 +5753,8 @@
     }
   ],
   "nextSteps": [
+    "**Live check of the 2026-12-09 evening fixes (tests only):** climb walls and ledges with W held and then sprint (no pull at the start, no fall at the end, the sprint goes on); run off stairs and ledges and turn the camera in the fall (no pull at the landing); spam hatchet aimed throws and bow shots (aim and hip fire); enter the Lost Legacy soul trial. Count the take-overs and pulls with the client trace on.",
+    "**Live check of the 2026-12-09 afternoon fixes (tests only):** walk into, around and through the Monarch's Bluffs trading post (no fall through the floor, no invisible wall, no walking through walls); press musket R, then shoot a mob (the shot must burn). Count the take-overs with the client trace on.",
     "**Live check of the 2026-12-09 held heavy fix (tests only):** hold the heavy attack with the life staff, fire staff, ice gauntlet and void gauntlet; no light cast may come between two heavies. Count the take-overs with the client trace on.",
     "**Live check of the 2026-12-08 night fixes (tests only):** hold the heavy attack with the life staff, fire staff, ice gauntlet and void gauntlet (no charge step on the held key, no fall back to light attacks); musket stance (`F`) aim with no jerk; musket trap (`Q`) on open ground must land and trigger; unstuck (`H`) with the move keys held (no move); jump onto stone (no rise into it). Count the take-overs with the client trace on.",
     "**Live check of the 2026-12-08 evening movement fixes (tests only):** in town, sprint, jump, dodge and use abilities with the client trace on. Dodge out of a sprint (the sprint must come back with no snap), stand at a crafting station and walk away, and climb the town wall. Then count the take-overs again against the 777 of the 2026-12-08 play.",
