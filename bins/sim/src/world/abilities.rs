@@ -4437,6 +4437,7 @@ mod tests {
                 start_ms: 0,
                 end_ms: None,
                 buffer_start_ms: None,
+                locked_key: None,
             }];
             list.actions.push(list_action(STOP, STOP, None));
             list.fragments.push(fragment_row(STOP, SMITE_FRAGMENT_MS));
@@ -4489,6 +4490,7 @@ mod tests {
                 start_ms: TRANSITION_MS,
                 end_ms: None,
                 buffer_start_ms: None,
+                locked_key: None,
             };
             list.fragments[0].transitions = vec![to(PLAIN_AIM)];
             let mut tagged = list.fragments[0].clone();
@@ -4887,6 +4889,7 @@ mod tests {
                 start_ms: TRANSITION_MS,
                 end_ms: Some(SMITE_FRAGMENT_MS),
                 buffer_start_ms: None,
+                locked_key: None,
             }];
             let second = AbilityList {
                 weapon_classes: vec![LIFE_STAFF.tree().to_owned()],
@@ -4939,6 +4942,7 @@ mod tests {
                 start_ms: CHAIN_WINDOW_MS,
                 end_ms: Some(SMITE_FRAGMENT_MS),
                 buffer_start_ms,
+                locked_key: None,
             }];
             chained.actions.push(ListAction {
                 fragment: CHAINED.to_owned(),

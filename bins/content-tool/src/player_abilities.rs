@@ -46,6 +46,12 @@ const TRANSITION_ACTION: &str = "NewAction";
 const TRANSITION_FRAGMENT: &str = "NewFragment";
 const TRANSITION_INPUT: &str = "Input";
 const TRANSITION_CONDITION: &str = "Condition";
+/// The clip's key, and whether a fire locks it (`FUN_14257d660`: `+0x38` `TransitionKey`,
+/// `+0x49` `SingleActivationKeyLockout`).
+const TRANSITION_KEY: &str = "TransitionKey";
+const TRANSITION_KEY_LOCKOUT: &str = "SingleActivationKeyLockout";
+/// The value of an on flag parameter.
+const FLAG_ON: &str = "true";
 /// The input profile's input that is always on: a transition that names it needs no input.
 const ALWAYS_ON_INPUT: &str = "Test_AlwaysTrue";
 /// The clip that makes the player pay a mana cost, and its cost id.
@@ -296,6 +302,11 @@ fn transitions_of(
                 start_ms: ms(clip.start_s),
                 end_ms: clip.end_s.map(ms),
                 buffer_start_ms,
+                locked_key: clip
+                    .param(TRANSITION_KEY_LOCKOUT)
+                    .filter(|lockout| lockout.eq_ignore_ascii_case(FLAG_ON))
+                    .and(named(TRANSITION_KEY))
+                    .map(str::to_owned),
             })
         })
         .collect();

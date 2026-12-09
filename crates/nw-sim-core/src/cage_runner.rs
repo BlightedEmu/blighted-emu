@@ -2214,6 +2214,22 @@ impl CageRunner {
                     })
                     .map(|(at, _)| at)
                     .collect();
+            // A transition clip with a key lockout ([`FragmentTransition::locked_key`]) takes only
+            // a press of the attack key, also once its instant clip plays. Observed (patched
+            // client traces 2026-12-07 and 2026-12-08, the key held): the client took no locked
+            // step (staffs' and ice gauntlet's casts to the charge, the flail's
+            // `Attack_Heavy_Charged_C2` at 733 ms) and took the unlocked ones (the great sword's
+            // `Attack_Heavy_Charged` to C2, the void blade's heavy to its charge). Retail (own
+            // staff ledgers, findings `2026-12-01-staff-held-heavy.md`): a staff key held from
+            // its press got one heavy cast and no new one. Inferred: `FUN_14257e240` locks the
+            // key to the press that fired a clip before.
+            let instant_world = |transition: &FragmentTransition| {
+                if transition.locked_key.is_some() {
+                    &press_world
+                } else {
+                    &clip_world
+                }
+            };
             let switch = row
                 .transitions
                 .iter()
@@ -2222,7 +2238,7 @@ impl CageRunner {
                     transition.on_at(elapsed)
                         && (running.buffered.contains(at)
                             || newly_buffered.contains(at)
-                            || holds(transition, &clip_world))
+                            || holds(transition, instant_world(transition)))
                 })
                 .map(|(_, transition)| &transition.to);
             let next_fragment = match switch {
@@ -5015,6 +5031,7 @@ mod tests {
             start_ms,
             end_ms: Some(end_ms),
             buffer_start_ms: None,
+            locked_key: None,
         };
         // The great axe's press start (`player_greataxe.adb`, build 25810808), trimmed.
         let press_row = FragmentRow {
@@ -5127,6 +5144,12 @@ mod tests {
 
     /// A runner of the [`CHARGED_HEAVY`] list.
     fn charged_heavy_runner() -> CageRunner {
+        charged_heavy_runner_locked(None)
+    }
+
+    /// A runner of the [`CHARGED_HEAVY`] list whose step to [`NEXT_CHARGE`] has the key lockout
+    /// `locked_key`.
+    fn charged_heavy_runner_locked(locked_key: Option<&str>) -> CageRunner {
         let heavy = ListAction {
             state_activities: clears_attack_inputs(),
             ..action(
@@ -5143,6 +5166,7 @@ mod tests {
                 start_ms: NEXT_CHARGE_FROM_MS,
                 end_ms: None,
                 buffer_start_ms: Some(NEXT_CHARGE_BUFFER_MS),
+                locked_key: locked_key.map(str::to_owned),
             }],
             ..row(CHARGED_HEAVY, CHARGED_HEAVY_MS, false)
         };
@@ -5160,6 +5184,22 @@ mod tests {
             Vec::new(),
         );
         runner_of(cage)
+    }
+
+    /// The actions `runner` runs three records after the step's time of the [`CHARGED_HEAVY`]
+    /// started by a press, with the record inputs `record_at` gives for each runner time.
+    fn running_after_charged_heavy(
+        runner: &CageRunner,
+        record_at: &dyn Fn(u64) -> Vec<&'static str>,
+    ) -> Vec<String> {
+        let engine = NoEngine;
+        let mut state = RunnerState::default();
+        runner.step(&mut state, &frame(&[ATTACK_PRESS_KEY], &[], &engine));
+        while state.now_ms() < NEXT_CHARGE_FROM_MS + 3 * FRAME_MS {
+            let record = record_at(state.now_ms());
+            runner.step(&mut state, &frame(&record, &[], &engine));
+        }
+        running_names(runner, &state)
     }
 
     /// The charged heavy goes on to the next charge while the key stays held, as the client's
@@ -5197,6 +5237,46 @@ mod tests {
         }
     }
 
+    /// A step with a key lockout takes no held key, with a keyboard and with a pad: a staff's
+    /// cast held through its step to the charge plays on to its end (Observed, patched client
+    /// traces 2026-12-07 and 2026-12-08: the client took no such step with the key held; the
+    /// server's step made a take-over, the take-over cut the hold for a record, and the next
+    /// casts were light). A press in the buffer window or at the step's time takes it.
+    #[test]
+    fn a_held_attack_key_takes_no_step_with_a_key_lockout_and_a_press_does() {
+        /// The staffs' cast steps to the charge lock this key (`player-cage.json`).
+        const CANCEL_KEY: &str = "Cancel";
+        let runner = charged_heavy_runner_locked(Some(CANCEL_KEY));
+        let after = |record_at: &dyn Fn(u64) -> Vec<&'static str>| {
+            running_after_charged_heavy(&runner, record_at)
+        };
+        for (device, held) in [
+            ("keyboard", KEYBOARD_ATTACK_HOLD.as_slice()),
+            ("pad", PAD_ATTACK_HOLD.as_slice()),
+        ] {
+            assert_eq!(after(&|_| held.to_vec()), [CHARGED_HEAVY], "{device}: held");
+        }
+        let press_at = |at_ms: u64| {
+            move |now_ms: u64| {
+                if (at_ms..at_ms + FRAME_MS).contains(&now_ms) {
+                    vec![ATTACK_VIRTUAL_INPUT]
+                } else {
+                    Vec::new()
+                }
+            }
+        };
+        assert_eq!(
+            after(&press_at(NEXT_CHARGE_BUFFER_MS * 3)),
+            [NEXT_CHARGE],
+            "a press in the buffer window"
+        );
+        assert_eq!(
+            after(&press_at(NEXT_CHARGE_FROM_MS)),
+            [NEXT_CHARGE],
+            "a press at the step's time"
+        );
+    }
+
     /// A key held in the buffer window and let go before the step's time gives no step, with a
     /// keyboard and with a pad: only a press is kept (Observed, traced live try 2026-12-08
     /// 00:19 UTC: the great sword and the flail started no light attack after a heavy let go
@@ -5206,17 +5286,10 @@ mod tests {
     fn a_key_let_go_in_the_buffer_window_gives_no_step_and_a_press_there_does() {
         const LET_GO_MS: u64 = 400;
         let runner = charged_heavy_runner();
-        let engine = NoEngine;
         // The press's own virtual (input 203); the test list's heavy starts on the key itself.
         let press = [ATTACK_VIRTUAL_INPUT];
         let after = |window: &dyn Fn(u64) -> Vec<&'static str>| {
-            let mut state = RunnerState::default();
-            runner.step(&mut state, &frame(&[ATTACK_PRESS_KEY], &[], &engine));
-            while state.now_ms() < NEXT_CHARGE_FROM_MS + 3 * FRAME_MS {
-                let record = window(state.now_ms());
-                runner.step(&mut state, &frame(&record, &[], &engine));
-            }
-            running_names(&runner, &state)
+            running_after_charged_heavy(&runner, window)
         };
         for (device, held) in [
             ("keyboard", KEYBOARD_ATTACK_HOLD.as_slice()),
@@ -5333,6 +5406,7 @@ mod tests {
                 start_ms: STEP_FROM_MS,
                 end_ms: None,
                 buffer_start_ms: None,
+                locked_key: None,
             }],
             ..row(ATTACK, ATTACK_MS, false)
         };
@@ -6564,6 +6638,7 @@ mod tests {
                 start_ms: 0,
                 end_ms: None,
                 buffer_start_ms: None,
+                locked_key: None,
             }],
             ..row(name, 0, true)
         };
@@ -6825,6 +6900,7 @@ mod tests {
                     start_ms: 0,
                     end_ms: None,
                     buffer_start_ms: None,
+                    locked_key: None,
                 }],
                 ..upper(AIMING)
             };
@@ -7005,6 +7081,7 @@ mod tests {
                 start_ms: LOOP_AFTER_MS,
                 end_ms: None,
                 buffer_start_ms: None,
+                locked_key: None,
             }],
             ..row(INTRO, INTRO_MS, false)
         };
@@ -7061,6 +7138,7 @@ mod tests {
                 start_ms,
                 end_ms: None,
                 buffer_start_ms: None,
+                locked_key: None,
             }],
             ..row(name, LONG_MS, false)
         };
@@ -7117,6 +7195,7 @@ mod tests {
                 start_ms: HEAVY_START_MS,
                 end_ms: None,
                 buffer_start_ms: None,
+                locked_key: None,
             }],
             ..row(CHARGE, LONG_MS, false)
         };
@@ -7189,6 +7268,7 @@ mod tests {
                 start_ms: FORCE_RELOAD_MS,
                 end_ms: None,
                 buffer_start_ms: None,
+                locked_key: None,
             }],
             ..row(SHOOT, LONG_MS, false)
         };
@@ -7265,6 +7345,7 @@ mod tests {
                 start_ms: READY_MS,
                 end_ms: None,
                 buffer_start_ms: None,
+                locked_key: None,
             }],
             ..row(FINISH, LONG_MS, false)
         };

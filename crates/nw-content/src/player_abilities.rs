@@ -86,6 +86,11 @@ pub struct FragmentTransition {
     /// without one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub buffer_start_ms: Option<u64>,
+    /// The clip's `TransitionKey` when its `SingleActivationKeyLockout` is on; `None` without
+    /// one. Observed (`FUN_14257e240`, the clip update): a clip that fires locks its key to the
+    /// id of its owner, and a clip whose key is locked to that id does not fire.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locked_key: Option<String>,
 }
 
 impl FragmentTransition {
@@ -701,6 +706,7 @@ mod tests {
                 start_ms: STOP_START_MS,
                 end_ms: None,
                 buffer_start_ms: None,
+                locked_key: None,
             }],
             hit: None,
             casts: Vec::new(),
