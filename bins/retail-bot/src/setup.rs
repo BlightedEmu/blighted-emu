@@ -3,7 +3,7 @@
 //! messages with `nw-messages` readers only.
 //!
 //! [`StartReader`] keeps what one side's server sent of the own player up to a time: the own
-//! state ([`crate::own_state`]), the level ([`ProgressionState`], type 899), the weapon
+//! state ([`nw_rep_client::own_state`]), the level ([`ProgressionState`], type 899), the weapon
 //! masteries and the other categorical progressions ([`CategoricalProgressionState`], type 911),
 //! the health ([`VitalsState`]), the worn items ([`PaperdollState`], type 3183) and the level
 //! map ([`LevelInfoChangedMsg`], type 1635). The
@@ -24,11 +24,11 @@ use nw_messages::{
     PaperdollState, ProgressionState, ReplicatedList, SLAYER_LAYERS, VitalsState,
 };
 use nw_reflect::Envelope;
-
-use crate::judge::distance_m;
-use crate::own_state::{
+use nw_rep_client::own_state::{
     KeptState, OwnStateReader, THROTTLE_BIT, Unread, own_members, server_envelopes,
 };
+
+use crate::judge::distance_m;
 
 /// The one-based level of a zero-based level 0: retail sends the level only above 0
 /// (`nw_messages::progression`, `ProgressionState::login_at_level`), so a side whose server
@@ -517,7 +517,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::test_data::{OWN_ALC_KEY, OwnAlc, TestLedger, own_bundle_body};
+    use nw_rep_client::test_data::{OWN_ALC_KEY, OwnAlc, TestLedger, own_bundle_body};
 
     /// Member keys of the test bundles (any key reads; the class names the state).
     const PROGRESSION_KEY: u64 = 70;
@@ -811,14 +811,14 @@ mod tests {
     #[cfg(feature = "local-data")]
     #[test]
     fn the_newchar_ledger_gives_a_setup() {
-        let Some(ledger) =
-            crate::retail_ledgers::read_retail_ledger(crate::retail_ledgers::NEWCHAR_LEDGER)
-        else {
+        let Some(ledger) = nw_rep_client::retail_ledgers::read_retail_ledger(
+            nw_rep_client::retail_ledgers::NEWCHAR_LEDGER,
+        ) else {
             return;
         };
         let span = connections(&ledger).expect("connections")[0];
         let read = connection_messages(&ledger, span.id).expect("messages");
-        let states = crate::own_state::own_states(&read.messages).states;
+        let states = nw_rep_client::own_state::own_states(&read.messages).states;
         let found = crate::window::candidates(span.id, &read.messages, &states);
         let Some(window) = found
             .iter()

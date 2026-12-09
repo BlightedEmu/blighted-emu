@@ -19,11 +19,11 @@ use nw_dtls::{DtlsClientConfig, DtlsError};
 use nw_rep_client::login::{
     CHARACTER_CREATION_PARAMS, WalkError, WalkSettings, host_overrides, login_token, walk,
 };
+use nw_rep_client::own_state::own_states;
 use nw_rep_client::rep::{OwnLedger, RepClient, RepError};
 use nw_rep_client::udp::{Hold, RunError, run_rep_with};
 use retail_bot::census::Census;
 use retail_bot::judge::{Side, Window, judge};
-use retail_bot::own_state::own_states;
 use retail_bot::report::{Judged, SideSource, render, render_run};
 use retail_bot::send::{Player, Script, ScriptError};
 use retail_bot::setup::StartReader;
@@ -403,7 +403,7 @@ async fn play(args: RunArgs) -> Result<(), BotError> {
 
 /// One side of a judge run: its own states and where they came from.
 struct SideData {
-    states: Vec<retail_bot::own_state::OwnState>,
+    states: Vec<nw_rep_client::own_state::OwnState>,
     source: SideSource,
 }
 

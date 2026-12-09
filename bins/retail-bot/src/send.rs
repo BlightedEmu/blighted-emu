@@ -31,16 +31,16 @@ use nw_messages::{
     LEVEL_INFO_CHANGED_MSG_TYPE_INDEX, MessageError, UpdatePhasingMsg, facet_of_raw_id,
 };
 use nw_reflect::Envelope;
+use nw_rep_client::own_state::OwnState;
 use nw_rep_client::rep::{Received, RepClient, RepError};
-use thiserror::Error;
-
-use crate::judge::Window;
-use crate::own_state::OwnState;
-use crate::report::{EchoValue, Held, RunNotes};
-use crate::rewrite::{
+use nw_rep_client::rewrite::{
     Echoed, Identity, RewriteError, TargetForm, ThrottleEcho, client_message, echo_level_context,
     echo_phasing_ack, own_entity, rewrite_own_entity, throttle_echo,
 };
+use thiserror::Error;
+
+use crate::judge::Window;
+use crate::report::{EchoValue, Held, RunNotes};
 use crate::setup::StartReader;
 use crate::window::{PlannedSend, Reject, SendKind, WindowPlan};
 
@@ -635,8 +635,8 @@ mod tests {
     use nw_rep_client::udp::TICK;
 
     use super::*;
-    use crate::own_state::own_states;
-    use crate::test_data::{
+    use nw_rep_client::own_state::own_states;
+    use nw_rep_client::test_data::{
         ENTITY, OTHER_ENTITY, OwnAlc, SESSION, TestLedger, add_entry_body, add_entry_envelope,
         input_envelope, main_header, with_header,
     };

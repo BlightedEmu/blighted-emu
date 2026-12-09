@@ -3592,10 +3592,12 @@ dependencies = [
  "nw-carrier",
  "nw-common",
  "nw-dtls",
+ "nw-messages",
  "nw-protocol",
  "nw-reflect",
  "reqwest",
  "serde",
+ "serde_json",
  "thiserror 2.0.21",
  "tokio",
 ]
@@ -4775,7 +4777,6 @@ dependencies = [
  "nw-rep-client",
  "reqwest",
  "rustls",
- "serde_json",
  "thiserror 2.0.21",
  "tokio",
 ]

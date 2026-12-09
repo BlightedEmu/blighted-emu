@@ -2,8 +2,8 @@
 //! The judge: the own states of a retail window against the bot's, matched by own-state number
 //! (the client takes the input record whose counter equals the state's number: take-over
 //! finding, section 2 step 1, Observed). Each pair is compared field by field on the wire
-//! values each side has by the kept-value rule ([`crate::own_state`]): equal or differs, with no
-//! server rule and no limit.
+//! values each side has by the kept-value rule ([`nw_rep_client::own_state`]): equal or
+//! differs, with no server rule and no limit.
 //!
 //! A number that comes twice in a side (the 16-bit number wraps) is matched in order: the
 //! first retail state of a number with the first state of ours of that number, and so on.
@@ -11,8 +11,7 @@
 use std::collections::{HashMap, VecDeque};
 
 use nw_messages::{InputPosition, SLAYER_LAYERS};
-
-use crate::own_state::OwnState;
+use nw_rep_client::own_state::OwnState;
 
 /// A time window, both ends included (Unix milliseconds).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -242,7 +241,7 @@ pub fn distance_m(left: InputPosition, right: InputPosition) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_data::{OwnAlc, STEP_MS, own_states_of};
+    use nw_rep_client::test_data::{OwnAlc, STEP_MS, own_states_of};
 
     const HIGH: u8 = 0x01;
     const WALK: u64 = 26;
@@ -329,7 +328,7 @@ mod tests {
     #[cfg(feature = "local-data")]
     #[test]
     fn a_retail_window_against_itself_and_a_changed_copy() {
-        use crate::retail_ledgers::{NEWCHAR_LEDGER, read_retail_ledger};
+        use nw_rep_client::retail_ledgers::{NEWCHAR_LEDGER, read_retail_ledger};
         /// The judged part from the connection's first own state.
         const WINDOW_MS: u64 = 60_000;
         let Some(ledger) = read_retail_ledger(NEWCHAR_LEDGER) else {
@@ -343,7 +342,7 @@ mod tests {
         let messages = nw_capture::connection_messages(&ledger, span.id)
             .expect("messages")
             .messages;
-        let read = crate::own_state::own_states(&messages);
+        let read = nw_rep_client::own_state::own_states(&messages);
         let first = read
             .states
             .iter()

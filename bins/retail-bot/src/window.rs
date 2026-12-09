@@ -6,7 +6,7 @@
 //! - has a 1589 record with a Bit8 body (an interaction that names an entity), a `row_3_id`, or
 //!   a non-empty element row 7, 8 or 9 (raw content Unknown: `nw_messages::client_input`
 //!   `InputRecord` rows 7 to 9);
-//! - has a client type outside the allow table ([`crate::rewrite::class_of`]);
+//! - has a client type outside the allow table ([`nw_rep_client::rewrite::class_of`]);
 //! - has a level load inside it: a 1635 from the server or a 5181 from the client;
 //! - has no own state before it (the setup cannot be read);
 //! - has a message that does not read.
@@ -26,10 +26,10 @@ use nw_messages::{
     Bit8, BodyCodec, CLIENT_ADD_ENTRY_MSG_TYPE_INDEX, ClientInputMsg, InputPosition, InputRecord,
     LEVEL_INFO_CHANGED_MSG_TYPE_INDEX, RECEIVE_INPUT_FROM_CLIENT_TYPE_INDEX,
 };
+use nw_rep_client::own_state::{OwnState, server_envelopes};
+use nw_rep_client::rewrite::{EchoKind, MessageClass, class_of, client_message};
 
 use crate::judge::{Window, distance_m};
-use crate::own_state::{OwnState, server_envelopes};
-use crate::rewrite::{EchoKind, MessageClass, class_of, client_message};
 
 /// A gap between two 1589 inputs longer than this ends a run (my choice: the client sends an
 /// input about every 33 ms while it plays; a longer gap is a pause or a loading screen).
@@ -100,12 +100,12 @@ impl std::fmt::Display for Reject {
 /// How the bot sends a planned message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SendKind {
-    /// R1 and R2 ([`crate::rewrite::rewrite_own_entity`]).
+    /// R1 and R2 ([`nw_rep_client::rewrite::rewrite_own_entity`]).
     Recorded,
-    /// R3 with the sequence of our latest 6310 ([`crate::rewrite::echo_phasing_ack`]).
+    /// R3 with the sequence of our latest 6310 ([`nw_rep_client::rewrite::echo_phasing_ack`]).
     PhasingAck,
     /// Sent only when our throttle equals the recorded one
-    /// ([`crate::rewrite::throttle_echo`]).
+    /// ([`nw_rep_client::rewrite::throttle_echo`]).
     InputsThrottled,
 }
 
@@ -483,9 +483,9 @@ mod tests {
     use nw_reflect::PING_MSG_TYPE_INDEX;
 
     use super::*;
-    use crate::own_state::own_states;
-    use crate::rewrite::ANTI_CHEAT_UPDATE_TYPE_INDEX;
-    use crate::test_data::{
+    use nw_rep_client::own_state::own_states;
+    use nw_rep_client::rewrite::ANTI_CHEAT_UPDATE_TYPE_INDEX;
+    use nw_rep_client::test_data::{
         ENTITY, OwnAlc, SESSION, STEP_MS, TestLedger, add_entry_envelope, input_body,
         input_envelope, main_header, with_header,
     };
@@ -709,9 +709,9 @@ mod tests {
     #[cfg(feature = "local-data")]
     #[test]
     fn the_newchar_ledger_has_a_clean_window() {
-        let Some(ledger) =
-            crate::retail_ledgers::read_retail_ledger(crate::retail_ledgers::NEWCHAR_LEDGER)
-        else {
+        let Some(ledger) = nw_rep_client::retail_ledgers::read_retail_ledger(
+            nw_rep_client::retail_ledgers::NEWCHAR_LEDGER,
+        ) else {
             return;
         };
         let mut clean = 0;
@@ -724,7 +724,10 @@ mod tests {
                 .iter()
                 .filter(|candidate| candidate.check.is_ok())
                 .count();
-            lines.push_str(&render(crate::retail_ledgers::NEWCHAR_LEDGER, &found));
+            lines.push_str(&render(
+                nw_rep_client::retail_ledgers::NEWCHAR_LEDGER,
+                &found,
+            ));
         }
         println!("{lines}");
         assert!(clean > 0, "no clean window:\n{lines}");

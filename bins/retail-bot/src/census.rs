@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The census of the recorded client fields (design 5.2): over retail ledgers, for each client
-//! type of the allow table ([`crate::rewrite::class_of`]) and each field the bot sends as
+//! type of the allow table ([`nw_rep_client::rewrite::class_of`]) and each field the bot sends as
 //! recorded, is the field constant within a connection, and different between connections
 //! (session-bound)? And is it equal to an identity value of its connection: the own entity
 //! (the entity of the first 1589), a `ClientAddEntryMsg` id from the server (type 164), or the
@@ -22,8 +22,7 @@ use nw_messages::{
     InputRecord, RAW_ID_LEN, RECEIVE_INPUT_FROM_CLIENT_TYPE_INDEX,
 };
 use nw_reflect::{Envelope, decode_client_message, decode_server_messages};
-
-use crate::rewrite::{FACET_HEADER_LEN, RewriteError, class_of, own_entity, target_form};
+use nw_rep_client::rewrite::{FACET_HEADER_LEN, RewriteError, class_of, own_entity, target_form};
 
 /// Bytes of an 8-byte identity value (an entity, or half of an id).
 const HALF_ID_LEN: usize = RAW_ID_LEN / 2;
@@ -550,8 +549,8 @@ mod tests {
     use nw_messages::facet::component;
 
     use super::*;
-    use crate::rewrite::TargetForm;
-    use crate::test_data::{
+    use nw_rep_client::rewrite::TargetForm;
+    use nw_rep_client::test_data::{
         ENTITY, OTHER_ENTITY, OTHER_SESSION, SESSION, TestLedger, add_entry_envelope,
         input_envelope, main_header, with_header,
     };
@@ -659,7 +658,7 @@ mod tests {
     #[cfg(feature = "local-data")]
     #[test]
     fn the_census_runs_on_a_retail_ledger() {
-        use crate::retail_ledgers::{NEWCHAR_LEDGER, read_retail_ledger};
+        use nw_rep_client::retail_ledgers::{NEWCHAR_LEDGER, read_retail_ledger};
         let Some(ledger) = read_retail_ledger(NEWCHAR_LEDGER) else {
             return;
         };

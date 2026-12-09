@@ -24,11 +24,10 @@ tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "tim
 [dev-dependencies]
 nw-capture = { workspace = true, features = ["test-util"] }
 nw-rep-client = { workspace = true, features = ["test-util"] }
-serde_json.workspace = true
 
 [features]
 # Tests on the retail capture ledgers of local-data/captures (NW_CAPTURES_DIR).
-local-data = []
+local-data = ["nw-rep-client/local-data"]
 
 [lints]
 workspace = true

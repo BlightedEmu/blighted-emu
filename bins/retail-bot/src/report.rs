@@ -10,10 +10,10 @@ use std::fmt::Write as _;
 
 use nw_capture::{ConnectionId, StreamFailure};
 use nw_messages::{InputPosition, LayerChange};
+use nw_rep_client::own_state::{OwnState, Unread};
+use nw_rep_client::rewrite::SENT_AS_RECORDED;
 
 use crate::judge::{Field, Judgement, LayerPart, Lone, Pair, Window};
-use crate::own_state::{OwnState, Unread};
-use crate::rewrite::SENT_AS_RECORDED;
 
 /// Digits after the point of a place or a gap.
 const METRE_DIGITS: usize = 3;
@@ -366,7 +366,7 @@ fn lone_list(lones: &[Lone]) -> String {
 mod tests {
     use super::*;
     use crate::judge::{Side, judge};
-    use crate::test_data::{OwnAlc, own_states_of};
+    use nw_rep_client::test_data::{OwnAlc, own_states_of};
 
     const HIGH: u8 = 0x01;
     const WALK: u64 = 26;
