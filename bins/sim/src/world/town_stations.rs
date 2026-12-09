@@ -9,16 +9,23 @@
 //! then leaves every view and comes back as the new tier's slice, with a new id (Inferred: retail
 //! sent each tier as its own slice card at one place).
 //!
-//! A shown station's slice stands in every player's ground with its solids, which the level
-//! collision keeps as the deferred slice its spawner places ([`crate::asset_solids::SliceSolids`]):
-//! the client stands on the station's floor, not on the terrain under it. The settlements'
-//! trading post buildings stand in the same ground ([`super::trading_post_cards::solids`]).
+//! A shown station's slice stands in every player's ground with its solids: the client stands on
+//! the station's floor, not on the terrain under it. So do the settlements' trading post
+//! buildings ([`super::trading_post_cards::solids`]) and the town props
+//! ([`nw_content::town_props`]: station buildings, lights, fireplaces, armories, house plots),
+//! which always stand. Each is a card of its slice with a place state, and the client puts the
+//! slice where that state places it, turned and scaled as it says; the open world's collision
+//! keeps each such slice at the origin of its own frame, and [`card_solids`] moves its solids to
+//! the card's place. Observed (live 2026-12-09, Monarch's Bluffs, patched client trace): the
+//! client stood on the trading post building's floors turned as its card sent it, where the
+//! level's own slice on that point stood 0.53 m lower and turned another way.
 
 use std::sync::Arc;
 
+use nw_content::town_props::TownProps;
 use nw_content::town_stations::{TownStationSlot, TownStations, station_tier};
-use nw_messages::DYNAMIC_SLICE_SUB_ID;
-use nw_world::collision::Body;
+use nw_messages::{BundleMember, DYNAMIC_SLICE_SUB_ID, MemberState, PositionInTheWorldReplicatedState};
+use nw_world::collision::{Affine, Body, IDENTITY_AFFINE, compose, place_of};
 use nw_world::collision_index::CollisionIndex;
 
 use crate::asset_solids::SliceSolids;
@@ -29,6 +36,15 @@ use super::{Player, SimWorld};
 
 /// Names the ids this server makes for settlement stations.
 const TOWN_STATION_NAMESPACE: u64 = 0x746f_776e_7374_6174;
+/// Where the open world's collision keeps the solids of a slice the sim spawns by a card: the
+/// origin of the slice's own frame (content-tool `collision`).
+pub(super) const OWN_FRAME_ORIGIN: [f32; 3] = [0.0; 3];
+/// The turn of a place state without a rotation: none (the quaternion x, y, z, w).
+const NO_TURN: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
+/// The scale of `place_of` when the scale goes on as its own factors.
+const UNIT_SCALE: f32 = 1.0;
+/// The axes of a place.
+const AXES: usize = 3;
 /// The ids of one slot: one per station type it can show.
 const IDS_PER_SLOT: usize = 8;
 
@@ -39,11 +55,11 @@ pub(super) struct TownStationsShown {
     shown: Vec<Option<(u64, u8)>>,
     /// The solids of each slot's shown slice.
     bodies: Vec<Vec<Body>>,
-    /// The solids of the trading post buildings, which always stand; `None` before the first
-    /// sync.
-    trading_posts: Option<Vec<Body>>,
-    /// The solids of all shown slices and of the trading post buildings, as the players' ground
-    /// has them.
+    /// The solids of the trading post buildings and of the town props, which always stand;
+    /// `None` before the first sync.
+    standing: Option<Vec<Body>>,
+    /// The solids of all shown slices, of the trading post buildings and of the town props, as
+    /// the players' ground has them.
     solids: Option<Arc<CollisionIndex>>,
 }
 
@@ -52,18 +68,20 @@ impl PartialEq for TownStationsShown {
     fn eq(&self, other: &Self) -> bool {
         self.shown == other.shown
             && self.bodies == other.bodies
-            && self.trading_posts == other.trading_posts
+            && self.standing == other.standing
     }
 }
 
 impl TownStationsShown {
     /// Shows each slot of `table` among `stations` as the slice of the claim tier `tier_of` gives
-    /// its territory and upgrade, with the slice's solids of `solids`; a slot whose station type
-    /// changed leaves every view and comes back as the new one (module doc). The first sync
-    /// adds the trading post buildings' solids of `solids`.
+    /// its territory and upgrade, with the slice's solids of `solids` at the slot's place; a
+    /// slot whose station type changed leaves every view and comes back as the new one (module
+    /// doc). The first sync adds the solids of the trading post buildings and of the town props
+    /// `props`.
     fn sync(
         &mut self,
         table: &TownStations,
+        props: &TownProps,
         stations: &mut Stations,
         solids: &SliceSolids,
         tier_of: impl Fn(u16, u8) -> u8,
@@ -71,10 +89,12 @@ impl TownStationsShown {
         let slots = table.slots();
         self.shown.resize(slots.len(), None);
         self.bodies.resize(slots.len(), Vec::new());
-        let mut changed = self.trading_posts.is_none();
-        let trading_posts = self
-            .trading_posts
-            .get_or_insert_with(|| super::trading_post_cards::solids(solids));
+        let mut changed = self.standing.is_none();
+        let standing = self.standing.get_or_insert_with(|| {
+            let mut bodies = super::trading_post_cards::solids(solids);
+            bodies.extend(props_solids(props, solids));
+            bodies
+        });
         for (index, slot) in slots.iter().enumerate() {
             let tier = tier_of(slot.territory, slot.upgrade);
             let station_type = station_tier(slot.upgrade, tier);
@@ -89,17 +109,15 @@ impl TownStationsShown {
             self.bodies[index] = station
                 .as_ref()
                 .zip(table.slice_of(slot, tier))
-                .map(|(station, slice)| {
-                    let at = station.position;
-                    solids.bodies_of(slice.asset, DYNAMIC_SLICE_SUB_ID, [at.x, at.y, at.z])
-                })
+                .zip(place_state(std::iter::once(slot.place.as_slice())))
+                .map(|((_, slice), place)| card_solids(solids, slice.asset, &place))
                 .unwrap_or_default();
             self.shown[index] =
                 station.map(|station| (stations.place_camp(|_| station), station_type));
             changed = true;
         }
         if changed {
-            self.solids = solids.index([self.bodies.concat(), trading_posts.clone()].concat());
+            self.solids = solids.index([self.bodies.concat(), standing.clone()].concat());
         }
     }
 }
@@ -114,6 +132,7 @@ impl SimWorld {
         let dominion = self.territories.dominion();
         self.town_stations.sync(
             &self.content.town_stations,
+            &self.content.town_props,
             &mut self.stations,
             &self.content.slice_solids,
             |territory, upgrade| dominion.tier(territory, upgrade),
@@ -130,6 +149,69 @@ impl SimWorld {
             }
         }
     }
+}
+
+/// The solids of the town props `props`, each where its card's place state puts it
+/// ([`card_solids`]); a prop without a place state has none, as it is in no view.
+fn props_solids(props: &TownProps, solids: &SliceSolids) -> Vec<Body> {
+    props
+        .iter()
+        .filter_map(|prop| {
+            place_state(prop.members.iter().map(Vec::as_slice))
+                .map(|place| card_solids(solids, prop.asset, &place))
+        })
+        .flatten()
+        .collect()
+}
+
+/// The place state among the bundle members `members` (each the bytes of one member); `None`
+/// when none reads as one.
+pub(super) fn place_state<'a>(
+    members: impl IntoIterator<Item = &'a [u8]>,
+) -> Option<PositionInTheWorldReplicatedState> {
+    members.into_iter().find_map(|bytes| {
+        match BundleMember::read_from(bytes).ok()?.0.state {
+            MemberState::Position(place) => Some(place),
+            _ => None,
+        }
+    })
+}
+
+/// The solids of the dynamic slice `asset` that a card places as its place state `place` says:
+/// the slice's solids that the level collision of `solids` keeps at the origin of the slice's
+/// own frame, moved, turned and scaled as the client puts the slice it shows (module doc).
+/// Empty when the state holds no position or the collision keeps no such slice.
+pub(super) fn card_solids(
+    solids: &SliceSolids,
+    asset: [u8; 16],
+    place: &PositionInTheWorldReplicatedState,
+) -> Vec<Body> {
+    let Some(at) = place.position else {
+        return Vec::new();
+    };
+    let turn = place.rotation.map_or(NO_TURN, |rotation| rotation.quaternion());
+    let factors = place.scale.map_or([UNIT_SCALE; AXES], |scale| scale.factors());
+    let card = compose(
+        &place_of(turn, UNIT_SCALE, [at.x, at.y, at.z()]),
+        &scaled(factors),
+    );
+    solids
+        .bodies_of(asset, DYNAMIC_SLICE_SUB_ID, OWN_FRAME_ORIGIN)
+        .into_iter()
+        .map(|body| Body {
+            geometry: body.geometry,
+            place: compose(&card, &body.place),
+        })
+        .collect()
+}
+
+/// The place that scales by `factors` along x, y and z.
+fn scaled(factors: [f32; AXES]) -> Affine {
+    let mut place = IDENTITY_AFFINE;
+    for (axis, factor) in factors.into_iter().enumerate() {
+        place[axis][axis] = factor;
+    }
+    place
 }
 
 /// The station slot `slot` (index `index` of `table`) shows at the claim tier `tier`; `None`
@@ -227,9 +309,7 @@ mod tests {
             .expect("station")
             .position;
         let mut place = IDENTITY_AFFINE;
-        place[0][3] = at.x;
-        place[1][3] = at.y;
-        place[2][3] = at.z + FLOOR_HALF_M;
+        place[2][3] = FLOOR_HALF_M;
         let mut slice = [0; 16];
         hex::decode_to_slice(SMELTER, &mut slice).expect("asset id");
         let collision = LevelCollision {
@@ -239,7 +319,7 @@ mod tests {
             deferred: vec![DeferredSlice {
                 slice,
                 sub_id: DYNAMIC_SLICE_SUB_ID,
-                origin: [at.x, at.y, at.z],
+                origin: OWN_FRAME_ORIGIN,
                 bodies: vec![Body { geometry: 0, place }],
                 healthy: Vec::new(),
                 depleted: Vec::new(),
@@ -320,6 +400,57 @@ mod tests {
         );
     }
 
+    /// A town prop's solids stand where its card's place state puts the prop's slice: moved,
+    /// turned and scaled as the state says (the client puts the slice it shows there).
+    #[test]
+    fn a_town_prop_s_solids_stand_at_its_card_s_place_turned_and_scaled() {
+        use nw_content::town_props::TownProps;
+        use nw_world::collision::{DeferredSlice, Geometry, IDENTITY_AFFINE, LevelCollision};
+        /// A prop at (100, 200, 10.007) turned a quarter turn left (z of the turn 55,937 of
+        /// 65,535) at twice its size (binary16 0x4000).
+        const PROPS: &str = r#"{"props": [{"asset": "55555555555555555555555555555555",
+            "members": ["010d010742c80000434800000d6903da81014000"]}]}"#;
+        const AT: [f32; 3] = [100.0, 200.0, 10.007];
+        /// The test box stands 2 m east of the slice's own origin, at twice that after the scale
+        /// and north after the turn.
+        const BOX_EAST_M: f32 = 2.0;
+        const SCALE: f32 = 2.0;
+        const TOLERANCE: f32 = 0.01;
+        let props = TownProps::parse(PROPS).expect("props");
+        let mut place = IDENTITY_AFFINE;
+        place[0][3] = BOX_EAST_M;
+        let collision = LevelCollision {
+            geometries: vec![Geometry::Box {
+                half_extents: [0.5, 0.5, 0.5],
+            }],
+            deferred: vec![DeferredSlice {
+                slice: [0x55; 16],
+                sub_id: DYNAMIC_SLICE_SUB_ID,
+                origin: OWN_FRAME_ORIGIN,
+                bodies: vec![Body { geometry: 0, place }],
+                healthy: Vec::new(),
+                depleted: Vec::new(),
+            }],
+            ..LevelCollision::default()
+        };
+        let index = Arc::new(CollisionIndex::new(collision.clone()));
+        let bodies = props_solids(&props, &SliceSolids::of(&collision, &index));
+        assert_eq!(bodies.len(), 1);
+        let centre = nw_world::collision::transform_point(&bodies[0].place, [0.0; 3]);
+        let expected = [AT[0], AT[1] + BOX_EAST_M * SCALE, AT[2]];
+        for (axis, (got, want)) in centre.iter().zip(expected).enumerate() {
+            assert!(
+                (got - want).abs() < TOLERANCE,
+                "axis {axis}: {got} against {want}"
+            );
+        }
+        let corner = nw_world::collision::transform_point(&bodies[0].place, [1.0, 0.0, 0.0]);
+        assert!(
+            (corner[1] - centre[1] - SCALE).abs() < TOLERANCE,
+            "one metre of the slice is two after the scale"
+        );
+    }
+
     #[test]
     fn a_use_of_a_settlement_station_opens_it_with_its_station_type() {
         const INTERACTION: u64 = 18_148_271_865_582_212_903;
@@ -363,6 +494,7 @@ mod tests {
         let table = Arc::clone(&world.content);
         world.town_stations.sync(
             &table.town_stations,
+            &table.town_props,
             &mut world.stations,
             &table.slice_solids,
             |territory, upgrade| u8::from(territory == 6 && upgrade == 9),
@@ -443,9 +575,9 @@ mod retail_tests {
     fn every_retail_settlement_station_stands_and_opens_with_its_station_type() {
         let (_level, mut world) = crate::quest_walk::tests::retail_world("town-stations");
         world.tick_town_stations();
-        // At the claim tiers a new world starts with, one slot's slice has solids in the level
-        // collision; in the retail towns session of 2026-11-19 the server showed the slices of
-        // 68 slots, with 687 solids (the replay's station ground).
+        // Each shown slot's slice stands at its slot's place from the solids the level
+        // collision keeps at the slice's own origin, at every tier (the t2 to t4 slices have
+        // no deferred copy at the slots in the level).
         assert!(
             world.town_stations.solids.is_some(),
             "the stations stand in the ground"

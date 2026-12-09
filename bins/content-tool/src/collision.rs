@@ -60,10 +60,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use nw_content::layout::{COLLISION, ContentLayout, OPEN_WORLD_LEVEL};
+use nw_content::layout::{COLLISION, ContentLayout, OPEN_WORLD_LEVEL, TOWN_PROPS, TOWN_STATIONS};
+use nw_content::town_props::{TownProps, TownPropsError};
+use nw_content::town_stations::{TownStations, TownStationsError};
 use nw_formats::asset_catalog::{
-    ASSET_CATALOG_ENTRY, AssetCatalogError, DYNAMIC_SLICE_EXTENSION, GUID_LEN, paths_of,
-    slice_assets_in,
+    ASSET_CATALOG_ENTRY, AssetCatalogError, DYNAMIC_SLICE_EXTENSION, GUID_LEN, SLICE_SUB_ID,
+    paths_of, slice_assets_in,
 };
 use nw_formats::azcs::{AzcsError, decode_azcs, is_azcs};
 use nw_formats::cgf::has_physics_geometry;
@@ -323,6 +325,12 @@ pub enum CollisionError {
     /// The collision file cannot be written or read back.
     #[error("collision file: {0}")]
     File(#[from] nw_content::ContainerError),
+    /// The town props table cannot be read.
+    #[error(transparent)]
+    TownProps(#[from] TownPropsError),
+    /// The town stations table cannot be read.
+    #[error(transparent)]
+    TownStations(#[from] TownStationsError),
 }
 
 /// Every pak entry by path.
@@ -1807,7 +1815,7 @@ fn level_collision(
     };
     let rows = distribution_placements(index, level, &catalog, layout, &mut report)?;
     placements.extend(rows);
-    let server_placed = server_placed_slices(level);
+    let server_placed = server_placed_slices(level, layout)?;
     placements.extend(at_own_origins(&server_placed));
     let (collision, origins) = collide(
         index,
@@ -1820,16 +1828,61 @@ fn level_collision(
     Ok((collision, origins, report))
 }
 
-/// The slices the sim of `level` places itself, which no spawner of the level places: each is a
-/// deferred slice of the level's collision at the origin of its own frame, and the sim moves
-/// its solids to each place it spawns it at. The open world's: the trading post building
-/// ([`TRADING_POST_BUILDING`]).
-fn server_placed_slices(level: &str) -> Vec<AssetKey> {
-    if level == OPEN_WORLD_LEVEL {
-        vec![(TRADING_POST_BUILDING.id, TRADING_POST_BUILDING.sub_id)]
-    } else {
-        Vec::new()
+/// The slices the sim of `level` spawns itself by a card with a place state: each is a deferred
+/// slice of the level's collision at the origin of its own frame, and the sim moves and turns
+/// its solids to the place its card sends, as the client places the slice it shows. The open
+/// world's ([`open_world_card_slices`]) come from the layout's town props and town stations
+/// tables; a table the layout does not hold adds none, as the sim then spawns none of its
+/// cards.
+///
+/// # Errors
+///
+/// Returns [`CollisionError`] when a table the layout holds cannot be read.
+fn server_placed_slices(
+    level: &str,
+    layout: &ContentLayout,
+) -> Result<Vec<AssetKey>, CollisionError> {
+    if level != OPEN_WORLD_LEVEL {
+        return Ok(Vec::new());
     }
+    let props = if layout.file(TOWN_PROPS).exists() {
+        TownProps::load(layout, TOWN_PROPS)?
+    } else {
+        TownProps::default()
+    };
+    let stations = if layout.file(TOWN_STATIONS).exists() {
+        TownStations::load(layout)?
+    } else {
+        TownStations::default()
+    };
+    Ok(open_world_card_slices(&props, &stations))
+}
+
+/// The slices of the open world's cards whose solids the sim places at the card's place: the
+/// trading post building ([`TRADING_POST_BUILDING`]), every town prop of `props` (station
+/// buildings, lights, fireplaces, armories, house plots) and every settlement station slice of
+/// `stations` (each tier), once each, in order.
+///
+/// Observed (live 2026-12-09, Monarch's Bluffs, patched client trace): the client stood on the
+/// trading post building's floors at the place and turn its card sent, not on the level's
+/// `settlement_trading_post_master` slice on that point. A town prop and a station slot come
+/// to the client the same way, as a card of their slice with a place state (retail cards of the
+/// town props and town stations tables); the level places neither slice at their places.
+fn open_world_card_slices(props: &TownProps, stations: &TownStations) -> Vec<AssetKey> {
+    let cards = std::iter::once(TRADING_POST_BUILDING.id)
+        .chain(props.iter().map(|prop| prop.asset))
+        .chain(
+            stations
+                .slots()
+                .iter()
+                .flat_map(|slot| stations.slices_of(slot.upgrade))
+                .map(|slice| slice.asset),
+        );
+    let mut seen = HashSet::new();
+    cards
+        .filter(|asset| seen.insert(*asset))
+        .map(|asset| (asset, SLICE_SUB_ID))
+        .collect()
 }
 
 /// `slices` to place, each the deferred slice of its index at the origin of its own frame
@@ -3094,20 +3147,57 @@ mod tests {
         ])
     }
 
-    /// The open world's collision keeps the trading post building, which no spawner of the level
-    /// places, as a deferred slice at the origin of its own frame; no other level has one.
+    /// The open world's collision keeps the slice of every card the sim spawns (the trading post
+    /// building, each town prop, each station slice of every tier) once, as a deferred slice at
+    /// the origin of its own frame; no other level has one.
     #[test]
-    fn the_open_world_keeps_the_trading_post_building_at_its_own_origin() {
+    fn the_open_world_keeps_each_card_slice_once_at_its_own_origin() {
+        /// Two props of one slice (two lanterns) and one of another (a station building).
+        const PROPS: &str = r#"{"props": [
+            {"asset": "11111111111111111111111111111111", "members": []},
+            {"asset": "11111111111111111111111111111111", "members": []},
+            {"asset": "22222222222222222222222222222222", "members": []}
+        ]}"#;
+        /// One smelter slot and its type-3 and type-4 slices.
+        const STATIONS: &str = r#"{"slots": [
+            {"territory": 6, "upgrade": 9, "place": "020d01034611c11f45284f5b164443f4ee", "alt": false}
+          ], "slices": [
+            {"upgrade": 9, "station_type": "Smelting3", "name": "@SmeltingT2_MasterName",
+             "alt": false, "asset": "33333333333333333333333333333333", "members": []},
+            {"upgrade": 9, "station_type": "Smelting4", "name": "@SmeltingT3_MasterName",
+             "alt": false, "asset": "44444444444444444444444444444444", "members": []}
+        ]}"#;
+        let props = TownProps::parse(PROPS).expect("props");
+        let stations = TownStations::parse(STATIONS).expect("stations");
+        let slices = open_world_card_slices(&props, &stations);
         let building = (TRADING_POST_BUILDING.id, TRADING_POST_BUILDING.sub_id);
-        let slices = server_placed_slices(OPEN_WORLD_LEVEL);
-        assert_eq!(slices, [building]);
+        assert_eq!(
+            slices,
+            [
+                building,
+                ([0x11; GUID_LEN], SLICE_SUB_ID),
+                ([0x22; GUID_LEN], SLICE_SUB_ID),
+                ([0x33; GUID_LEN], SLICE_SUB_ID),
+                ([0x44; GUID_LEN], SLICE_SUB_ID),
+            ]
+        );
         let pending: Vec<Pending> = at_own_origins(&slices).collect();
-        assert_eq!(pending.len(), 1);
+        assert_eq!(pending.len(), slices.len());
         assert_eq!(pending[0].slice, building);
         assert_eq!(pending[0].place, IDENTITY_AFFINE);
-        assert_eq!(pending[0].deferred, Some(0));
-        assert_eq!(own_origins(&slices), [(building, [0.0; AXES])]);
-        assert!(server_placed_slices(nw_content::layout::TUTORIAL_LEVEL).is_empty());
+        assert_eq!(pending[4].deferred, Some(4));
+        assert_eq!(own_origins(&slices)[0], (building, [0.0; AXES]));
+        let layout = ContentLayout::new("no-content", "0");
+        assert!(
+            server_placed_slices(nw_content::layout::TUTORIAL_LEVEL, &layout)
+                .expect("no tables read")
+                .is_empty()
+        );
+        assert_eq!(
+            server_placed_slices(OPEN_WORLD_LEVEL, &layout).expect("no tables"),
+            [building],
+            "a layout without the tables: the trading post building only"
+        );
     }
 
     #[test]

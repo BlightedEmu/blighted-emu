@@ -31,6 +31,8 @@ const SCALE_UNIFORM: u8 = 1;
 /// Scale tag: three binary16 values (Observed: tag 2 with three equal values on both baroness
 /// barriers of Outpost Rush, `OPR---ISLAND-2` 651.006 s and 655.342 s).
 const SCALE_PER_AXIS: u8 = 2;
+/// The factor of an axis that the scale leaves as it is.
+const UNIT_FACTOR: f32 = 1.0;
 
 /// The `position` child: big-endian `f32` x and y, and a big-endian `u16` height.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -157,6 +159,15 @@ impl Scale {
         Self::PerAxis {
             tag: SCALE_PER_AXIS,
             values: factors.map(crate::alc::half_bits),
+        }
+    }
+
+    /// The factors (x, y, z) of the scale: 1 on every axis for [`Scale::One`].
+    pub fn factors(&self) -> [f32; 3] {
+        match self {
+            Self::One => [UNIT_FACTOR; 3],
+            Self::Uniform(bits) => [crate::alc::half_value(*bits); 3],
+            Self::PerAxis { values, .. } => values.map(crate::alc::half_value),
         }
     }
 }
@@ -564,5 +575,16 @@ mod tests {
                 values: [0x3ea1; 3],
             }
         );
+    }
+
+    /// A scale's factors: 1 for the form without values, the binary16 values otherwise
+    /// (0x3d85 is 1.3799 on a retail settlement lantern's place state, `struc_ltrn_or_settlement`).
+    #[test]
+    fn a_scale_gives_its_factors_per_axis() {
+        const LANTERN_BITS: u16 = 0x3d85;
+        const LANTERN_SCALE: f32 = 1.379_882_8;
+        assert_eq!(Scale::One.factors(), [1.0; 3]);
+        assert_eq!(Scale::Uniform(LANTERN_BITS).factors(), [LANTERN_SCALE; 3]);
+        assert_eq!(Scale::per_axis([2.0, 0.5, 1.0]).factors(), [2.0, 0.5, 1.0]);
     }
 }

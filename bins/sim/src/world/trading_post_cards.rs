@@ -34,7 +34,7 @@ use nw_messages::{
     PositionInTheWorldReplicatedState, Rotation, RotationComponent, WorldPosition,
 };
 use nw_sim_core::Position;
-use nw_world::collision::{Affine, Body, compose, place_of};
+use nw_world::collision::Body;
 use nw_world::settlements::TRADING_POST_BUILDING;
 
 use super::crafting::{CARD_COMPONENT, CHECK_FOUNDATION_EVENTS, Station, dynamic_ref, unowned};
@@ -48,10 +48,6 @@ const TRADING_POST_ASSET: AssetId = AssetId {
     ],
     sub_id: 2,
 };
-/// Where the open world's collision keeps the building's solids: the origin of its own frame.
-const BUILDING_FRAME_ORIGIN: [f32; 3] = [0.0; 3];
-/// A building stands at its own size.
-const BUILDING_SCALE: f32 = 1.0;
 /// Names the ids this server makes for trading posts.
 const TRADING_POST_NAMESPACE: u64 = 0x7472_6164_696e_6770;
 /// The components of the group's states.
@@ -308,21 +304,14 @@ pub(super) fn stations() -> Vec<Station> {
 
 /// The solids of the trading post buildings, as they stand in the players' ground: those of
 /// the building's slice that the level of `slices` keeps at the origin of its own frame, moved
-/// and turned to each building's retail place. A level without the slice has none.
+/// and turned to each building's retail place ([`super::town_stations::card_solids`]). A level
+/// without the slice has none.
 pub(super) fn solids(slices: &SliceSolids) -> Vec<Body> {
-    let building = slices.bodies_of(
-        TRADING_POST_BUILDING.id,
-        TRADING_POST_BUILDING.sub_id,
-        BUILDING_FRAME_ORIGIN,
-    );
     TRADING_POSTS
         .iter()
-        .filter_map(Place::building_place)
+        .filter_map(|post| super::town_stations::place_state(std::iter::once(post.building)))
         .flat_map(|place| {
-            building.iter().map(move |body| Body {
-                geometry: body.geometry,
-                place: compose(&place, &body.place),
-            })
+            super::town_stations::card_solids(slices, TRADING_POST_BUILDING.id, &place)
         })
         .collect()
 }
@@ -335,21 +324,6 @@ impl Place {
             y: self.y,
             z_raw: self.z_raw,
         }
-    }
-
-    /// Where its building stands and how it is turned, as the building's retail place state
-    /// carries it; `None` when that state holds no place or no turn.
-    fn building_place(&self) -> Option<Affine> {
-        let (member, _) = BundleMember::read_from(self.building).ok()?;
-        let MemberState::Position(state) = member.state else {
-            return None;
-        };
-        let (at, rotation) = (state.position?, state.rotation?);
-        Some(place_of(
-            rotation.quaternion(),
-            BUILDING_SCALE,
-            [at.x, at.y, at.z()],
-        ))
     }
 
     /// Its place in metres.
@@ -534,7 +508,7 @@ mod tests {
             deferred: vec![DeferredSlice {
                 slice,
                 sub_id: TRADING_POST_BUILDING.sub_id,
-                origin: BUILDING_FRAME_ORIGIN,
+                origin: super::super::town_stations::OWN_FRAME_ORIGIN,
                 bodies: vec![Body { geometry: 0, place }],
                 healthy: Vec::new(),
                 depleted: Vec::new(),
