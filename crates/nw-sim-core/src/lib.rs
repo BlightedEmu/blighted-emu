@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! World simulation rules of M4 (M4 spec section 7), with no I/O and no clock reads: the caller
-//! passes positions and times in. `sim` runs them.
+//! passes positions and times in. `sim` runs them. The one exception is the way search pool
+//! ([`way_search::PathPool`]): it searches on threads of its own and drops asks older than its
+//! life by the monotonic clock.
 
 pub mod among;
 pub mod brain;
@@ -25,6 +27,7 @@ pub mod tick;
 pub mod tracking;
 pub mod traversal;
 pub mod walk_map;
+pub mod way_search;
 
 pub use among::{AmongCharacters, CharacterBody};
 pub use brain::{BrainAction, ChaseBrain, ChaseSettings, Gait, MobState, Seen, walk_within};

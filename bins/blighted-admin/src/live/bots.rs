@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Bot batches (admin tools spec section 5.3): each batch is one `nw-testclient swarm` process
+//! Bot batches (admin tools spec section 5.3): each batch is one `client-bot swarm` process
 //! that runs until its standard input closes. The page sends only a size from [`BATCH_SIZES`]
 //! and a batch number; the program, its config and its secrets come from `[live]`.
 //!
@@ -18,8 +18,8 @@ use axum::extract::{Path as UrlPath, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, post};
+use client_bot::fleet::BOTS_STARTED_MARK;
 use nw_common::time::unix_ms;
-use nw_testclient::fleet::BOTS_STARTED_MARK;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
@@ -44,9 +44,9 @@ const COMMENT: char = '#';
 const CONFIG_ARG: &str = "--config";
 const SWARM_COMMAND: &str = "swarm";
 const BOTS_ARG: &str = "--bots";
-const DURATION_ENV: &str = "NW_TESTCLIENT_SWARM__DURATION_SECONDS";
-const ACCOUNT_PREFIX_ENV: &str = "NW_TESTCLIENT_SWARM__ACCOUNT_PREFIX";
-const CHARACTER_PREFIX_ENV: &str = "NW_TESTCLIENT_SWARM__CHARACTER_PREFIX";
+const DURATION_ENV: &str = "NW_BOT_SWARM__DURATION_SECONDS";
+const ACCOUNT_PREFIX_ENV: &str = "NW_BOT_SWARM__ACCOUNT_PREFIX";
+const CHARACTER_PREFIX_ENV: &str = "NW_BOT_SWARM__CHARACTER_PREFIX";
 /// `duration_seconds = 0`: the swarm runs until its standard input closes.
 const UNTIL_STOPPED: &str = "0";
 const LETTERS: u32 = 26;
@@ -56,12 +56,12 @@ const LINE_END: u8 = b'\n';
 /// Where the batches come from.
 #[derive(Debug, Clone)]
 pub struct BotSettings {
-    /// The `nw-testclient` program.
-    pub testclient_bin: PathBuf,
+    /// The `client-bot` program.
+    pub bot_bin: PathBuf,
     /// Its configuration.
-    pub testclient_config: PathBuf,
+    pub bot_config: PathBuf,
     /// The `KEY=VALUE` file whose `NW_SECRET_*` lines the batches get.
-    pub testclient_env_file: PathBuf,
+    pub bot_env_file: PathBuf,
     /// Account prefix; the batch letters follow it.
     pub account_prefix: String,
     /// Character prefix; the batch letters follow it.
@@ -76,9 +76,9 @@ impl BotSettings {
     /// The settings of `[live]`, with [`STOP_GRACE`].
     pub fn of(config: &LiveConfig) -> Self {
         Self {
-            testclient_bin: config.testclient_bin.clone(),
-            testclient_config: config.testclient_config.clone(),
-            testclient_env_file: config.testclient_env_file.clone(),
+            bot_bin: config.bot_bin.clone(),
+            bot_config: config.bot_config.clone(),
+            bot_env_file: config.bot_env_file.clone(),
             account_prefix: config.bot_account_prefix.clone(),
             character_prefix: config.bot_character_prefix.clone(),
             max_bots: config.max_bots,
@@ -281,7 +281,7 @@ impl Bots {
             return Err(BotsError::Size(size));
         }
         // Read now, so that a missing file is an answer to this request.
-        read_secret_env(&self.settings.testclient_env_file)?;
+        read_secret_env(&self.settings.bot_env_file)?;
         let mut batches = self.batches();
         let asked = batches.asked();
         if asked.saturating_add(size) > self.settings.max_bots {
@@ -354,16 +354,16 @@ impl Bots {
         batches: &mut Batches,
         batch: u32,
     ) -> Result<(Child, oneshot::Receiver<()>, u32, u32), BotsError> {
-        let secrets = read_secret_env(&self.settings.testclient_env_file)?;
+        let secrets = read_secret_env(&self.settings.bot_env_file)?;
         let size = batches
             .running
             .get(&batch)
             .map(|found| found.view.size)
             .ok_or(BotsError::UnknownBatch)?;
         let letters = batch_letters(batch);
-        let child = Command::new(&self.settings.testclient_bin)
+        let child = Command::new(&self.settings.bot_bin)
             .arg(CONFIG_ARG)
-            .arg(&self.settings.testclient_config)
+            .arg(&self.settings.bot_config)
             .arg(SWARM_COMMAND)
             .arg(BOTS_ARG)
             .arg(size.to_string())
@@ -513,9 +513,9 @@ impl Bots {
 pub(crate) fn idle_bots(state: SharedState) -> Bots {
     Bots::new(
         BotSettings {
-            testclient_bin: PathBuf::new(),
-            testclient_config: PathBuf::new(),
-            testclient_env_file: PathBuf::new(),
+            bot_bin: PathBuf::new(),
+            bot_config: PathBuf::new(),
+            bot_env_file: PathBuf::new(),
             account_prefix: String::new(),
             character_prefix: String::new(),
             max_bots: 0,
@@ -588,7 +588,7 @@ mod tests {
 
     use axum::body::Body;
     use axum::http::{Method, Request, StatusCode, header};
-    use nw_testclient::fleet::started_line;
+    use client_bot::fleet::started_line;
     use tower::ServiceExt;
 
     use super::*;
@@ -610,9 +610,9 @@ mod tests {
     const FAKE_SECRET: &str = "fake-test-secret";
     const PRINTING: &str = r#"#!/bin/sh
 echo "args: $*"
-echo "account: $NW_TESTCLIENT_SWARM__ACCOUNT_PREFIX"
-echo "character: $NW_TESTCLIENT_SWARM__CHARACTER_PREFIX"
-echo "duration: $NW_TESTCLIENT_SWARM__DURATION_SECONDS"
+echo "account: $NW_BOT_SWARM__ACCOUNT_PREFIX"
+echo "character: $NW_BOT_SWARM__CHARACTER_PREFIX"
+echo "duration: $NW_BOT_SWARM__DURATION_SECONDS"
 echo "secret: ${NW_SECRET_TEST_PASSWORD:-none}"
 echo "other: ${OTHER_TEST_VALUE:-none}"
 echo "to stderr" >&2
@@ -620,7 +620,7 @@ cat > /dev/null
 echo "input closed"
 "#;
     const IGNORING: &str = "#!/bin/sh\necho started\nexec sleep 30\n";
-    /// Starts its bots at once (the line of `nw-testclient`), then runs until its input closes.
+    /// Starts its bots at once (the line of `client-bot`), then runs until its input closes.
     /// A batch that starts its bots at once (its fifth argument is the bot count).
     fn quick_script() -> String {
         format!("#!/bin/sh\necho \"$5{BOTS_STARTED_MARK}0.0 s\"\ncat > /dev/null\n")
@@ -637,7 +637,7 @@ echo "input closed"
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = tempfile::tempdir().expect("dir");
-        let bin = dir.path().join("fake-testclient");
+        let bin = dir.path().join("fake-client-bot");
         std::fs::write(&bin, script).expect("write");
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).expect("mode");
         let env_file = dir.path().join("test.env");
@@ -650,9 +650,9 @@ echo "input closed"
         .expect("write");
         let state = shared();
         let settings = BotSettings {
-            testclient_bin: bin,
-            testclient_config: dir.path().join("nw-testclient.toml"),
-            testclient_env_file: env_file,
+            bot_bin: bin,
+            bot_config: dir.path().join("client-bot.toml"),
+            bot_env_file: env_file,
             account_prefix: "adminbot".to_owned(),
             character_prefix: "Adminbot".to_owned(),
             max_bots: MAX_BOTS,
@@ -731,12 +731,7 @@ echo "input closed"
         let fixture = fixture(PRINTING);
         let batch = start(&fixture, MAX_BOTS).expect("start");
         assert_eq!((batch.batch, batch.size), (0, MAX_BOTS));
-        let config = fixture
-            .bots
-            .settings
-            .testclient_config
-            .display()
-            .to_string();
+        let config = fixture.bots.settings.bot_config.display().to_string();
         wait_for(
             &fixture.state,
             &[

@@ -72,11 +72,11 @@ use nw_messages::{
 use uuid::Uuid;
 
 use super::gathering::{GATHER_ACCEPTED, GATHER_BUSY};
-use super::gm_chat::DONE;
 use super::raids::raid_spec;
 use super::siege_areas::LevelSiege;
 use super::war_fight::side_numbers;
 use super::{Player, SimWorld, gather_answer, send_now};
+use nw_protocol::gm_text::DONE;
 
 /// The own player component of the territory interactor state (Observed: component 7 in the
 /// 2,703 retail bodies).

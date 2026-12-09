@@ -63,6 +63,7 @@ use nw_world::dungeon_scripts::DungeonScripts;
 use nw_world::interact_tags::TagOwner;
 use nw_world::quick_courses::QuickCoursePaths;
 use nw_world::records::{Capital, GatherablePoint, WorldFile};
+use nw_world::sign_boards::SignBoard;
 use nw_world::stations::CraftingStation;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -78,17 +79,17 @@ use nw_messages::{
 
 use crate::asset_solids::{AssetSolids, SliceSolids};
 use crate::charting::ChartRules;
-use crate::control_point_rules::ControlPointRules;
 use crate::invite_rules::InviteRules;
 use crate::objectives::{
     KillTypes, ObjectiveTree, TaskBook, TaskRow, counted_game_events, quest_drop_sources, task_rows,
 };
 use crate::placed_points::PlacedPoints;
-use crate::shop::ShopCatalog;
 use crate::trading_post::{Settlements, TradingCatalog, TradingPostConfig};
 use crate::travel_rules::TravelRules;
 use crate::world::day_night::TimedPlaces;
+use nw_content::shop::ShopCatalog;
 use nw_world::capitals::{PLOT_SLICE, capital_id};
+use nw_world::control_point_rules::ControlPointRules;
 
 /// The tutorial quest's objective id (`Objectives`).
 pub const TUTORIAL_OBJECTIVE: &str = "01_SoleSurvivor2";
@@ -1011,56 +1012,6 @@ impl LoreNotes {
     }
 }
 
-/// A level record's position (x, y, z metres).
-const fn point_position([x, y, z]: nw_world::records::Position) -> Position {
-    Position { x, y, z }
-}
-
-/// How near a world gatherable point of a cyclic's gatherable stands to the capital of that
-/// cyclic for it to be the capital's own point, metres.
-const CYCLIC_ON_POINT_M: f32 = 0.5;
-
-/// The gather points of `level`: its gatherable points, then one point for each gatherable that
-/// a cyclic capital shows (a `Master_Cyclic_Gatherable_Instanced` capital whose variant is a
-/// cyclic of `cyclics`) where the level has no point of it. Observed: the world file holds no
-/// point for the Sirius puzzle stones of `06A_MSQ_18_ReturnSiriusJewel` or the cart of
-/// `99D_MSQ_01_RescueWarden`, only their capitals; retail gathered stone 1 by its gatherable
-/// `Cyclic_06A_MSQ_puzzle2_stone1` (capture `06a_msq_18_returnsiriusjewel`, 100.788 s). The
-/// sim and the play bot both index the level's gather nodes in this order.
-pub fn level_gather_points(
-    level: &WorldFile,
-    cyclics: &CyclicGatherables,
-) -> Vec<nw_world::records::GatherablePoint> {
-    let near = |point: &nw_world::records::GatherablePoint, crc: u32, at: [f32; 3]| {
-        point.gatherable_id == crc
-            && point
-                .position
-                .iter()
-                .zip(at)
-                .all(|(axis, other)| (axis - other).abs() <= CYCLIC_ON_POINT_M)
-    };
-    let mut points = level.gatherables.clone();
-    for capital in &level.capitals {
-        let Some(variant) = &capital.variant_name else {
-            continue;
-        };
-        for gatherable in cyclics.gatherables_of(variant) {
-            let crc = lowercase_crc32(gatherable);
-            if !points
-                .iter()
-                .any(|point| near(point, crc, capital.position))
-            {
-                points.push(nw_world::records::GatherablePoint {
-                    gatherable_id: crc,
-                    position: capital.position,
-                    ..nw_world::records::GatherablePoint::default()
-                });
-            }
-        }
-    }
-    points
-}
-
 /// The player content of one content bundle and mob prefab table.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct PlayerContent {
@@ -1178,13 +1129,14 @@ pub struct PlayerContent {
     /// The door capitals of the level ([`nw_content::level_doors`]); empty until the sim loads
     /// their file.
     pub level_doors: nw_content::level_doors::LevelDoors,
-    /// Where a pass of each level door lands ([`crate::world::door_frames`]); empty until the
+    /// Where a pass of each level door lands ([`nw_world::door_frames`]); empty until the
     /// sim loads the door capitals.
-    pub level_door_frames: crate::world::door_frames::DoorFrames,
-    /// The war boards of the level's towns ([`sign_boards`]); empty until the sim loads the level.
+    pub level_door_frames: nw_world::door_frames::DoorFrames,
+    /// The war boards of the level's towns ([`nw_world::sign_boards`]); empty until the sim
+    /// loads the level.
     pub war_boards: Vec<SignBoard>,
-    /// The town project boards of the level's towns ([`sign_boards`]); empty until the sim loads
-    /// the level.
+    /// The town project boards of the level's towns ([`nw_world::sign_boards`]); empty until the
+    /// sim loads the level.
     pub town_boards: Vec<SignBoard>,
     /// The forts of the territory wars ([`nw_content::war_forts`]); empty until the sim loads
     /// their file.
@@ -1294,7 +1246,7 @@ pub struct PlayerContent {
     pub mounts: MountRules,
     /// The landmarks, discoverable territories, spawn points and timings of travel.
     pub travel: TravelRules,
-    /// The influence towers ([`crate::control_point_rules`]).
+    /// The influence towers ([`nw_world::control_point_rules`]).
     pub control_points: ControlPointRules,
     /// The chartable areas, the territory of each area and what a chart and a standing rank
     /// give.
@@ -1445,37 +1397,6 @@ pub fn entrance_entities(
                 entrance_component: slice.entrance_component,
                 members: slice.members.clone(),
             })
-        })
-        .collect()
-}
-
-/// The spawned slice of a town's war board (39 in the open world of build 25810808; retail's
-/// boards of `sign_up_for_invasion`, `everfall_war` and `aasdf` are of it).
-pub const WAR_BOARD_SLICE: &str = "slices/pois/signage/war_board";
-/// The spawned slice of a town's project board (13 in the open world of build 25810808; retail's
-/// boards of `Hivetownboardmissions` and `SQ-Monarchs-Bluffs` are of it).
-pub const TOWN_BOARD_SLICE: &str = "slices/pois/signage/town_project_board";
-
-/// A sign board of a town (a war board, a town project board): a level entity whose card and
-/// territory interface state a player near it gets (town board and war board note, 2026-11-14;
-/// [`crate::world`]'s level boards).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct SignBoard {
-    /// Its entity id (the `GdeRef` of its card and the facet entity of its use).
-    pub id: u64,
-    /// Where it stands.
-    pub position: Position,
-}
-
-/// The boards of spawned slice `slice` among the spawned slices of `level`.
-pub fn sign_boards(level: &WorldFile, slice: &str) -> Vec<SignBoard> {
-    level
-        .spawned
-        .iter()
-        .filter(|spawned| spawned.slice == slice)
-        .map(|spawned| SignBoard {
-            id: spawned.id,
-            position: point_position(spawned.position),
         })
         .collect()
 }
@@ -1966,7 +1887,8 @@ impl PlayerContent {
         resets: ResetClock,
     ) -> Self {
         let cyclic_gatherables = CyclicGatherables::from_tables(tables);
-        let level_gatherables = &level_gather_points(level, &cyclic_gatherables);
+        let level_gatherables =
+            &nw_world::gather_points::level_gather_points(level, &cyclic_gatherables);
         let rows = task_rows(tables);
         let gatherables = Gatherables::from_tables(tables);
         let quest_objects = QuestObjects::with_drops(
@@ -2018,14 +1940,14 @@ impl PlayerContent {
             gather_points: PlacedPoints::of(
                 level_gatherables
                     .iter()
-                    .map(|point| (point.gatherable_id, point_position(point.position))),
+                    .map(|point| (point.gatherable_id, Position::of_point(point.position))),
             ),
             time_of_day: TimedPlaces::of(level),
             lore_points: PlacedPoints::of(
                 level
                     .lore
                     .iter()
-                    .map(|point| (point.lore_id, point_position(point.position))),
+                    .map(|point| (point.lore_id, Position::of_point(point.position))),
             ),
             lore_notes: LoreNotes::build(
                 tables
@@ -2077,7 +1999,7 @@ impl PlayerContent {
             encounter_objects: nw_content::town_props::TownProps::default(),
             entrance_entities: Vec::new(),
             level_doors: nw_content::level_doors::LevelDoors::default(),
-            level_door_frames: crate::world::door_frames::DoorFrames::default(),
+            level_door_frames: nw_world::door_frames::DoorFrames::default(),
             war_boards: Vec::new(),
             town_boards: Vec::new(),
             war_forts: nw_content::war_forts::WarForts::default(),
@@ -2514,63 +2436,6 @@ mod tests {
         assert_eq!(instanced.at(PYLON_AT, CAPITAL_ON_POINT_M), Some(QUEST));
         let [x, y, z] = PYLON_AT;
         assert_eq!(instanced.at([x + 1.0, y, z], CAPITAL_ON_POINT_M), None);
-    }
-
-    #[test]
-    fn a_cyclic_capital_without_a_point_gets_one_point_per_gatherable_it_shows() {
-        // The world file of build 25810808: the Sirius stone 1 of `06A_MSQ_18` is a capital
-        // (`Master_Cyclic_Gatherable_Instanced`, variant `Cyclic_06A_MSQ_puzzle2_stone1`) with
-        // no gatherable point; the 99C stone here has its point already.
-        const STONE: &str = "Cyclic_06A_MSQ_puzzle2_stone1";
-        const STONE_AT: [f32; 3] = [9796.031, 3202.2456, 134.8833];
-        const POINTED: &str = "Cyclic_99C_MSQ_puzzle1_stone1";
-        const POINTED_AT: [f32; 3] = [11372.986, 5554.2817, 108.72286];
-        const RITUAL: &str = "Cyclic_09A_M13_ArcaneRitual";
-        const RITUAL_AT: [f32; 3] = [100.0, 200.0, 30.0];
-        let capital = |variant: &str, position| nw_world::records::Capital {
-            variant_name: Some(variant.to_owned()),
-            position,
-            ..nw_world::records::Capital::default()
-        };
-        let level = WorldFile {
-            capitals: vec![
-                capital(STONE, STONE_AT),
-                capital(POINTED, POINTED_AT),
-                capital(RITUAL, RITUAL_AT),
-                capital("NoCyclic", [0.0, 0.0, 0.0]),
-            ],
-            gatherables: vec![nw_world::records::GatherablePoint {
-                gatherable_id: lowercase_crc32(POINTED),
-                position: [11372.9, 5554.3, 108.7],
-                ..nw_world::records::GatherablePoint::default()
-            }],
-            ..WorldFile::default()
-        };
-        let cyclics = CyclicGatherables::build([
-            (STONE.to_owned(), vec![Some(STONE.to_owned()); 4]),
-            (POINTED.to_owned(), vec![Some(POINTED.to_owned()); 4]),
-            (
-                RITUAL.to_owned(),
-                vec![
-                    Some("09A_M13_ArcaneRitual_0".to_owned()),
-                    Some("09A_M13_ArcaneRitual_1".to_owned()),
-                ],
-            ),
-        ]);
-        let points: Vec<(u32, [f32; 3])> = level_gather_points(&level, &cyclics)
-            .into_iter()
-            .map(|point| (point.gatherable_id, point.position))
-            .collect();
-        assert_eq!(
-            points,
-            [
-                (lowercase_crc32(POINTED), [11372.9, 5554.3, 108.7]),
-                (lowercase_crc32(STONE), STONE_AT),
-                (lowercase_crc32("09A_M13_ArcaneRitual_0"), RITUAL_AT),
-                (lowercase_crc32("09A_M13_ArcaneRitual_1"), RITUAL_AT),
-            ],
-            "the world's points first, in their order; a stone with its own point gets none"
-        );
     }
 
     #[test]

@@ -44,6 +44,13 @@ pub const FIELD_IS_ENCOUNTER: u32 = 0xd2bb_1aae;
 pub const FIELD_GATHERABLE_ID: u32 = 0xacf6_af9e;
 /// Field `landmarkType`: a `u8`.
 pub const FIELD_LANDMARK_TYPE: u32 = 0x6acb_daed;
+/// The landmark type of a spirit shrine (`eTerritoryLandmarkType`, the retail shrine type of
+/// 3713; the 133 shrine landmarks of `newworld_vitaeeterna`).
+pub const SHRINE_LANDMARK_TYPE: u8 = 27;
+/// The landmark type of a settlement (`eTerritoryLandmarkType`).
+pub const SETTLEMENT_LANDMARK_TYPE: u8 = 1;
+/// The landmark type of an outpost (`eTerritoryLandmarkType`).
+pub const OUTPOST_LANDMARK_TYPE: u8 = 22;
 /// Field `landmarkData`: a string.
 pub const FIELD_LANDMARK_DATA: u32 = 0x4be6_7ea7;
 /// Field `Radius`: an `f32`.

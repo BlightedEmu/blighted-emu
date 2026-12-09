@@ -45,11 +45,10 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::combat::CombatSettings;
 use crate::mob_ai::{
     COMBAT_LEASH_KEY, GritHit, GuardHit, HeldEffects, MobAi, PATH_ASK_LIFE, RemoteFact, Shown,
-    SpawnAi, SpellCast, Strike, Summon, Surroundings, TaggedMob, TreeMind, floor_line,
-    height_after_move, stand_after_move,
+    SpawnAi, SpellCast, Strike, Summon, Surroundings, TaggedMob, TreeMind,
 };
-use crate::mob_path::PathPool;
 use crate::objectives::KillTypes;
+use nw_sim_core::way_search::{PathPool, floor_line, height_after_move, stand_after_move};
 
 /// How far apart the points a knockback checks on its way are (our choice: a lunge's floor step).
 const KNOCKBACK_STEP_M: f32 = 0.5;
@@ -153,8 +152,8 @@ pub struct Mob {
     /// It stands on the floor under its spawn: the world file's spawn heights are not on it
     /// (live login-world-entry-01: a boar spawned 1.42 m under the terrain stayed in it until
     /// it moved). The spawn lands on the floor at any height under it, not only within
-    /// [`crate::mob_ai::MAX_STEP_DOWN_M`]: 5,088 of the 115,965 open world spawns are more than
-    /// 3 m over the floor, and retail mobs stand on it (2026-11-07, the timber wolves of spawn
+    /// [`nw_sim_core::way_search::MAX_STEP_DOWN_M`]: 5,088 of the 115,965 open world spawns are
+    /// more than 3 m over the floor, and retail mobs stand on it (2026-11-07, the timber wolves of spawn
     /// 26015 near Prydwen, 3.32 m over the floor: retail cards of the same vitals there were
     /// 0.10 m over it, monarchs ledger at 4397039 ms; live, the wolves walked in the air). All 10
     /// retail tutorial mob cards of the newchar capture are within 1 m of the floor, the ship's
@@ -1049,8 +1048,8 @@ impl Mobs {
     }
 
     /// The mobs' way searches run off the tick, on threads of their own over `ground` (the ground
-    /// of [`Mobs::tick`]; [`crate::mob_path::pool_threads`] of the tick's `threads`): a mob asks,
-    /// and walks the way from the tick its answer comes in.
+    /// of [`Mobs::tick`]; [`nw_sim_core::way_search::pool_threads`] of the tick's `threads`): a
+    /// mob asks, and walks the way from the tick its answer comes in.
     ///
     /// # Errors
     ///
@@ -1060,7 +1059,7 @@ impl Mobs {
         ground: Arc<dyn Ground + Send + Sync>,
         threads: usize,
     ) -> std::io::Result<()> {
-        let threads = crate::mob_path::pool_threads(threads);
+        let threads = nw_sim_core::way_search::pool_threads(threads);
         self.paths = Some(PathPool::new(ground, threads, PATH_ASK_LIFE)?);
         Ok(())
     }
@@ -7083,12 +7082,22 @@ mod retail_tests {
             true,
         );
         assert_eq!(
-            crate::mob_ai::floor_line(&with_map, FROM, ONTO_THE_BRICKS, Some(MAX_SLOPE_DEG)),
+            nw_sim_core::way_search::floor_line(
+                &with_map,
+                FROM,
+                ONTO_THE_BRICKS,
+                Some(MAX_SLOPE_DEG)
+            ),
             None
         );
         assert!(
-            crate::mob_ai::floor_line(&with_map, FROM, ALONG_THE_PLATFORM, Some(MAX_SLOPE_DEG))
-                .is_some()
+            nw_sim_core::way_search::floor_line(
+                &with_map,
+                FROM,
+                ALONG_THE_PLATFORM,
+                Some(MAX_SLOPE_DEG)
+            )
+            .is_some()
         );
     }
 
@@ -7148,7 +7157,7 @@ mod retail_tests {
                 .expect("spawned");
             let mut fought = false;
             // A mob in a pocket of the map crosses closed places on its way out
-            // (`mob_path::find_path`): it may be off the map for that long, not longer.
+            // (`way_search::find_path`): it may be off the map for that long, not longer.
             let mut off_since = None;
             for now in (0..FIGHT_MS).step_by(TICK_MS as usize) {
                 mobs.tick(&[player], now, &ground, 1);
@@ -7201,7 +7210,7 @@ mod retail_tests {
         );
         assert!(ground.closed_by_walk_map(STOOD), "the map closes the place");
         // The map gives the whole way home, on places it keeps open.
-        let home = crate::mob_path::find_path(
+        let home = nw_sim_core::way_search::find_path(
             &ground,
             STOOD,
             HOME,
@@ -7247,7 +7256,7 @@ mod retail_tests {
             nw_sim_core::walk_map::MOB_BODY,
             true,
         );
-        let plan = crate::mob_path::find_path(
+        let plan = nw_sim_core::way_search::find_path(
             &ground,
             STOOD,
             PLAYER_AT,
@@ -7309,7 +7318,7 @@ mod retail_tests {
         // A way found without the map is walked without it (`mob_ai`'s moves).
         let plain = nw_sim_core::walk_map::OffMap(&ground);
         for player in PLAYER_AT {
-            let Some(plan) = crate::mob_path::find_path(
+            let Some(plan) = nw_sim_core::way_search::find_path(
                 &ground,
                 STOOD,
                 player,
@@ -7387,7 +7396,7 @@ mod retail_tests {
                 y: at.y + (PLAYER_AT.y - at.y) * share,
                 z: at.z,
             };
-            at = crate::mob_ai::floor_line(&ground, at, step, None)
+            at = nw_sim_core::way_search::floor_line(&ground, at, step, None)
                 .unwrap_or_else(|| panic!("a step from {at:?}"));
         }
         assert!(

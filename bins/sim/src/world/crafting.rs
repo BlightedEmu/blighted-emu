@@ -34,6 +34,7 @@ use nw_content::town_props::TownProps;
 use nw_content::tradeskill_xp::{ROLL_BONUS_SCALE, bonus_crafts};
 use nw_formats::objectstream::lowercase_crc32;
 use nw_messages::crafting_state::{CraftingCooldown, CraftingState};
+use nw_messages::entity_ids::gde_ref_of;
 use nw_messages::facet::component;
 use nw_messages::item_descriptor::ItemDescriptor;
 use nw_messages::items::{FIRST_VERSION, SYNC_CRAFT_USED, SYNC_CRAFTED};
@@ -121,14 +122,6 @@ pub(super) struct Stations {
 /// How many ticks send a camp's state change to the viewers that have its card. Retail sent
 /// each change of a projectile in 2 to 5 bundles in a row (Observed; 3 is Inferred).
 const CHANGE_TICKS: u8 = 3;
-
-/// The `GdeRef` of a level entity with GDE id `id`: the id's little-endian bytes, then the
-/// open world's zero phase.
-pub(super) fn gde_ref_of(id: u64) -> [u8; RAW_ID_LEN] {
-    let mut gde_ref = [0; RAW_ID_LEN];
-    gde_ref[..size_of::<u64>()].copy_from_slice(&id.to_le_bytes());
-    gde_ref
-}
 
 /// The `GdeRef` this server makes for entity `index` of the kind `namespace` names: the same on
 /// every start, in the dynamic form (the client spawns the card's slice for it).

@@ -102,6 +102,7 @@ use nw_messages::components::InteractState;
 use nw_messages::facet::facet_entity;
 use nw_messages::game_mode_participant::PARTICIPANT_FLAGS_LEN;
 use nw_messages::game_mode_state::{GameModeState, Keyed};
+use nw_messages::gde::asset_guid;
 use nw_messages::list_delta::{ListChange, ReplicatedList};
 use nw_messages::spell_state::SpellState;
 use nw_messages::wire::RAW_ID_LEN;
@@ -110,6 +111,7 @@ use nw_messages::{
     RotationComponent, Scale, ServerMessage, WorldPosition,
 };
 use nw_sim_core::Position;
+use nw_world::ctf_maps::{BLUE_PICKUP, LONG_FLAG_BASES, RED_PICKUP, TEAMS, WIDE_FLAG_BASES};
 
 use super::arena_match::{
     CLEANUP_TIMER, GAME_MODE_TIMEOUT, GAME_MODE_TIMEOUT_MS, LEAVER_PENALTY_NS, OVERTIME_TIMER,
@@ -226,8 +228,6 @@ const FLAG_INTERACTION_STATUS: u8 = 2;
 const DEAD_BIT: u8 = 0x04;
 /// The participant flags of the whole match (Observed).
 const MATCH_FLAGS: [u8; PARTICIPANT_FLAGS_LEN] = [0x03, 0xca, 0x61, 0x08, 0x00, 0x00];
-/// The teams of a match.
-const TEAMS: usize = 2;
 /// The components of the level entities (Observed).
 const GAME_MODE_COMPONENT: u64 = 1;
 const OWNERSHIP_COMPONENT: u64 = 1;
@@ -249,45 +249,23 @@ const PLAIN_POTENCY: f64 = 1.0;
 const MATCH_NAMESPACE: u64 = 0x6374_666d_6174_6368;
 const LEVEL_NAMESPACE: u64 = 0x6374_666c_6576_656c;
 
-/// The asset id of a slice from its 32 hex digits.
-const fn asset(hex: &str) -> [u8; RAW_ID_LEN] {
-    const fn nibble(digit: u8) -> u8 {
-        match digit {
-            b'0'..=b'9' => digit - b'0',
-            b'a'..=b'f' => digit - b'a' + 10,
-            _ => panic!("not a hex digit"),
-        }
-    }
-    let digits = hex.as_bytes();
-    let mut id = [0; RAW_ID_LEN];
-    let mut index = 0;
-    while index < RAW_ID_LEN {
-        id[index] = nibble(digits[2 * index]) << 4 | nibble(digits[2 * index + 1]);
-        index += 1;
-    }
-    id
-}
-
-/// The slices (Observed, the client's asset catalog).
-const RED_PICKUP: [u8; RAW_ID_LEN] = asset("224cb695559250a0b2d6cf05065a841b");
-const BLUE_PICKUP: [u8; RAW_ID_LEN] = asset("67019cab42325497856db759e7ab1da1");
-/// The slice assets of the flags that a player takes: team 0's red flag, team 1's blue flag.
-pub const FLAG_PICKUP_ASSETS: [[u8; RAW_ID_LEN]; TEAMS] = [RED_PICKUP, BLUE_PICKUP];
-const RED_CARRIED: [u8; RAW_ID_LEN] = asset("096ef9d6e08d5a5da73031982aa36239");
-const BLUE_CARRIED: [u8; RAW_ID_LEN] = asset("f3ce2d3f2855501aba6dd01bf04406f0");
-const RED_GHOST: [u8; RAW_ID_LEN] = asset("585238f486245e14a530ebae7b4cac26");
-const BLUE_GHOST: [u8; RAW_ID_LEN] = asset("e52c15df262c51aeac802ab71b09862a");
-const PLATFORM: [u8; RAW_ID_LEN] = asset("2a454578ba3e5c3e9e758930d5f5a860");
-const CELEBRATION: [u8; RAW_ID_LEN] = asset("3d8a18ae5965584399a108152a122a00");
-const SPAWN_POINTS: [u8; RAW_ID_LEN] = asset("29e2f26f23a4505b873026cff4c52ed6");
-const SPEED: [u8; RAW_ID_LEN] = asset("26a2edb1416256f8b91f05c4d8d1e705");
-const DAMAGE: [u8; RAW_ID_LEN] = asset("79460361555c5c73bc9ddb8dc3885d5e");
-const HEALING: [u8; RAW_ID_LEN] = asset("393471c8fd795472b9c29a71696c4909");
-const PAD_LONG: [u8; RAW_ID_LEN] = asset("ad454ca148f9553aa5021d8af33c9b87");
-const PAD_HIGH: [u8; RAW_ID_LEN] = asset("fdafa3ae8ccb5be6bea4f8ea5fe1ead5");
-const PAD_SUPER: [u8; RAW_ID_LEN] = asset("2a4831df88bf55febf2197b7ccf40e11");
-const LONG_BARRIERS: [u8; RAW_ID_LEN] = asset("34b89afb057f5edba9294d3b5857ea09");
-const WIDE_BARRIERS: [u8; RAW_ID_LEN] = asset("42fc3c158ef850aeac8a3981d85b1039");
+/// The slices (Observed, the client's asset catalog); the flags a player takes are
+/// [`nw_world::ctf_maps::FLAG_PICKUP_ASSETS`].
+const RED_CARRIED: [u8; RAW_ID_LEN] = asset_guid("096ef9d6e08d5a5da73031982aa36239");
+const BLUE_CARRIED: [u8; RAW_ID_LEN] = asset_guid("f3ce2d3f2855501aba6dd01bf04406f0");
+const RED_GHOST: [u8; RAW_ID_LEN] = asset_guid("585238f486245e14a530ebae7b4cac26");
+const BLUE_GHOST: [u8; RAW_ID_LEN] = asset_guid("e52c15df262c51aeac802ab71b09862a");
+const PLATFORM: [u8; RAW_ID_LEN] = asset_guid("2a454578ba3e5c3e9e758930d5f5a860");
+const CELEBRATION: [u8; RAW_ID_LEN] = asset_guid("3d8a18ae5965584399a108152a122a00");
+const SPAWN_POINTS: [u8; RAW_ID_LEN] = asset_guid("29e2f26f23a4505b873026cff4c52ed6");
+const SPEED: [u8; RAW_ID_LEN] = asset_guid("26a2edb1416256f8b91f05c4d8d1e705");
+const DAMAGE: [u8; RAW_ID_LEN] = asset_guid("79460361555c5c73bc9ddb8dc3885d5e");
+const HEALING: [u8; RAW_ID_LEN] = asset_guid("393471c8fd795472b9c29a71696c4909");
+const PAD_LONG: [u8; RAW_ID_LEN] = asset_guid("ad454ca148f9553aa5021d8af33c9b87");
+const PAD_HIGH: [u8; RAW_ID_LEN] = asset_guid("fdafa3ae8ccb5be6bea4f8ea5fe1ead5");
+const PAD_SUPER: [u8; RAW_ID_LEN] = asset_guid("2a4831df88bf55febf2197b7ccf40e11");
+const LONG_BARRIERS: [u8; RAW_ID_LEN] = asset_guid("34b89afb057f5edba9294d3b5857ea09");
+const WIDE_BARRIERS: [u8; RAW_ID_LEN] = asset_guid("42fc3c158ef850aeac8a3981d85b1039");
 
 /// The flag carrier effects of the red and the blue flag; the carried flag's spell is the same
 /// id (Observed: spell `15bc550c` = `GM_CTF_RedFlag`, `CTF_QJ` 255.038).
@@ -438,14 +416,6 @@ const LONG_BARRIER_SCALE: Scale = Scale::PerAxis {
     values: [16384, 16384, 15360],
 };
 
-/// The flag bases of each capture the flag map, team 0's then team 1's, in [`CTF_MAPS`] order:
-/// each base is its team's dropzone, where a bot that plays a match takes and brings flags.
-pub fn flag_bases() -> impl Iterator<Item = [[f32; 3]; TEAMS]> {
-    CTF_MAPS
-        .iter()
-        .map(|map| map.flag_bases.map(|base| [base.x, base.y, base.z()]))
-}
-
 const CTF_MAPS: [CtfMap; 2] = [
     CtfMap {
         folder: "nw_ctf_003_long",
@@ -483,18 +453,7 @@ const CTF_MAPS: [CtfMap; 2] = [
                 Some(turn([Z, Z, V(64418)], false)),
             ),
         ],
-        flag_bases: [
-            WorldPosition {
-                x: 1079.281,
-                y: 1_082.619_8,
-                z_raw: 9010,
-            },
-            WorldPosition {
-                x: 1_014.424_3,
-                y: 970.193_36,
-                z_raw: 9010,
-            },
-        ],
+        flag_bases: LONG_FLAG_BASES,
         platforms: &[
             placed(
                 [1_014.424_3, 970.193_36],
@@ -692,18 +651,7 @@ const CTF_MAPS: [CtfMap; 2] = [
                 Some(turn([Z, Z, V(55937)], false)),
             ),
         ],
-        flag_bases: [
-            WorldPosition {
-                x: 854.254,
-                y: 1_248.616_7,
-                z_raw: 5588,
-            },
-            WorldPosition {
-                x: 854.129_46,
-                y: 1_127.817_9,
-                z_raw: 5588,
-            },
-        ],
+        flag_bases: WIDE_FLAG_BASES,
         platforms: &[
             placed(
                 [854.129_46, 1_127.817_9],

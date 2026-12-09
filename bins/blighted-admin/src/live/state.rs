@@ -11,11 +11,12 @@ use nw_bus::{
     SnapPlayer,
 };
 use nw_common::prometheus::Scrape;
+use nw_common::sim_metrics::{METRIC_TICK_SECONDS, ONE_TICK_SECONDS};
 use rep_gateway::server::{
     METRIC_BYTES_IN, METRIC_BYTES_OUT, METRIC_DATAGRAMS_IN, METRIC_DATAGRAMS_OUT,
 };
 use serde::Serialize;
-use sim::server::{METRIC_BUNDLE_MEMBERS, METRIC_TICK_SECONDS, ONE_TICK_SECONDS};
+use sim::server::METRIC_BUNDLE_MEMBERS;
 
 use crate::config::SimSilence;
 

@@ -41,7 +41,7 @@ const PASSWORD_ENV: &str = "NW_SECRET_RETAIL_BOT_PASSWORD";
 /// The DTLS record size: the `mtu` of `config/rep-gateway.toml`.
 const DEFAULT_MTU: u32 = 1200;
 /// How long the bot waits for its registration response (the test client's
-/// `registration_timeout_seconds` in `config/nw-testclient.toml`).
+/// `registration_timeout_seconds` in `config/client-bot.toml`).
 const REGISTRATION_TIMEOUT: Duration = Duration::from_secs(30);
 /// Time for the login after the registration (the entry, the first state), on top of the
 /// script's own time (my choice).

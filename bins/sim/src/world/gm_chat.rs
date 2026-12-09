@@ -18,6 +18,10 @@ use nw_bus::{
 };
 use nw_messages::CLAIM_KEYS;
 use nw_messages::social::{ChatCall, ChatChannel, ChatMessage, ChatPush, SocialCall, SocialPush};
+use nw_protocol::gm_text::{
+    COMPANY_IN_COMPANY, COMPANY_NAME_TAKEN, DONE, FACTION_UNCHANGED, SHEET_ATTRIBUTES, SHEET_LINE,
+    SHEET_POINTS, SHEET_STORAGE, company_made,
+};
 
 use super::anti_cheat::{ACCEPTED, NOT_READ, Suspect};
 use super::land_claims::{NO_SUCH_CLAIM, OwnerChange};
@@ -49,16 +53,8 @@ const HOURS_PER_DAY: u64 = 24;
 const MINUTES_PER_HOUR: u64 = 60;
 /// Milliseconds per minute (`!war`'s start).
 const MS_PER_MINUTE: u64 = 60_000;
-/// The answer to a command the sim carried out.
-pub const DONE: &str = "Done.";
 /// The answer when the named player is not on this sim.
 const NOT_HERE: &str = "That player is not on this server.";
-/// The answer when `!faction` changed nothing (the player has that faction, or it cannot join).
-pub const FACTION_UNCHANGED: &str = "The player keeps its faction.";
-/// The answer to `!company` when the game master is in a company already ([`company_made`]).
-pub const COMPANY_IN_COMPANY: &str = "You are in a company already.";
-/// The answer to `!company` when another company has the name.
-pub const COMPANY_NAME_TAKEN: &str = "Another company has that name.";
 const COMPANY_NO_FACTION: &str = "Join a faction first: !faction <syndicate|marauder|covenant>.";
 /// The answer to a word that is no command.
 const UNKNOWN: &str = "Unknown command. Type !help for the list.";
@@ -76,30 +72,15 @@ const STATE_ON: &str = "on";
 const STATE_PENDING: &str = "pending";
 const STATE_OFF: &str = "off";
 const STATE_NONE: &str = "none";
-/// The first word of each `!sheet` line.
-pub const SHEET_LINE: &str = "sheet";
-/// The second word of the `!sheet` line of the spent attribute points.
-pub const SHEET_ATTRIBUTES: &str = "attributes";
-/// The second word of the `!sheet` line of the assigned weapon points.
-pub const SHEET_POINTS: &str = "points";
 /// The second word of the `!sheet` line of the masteries and standings with experience.
 const SHEET_MASTERIES: &str = "masteries";
 /// The second word of the `!sheet` line of the worn items.
 const SHEET_WORN: &str = "worn";
 /// The second word of the `!sheet` line of the placed camp.
 const SHEET_CAMP: &str = "camp";
-/// The second word of the `!sheet` line of the stored items, the last line.
-pub const SHEET_STORAGE: &str = "storage";
 /// The separator of a key and its value in a `!sheet` list, and of the list's entries.
 const SHEET_PAIR: char = ':';
 const SHEET_ENTRIES: &str = ",";
-
-/// The answer to `!company` when the social service made company `name`.
-pub fn company_made(name: &str) -> String {
-    format!(
-        "Company {name} made; you are its governor. Give it a territory: !owner <territory id> {name}"
-    )
-}
 
 /// One command word: its usage line and its reader of the words after it.
 struct Verb {

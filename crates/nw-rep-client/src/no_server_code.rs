@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The dependency walk that keeps server code out of the client side: a package passes when no
 //! package it reaches through any dependency kind (normal, dev or build, directly or through
-//! another package) is the sim, its core, or a server crate. Reads `cargo metadata` only;
-//! nothing is built. The tests of this crate and of each client crate call
-//! [`assert_reaches_no_server_package`].
+//! another package) is on its forbidden list. Reads `cargo metadata` only; nothing is built.
+//! The client core and the retail bot reach none of [`FORBIDDEN`]
+//! ([`assert_reaches_no_server_package`]); the client bot reads the game's data and level
+//! geometry, and reaches none of [`SERVER_PROGRAMS`] ([`assert_reaches_no_server_program`]).
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::process::Command;
@@ -21,6 +22,10 @@ pub const FORBIDDEN: [&str; 7] = [
     "nw-world",
     "nw-content",
 ];
+/// Packages the client bot must never reach: the sim program and the server services (the bus,
+/// the login and the database). The game data crates and the sim core's level geometry are
+/// allowed to it; the bot's own test holds which parts of the sim core it uses.
+pub const SERVER_PROGRAMS: [&str; 4] = ["sim", "nw-bus", "nw-login", "nw-db"];
 /// The workspace manifest, from this crate's directory.
 const WORKSPACE_MANIFEST: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../Cargo.toml");
 
@@ -49,12 +54,12 @@ pub fn metadata() -> Value {
     serde_json::from_slice(&output.stdout).expect("metadata is JSON")
 }
 
-/// The path from `start` to the first forbidden package it reaches, as package names.
+/// The path from `start` to the first package of `forbidden` it reaches, as package names.
 ///
 /// # Panics
 ///
 /// Panics when the metadata has no packages or resolve nodes, or `start` is not in it.
-pub fn forbidden_path(metadata: &Value, start: &str) -> Option<Vec<String>> {
+pub fn forbidden_path(metadata: &Value, start: &str, forbidden: &[&str]) -> Option<Vec<String>> {
     let packages = metadata["packages"].as_array().expect("packages");
     let names: HashMap<&str, &str> = packages
         .iter()
@@ -82,7 +87,7 @@ pub fn forbidden_path(metadata: &Value, start: &str) -> Option<Vec<String>> {
     let mut seen = HashSet::from([start_id]);
     let mut queue = VecDeque::from([start_id]);
     while let Some(id) = queue.pop_front() {
-        if FORBIDDEN.contains(&names[id]) {
+        if forbidden.contains(&names[id]) {
             let mut path = vec![names[id].to_owned()];
             let mut at = id;
             while let Some(up) = parent.get(at) {
@@ -108,7 +113,21 @@ pub fn forbidden_path(metadata: &Value, start: &str) -> Option<Vec<String>> {
 ///
 /// Panics when `start` reaches a [`FORBIDDEN`] package.
 pub fn assert_reaches_no_server_package(start: &str) {
-    if let Some(path) = forbidden_path(&metadata(), start) {
+    assert_reaches_none_of(start, &FORBIDDEN);
+}
+
+/// Fails with the path to the first server program `start` reaches.
+///
+/// # Panics
+///
+/// Panics when `start` reaches a [`SERVER_PROGRAMS`] package.
+pub fn assert_reaches_no_server_program(start: &str) {
+    assert_reaches_none_of(start, &SERVER_PROGRAMS);
+}
+
+/// Fails with the path to the first package of `forbidden` that `start` reaches.
+fn assert_reaches_none_of(start: &str, forbidden: &[&str]) {
+    if let Some(path) = forbidden_path(&metadata(), start, forbidden) {
         panic!("server code reached: {}", path.join(" -> "));
     }
 }
@@ -124,9 +143,9 @@ mod tests {
 
     #[test]
     fn the_walk_finds_a_forbidden_package_when_there_is_one() {
-        let path =
-            forbidden_path(&metadata(), "nw-testclient").expect("the test client uses the sim");
-        assert_eq!(path.first().map(String::as_str), Some("nw-testclient"));
+        let path = forbidden_path(&metadata(), "client-bot", &FORBIDDEN)
+            .expect("the client bot reads the game data");
+        assert_eq!(path.first().map(String::as_str), Some("client-bot"));
         assert!(FORBIDDEN.contains(&path.last().expect("a path").as_str()));
     }
 }

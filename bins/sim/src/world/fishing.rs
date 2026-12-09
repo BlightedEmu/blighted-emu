@@ -127,7 +127,7 @@ pub(super) const FISHING_PLACE_SEARCH_M: f32 = 300.0;
 const FISHING_PLACE_STEP_M: f32 = 6.0;
 /// The views it tries at each place: an eighth of a circle apart.
 const FISHING_PLACE_YAWS: u16 = 8;
-/// The hold of the planned cast: the test bot holds the key 1.5 s (`nw-testclient`
+/// The hold of the planned cast: the test bot holds the key 1.5 s (`client-bot`
 /// `fishing::CAST_HOLD`).
 const FISHING_PLACE_HOLD_MS: u64 = 1_500;
 /// How much shorter or longer a cast may fly than planned and still land in water: a bot's hold

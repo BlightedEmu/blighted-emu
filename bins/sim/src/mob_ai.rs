@@ -60,23 +60,20 @@ use nw_content::container::ContainerError;
 use nw_content::layout::ContentLayout;
 use nw_content::mob_prefabs::ASSET_ID_LEN;
 use nw_content::status_effects::Control;
-use nw_sim_core::character::STEP_UP_M;
 use nw_sim_core::steering::StrafeFacing;
-use nw_sim_core::walk_map::{MOB_BODY, OffMap, RING_STEP_M, SizedGround};
+use nw_sim_core::walk_map::{MOB_BODY, OffMap, SizedGround};
+use nw_sim_core::way_search::{
+    FLOOR_STEP_M, GOAL_REACH_M, PATH_GOAL_SLACK_M, PathAnswer, PathPlan, PathPool,
+    WAYPOINT_REACHED_M, find_path, floor_line, height_after_move, stand_after_move,
+};
 use nw_sim_core::{Ground, Mover, Position, Seen, Steering, Threat, yaw_gap, yaw_toward};
 use nw_world::WorldFile;
 use nw_world::records::{AiBehaviour, AiProfile, PathMode, PatrolPath};
 use serde::Deserialize;
 
 use crate::mob_homing::{self, Body, HOMING_CLIP, HomingClip, HomingRun, PARAM_TRUE, RootRun};
-use crate::mob_path::{GOAL_REACH_M, PathAnswer, PathPlan, PathPool, find_path};
 use crate::mobs::MobReach;
 
-/// A moving mob keeps its own height when the level's ground lies more than this far below it
-/// (our engineering limit): it stands on a floor the height map does not hold, such as the
-/// tutorial ship's deck high above the sea bed (live 2026-09-12: the sailor dropped under the
-/// ship and vanished).
-pub const MAX_STEP_DOWN_M: f32 = 3.0;
 /// A mob that sees notices a player this near at any bearing: the perception profile's
 /// `m_radiusOfImmediateVicinity` (Inferred value, mobs note 2026-10-31: three beach sailors
 /// alerted 0.3 to 0.65 s after the player stood 3.2 to 3.8 m away beside or behind them, two of
@@ -120,18 +117,6 @@ const ROOT_STEP_EPSILON_M: f32 = 1e-4;
 /// ended its charge 0.04 m from the player, went on 5 m past it and gored from 0.21 and 0.34 m.
 /// Inferred: the bodies stop the root and the move; the value is p5.
 pub(crate) const TARGET_STOP_M: f32 = 0.79;
-/// The step of a floor check along a line (our engineering limit: half a body).
-const FLOOR_STEP_M: f32 = 0.5;
-/// How far over closed cells of the walk map a line goes to an open place (our engineering
-/// limit: one step of a floor check, two of the map's cells).
-const RING_REACH_M: f32 = FLOOR_STEP_M;
-/// A body this near the floor under it stands on that floor (our engineering limit: a floor
-/// check's step).
-const ON_FLOOR_M: f32 = 0.5;
-/// The most a mob's feet rise in one floor check step (Observed: the highest rise of a retail
-/// mob between two of its places was 0.58 m over the beach captures; ours climbed 1.36 m in
-/// 0.21 m onto a solid, live 2026-10-29 18:29:39.797, mob ground height note).
-const MAX_STEP_RISE_M: f32 = 0.6;
 /// The turns, nearest first, a mob tries when its straight way meets a wall, a climb or an edge:
 /// it walks around the solid (Inferred: retail mobs follow the level's navigation mesh around
 /// rocks and crates; ours has none, live 2026-10-29: Janszoon stood blocked by a rock 2 m from
@@ -164,13 +149,6 @@ const STALL_REACH_M: f32 = FLOOR_STEP_M;
 /// How long an ask of a way search off the tick lives ([`PathPool`]): its mob asks again after
 /// [`PATH_RETRY_MS`].
 pub const PATH_ASK_LIFE: std::time::Duration = std::time::Duration::from_millis(PATH_RETRY_MS);
-/// A way serves a goal this near the goal it was searched for, m (our engineering limit: about a
-/// navigation config's pick around its target).
-pub const PATH_GOAL_SLACK_M: f32 = 3.0;
-/// A place of a way is reached this near, m (our engineering limit: half a floor step; the way
-/// was checked from that place, so a place left farther away can put a corner of a solid on the
-/// line to the next one).
-pub const WAYPOINT_REACHED_M: f32 = FLOOR_STEP_M * HALF;
 /// A mob in a fight keeps a place of its way out each this far, for its way home when no search
 /// finds one, m (our engineering limit).
 const TRAIL_STEP_M: f32 = 2.0;
@@ -1053,40 +1031,6 @@ fn route_of(path: &PatrolPath, ai: &MobAi) -> Route {
     }
 }
 
-/// The height of a mob that moved to `to` on `ground`: the floor's under it, unless that lies
-/// more than [`MAX_STEP_DOWN_M`] below the mob.
-pub fn height_after_move(ground: &dyn Ground, to: Position) -> f32 {
-    height_over(ground.floor_at(to.x, to.y, to.z), to.z)
-}
-
-/// Where a mob stands after a move that ended at `on_floor`, the end of a [`floor_line`]: on the
-/// floor there ([`height_after_move`]), unless that floor is more than [`MAX_STEP_RISE_M`] over
-/// the line's own end. The floor search reaches [`nw_world::collision_index::FLOOR_SEARCH_ABOVE_M`]
-/// over the feet, and the line and this second look ask with heights a few millimetres apart: at
-/// that limit the second look found the top of a rock that the line did not, and the mob stood on
-/// it with no check of the rise (sim test with the walk map on, 2026-11-24: the beach officer
-/// strafed from (7058.77, 3134.56, 41.99) to (7058.79, 3134.52, 43.29), 1.30 m up in one tick, and
-/// did not walk home from the rock).
-pub fn stand_after_move(ground: &dyn Ground, on_floor: Position) -> Position {
-    let floor = height_after_move(ground, on_floor);
-    Position {
-        z: if floor - on_floor.z > MAX_STEP_RISE_M {
-            on_floor.z
-        } else {
-            floor
-        },
-        ..on_floor
-    }
-}
-
-/// [`height_after_move`] of a mob at height `z` over `floor`.
-fn height_over(floor: Option<f32>, z: f32) -> f32 {
-    match floor {
-        Some(height) if z - height <= MAX_STEP_DOWN_M => height,
-        _ => z,
-    }
-}
-
 /// The end of a mob's step from `from` to `to` with its target at `target`: `to`, unless the
 /// step comes nearer the target than [`TARGET_STOP_M`] (on the ground plane) and nearer than
 /// `from` is; then the first place of the step at that distance, or `from` when it already
@@ -1118,154 +1062,6 @@ fn short_of_target(from: Position, to: Position, target: Position) -> Position {
         y: from.y + dy * share,
         z: from.z + (to.z - from.z) * share,
     }
-}
-
-/// The end of the straight line from `from` to `to` on floor: at each step of [`FLOOR_STEP_M`]
-/// the body stands as [`height_after_move`] puts it (on the floor near its height; where the
-/// level has no height or its ground lies far below, it keeps its height), and the rise between
-/// two steps must stay within
-/// `max_slope_deg` (the slice's `m_maxSlope`; no limit without one) and below
-/// [`MAX_STEP_RISE_M`], no wall may stand at knee height between two steps, and no step may go
-/// from a place where a mob may stand to one where it may not ([`Ground::no_stand`]: a solid, a
-/// navigation mark, deep water; a mob already in such a place walks out; the walk map is asked
-/// at the middle of a step too; a line crosses a ring of the map, [`ring_end`]). `None` when the
-/// line is too steep, climbs too high, meets a wall or a closed place, or when a body standing
-/// on a floor would step off an edge more than
-/// [`MAX_STEP_DOWN_M`] high: kept at its height it walked on in the air (live
-/// login-world-entry-01: boars off the wreck's deck 3.7 to 12.1 m above the floor for up to 84
-/// s; retail newchar: no body more than 3 m over the floor for longer than a jump). The server has no navigation mesh (the level `.bai` files are not read, their format
-/// is Unknown): the level's floors (the terrain and the level collision's structures) stand in
-/// for it (Inferred).
-pub fn floor_line(
-    ground: &dyn Ground,
-    from: Position,
-    to: Position,
-    max_slope_deg: Option<f32>,
-) -> Option<Position> {
-    let length = from.horizontal_distance(to);
-    // A line of tens of metres.
-    #[allow(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "a line of tens of metres"
-    )]
-    let steps = (length / FLOOR_STEP_M).ceil().max(1.0) as u32;
-    let max_rise = max_slope_deg.map(|slope| slope.to_radians().tan());
-    // The line starts where the body stands; a floor more than a step over its feet is not its
-    // floor ([`stand_after_move`]).
-    let mut last = stand_after_move(ground, from);
-    let mut free = !ground.no_stand(last);
-    // The last place of the line where a mob may stand, and the open place beyond the ring
-    // of the walk map that the line is in ([`ring_end`]).
-    let mut open_at = last;
-    let mut beyond_ring = None;
-    for step in 1..=steps {
-        // A few hundred steps.
-        #[allow(clippy::cast_precision_loss, reason = "a few hundred steps")]
-        let share = step as f32 / steps as f32;
-        let x = from.x + (to.x - from.x) * share;
-        let y = from.y + (to.y - from.y) * share;
-        let stand = floor_step(ground, last, [x, y], max_rise)?;
-        // The walk map's cells are half a step wide: the map is asked at the middle of a step
-        // too, so that no line goes over a closed cell unseen (a way search's line went over
-        // the closed edge of a ledge that the steps of a tick could not cross).
-        let middle = (last.horizontal_distance(stand) > RING_STEP_M).then(|| {
-            let (x, y) = ((last.x + x) * HALF, (last.y + y) * HALF);
-            Position {
-                x,
-                y,
-                z: height_over(ground.floor_at(x, y, last.z), last.z),
-            }
-        });
-        let middle_closed = middle.is_some_and(|middle| ground.closed_by_walk_map(middle));
-        for (place, closed) in middle
-            .map(|middle| (middle, middle_closed))
-            .into_iter()
-            .chain([(stand, ground.no_stand(stand))])
-        {
-            if closed {
-                if free {
-                    beyond_ring = Some(ring_end(ground, open_at, place, max_rise)?);
-                }
-            } else {
-                open_at = place;
-                beyond_ring = None;
-            }
-            free = !closed;
-        }
-        last = stand;
-    }
-    // A line that ends in a ring of the map ends at the open place beyond it.
-    Some(beyond_ring.unwrap_or(last))
-}
-
-/// The open place beyond a ring of the walk map that a line from the open place `open_at`
-/// enters at `closed`, a place that only the map closes: the place [`RING_REACH_M`] from
-/// `open_at` the same way, when a mob may stand there, it is one [`floor_step`] away, and it is
-/// on the same level by the map's own rule (no higher or lower than the map body's step, or
-/// its slope over that distance: the edge of a ledge is no ring toward the drop). `None` when
-/// the line goes into a closed part of the map. A line crosses such a ring and never ends in
-/// it. Without this a mob in an open cell with closed cells around it failed every step of a
-/// tick's length, and the move of its attack toward a player did not start, so its swings did
-/// not reach (live 2026-11-26 17:20:04, four beach mobs on a ledge beside a tree, 341 failed
-/// steps, seen walking in place; 17:19:08 to 17:19:34, a torch mob at the edge of a wreck's
-/// deck, the map's closed cells along the edge between it and a player 1.7 m away on the
-/// deck, 12 swings out of reach).
-fn ring_end(
-    ground: &dyn Ground,
-    open_at: Position,
-    closed: Position,
-    max_rise: Option<f32>,
-) -> Option<Position> {
-    let length = open_at.horizontal_distance(closed);
-    if length <= 0.0 || length >= RING_REACH_M || !ground.closed_by_walk_map(closed) {
-        return None;
-    }
-    let scale = RING_REACH_M / length;
-    let beyond = [
-        open_at.x + (closed.x - open_at.x) * scale,
-        open_at.y + (closed.y - open_at.y) * scale,
-    ];
-    let level_m = MOB_BODY
-        .step_m
-        .max(MOB_BODY.max_slope_deg.to_radians().tan() * RING_REACH_M);
-    floor_step(ground, open_at, beyond, max_rise)
-        .filter(|open| !ground.no_stand(*open) && (open.z - open_at.z).abs() <= level_m)
-}
-
-/// Where a body at `last` stands after one step of a [`floor_line`] to the ground point `to`
-/// (east, north): on the floor there, `None` when the step goes off an edge more than
-/// [`MAX_STEP_DOWN_M`] high, is steeper than `max_rise` (rise over run), climbs more than
-/// [`MAX_STEP_RISE_M`] or meets a wall at knee height.
-fn floor_step(
-    ground: &dyn Ground,
-    last: Position,
-    [x, y]: [f32; 2],
-    max_rise: Option<f32>,
-) -> Option<Position> {
-    let on_floor = ground
-        .floor_at(last.x, last.y, last.z)
-        .is_some_and(|floor| (last.z - floor).abs() <= ON_FLOOR_M);
-    let below = ground.floor_at(x, y, last.z);
-    if on_floor && below.is_some_and(|floor| last.z - floor > MAX_STEP_DOWN_M) {
-        return None;
-    }
-    let z = height_over(below, last.z);
-    let stand = Position { x, y, z };
-    let run = last.horizontal_distance(stand);
-    if max_rise.is_some_and(|rise| run > 0.0 && (z - last.z).abs() / run > rise) {
-        return None;
-    }
-    if z - last.z > MAX_STEP_RISE_M {
-        return None;
-    }
-    // A wall at knee height stops the line, as it stops a pushed body (mob ground height
-    // note: 13 of 14,548 live mob moves went into a solid, one 4 times next to a crate).
-    let knee = |at: Position| Position {
-        z: at.z + STEP_UP_M,
-        ..at
-    };
-    (!ground.blocked(knee(last), knee(stand))).then_some(stand)
 }
 
 /// The end of a move from `from` toward `to` over the floors ([`floor_line`]), and whether the
@@ -1342,7 +1138,7 @@ fn steer_along(
             false
         }
         // A way off the walk map ends where the mob is back on the map: it goes on from there
-        // over the map (`mob_path::find_path`).
+        // over the map (`way_search::find_path`).
         None if plan.complete || plan.off_map => {
             *path = None;
             mover.steer_to(goal, steering, dt_s)
@@ -1725,7 +1521,7 @@ struct MindState {
     homing: Vec<HomingRun>,
     /// The root motion of the CAGE action it plays, when the action's animation moves it.
     root: Option<RootRun>,
-    /// The way it walks around solids to its motion's goal ([`crate::mob_path`]).
+    /// The way it walks around solids to its motion's goal ([`nw_sim_core::way_search`]).
     path: Option<PathPlan>,
     /// When it may search for a way again.
     next_path_ms: u64,
@@ -5849,6 +5645,7 @@ mod tests {
     use nw_ai::data::{FragmentLength, ProcWindow};
     use nw_content::combat::{GritBody, LARGE_BODY_GRIT_SHARE};
     use nw_sim_core::test_support::FlatGround;
+    use nw_sim_core::way_search::{MAX_STEP_DOWN_M, ON_FLOOR_M};
     use nw_world::records::SpawnAi as DesignSpawn;
 
     use super::test_support::{TEST_ASSET, test_ai, test_ai_data};

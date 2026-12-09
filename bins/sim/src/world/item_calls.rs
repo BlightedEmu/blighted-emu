@@ -41,7 +41,8 @@ use super::statics::interactor_target;
 use super::storage_search::SearchFor;
 use super::{Body, Player, SimWorld, gather_answer, send_now};
 use crate::objectives::Event;
-use crate::trading_post::{STORAGE_REACH_M, settlement_storage, settlement_wire_id};
+use crate::trading_post::STORAGE_REACH_M;
+use nw_world::settlements::{settlement_storage, settlement_wire_id};
 
 /// The interaction kind of a storage chest and of a bag of dropped items (`OpenStorage`).
 pub(super) const OPEN_STORAGE_KIND: u8 = 26;
@@ -1820,9 +1821,8 @@ mod tests {
         /// of no settlement's capital is still a chest that does not exist.
         #[test]
         fn a_zero_target_storage_request_opens_the_real_settlements_storage() {
-            use crate::trading_post::{
-                STORAGE_REACH_M, Settlements, is_settlement_slice, settlement_wire_id,
-            };
+            use crate::trading_post::{STORAGE_REACH_M, Settlements};
+            use nw_world::settlements::{is_settlement_slice, settlement_wire_id};
             const LEVEL: &str = "newworld_vitaeeterna";
             const SETTLEMENT_GUID: &str = "f7763200-249e-87c4-1784-526151dd3c56";
             const RETAIL_FACET: u64 = 0xe0f2_6061_7543_bb93;

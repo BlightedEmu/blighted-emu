@@ -120,7 +120,7 @@ mod tests {
         BusId::try_from("sim-a".to_owned()).expect("id")
     }
 
-    /// The longest character name (`nw_login::names::CHARACTER_NAME_MAX_LEN` letters).
+    /// The longest character name (`nw_protocol::names::CHARACTER_NAME_MAX_LEN` letters).
     const LONGEST_NAME: &str = "Abcdefghijklmnop";
 
     fn player(entity: u64) -> SnapPlayer {

@@ -233,18 +233,18 @@ pub struct LiveConfig {
     pub state_interval_ms: u64,
     /// Program names shown in the CPU tile.
     pub processes: Vec<String>,
-    /// The `nw-testclient` program of the bot batches.
-    pub testclient_bin: PathBuf,
+    /// The `client-bot` program of the bot batches.
+    pub bot_bin: PathBuf,
     /// Its configuration.
-    pub testclient_config: PathBuf,
+    pub bot_config: PathBuf,
     /// `KEY=VALUE` file; only its `NW_SECRET_*` lines go to the batches.
-    pub testclient_env_file: PathBuf,
+    pub bot_env_file: PathBuf,
     /// Account prefix of the batches; the batch letters follow it.
     pub bot_account_prefix: String,
     /// Character prefix of the batches (letters only); the batch letters follow it.
     pub bot_character_prefix: String,
     /// Character prefixes (letters only) of bots started outside this program, such as
-    /// `nw-testclient` runs; a player whose name starts with one is shown as a bot.
+    /// `client-bot` runs; a player whose name starts with one is shown as a bot.
     pub other_bot_prefixes: Vec<String>,
     /// Most bots of all batches together.
     pub max_bots: u32,

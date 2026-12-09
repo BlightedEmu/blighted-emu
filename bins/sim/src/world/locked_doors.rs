@@ -43,7 +43,7 @@
 //! `@12A_MSQ_20_Door_Interact`) at 337.881 s and again from the inside at 469.224 s; the server
 //! accepts each with 3743 status 1 and the name 24 ms later ([`super::travel`] answers the
 //! kind) and puts the player on the other side with its next own state
-//! ([`super::door_frames`]); the task `12A_MSQ_20_CollectCrown_UnlockDoor` (a `TaskTriggerArea`
+//! ([`nw_world::door_frames`]); the task `12A_MSQ_20_CollectCrown_UnlockDoor` (a `TaskTriggerArea`
 //! `12A_EnterSanctum`) counts the entry.
 //!
 //! Observed: the door's `GdeRef` was the same in the three Monarch's Bluffs ledgers of one world
@@ -72,11 +72,12 @@ use nw_sim_core::Position;
 use nw_world::capitals::capital_id;
 use nw_world::records::Capital;
 
-use super::crafting::{CARD_COMPONENT, dynamic_ref, gde_ref_of};
-use super::door_frames::DoorFrame;
+use super::crafting::{CARD_COMPONENT, dynamic_ref};
 use super::encounter_roots::{card, recorded};
 use super::level_doors::SLAYER_SCRIPT_TYPE_INDEX;
 use super::slots::Slot;
+use nw_messages::entity_ids::gde_ref_of;
+use nw_world::door_frames::DoorFrame;
 
 /// The entity numbers of the locked plots start here: each plot has [`PLOT_ENTITIES`] numbers
 /// in a row, its door and then its capital. Keys are never sent; they stay above every other

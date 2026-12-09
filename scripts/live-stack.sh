@@ -63,7 +63,7 @@ readonly EDGE_PING_LISTEN="127.0.0.1:$EDGE_PING_PORT"
 readonly GATEWAY_PORT=$((33435 + SHIFT))
 readonly ADMIN_LISTEN="127.0.0.1:$((9180 + SHIFT))"
 readonly PANEL_URL="http://$ADMIN_LISTEN/live"
-# The sim metrics ports that local-data/nw-testclient.toml reads (port 9103 is the director's).
+# The sim metrics ports that local-data/client-bot.toml reads (port 9103 is the director's).
 readonly SIM_METRICS_PORTS=(
   $((9102 + SHIFT)) $((9104 + SHIFT)) $((9105 + SHIFT)) $((9106 + SHIFT))
   $((9107 + SHIFT)) $((9108 + SHIFT)) $((9109 + SHIFT)) $((9110 + SHIFT))
@@ -87,7 +87,7 @@ readonly HANDSHAKES_PER_IP_PER_SECOND=1000
 # The sim joins after the director runs; the gateway starts after the sim has its cells.
 readonly DIRECTOR_START_S=2
 readonly SIM_START_S=8
-readonly PROGRAMS=(edge-http world-director social sim rep-gateway blighted-admin nw-testclient)
+readonly PROGRAMS=(edge-http world-director social sim rep-gateway blighted-admin client-bot)
 
 sims="${1:-$DEFAULT_SIMS}"
 if [[ ! "$sims" =~ ^[1-9][0-9]*$ ]] || ((sims > ${#SIM_METRICS_PORTS[@]})); then
@@ -255,7 +255,7 @@ echo "$sims sims run; logs in $LOG_DIR. Open $PANEL_URL. Ctrl-C stops everything
 # blighted-admin runs in the background and the script waits for it, so a stop signal reaches
 # the traps at once.
 admin_env=(
-  NW_TESTCLIENT_LOGIN_URL="$LOGIN_URL" NW_TESTCLIENT_GAME_URL="$GAME_URL"
+  NW_BOT_LOGIN_URL="$LOGIN_URL" NW_BOT_GAME_URL="$GAME_URL"
   BLIGHTED_ADMIN_LISTEN="$ADMIN_LISTEN" BLIGHTED_ADMIN_LIVE__WORLD_ID="$WORLD_ID"
   BLIGHTED_ADMIN_LIVE__METRICS_URLS="[$metrics_urls]"
   BLIGHTED_ADMIN_STUDIO__CONTROL_FIFO="$CONTROL_FIFO"

@@ -59,7 +59,7 @@ use nw_messages::{ItemsConvertedMsg, ServerMessage};
 
 use super::gear::unix_ns;
 use super::{Body, Player, SimWorld, send_now};
-use crate::travel_rules::SHRINE_LANDMARK_TYPE;
+use nw_world::metadata::SHRINE_LANDMARK_TYPE;
 
 /// The status effect a player holds while a PvP flag is on (Observed, see the module note).
 const PVP_FLAG_BONUS: &str = "PvP_Flag_Bonus";

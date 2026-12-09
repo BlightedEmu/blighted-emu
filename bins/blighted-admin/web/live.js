@@ -43,7 +43,7 @@ const PROGRAM_ROLES = {
   'rep-gateway': 'Network',
   'world-director': 'Map assignment',
   'edge-http': 'Login',
-  'nw-testclient': 'Bots',
+  'client-bot': 'Bots',
 };
 const MARKED_STATUS = 'marked';
 const CHANGED_STATUS = 'changed';

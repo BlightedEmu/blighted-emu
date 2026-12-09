@@ -27,7 +27,7 @@
 //!   at an inn (70, then 18) is accepted.
 //!   The bound ids are the ids a respawn request (1938) names.
 //! - A door (67) is accepted and the server puts the player on its other side
-//!   ([`super::door_frames`]); a war gate's door the same way in the gate's frame, only for the
+//!   ([`nw_world::door_frames`]); a war gate's door the same way in the gate's frame, only for the
 //!   gate's own side while it stands ([`super::siege_structures`]).
 //!
 //! The run 15 travel2 study (`local-data/scratch-work/run15/travel2`) adds:
@@ -93,7 +93,6 @@ use crate::travel_rules::{HousingRules, ShrinePoint, TravelRules};
 use super::camps::{
     APPLY_ALL_RESOURCES_KIND, CampBuild, CampEntity, CampPlacement, placed_deployables,
 };
-use super::door_frames::DoorFrame;
 use super::gear::ItemReason;
 use super::housing_states::{HouseViews, decoration_points, house_decoration};
 use super::quest_objects::gain_experience;
@@ -101,6 +100,7 @@ use super::siege_structures::GateDoor;
 use super::statics::{interaction_enabled, interactor_target};
 use super::wallet::CoinReason;
 use super::{Body, Placement, Player, SimWorld, Vitals, gather_answer, send_now, unix_ns};
+use nw_world::door_frames::DoorFrame;
 
 /// Whether `at` stands on the level's floor (its collision and its terrain), as a breadcrumb must:
 /// a place over the terrain counts as grounded for a move ([`super::GROUNDED_SLACK_M`]) also in
@@ -126,7 +126,7 @@ pub mod kind {
     /// `HousingExit`: leave a house.
     pub const HOUSING_EXIT: u8 = 60;
     /// `TeleportToOtherSideOfDoor`.
-    pub const DOOR: u8 = super::super::door_frames::DOOR_PASS_KIND;
+    pub const DOOR: u8 = nw_world::door_frames::DOOR_PASS_KIND;
     /// `OpenInnScreen`.
     pub const OPEN_INN: u8 = 70;
     /// `BindToCamp`: bind the respawn to a respawn camp.
@@ -1367,7 +1367,7 @@ impl SimWorld {
     }
 
     /// Player `number` (`entity`) passes the door its accepted `request` names
-    /// ([`super::door_frames`]): its interactor names the door (Observed: retail
+    /// ([`nw_world::door_frames`]): its interactor names the door (Observed: retail
     /// `12a_msq_20_collectcrown`, the bundle 33 ms after the request), the server puts it on the
     /// door's other side, and the interaction ends, so that the next press of the same door is
     /// a new one (Observed: both retail uses of the crown chamber door carry one interaction
@@ -3497,8 +3497,8 @@ mod tests {
             ..nw_content::level_doors::LevelDoors::default()
         };
         Arc::make_mut(&mut world.content).level_door_frames =
-            crate::world::door_frames::DoorFrames::of_level(&doors, &[capital]);
-        crate::world::crafting::gde_ref_of(id)
+            nw_world::door_frames::DoorFrames::of_level(&doors, &[capital]);
+        nw_messages::entity_ids::gde_ref_of(id)
     }
 
     #[test]

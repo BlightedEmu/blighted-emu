@@ -34,9 +34,10 @@ use nw_messages::{BundleMember, GdeMetadataReplicatedState, MemberState};
 use std::collections::HashMap;
 use uuid::Uuid;
 
-use super::crafting::{CARD_COMPONENT, Station, gde_ref_of};
+use super::crafting::{CARD_COMPONENT, Station};
 use super::{Body, SimWorld};
 use crate::player_content::EntranceEntity;
+use nw_messages::entity_ids::gde_ref_of;
 
 /// One run of an entrance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

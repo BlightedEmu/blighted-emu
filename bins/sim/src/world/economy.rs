@@ -71,11 +71,11 @@ use super::quest_objects::with_coins;
 use super::wallet::CoinReason;
 use super::{Body, Player, SimWorld, gather_answer, send_now};
 use crate::server::{saved_rolls, stored_values};
-use crate::shop::ShopOffer;
 use crate::trading_post::{
     ContractView, MS_PER_DAY, TradeItem, completion_cost, contract_of, next_page_token, order_kind,
-    settlement_storage,
 };
+use nw_content::shop::ShopOffer;
+use nw_world::settlements::settlement_storage;
 
 /// The interaction kind of a trading post (`InteractionUIActions` `OpenTradingPost`).
 pub(super) const TRADING_POST_KIND: u8 = 21;
@@ -2413,12 +2413,12 @@ fn reset_state() -> P2PTradeState {
 mod tests {
     use super::*;
     use crate::player_content::PlayerContent;
-    use crate::shop::ShopCatalog;
     use crate::trading_post::{Settlement, Settlements};
     use crate::world::gear;
     use crate::world::tests::{NOW, SERVER_TIME, admit_at, world_with_spawns};
     use nw_content::generated::ItemCurrencyConversionData;
     use nw_content::progression::{Progression, ProgressionSource};
+    use nw_content::shop::ShopCatalog;
     use nw_messages::contracts::Participant;
 
     #[test]

@@ -53,7 +53,7 @@
 //! the siege data ([`super::war_fight`]). A player's hit or a turret's shot meets a gate within
 //! its slice's physical radius ([`StructureBody::reach_m`]).
 //!
-//! **A gate's door** (Observed, 20 retail uses of 9 gates: [`super::door_frames`]): a player uses
+//! **A gate's door** (Observed, 20 retail uses of 9 gates: [`nw_world::door_frames`]): a player uses
 //! the door interact of a gate of its own side, a defender a fort gate (`siege_fortgate_m_t2` of
 //! `joining_defending_war_2`), an attacker a war camp gate (`siege_warcamp_gate_t3` of
 //! `arvaysa_ES_attacker_war_45vs45` and `RS_offensive_war`); the client sends the interaction
@@ -109,13 +109,13 @@ use nw_sim_core::Position;
 use uuid::Uuid;
 
 use super::crafting::{Station, dynamic_ref};
-use super::door_frames::DoorFrame;
 use super::gear::ItemReason;
 use super::siege_areas::{COMPLETED_DELAY_S, UseState, apply_ownership_change, timer_member};
 use super::supply_generators::GeneratorRun;
 use super::turrets::{USE_ACCEPTED, USE_REFUSED, turret_ownership};
 use super::war_fight::{WarFight, WarPhase, replace_member, side_numbers};
 use super::{Player, SimWorld, gather_answer, send_now};
+use nw_world::door_frames::DoorFrame;
 
 /// The interaction kind that opens a structure's build choices (`InteractionUIActions`
 /// `OpenTurretSelection`, 0x3e; Observed on every build of `fort-equipements-territory`).

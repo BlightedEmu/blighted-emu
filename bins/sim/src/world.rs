@@ -85,7 +85,6 @@ mod control_points;
 mod conversation;
 mod crafting;
 pub(crate) mod day_night;
-pub mod door_frames;
 mod duel;
 mod dungeon_entrances;
 mod dungeon_script;
@@ -233,14 +232,8 @@ pub use attack::{
     AttackKeys, Blow, ChargePlay, INPUT_RECORD_MS, KeyAttack, KeyFire, homing_body_among,
     names_answered_charge, record_share, start_attack_motion,
 };
-pub use capture_the_flag::{FLAG_PICKUP_ASSETS, flag_bases};
 pub use gathering::GATHER_REACH_M;
-pub use gm_chat::{
-    COMPANY_IN_COMPANY, COMPANY_NAME_TAKEN, DONE as GM_DONE, FACTION_UNCHANGED, GmChat,
-    SHEET_ATTRIBUTES, SHEET_LINE, SHEET_POINTS, SHEET_STORAGE, answer_lines, company_made,
-};
-pub use land_claims::claim_position;
-pub use outpost_rush::outpost_places;
+pub use gm_chat::{GmChat, answer_lines};
 pub use war_fight::CAPTURE_RADIUS_M as WAR_CAPTURE_RADIUS_M;
 
 use attack::{PendingMobSwing, PlayerSwing, Vitals};
@@ -11003,7 +10996,11 @@ mod tests {
         let tracked = world
             .world
             .get::<Player>(entity)
-            .map(|player| player.loot.opened_kind(&crafting::gde_ref_of(NODULE_ID)))
+            .map(|player| {
+                player
+                    .loot
+                    .opened_kind(&nw_messages::entity_ids::gde_ref_of(NODULE_ID))
+            })
             .expect("player");
         assert_eq!(
             tracked,

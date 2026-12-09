@@ -97,12 +97,12 @@ use super::encounter_roots::{
     STATUS_SUCCEEDED, manager_body, recorded,
 };
 use super::gates::merge_members;
-use super::gm_chat::DONE;
 use super::town_projects::ProjectSlots;
 use super::war_fight::{CAPTURE_RADIUS_M, point_ownership, side_numbers};
 use super::wars::WarAnswer;
 use super::{Body, Player, SimWorld};
 use crate::mob_ai::script_mob_ai;
+use nw_protocol::gm_text::DONE;
 
 /// The fort slice stage that runs from the invasion's start to its end (module text).
 const DEFENSE_STAGE: &str = "Setup";
@@ -661,7 +661,7 @@ impl SimWorld {
     /// (Inferred: a war fort's claim point stands at its territory's claim position, Observed in
     /// the six war forts).
     pub(super) fn invasion_place(&self, territory: u16) -> Option<[f32; 3]> {
-        super::land_claims::claim_position(territory)
+        nw_messages::land_claim::claim_position(territory)
     }
 
     /// Player `entity` got the raid invite of `war`: an invasion's comes with the pre-raid status

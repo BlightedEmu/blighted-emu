@@ -23,6 +23,7 @@ use nw_content::starter::StarterKits;
 use nw_formats::objectstream::lowercase_crc32;
 use nw_world::WorldFile;
 use nw_world::capitals::capital_id;
+use nw_world::metadata::{OUTPOST_LANDMARK_TYPE, SETTLEMENT_LANDMARK_TYPE, SHRINE_LANDMARK_TYPE};
 use nw_world::records::{Capital, Landmark};
 use nw_world::travel_slices::{HousingPlot, Teleporter, rotate};
 
@@ -48,13 +49,8 @@ const FAST_TRAVEL_POI_TAG: &str = "fasttravel";
 /// The `PoiTag` start of a crow's nest row (`CrowsNest_30334`).
 const CROWS_NEST_POI_PREFIX: &str = "CrowsNest";
 
-/// The landmark type of a spirit shrine (`eTerritoryLandmarkType`, the retail shrine type of
-/// 3713; the 133 shrine landmarks of `newworld_vitaeeterna`).
-pub const SHRINE_LANDMARK_TYPE: u8 = 27;
 /// The landmark types of a settlement and of an outpost: a fast travel to one arrives at the
 /// retail town or outpost point of its area ([`TravelRules::arrival`]).
-pub const SETTLEMENT_LANDMARK_TYPE: u8 = 1;
-const OUTPOST_LANDMARK_TYPE: u8 = 22;
 const TOWN_ARRIVAL_LANDMARK_TYPES: [u8; 2] = [SETTLEMENT_LANDMARK_TYPE, OUTPOST_LANDMARK_TYPE];
 
 /// Milliseconds in a minute.

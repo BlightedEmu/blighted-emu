@@ -26,7 +26,7 @@ use nw_messages::{
 use nw_sim_core::Position;
 
 use super::attack::counter_is_newer;
-use super::crafting::{CARD_COMPONENT, gde_ref_of};
+use super::crafting::CARD_COMPONENT;
 use super::gear::ItemReason;
 use super::slots::Slot;
 use super::statics::object_gathered_whole;
@@ -36,6 +36,7 @@ use crate::objectives::Event;
 use crate::player_content::QuestObjects;
 use crate::stats::{GAME_EVENT_STAT, ONE_COMPLETION, StatEvent};
 use nw_bus::ConnectionRef;
+use nw_messages::entity_ids::gde_ref_of;
 
 /// The status of an accepted lore read (retail: 1, with the note's title as its name and no
 /// 3746 after it).

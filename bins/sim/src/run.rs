@@ -54,11 +54,11 @@ use crate::mob_ai::{LookAssets, MobAi, SliceVitals, SpawnAi, resolve_ai};
 use crate::mobs::{SpawnFilter, sim_spawns, spawns_of_level};
 use crate::player_content::{MobLooks, PlayerContent};
 use crate::server::{
-    Databases, LATENCY_BUCKETS_SECONDS, LoopSettings, METRIC_HANDOFF_SECONDS,
-    METRIC_HANDOFF_TAKE_SECONDS, METRIC_SNAPSHOT_SECONDS, METRIC_TICK_PART_SECONDS,
-    METRIC_TICK_SECONDS, ServeError, serve as serve_loop,
+    Databases, LATENCY_BUCKETS_SECONDS, LoopSettings, METRIC_HANDOFF_TAKE_SECONDS,
+    METRIC_SNAPSHOT_SECONDS, METRIC_TICK_PART_SECONDS, ServeError, serve as serve_loop,
 };
 use crate::world::WorldSettings;
+use nw_common::sim_metrics::{METRIC_HANDOFF_SECONDS, METRIC_TICK_SECONDS};
 
 /// Failure while starting or running `sim`.
 #[derive(Debug, thiserror::Error)]
@@ -600,9 +600,9 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
         }
     };
     content.war_boards =
-        crate::player_content::sign_boards(&world_file, crate::player_content::WAR_BOARD_SLICE);
+        nw_world::sign_boards::sign_boards(&world_file, nw_world::sign_boards::WAR_BOARD_SLICE);
     content.town_boards =
-        crate::player_content::sign_boards(&world_file, crate::player_content::TOWN_BOARD_SLICE);
+        nw_world::sign_boards::sign_boards(&world_file, nw_world::sign_boards::TOWN_BOARD_SLICE);
     tracing::info!(
         war = content.war_boards.len(),
         town = content.town_boards.len(),
@@ -619,7 +619,7 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
         }
     };
     content.level_door_frames =
-        crate::world::door_frames::DoorFrames::of_level(&content.level_doors, &world_file.capitals);
+        nw_world::door_frames::DoorFrames::of_level(&content.level_doors, &world_file.capitals);
     content.war_forts = match nw_content::war_forts::WarForts::load(&layout) {
         Ok(forts) => {
             tracing::info!(forts = forts.len(), "war forts");

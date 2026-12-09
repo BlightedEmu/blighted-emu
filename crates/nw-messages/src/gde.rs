@@ -12,6 +12,30 @@ use crate::wire::{MessageError, RAW_ID_LEN, Reader, Writer, entity_of_raw_id, ra
 pub const GDE_METADATA_TYPE_INDEX: u64 = 10;
 /// Length of a raw id.
 pub const GDE_ID_LEN: usize = RAW_ID_LEN;
+
+/// The asset GUID of a slice from its 32 lowercase hex digits (the GUID part of an [`AssetId`]).
+///
+/// # Panics
+///
+/// Panics (at compile time in a `const`) when `hex` is not 32 lowercase hex digits.
+pub const fn asset_guid(hex: &str) -> [u8; RAW_ID_LEN] {
+    const fn nibble(digit: u8) -> u8 {
+        match digit {
+            b'0'..=b'9' => digit - b'0',
+            b'a'..=b'f' => digit - b'a' + 10,
+            _ => panic!("not a hex digit"),
+        }
+    }
+    let digits = hex.as_bytes();
+    let mut id = [0; RAW_ID_LEN];
+    let mut index = 0;
+    while index < RAW_ID_LEN {
+        id[index] = nibble(digits[2 * index]) << 4 | nibble(digits[2 * index + 1]);
+        index += 1;
+    }
+    id
+}
+
 /// The component index of the spawn card in a bundle member: 0 on every captured card.
 pub const GDE_METADATA_COMPONENT: u64 = 0;
 /// The `AssetId` sub id of a `.dynamicslice` product in the asset catalog.

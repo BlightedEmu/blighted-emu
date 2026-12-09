@@ -171,6 +171,14 @@ pub fn facet_of_raw_id(id: &[u8; RAW_ID_LEN]) -> u64 {
     u64::from_le_bytes(first)
 }
 
+/// The `GdeRef` of a level entity with GDE id `id`: the id's little-endian bytes, then the
+/// open world's zero phase.
+pub fn gde_ref_of(id: u64) -> [u8; RAW_ID_LEN] {
+    let mut gde_ref = [0; RAW_ID_LEN];
+    gde_ref[..size_of::<u64>()].copy_from_slice(&id.to_le_bytes());
+    gde_ref
+}
+
 /// A new id of the dynamic form, from the operating system's random source.
 ///
 /// # Panics

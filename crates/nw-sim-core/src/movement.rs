@@ -17,40 +17,10 @@
 //! client sends: a client time would let a client make its own budget.
 
 use nw_world::WorldFile;
+pub use nw_world::position::Position;
 use thiserror::Error;
 
 const MILLIS_PER_SECOND: f32 = 1000.0;
-
-/// A world position in metres.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Position {
-    /// East.
-    pub x: f32,
-    /// North.
-    pub y: f32,
-    /// Up.
-    pub z: f32,
-}
-
-impl Position {
-    fn is_finite(self) -> bool {
-        self.x.is_finite() && self.y.is_finite() && self.z.is_finite()
-    }
-
-    /// Distance in the ground plane.
-    pub fn horizontal_distance(self, other: Self) -> f32 {
-        let (east, north) = (self.x - other.x, self.y - other.y);
-        // Not `hypot`: its overflow care is not needed in a level and it is several times
-        // slower (live 2026-11-01: 5 % of the main thread of a sim of 366 players).
-        (east * east + north * north).sqrt()
-    }
-
-    /// Straight-line distance.
-    pub fn distance(self, other: Self) -> f32 {
-        let (east, north, up) = (self.x - other.x, self.y - other.y, self.z - other.z);
-        (east * east + north * north + up * up).sqrt()
-    }
-}
 
 /// A level without height data: every ground check is skipped (a test level, or a level whose
 /// ground a client could not load: its body then holds to the server's own states).

@@ -16,6 +16,11 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use client_bot::pair::{
+    INPUT_CHANNEL, PairSettings, SEND_INTERVAL, horizontal_distance, run_pair, session,
+    session_with,
+};
+use client_bot::route::Route;
 use nw_bus::test_support::test_bus;
 use nw_bus::{BusId, CellTable, GatewayOutput, OutputBatch, SimHeartbeat, subject};
 use nw_common::time::unix_ms;
@@ -33,11 +38,6 @@ use nw_rep_client::login::{CHARACTER_CREATION_PARAMS, WalkSettings, login_token,
 use nw_rep_client::udp::{Hold, run_rep};
 use nw_sim_core::test_support::NoGround;
 use nw_sim_core::{CellGrid, Position};
-use nw_testclient::pair::{
-    INPUT_CHANNEL, PairSettings, SEND_INTERVAL, horizontal_distance, run_pair, session,
-    session_with,
-};
-use nw_testclient::route::Route;
 use sim::combat::test_support::test_data;
 use sim::config::{SimConfig, load_sim_config};
 use sim::server::{Databases, LoopSettings, serve as serve_sim};

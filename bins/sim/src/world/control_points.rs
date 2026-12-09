@@ -6,7 +6,7 @@
 //! **The claims' list** (Observed, every retail 3086): `replicatedFactionControlPointData` holds
 //! [`CONTROL_POINT_BYTES`] bytes, two four-bit entries each, the low one first; an entry's bit 0
 //! is contested, bit 1 active and bits 2 to 3 the owner faction. Entries 0 to 12 are the forts
-//! of claims 0 to 12, 18 to 56 the towers ([`crate::control_point_rules`]). Entries 13 to 17
+//! of claims 0 to 12, 18 to 56 the towers ([`nw_world::control_point_rules`]). Entries 13 to 17
 //! never changed in 1,108 ledgers (their first values differ from world to world; 9 ledgers
 //! start with all five zero) and no client code reads them (Observed): the reader
 //! (`FUN_142f9e110`) gives entry `i` the key `FUN_142f820d0(i)`, the claim key for the claims'
@@ -72,10 +72,10 @@ use nw_sim_core::Position;
 
 use super::attack::Vitals;
 use super::crafting::{Station, dynamic_ref};
-use super::land_claims::CLAIM_POSITIONS;
 use super::war_fight::claim_ownership;
 use super::{Body, Player, SimWorld};
 use crate::objectives::Event;
+use nw_messages::land_claim::CLAIM_POSITIONS;
 
 /// The bytes of the claims' list (Observed: 29 in every retail 3086).
 pub(super) const CONTROL_POINT_BYTES: usize = 29;
@@ -777,9 +777,9 @@ mod tests {
     use nw_db::TerritoryConflict;
 
     use super::*;
-    use crate::control_point_rules::TowerPoint;
     use crate::world::tests::{NOW, SERVER_TIME, admit_at, table, world_with_spawns};
     use nw_sim_core::Motion;
+    use nw_world::control_point_rules::TowerPoint;
 
     const PLAYER: u64 = 3;
     /// Claim 0 is territory 10; tower entry 23 is one of territory 6's.

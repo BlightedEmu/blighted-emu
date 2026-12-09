@@ -29,6 +29,11 @@ use nw_bus::{CoinTransfer, LeaveReason, SocialBatch, SocialDeliveries, SocialInp
 use nw_bus::{GhostAssembly, ghost_parts};
 use nw_bus::{ItemLookState, ItemState};
 use nw_bus::{QueueCall, QueueNews};
+use nw_common::sim_metrics::{
+    DEAD_REASON, HANDOFF_MOVED, HANDOFF_REFUSED, HANDOFF_TIMEOUT, KIND_LABEL, METRIC_DEATHS,
+    METRIC_HANDOFF_SECONDS, METRIC_HANDOFFS, METRIC_REFUSED_MOVES, METRIC_TICK_SECONDS, MOB_KIND,
+    ONE_TICK_SECONDS, REASON_LABEL, RESULT_LABEL,
+};
 use nw_common::time::{unix_ms, unix_seconds};
 use nw_content::leaderboards::RotationCalendar;
 use nw_db::{AccountSkins, collect_account_skins};
@@ -156,8 +161,6 @@ impl BeatClock {
 }
 /// Longest wait at shutdown for the last saves.
 pub const SHUTDOWN_SAVE_WAIT: Duration = Duration::from_secs(10);
-/// One tick at 30 Hz, rounded down to whole milliseconds: the M5 limit of a handoff and a tick.
-pub const ONE_TICK_SECONDS: f64 = 0.033;
 /// Buckets of the handoff and tick time histograms, in seconds (M5 spec section 7.6).
 pub const LATENCY_BUCKETS_SECONDS: [f64; 9] = [
     0.001,
@@ -176,14 +179,8 @@ pub const METRIC_PLAYERS: &str = "sim_players";
 pub const METRIC_GHOSTS: &str = "sim_ghosts";
 /// Metric: ticks that were due but not run on time.
 pub const METRIC_LATE_TICKS: &str = "sim_late_ticks_total";
-/// Metric: time of one world tick.
-pub const METRIC_TICK_SECONDS: &str = "sim_tick_seconds";
 /// Metric: admits by `result`.
 pub const METRIC_ADMITS: &str = "sim_admits_total";
-/// Metric: handoffs by `result`.
-pub const METRIC_HANDOFFS: &str = "sim_handoffs_total";
-/// Metric: time from the freeze to the answer of a handoff.
-pub const METRIC_HANDOFF_SECONDS: &str = "sim_handoff_seconds";
 /// Metric: the target sim's time for a handoff offer, by `part`: [`HANDOFF_PART_WAIT`] from the
 /// offer's arrival off the bus to the loop's turn for it, [`HANDOFF_PART_TAKE`] the loop's work
 /// (the take and its answer). The rest of [`METRIC_HANDOFF_SECONDS`] is the bus.
@@ -208,8 +205,6 @@ pub const METRIC_FAILED_STATS: &str = "sim_failed_stat_batches_total";
 pub const METRIC_IGNORED_MESSAGES: &str = "sim_ignored_client_messages_total";
 /// Metric: client messages that do not decode.
 pub const METRIC_BAD_MESSAGES: &str = "sim_bad_client_messages_total";
-/// Metric: refused moves by `reason`.
-pub const METRIC_REFUSED_MOVES: &str = "sim_moves_refused_total";
 /// Metric: moves of a player frozen for its handoff.
 pub const METRIC_FROZEN_MOVES: &str = "sim_moves_while_frozen_total";
 /// Metric: accepted moves where the level has no height data.
@@ -230,16 +225,8 @@ const RESPAWNED: &str = "respawned";
 const APPLIED: &str = "applied";
 /// A remote hit whose target is gone, dead or returning.
 const DROPPED: &str = "dropped";
-/// Metric: deaths by `kind`.
-pub const METRIC_DEATHS: &str = "sim_deaths_total";
-/// Label of a death's kind.
-pub const KIND_LABEL: &str = "kind";
 /// A player's death.
 const PLAYER_KIND: &str = "player";
-/// A mob's death.
-pub const MOB_KIND: &str = "mob";
-/// Reason of a move of a dead player.
-pub const DEAD_REASON: &str = "dead";
 /// Metric: owned spawns without a mob type or level row.
 pub const METRIC_MOBS_UNSPAWNED: &str = "sim_mobs_unspawned_total";
 /// Metric: mob brain steps.
@@ -256,18 +243,8 @@ pub const METRIC_TICK_PART_SECONDS: &str = "sim_tick_part_seconds";
 const PART_LABEL: &str = "part";
 /// Label of a mob's state.
 const STATE_LABEL: &str = "state";
-/// Label of a refused move's reason.
-pub const REASON_LABEL: &str = "reason";
-/// Label of the handoff result.
-pub const RESULT_LABEL: &str = "result";
 const ADMITTED: &str = "admitted";
 const REFUSED: &str = "refused";
-/// Handoff result: the other sim took the player.
-pub const HANDOFF_MOVED: &str = "moved";
-/// Handoff result: the other sim refused the player.
-pub const HANDOFF_REFUSED: &str = "refused";
-/// Handoff result: the other sim did not answer in time.
-pub const HANDOFF_TIMEOUT: &str = "timeout";
 const HANDOFF_GONE: &str = "gone";
 /// The type index of a player data request, for the logs of its look-up.
 const PLAYER_DATA_CALL: u64 = nw_messages::player_data::REQUEST_GET_PLAYERS_TYPE_INDEX;

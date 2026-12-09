@@ -20,7 +20,6 @@ pub mod look;
 #[cfg(test)]
 mod memory;
 pub mod motd_pull;
-pub mod names;
 pub mod password;
 pub mod pg;
 pub mod privacy;
@@ -43,9 +42,5 @@ pub mod time;
 pub mod valkey;
 pub mod voice;
 
-/// Installs the `ring` TLS crypto provider for this process. HTTPS serving and the Discord client
-/// both use it. A second call has no effect.
-pub fn install_crypto_provider() {
-    // Err only means a provider is already installed.
-    let _ = rustls::crypto::ring::default_provider().install_default();
-}
+pub use nw_common::tls::install_crypto_provider;
+pub use nw_protocol::names;

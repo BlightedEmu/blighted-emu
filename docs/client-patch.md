@@ -142,7 +142,7 @@ RIP-relative and call offsets. Then it writes the address of the handler into th
 The client holds typed chat back until a privacy check answers. The check is the console
 variable `javelin.social.enable-vpc-restrictions` (default on). Its answer comes from a
 platform service that the emulator setup does not have, so the client never sends a typed line
-(live 2026-11-01: no 1291 reached the sim or `social`, while `nw-testclient chat` worked).
+(live 2026-11-01: no 1291 reached the sim or `social`, while `client-bot chat` worked).
 
 The settings function (build 25810808: `FUN_14616d7b0`) creates each variable as
 `LEA RDX,[name]` / `LEA RCX,[RBP+var]` / `CALL` / `MOV R8B,<default>` / `LEA RDX,[RBP+var]`.

@@ -83,6 +83,7 @@ pub mod salvage;
 pub mod schedules;
 pub mod seasons;
 pub mod sheathe;
+pub mod shop;
 pub mod shot_entities;
 pub mod skins;
 pub mod soul_trials;
