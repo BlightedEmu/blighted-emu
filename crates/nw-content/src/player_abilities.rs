@@ -210,7 +210,7 @@ impl FragmentRow {
             .collect()
     }
 
-    /// Whether it is done `since_start_ms` after it started, `exit_offset_ms` before its end
+    /// Whether it is done at `time` in a record, `exit_offset_ms` before its end
     /// (`IfFragmentDone`), its end read as `end` says: its animation layers played to their end
     /// less the offset; a fragment that ends in a loop is never done.
     ///
@@ -221,14 +221,22 @@ impl FragmentRow {
     /// the sum of the fragment's normal parts (`FUN_146dc23a0`), with no blend-out term, and
     /// every CAGE action is built without the automatic blend-out (flag `0x2`,
     /// `FUN_142a5e5d0`).
-    pub fn done_at(&self, since_start_ms: u64, exit_offset_ms: u32, end: FragmentEnd) -> bool {
-        let at_ms = since_start_ms + u64::from(exit_offset_ms);
-        !self.loops
-            && match end {
-                FragmentEnd::Passed => at_ms > self.length_ms,
-                FragmentEnd::Reached => at_ms >= self.length_ms,
-            }
+    pub fn done_at(&self, time: FragmentTime, exit_offset_ms: u32, end: FragmentEnd) -> bool {
+        let time_ms = match end {
+            FragmentEnd::Passed => time.at_record_start_ms,
+            FragmentEnd::Reached => time.at_record_end_ms,
+        };
+        !self.loops && time_ms + u64::from(exit_offset_ms) >= self.length_ms
     }
+}
+
+/// A fragment's time in a record, ms from the fragment's start ([`FragmentRow::done_at`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FragmentTime {
+    /// At the start of the record.
+    pub at_record_start_ms: u64,
+    /// At the end of the record: the start plus the record's frame.
+    pub at_record_end_ms: u64,
 }
 
 /// How a fragment's end is read ([`FragmentRow::done_at`]). The split is Inferred from the
@@ -237,16 +245,21 @@ impl FragmentRow {
 /// its scope may have; a transition shorter than a frame moves only an end on a frame edge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FragmentEnd {
-    /// The time passes the end: an action's own fragment. An end on a frame edge (a whole
-    /// number of the client's 1/30 s frames) is done one record later. Observed (live
-    /// 2026-12-08, replay `test-20261208c`, the client's first records): the great sword's
-    /// sheathe (1,000 ms less 0.2 s, 24 frames) rested 24 records after its start, the
-    /// hatchet's (600 ms less 0.2 s) 12, the hatchet's draw (833 ms, 25 frames) 25, the great
-    /// sword's (1,467 ms, 44 frames) 44; retail's run `Nav_Stop` (733 ms less 0.2 s, 16 frames)
-    /// ends 6 records before its 22-record length. Off an edge it is the same as reached:
-    /// Rain of Arrows' 1,344 ms shot ended 41 records in (live 2026-12-04).
+    /// The time at the start of the record reaches the end: an action's own fragment, done in
+    /// the record after the one whose time reaches its end. Observed (live 2026-12-08, replay
+    /// `test-20261208c`, the client's first records): the great sword's sheathe (1,000 ms less
+    /// 0.2 s, 24 frames) rested 24 records after its start, the hatchet's (600 ms less 0.2 s)
+    /// 12, the hatchet's draw (833 ms, 25 frames) 25, the great sword's (1,467 ms, 44 frames)
+    /// 44; retail's run `Nav_Stop` (733 ms less 0.2 s, 16 frames) ends 6 records before its
+    /// 22-record length. Off a frame edge (patched client traces 2026-12-09, the key held): the
+    /// life staff's heavy cast `Magic_Staff_Cast_Primary_C2` (1,230 ms, 36.9 frames, done with
+    /// no offset) rested its layer 37 records after its start; ours, which read the time at the
+    /// end of the record, rested it at 36, and the client took over. Rain of Arrows' 1,344 ms
+    /// shot ended 41 records in (live 2026-12-04; whether that count takes in its start
+    /// record: Unknown).
     Passed,
-    /// The time reaches the end: a hit reaction's fragment (`SetReactionFragment`). Retail: a
+    /// The time at the end of the record reaches the end: a hit reaction's fragment
+    /// (`SetReactionFragment`). Retail: a
     /// level 0 shake (`unarmed_r0_f`, 567 ms, 17 frames) cleared its slot 16 records after its
     /// start record (new character 2026-09-18, 94.211 s).
     Reached,
@@ -713,7 +726,7 @@ mod tests {
             mana_pays: Vec::new(),
         };
         assert!(
-            !fragment.done_at(LONG_AFTER_MS, 0, FragmentEnd::Reached),
+            !fragment.done_at(time(LONG_AFTER_MS), 0, FragmentEnd::Reached),
             "a loop is never done"
         );
         assert_eq!(fragment.markers_at(LONG_AFTER_MS), [BLOCK_DISABLED]);
@@ -723,9 +736,17 @@ mod tests {
         assert!(transition.on_at(LONG_AFTER_MS), "no end: on while it plays");
         fragment.loops = false;
         assert!(
-            fragment.done_at(0, 0, FragmentEnd::Reached),
+            fragment.done_at(time(0), 0, FragmentEnd::Reached),
             "without the loop, a fragment of no length is done at once"
         );
+    }
+
+    /// The same fragment time at a record's start and end.
+    const fn time(time_ms: u64) -> FragmentTime {
+        FragmentTime {
+            at_record_start_ms: time_ms,
+            at_record_end_ms: time_ms,
+        }
     }
 
     #[test]
@@ -734,19 +755,56 @@ mod tests {
         let list = smite_list();
         let fragment = list.fragment("Smite").expect("fragment");
         let length = fragment.length_ms;
-        let reached = FragmentEnd::Reached;
         let done_ms = length - u64::from(EXIT_OFFSET_MS);
-        assert!(!fragment.done_at(done_ms - 1, EXIT_OFFSET_MS, reached));
-        assert!(fragment.done_at(done_ms, EXIT_OFFSET_MS, reached));
-        assert!(fragment.done_at(length, 0, reached));
-        assert!(!fragment.done_at(length - 1, 0, reached));
-        let passed = FragmentEnd::Passed;
-        assert!(
-            !fragment.done_at(done_ms, EXIT_OFFSET_MS, passed),
-            "an action's fragment passes its end"
-        );
-        assert!(fragment.done_at(done_ms + 1, EXIT_OFFSET_MS, passed));
-        assert!(!fragment.done_at(length, 0, passed));
+        for end in [FragmentEnd::Reached, FragmentEnd::Passed] {
+            assert!(!fragment.done_at(time(done_ms - 1), EXIT_OFFSET_MS, end));
+            assert!(fragment.done_at(time(done_ms), EXIT_OFFSET_MS, end));
+            assert!(fragment.done_at(time(length), 0, end));
+            assert!(!fragment.done_at(time(length - 1), 0, end));
+        }
+    }
+
+    /// An action's own fragment is done once its time at the start of a record reaches its end
+    /// less its offset, on a frame edge and off one; a hit reaction's once its time at the end
+    /// of a record does. In 1/30 s records after the start record: the life staff's 1,230 ms
+    /// heavy cast in record 37, the fire staff's 1,100 ms one in record 33, the run's
+    /// `Nav_Stop` (733 ms less 0.2 s) in record 16; the shake `unarmed_r0_f` (567 ms) in
+    /// record 16.
+    #[test]
+    fn an_actions_fragment_is_done_in_the_record_after_its_time_reaches_its_end() {
+        /// The client's records in a second, and a second, ms.
+        const RECORDS_PER_S: u64 = 30;
+        const SECOND_MS: u64 = 1_000;
+        const NAV_STOP_EXIT_OFFSET_MS: u32 = 200;
+        const SHAKE_MS: u64 = 567;
+        const SHAKE_RECORDS: u64 = 16;
+        let start_ms = |records: u64| (records * SECOND_MS + RECORDS_PER_S / 2) / RECORDS_PER_S;
+        let in_record = |records: u64| FragmentTime {
+            at_record_start_ms: start_ms(records),
+            at_record_end_ms: start_ms(records + 1),
+        };
+        let list = smite_list();
+        let mut fragment = list.fragment("Smite").expect("fragment").clone();
+        for (length_ms, offset_ms, records) in [
+            (1_230, 0, 37),
+            (1_100, 0, 33),
+            (733, NAV_STOP_EXIT_OFFSET_MS, 16),
+        ] {
+            fragment.length_ms = length_ms;
+            let passed = FragmentEnd::Passed;
+            assert!(
+                !fragment.done_at(in_record(records - 1), offset_ms, passed),
+                "{length_ms}"
+            );
+            assert!(
+                fragment.done_at(in_record(records), offset_ms, passed),
+                "{length_ms}"
+            );
+        }
+        fragment.length_ms = SHAKE_MS;
+        let reached = FragmentEnd::Reached;
+        assert!(!fragment.done_at(in_record(SHAKE_RECORDS - 1), 0, reached));
+        assert!(fragment.done_at(in_record(SHAKE_RECORDS), 0, reached));
     }
 
     #[test]
@@ -804,11 +862,11 @@ mod tests {
                 "{name}: a marker or transition lasts while the fragment plays: {fragment:?}"
             );
             assert!(
-                !fragment.done_at(length_ms - 1, 0, FragmentEnd::Reached),
+                !fragment.done_at(time(length_ms - 1), 0, FragmentEnd::Reached),
                 "{name}"
             );
             assert!(
-                fragment.done_at(length_ms, 0, FragmentEnd::Reached),
+                fragment.done_at(time(length_ms), 0, FragmentEnd::Reached),
                 "{name}"
             );
         }
@@ -855,7 +913,7 @@ mod tests {
             assert!(row.loops, "{name}");
             assert_eq!(row.length_ms, loop_start_ms, "{name}");
             assert!(
-                !row.done_at(u64::MAX / 2, 0, FragmentEnd::Reached),
+                !row.done_at(time(u64::MAX / 2), 0, FragmentEnd::Reached),
                 "{name}"
             );
         }

@@ -46,7 +46,8 @@ use std::sync::Arc;
 
 use nw_content::fragment_states::FragmentStates;
 use nw_content::player_abilities::{
-    AbilityList, FragmentEnd, FragmentRow, FragmentTransition, ListAction, SpellRow, TransitionTo,
+    AbilityList, FragmentEnd, FragmentRow, FragmentTime, FragmentTransition, ListAction, SpellRow,
+    TransitionTo,
 };
 use nw_content::player_attacks::{AttackHit, BasicAttack};
 use nw_content::player_cage::PlayerCage;
@@ -644,6 +645,14 @@ impl Running {
     const fn fragment_elapsed_ms(&self, clock_us: u64) -> u64 {
         span_ms(self.fragment_us, clock_us)
     }
+
+    /// Its fragment's time in the record of `state` ([`FragmentRow::done_at`]).
+    const fn fragment_time(&self, state: &RunnerState) -> FragmentTime {
+        FragmentTime {
+            at_record_start_ms: self.fragment_elapsed_ms(state.record_start_us),
+            at_record_end_ms: self.fragment_elapsed_ms(state.clock_us),
+        }
+    }
 }
 
 /// `hit` is a shot: a projectile or a hit scan, not a melee hit.
@@ -763,6 +772,10 @@ pub struct RunnerState {
     pending: Vec<(usize, u64)>,
     /// The actions that stopped in this record (`IfActionStatus Exiting`).
     exiting: Vec<usize>,
+    /// The actions of an upper layer whose fragment played out in this record (done, or
+    /// deactivated with it: [`CageRunner::go_on`]): they stop after the record's walks
+    /// ([`CageRunner::step`]).
+    played_out: Vec<usize>,
     /// The runner clock each action that ran stopped last at, microseconds (`IfActionStatus
     /// None ActiveTime`; an action that never ran is in no status since the runner started).
     ended_us: HashMap<usize, u64>,
@@ -2024,9 +2037,33 @@ impl CageRunner {
             asked.clear();
             finished.clone_from(&state.exiting);
         }
+        self.stop_played_out(state, frame);
         state.damage = None;
         Self::note_hand_change(state, frame);
         self.layers(state, frame)
+    }
+
+    /// The actions of an upper layer whose fragment played out in the record stop after its
+    /// walks ([`RunnerState::played_out`]): the record's queue reads them still running, with
+    /// their tags, and the record's layers rest. Observed (patched client traces 2026-12-09,
+    /// the key held): in the record in which the life, fire and ice staffs' heavy casts played
+    /// out, the client's upper layer rested (state 44), and the held key's
+    /// `Attack_Start_Charge_Upperbody`, which needs the cast's `AttackAction` off, started in
+    /// the record after; ours started it in the cast's last record, the client took over and
+    /// lost the held key for a record, and its next cast was light. Its upper layer rested 165
+    /// times in that play, its body layer never. Inferred: the client's queue of a record
+    /// comes before its action update ends a played-out action; why the body layer does not
+    /// rest is Unknown.
+    fn stop_played_out(&self, state: &mut RunnerState, frame: &CageFrame<'_>) {
+        for entry in std::mem::take(&mut state.played_out) {
+            if let Some(index) = state
+                .running
+                .iter()
+                .position(|running| running.entry == entry)
+            {
+                self.stop(state, frame, index);
+            }
+        }
     }
 
     /// The weapon tags that the draws set for an earlier weapon (`hand_source_tags`) leave the
@@ -2275,12 +2312,10 @@ impl CageRunner {
                 }
                 _ => None,
             };
-            let done = switch.is_none()
-                && row.length_ms > 0
-                && row.done_at(elapsed, 0, running.fragment_end)
-                && self
-                    .slayer_state(&running)
-                    .is_none_or(|(layer, _)| layer != AIM_LAYER);
+            let played_out = row.length_ms > 0
+                && row.done_at(running.fragment_time(state), 0, running.fragment_end);
+            let layer = self.slayer_state(&running).map(|(layer, _)| layer);
+            let done = switch.is_none() && played_out && layer != Some(AIM_LAYER);
             state.running[index].buffered.extend(newly_buffered);
             // The action update of the record comes before its controller update, where the
             // transition clip acts: the action that its transition moves on runs its activities
@@ -2314,9 +2349,13 @@ impl CageRunner {
                     }
                 }
             } else if deactivated || done {
-                finished.push(index);
                 if deactivated {
                     ended.push(running.entry);
+                }
+                if played_out && layer.is_some_and(|layer| layer != BODY_LAYER) {
+                    state.played_out.push(running.entry);
+                } else {
+                    finished.push(index);
                 }
             }
         }
@@ -3484,7 +3523,7 @@ impl CageWorld for RunnerWorld<'_> {
             fragment.is_some_and(|fragment| running.fragment.eq_ignore_ascii_case(fragment))
                 && row.is_some_and(|row| {
                     row.done_at(
-                        running.fragment_elapsed_ms(self.state.clock_us),
+                        running.fragment_time(self.state),
                         exit_offset_ms,
                         running.fragment_end,
                     )
@@ -4790,11 +4829,13 @@ mod tests {
         while !state.running.is_empty() {
             runner.step(&mut state, &frame(&[], &[], &engine));
         }
+        // It stops in the first record that starts at or past 0.533 s
+        // ([`FragmentEnd::Passed`]): its time at the record's end is a frame more.
         let played = span_ms(started, state.clock_us);
-        let done_ms = LENGTH_MS - UNNAMED_EXIT_OFFSET_MS;
+        let stop_ms = LENGTH_MS - UNNAMED_EXIT_OFFSET_MS + FRAME_MS;
         assert!(
-            (done_ms..done_ms + FRAME_MS).contains(&played),
-            "it stops in the first record past 0.533 s: {played}"
+            (stop_ms..stop_ms + FRAME_MS).contains(&played),
+            "it stops in the first record that starts past 0.533 s: {played}"
         );
     }
 
@@ -4873,10 +4914,12 @@ mod tests {
             cleared,
             "the clear put out the navigation tags while it played"
         );
+        // It ends in the first record that starts at or past 0.2 s before the end of its
+        // sprint row ([`FragmentEnd::Passed`]): its time at the record's end is a frame more.
         let played = span_ms(started, state.clock_us);
-        let done_ms = SPRINT_ROW_MS - UNNAMED_EXIT_OFFSET_MS;
+        let stop_ms = SPRINT_ROW_MS - UNNAMED_EXIT_OFFSET_MS + FRAME_MS;
         assert!(
-            (done_ms..done_ms + FRAME_MS).contains(&played),
+            (stop_ms..stop_ms + FRAME_MS).contains(&played),
             "it ends 0.2 s before the end of its sprint row: {played}"
         );
     }
@@ -6323,10 +6366,10 @@ mod tests {
         runner.step(&mut state, &frame(&[], &[FLAIL], &engine));
         let attack = runner.step(&mut state, &frame(&[ATTACK_KEY], &[FLAIL], &engine));
         assert_eq!(first_layer(&attack), Some((ATTACK_STATE, Some(2))));
-        // The fragment's time counts its start record ([`RunnerState::record_start_us`]): it
-        // ends in record `ATTACK_MS.div_ceil(FRAME_MS)`, the start record the first, where its
-        // time reaches its length. The records between the two hold the body.
-        let records = usize::try_from(ATTACK_MS.div_ceil(FRAME_MS) - 2).expect("records");
+        // The fragment plays out in the record after the one whose time reaches its length
+        // ([`FragmentRow::played_out`]): record `ATTACK_MS.div_ceil(FRAME_MS)` after the start
+        // record. The records between the two hold the body.
+        let records = usize::try_from(ATTACK_MS.div_ceil(FRAME_MS) - 1).expect("records");
         for _ in 0..records {
             let held = runner.step(&mut state, &frame(&[FORWARD], &[FLAIL], &engine));
             assert_eq!(

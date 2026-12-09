@@ -4359,13 +4359,14 @@ mod tests {
             Driven::new(Some(lists), &[Armed::of(LIFE_STAFF, &[SMITE])])
         }
 
-        /// The tap of Q and the records over Smite's fragment and one past it, on the hand-made
-        /// `lists`: every read, with its time.
+        /// The tap of Q and the records over Smite's fragment and two past it (it plays out in
+        /// the record after the one that reaches its end), on the hand-made `lists`: every read,
+        /// with its time.
         fn pressed_through(lists: Vec<AbilityList>) -> (Driven, Vec<(u64, Read)>) {
             let mut driven = staff(lists);
             let pressed = driven.read(&[Q]);
             let mut reads = vec![(driven.now_ms(), pressed)];
-            reads.extend(driven.idle_until(driven.now_ms() + SMITE_FRAGMENT_MS + TICK_MS));
+            reads.extend(driven.idle_until(driven.now_ms() + SMITE_FRAGMENT_MS + 2 * TICK_MS));
             (driven, reads)
         }
 
@@ -4389,10 +4390,10 @@ mod tests {
         }
 
         /// A pressed ability's action ends once, as its fragment ends: the ledger gives its
-        /// perform at the press and its `AfterPerformed` in the record that reaches the
-        /// fragment's end, its time counted from the start of the press record's frame
-        /// ([`fragment_start_ms`]), not before or after (the old test of the second interpreter:
-        /// `an_ability_ends_when_its_action_stops`).
+        /// perform at the press and its `AfterPerformed` in the record after the one that
+        /// reaches the fragment's end ([`FragmentRow::played_out`]), its time counted from the
+        /// start of the press record's frame ([`fragment_start_ms`]), not before or after (the
+        /// old test of the second interpreter: `an_ability_ends_when_its_action_stops`).
         #[test]
         fn a_pressed_ability_performs_at_its_press_and_ends_once_with_its_fragment() {
             let (driven, reads) = pressed_through(vec![smite_list()]);
@@ -4407,9 +4408,9 @@ mod tests {
             let [end_ms] = ends[..] else {
                 panic!("one end: {ends:?}");
             };
-            let done_ms = fragment_start_ms(pressed_ms) + SMITE_FRAGMENT_MS;
+            let played_out_ms = fragment_start_ms(pressed_ms) + SMITE_FRAGMENT_MS + TICK_MS;
             assert!(
-                (done_ms..done_ms + TICK_MS).contains(&end_ms),
+                (played_out_ms..played_out_ms + TICK_MS).contains(&end_ms),
                 "the end at {end_ms}, the fragment of {SMITE_FRAGMENT_MS} ms from the record at \
                  {pressed_ms}"
             );
@@ -4460,7 +4461,7 @@ mod tests {
                 driven.running()
             );
             let released_ms = driven.now_ms();
-            let after = driven.idle_until(released_ms + SMITE_FRAGMENT_MS + TICK_MS);
+            let after = driven.idle_until(released_ms + SMITE_FRAGMENT_MS + 2 * TICK_MS);
             let ends: Vec<u64> = after
                 .iter()
                 .filter(|(_, read)| ended(read))
@@ -4471,8 +4472,11 @@ mod tests {
                 1,
                 "the ability ends with the action it moved on to: {ends:?}"
             );
-            let done_ms = fragment_start_ms(released_ms) + SMITE_FRAGMENT_MS;
-            assert!((done_ms..done_ms + TICK_MS).contains(&ends[0]), "{ends:?}");
+            let played_out_ms = fragment_start_ms(released_ms) + SMITE_FRAGMENT_MS + TICK_MS;
+            assert!(
+                (played_out_ms..played_out_ms + TICK_MS).contains(&ends[0]),
+                "{ends:?}"
+            );
         }
 
         /// The Smite list whose start fragment has two entries, as the bow's ready fragment has
@@ -6519,11 +6523,13 @@ mod tests {
                     self.record_from(frame_start_ms + fragment_ms)
                 }
 
-                /// The time of the first record in which a fragment that started in the record at
-                /// `start_ms` has played `fragment_ms` ([`LiveRun::record_reaching`]).
-                fn fragment_reaches(&self, start_ms: u64, fragment_ms: u64) -> Option<u64> {
+                /// The time of the record in which an action's fragment that started in the record
+                /// at `start_ms` and lasts `fragment_ms` is done: the record after the first one
+                /// that reaches its end ([`LiveRun::record_reaching`]), as the runner reads an
+                /// action's fragment time at the start of the record (`FragmentEnd::Passed`).
+                fn fragment_done_at(&self, start_ms: u64, fragment_ms: u64) -> Option<u64> {
                     self.record_reaching(start_ms, fragment_ms)
-                        .map(|record| self.times[record])
+                        .and_then(|record| self.times.get(record + 1).copied())
                 }
 
                 /// The casts of the rain that the shots make: for each start of the rain's
@@ -6724,7 +6730,7 @@ mod tests {
                     live.rain_casts_of_the_shots(),
                     "the shot casts the rain at its marker"
                 );
-                let shot_end = live.fragment_reaches(shot, live.rain_shot_ms);
+                let shot_end = live.fragment_done_at(shot, live.rain_shot_ms);
                 assert_eq!(
                     live.performs_of(RAIN_OF_ARROWS, false),
                     Vec::from_iter(shot_end),
@@ -6784,7 +6790,7 @@ mod tests {
                 let ends = live.performs_of(RAIN_OF_ARROWS, false);
                 assert_eq!(ends.len(), 1, "{ends:?}");
                 let shot_end = live
-                    .fragment_reaches(rain_cooldowns[0], live.rain_shot_ms)
+                    .fragment_done_at(rain_cooldowns[0], live.rain_shot_ms)
                     .expect("the shot's end");
                 assert!(
                     ends[0] >= shot_end,
@@ -7583,6 +7589,83 @@ mod tests {
                                 "{device:?} {tags:?} heavy {heavy}: one hit: {landed:?}"
                             );
                         }
+                    }
+                }
+            }
+
+            /// A staff's heavy cast held from its press plays out, its upper layer rests one record,
+            /// and the held key's charge starts in the next, with no light cast between, with
+            /// keyboard and controller. Observed (patched client traces 2026-12-09, the key held):
+            /// the life staff's heavy cast (1,230 ms) rested 37 records after its start, the fire
+            /// staff's (1,100 ms) 33, and the client's next `Attack_Start_Charge_Upperbody` came a
+            /// record later. Ours started the charge in the cast's last record (the life staff's
+            /// one record early as well); the client took over, lost the held key for a record
+            /// and cast a light attack between the heavies.
+            #[test]
+            fn a_held_staff_key_rests_a_record_after_each_heavy_cast_and_casts_no_light() {
+                const HEAVY: &str = "Magic_Staff_Cast_Primary_C2";
+                const LIGHT: &str = "Magic_Staff_Cast_Primary_C1";
+                const CHARGE: &str = "Attack_Start_Charge_Upperbody";
+                /// The upper layer.
+                const UPPER: u8 = 1;
+                /// Two heavy casts and their charges.
+                const HOLD_RECORDS: usize = 150;
+                /// The client's records of each heavy cast, its start record the first.
+                const LIFE_STAFF_CAST_RECORDS: usize = 37;
+                const FIRE_STAFF_CAST_RECORDS: usize = 33;
+                for device in [InputDevice::Keys, InputDevice::Pad] {
+                    for (weapon, cast_records) in [
+                        (LIFE_STAFF, LIFE_STAFF_CAST_RECORDS),
+                        (FIRE_STAFF, FIRE_STAFF_CAST_RECORDS),
+                    ] {
+                        let tags = weapon.tags;
+                        let mut driven = Driven::new(RETAIL, &[Armed::of(weapon, &[])]);
+                        driven.device = device;
+                        driven.frame_s = CLIENT_FRAME_S;
+                        driven.press(CLICK, None);
+                        let mut upper = Vec::new();
+                        for _ in 0..HOLD_RECORDS {
+                            driven.read(&[]);
+                            let play = driven
+                                .player()
+                                .slayer
+                                .cage_plays()
+                                .iter()
+                                .find(|play| play.layer == UPPER)
+                                .map(|play| play.fragment.clone())
+                                .unwrap_or_default();
+                            upper.push(play);
+                        }
+                        assert!(
+                            !upper.iter().any(|fragment| fragment == LIGHT),
+                            "{device:?} {tags:?}: no light cast while held: {upper:?}"
+                        );
+                        let heavy_starts: Vec<usize> = (1..upper.len())
+                            .filter(|&at| upper[at] == HEAVY && upper[at - 1] != HEAVY)
+                            .collect();
+                        assert!(
+                            heavy_starts.len() >= 2,
+                            "{device:?} {tags:?}: two heavy casts: {upper:?}"
+                        );
+                        let start = heavy_starts[0];
+                        let rest = start + cast_records;
+                        assert_eq!(
+                            upper[start..rest]
+                                .iter()
+                                .filter(|fragment| *fragment == HEAVY)
+                                .count(),
+                            cast_records,
+                            "{device:?} {tags:?}: the heavy cast plays {cast_records} records"
+                        );
+                        assert_eq!(
+                            upper[rest], "",
+                            "{device:?} {tags:?}: the upper layer rests a record"
+                        );
+                        assert_eq!(
+                            upper[rest + 1],
+                            CHARGE,
+                            "{device:?} {tags:?}: the held key's charge starts after the rest"
+                        );
                     }
                 }
             }
