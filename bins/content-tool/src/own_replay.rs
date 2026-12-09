@@ -4,10 +4,10 @@
 //! [`sim::camera`]) over the level's ground, and compares the body with retail's own place.
 //!
 //! Retail's server runs the client's own character controller, so its own place is where the
-//! client stands. The client corrects its own prediction toward the server's own place when the
-//! two differ by more than its correction threshold, and snaps past the full-correction distance
-//! (the patched client: [`CorrectionLimits::PATCHED`], 0.5 m and 1.0 m). So the share of
-//! compared places past those distances is how often our server pulls the patched client.
+//! client stands. The share of compared places past [`MEASURE_GAP_M`] is the replay's own measure
+//! of the gap (not a client limit: the retail client corrects past
+//! [`CorrectionLimits::RETAIL`]); the share past the retail full-correction distance is how often
+//! our server would snap the client.
 //!
 //! Open-loop: a server move of retail (a step of more than [`SERVER_MOVE_M`] between two own
 //! places) puts the body at retail's new place, as the sim does with its own moves.
@@ -31,6 +31,9 @@ use nw_world::WorldFile;
 use crate::ai_trace::{MobTrace, MountSample, PlayerSample, trace_ledger};
 use crate::ftue_entities::read_ledger;
 
+/// The replay's own gap measure, m: the share of compared places past it is held under each
+/// ledger's cap, the caps of 2026-09-24 measured at this distance. Not a client limit.
+pub const MEASURE_GAP_M: f32 = 0.5;
 /// A step of retail's own place longer than this between two states is a server move, m (the
 /// fastest own movement, a mount's sprint, covers well under it in one state).
 pub const SERVER_MOVE_M: f32 = 8.0;
@@ -76,10 +79,9 @@ pub struct ReplaySummary {
     pub horizontal_m: [f32; 3],
     /// Height error (absolute), m: median, 90th and 99th percentile.
     pub height_m: [f32; 3],
-    /// Share of places whose distance (3D) passes the patched client's correction threshold
-    /// ([`CorrectionLimits::PATCHED`]).
-    pub corrected_share: f32,
-    /// Share of places whose distance (3D) passes its full-correction distance.
+    /// Share of places whose distance (3D) passes [`MEASURE_GAP_M`].
+    pub past_measure_share: f32,
+    /// Share of places whose distance (3D) passes the retail client's full-correction distance.
     pub snapped_share: f32,
     /// Share of places whose record's camera gave nothing.
     pub no_camera_share: f32,
@@ -742,8 +744,8 @@ pub fn summarize(compared: &[Compared], server_moves: usize) -> ReplaySummary {
                 .map(|place| place.height_m().abs())
                 .collect(),
         ),
-        corrected_share: share(CorrectionLimits::PATCHED.threshold_m),
-        snapped_share: share(CorrectionLimits::PATCHED.full_m),
+        past_measure_share: share(MEASURE_GAP_M),
+        snapped_share: share(CorrectionLimits::RETAIL.full_m),
         no_camera_share: compared.iter().filter(|place| !place.camera).count() as f32
             / compared.len().max(1) as f32,
     }
@@ -850,7 +852,7 @@ mod tests {
         ("open world", |at| at.x >= TUTORIAL_WEST_OF_M),
     ];
     /// The retail captures of the tutorial (a new character, ship to beach), each with the most
-    /// share of its places the replay may pull the client in each of [`PARTS`] (the result of
+    /// share of its places the replay may have past [`MEASURE_GAP_M`] in each of [`PARTS`] (the result of
     /// 2026-09-24 plus 0.02; `None`: the run has no such part). Lower one when a change brings
     /// the share down; a change that passes one is a step back.
     const LEDGERS: [(&str, [Option<f32>; 3]); 2] = [
@@ -1020,7 +1022,8 @@ mod tests {
     #[test]
     fn the_tutorial_own_movement_replays_against_retail() {
         let (ground, sea) = level_ground(&repo_layout(), TUTORIAL_LEVEL);
-        for ((ledger, most_corrected), sword_until_ms) in LEDGERS.into_iter().zip(SWORD_UNTIL_MS) {
+        for ((ledger, most_past_measure), sword_until_ms) in LEDGERS.into_iter().zip(SWORD_UNTIL_MS)
+        {
             let Run {
                 retail, records, ..
             } = run_of(ledger, sword_until_ms);
@@ -1041,7 +1044,7 @@ mod tests {
                 let window_summary = summarize(window, 0);
                 let first = window[0];
                 println!(
-                    "  {:>4} s at ({:.0}, {:.0}, {:.1}): h {:.2}/{:.2} m, z {:.2} m, corrected {:.0}%",
+                    "  {:>4} s at ({:.0}, {:.0}, {:.1}): h {:.2}/{:.2} m, z {:.2} m, past the measure gap {:.0}%",
                     first.time_ms / MS_PER_SECOND,
                     first.retail.x,
                     first.retail.y,
@@ -1049,10 +1052,10 @@ mod tests {
                     window_summary.horizontal_m[0],
                     window_summary.horizontal_m[1],
                     window_summary.height_m[0],
-                    window_summary.corrected_share * PERCENT
+                    window_summary.past_measure_share * PERCENT
                 );
             }
-            for ((part, bounds), most) in PARTS.into_iter().zip(most_corrected) {
+            for ((part, bounds), most) in PARTS.into_iter().zip(most_past_measure) {
                 let inside: Vec<Compared> = compared
                     .iter()
                     .filter(|place| bounds(place.retail))
@@ -1062,9 +1065,9 @@ mod tests {
                 println!("  {part}: {part_summary:?}");
                 if let Some(most) = most {
                     assert!(
-                        part_summary.corrected_share <= most,
-                        "{ledger}, {part}: {} of the places pull the client (at most {most})",
-                        part_summary.corrected_share
+                        part_summary.past_measure_share <= most,
+                        "{ledger}, {part}: {} of the places are past the measure gap (at most {most})",
+                        part_summary.past_measure_share
                     );
                 }
             }

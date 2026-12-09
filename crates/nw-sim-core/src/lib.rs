@@ -54,4 +54,4 @@ pub use new_player::{
 };
 pub use steering::{Mover, Steering, turn_toward, yaw_gap, yaw_toward};
 pub use tick::{DueTicks, TICKS_PER_SECOND, TickClock};
-pub use tracking::{PullGap, PullLog, TrackInput, Tracked, TrackedBody, pull_gap};
+pub use tracking::{PullGap, PullLog, TrackInput, Tracked, TrackedBody, at_rest, pull_gap};

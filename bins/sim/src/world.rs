@@ -54,7 +54,7 @@ use nw_sim_core::equip_load::EQUIP_LOAD_SLOTS;
 use nw_sim_core::{
     AmongCharacters, CellBounds, CellGrid, CellOwners, Dice, Footing, Ground, GroundCheck, Health,
     Interest, LevelGround, MobState, Motion, MotionState, MoveLimits, MoveRefusal, Position,
-    PullLog, Seen, SpatialGrid, StartBeach, TrackedBody, at_tutorial_exit, pull_gap,
+    PullLog, Seen, SpatialGrid, StartBeach, TrackedBody, at_rest, at_tutorial_exit, pull_gap,
 };
 use nw_world::collision_index::CollisionIndex;
 use thiserror::Error;
@@ -2935,13 +2935,14 @@ impl SimWorld {
                 "input record"
             );
             // Where the server's body and its client's most likely place (the camera's body,
-            // as evidence) part by more than the server's pull log limit
-            // ([`nw_sim_core::tracking::PULL_FROM_M`]), the server's own place pulls the client:
+            // as evidence) part by a gap the retail client corrects
+            // ([`nw_sim_core::tracking::pull_gap`]), the server's own place pulls the client:
             // one line a second per player, the probe of a gap between
             // the server's movement and the client's (its keys, its slayer state, the floors
             // under both bodies and the wall between them).
+            let resting = at_rest(player.tracked.velocity(), tracked.on_floor);
             if let Some(client_at) = tracked.camera_body
-                && let Some(gap) = pull_gap(tracked.position, client_at)
+                && let Some(gap) = pull_gap(tracked.position, client_at, resting)
                 && let Some(left_out) = player.pull_log.pulled(now_ms)
             {
                 let (slayer_state, slayer_s) = player.slayer.played();
@@ -2954,6 +2955,7 @@ impl SimWorld {
                     client = ?client_at,
                     horizontal_m = gap.horizontal_m,
                     height_m = gap.height_m,
+                    resting,
                     left_out,
                     forward = intent.forward,
                     right = intent.right,

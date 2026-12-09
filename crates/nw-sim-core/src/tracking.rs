@@ -1365,10 +1365,9 @@ impl TrackedBody {
     }
 }
 
-/// How far the server's body may stand from its client's before the server logs a pull of the
-/// client, m: the patched client's correction threshold ([`CorrectionLimits::PATCHED`]). It is
-/// the server's own log limit (retail: [`CorrectionLimits::RETAIL`]).
-pub const PULL_FROM_M: f32 = CorrectionLimits::PATCHED.threshold_m;
+/// The speed below which the server's body counts as at rest for the client's idle correction
+/// limits, m/s. Own rule: the client's own small speed limit (`DAT_14a310fd0`) is Unknown.
+pub const REST_SPEED_MPS: f32 = 0.01;
 /// The least time between two pull lines of one player, ms (our choice: one line a second shows
 /// each pull and its length without a line for each of its 30 records).
 pub const PULL_LOG_EVERY_MS: u64 = 1_000;
@@ -1389,14 +1388,23 @@ impl PullGap {
     }
 }
 
+/// Whether a body moving at `velocity` (ground plane, m/s) counts as at rest: on a floor and
+/// slower than [`REST_SPEED_MPS`].
+pub fn at_rest(velocity: [f32; 2], on_floor: bool) -> bool {
+    on_floor && velocity[0].hypot(velocity[1]) < REST_SPEED_MPS
+}
+
 /// The gap from the server's body at `server` to its client's at `client`, when the server's
-/// own place pulls the client: the two stand more than [`PULL_FROM_M`] apart.
-pub fn pull_gap(server: Position, client: Position) -> Option<PullGap> {
+/// own place pulls the retail client ([`CorrectionLimits::RETAIL`]); `at_rest`: the body is at
+/// rest on the ground ([`at_rest`]).
+pub fn pull_gap(server: Position, client: Position, at_rest: bool) -> Option<PullGap> {
     let gap = PullGap {
         horizontal_m: server.horizontal_distance(client),
         height_m: server.z - client.z,
     };
-    (gap.distance_m() > PULL_FROM_M).then_some(gap)
+    CorrectionLimits::RETAIL
+        .corrects(gap.horizontal_m, gap.height_m, at_rest)
+        .then_some(gap)
 }
 
 /// When one player's pulls are written down: at most one line each [`PULL_LOG_EVERY_MS`].
@@ -1693,7 +1701,7 @@ mod tests {
         assert!(!tracked.resynced, "{tracked:?}");
         let seen = tracked.camera_body.expect("the camera's body");
         assert!(seen.horizontal_distance(client) < 0.1, "{seen:?}");
-        let gap = pull_gap(tracked.position, seen).expect("a pull");
+        let gap = pull_gap(tracked.position, seen, tracked.on_floor).expect("a pull");
         assert!((gap.horizontal_m - GAP_M).abs() < 0.1, "{gap:?}");
     }
 
@@ -1728,22 +1736,35 @@ mod tests {
     }
 
     #[test]
-    fn a_pull_is_a_gap_past_the_correction_distance() {
+    fn a_pull_is_a_gap_the_retail_client_corrects() {
         let server = start();
         let near = Position {
-            x: server.x + 0.3,
-            z: server.z + 0.3,
+            x: server.x + 0.2,
+            z: server.z + 0.2,
             ..server
         };
-        assert_eq!(pull_gap(server, near), None, "0.42 m");
+        assert_eq!(
+            pull_gap(server, near, true),
+            None,
+            "at rest, within the idle limits"
+        );
+        let gap = pull_gap(server, near, false).expect("moving: past 0.01 m");
+        assert!((gap.horizontal_m - 0.2).abs() < CLOSE && (gap.height_m + 0.2).abs() < CLOSE);
         let far = Position {
             x: server.x + 0.4,
-            z: server.z + 0.4,
             ..server
         };
-        let gap = pull_gap(server, far).expect("0.57 m");
-        assert!((gap.horizontal_m - 0.4).abs() < CLOSE && (gap.height_m + 0.4).abs() < CLOSE);
-        assert!(gap.distance_m() > PULL_FROM_M);
+        assert!(
+            pull_gap(server, far, true).is_some(),
+            "at rest, past the idle limit"
+        );
+    }
+
+    #[test]
+    fn a_body_is_at_rest_on_a_floor_below_the_rest_speed() {
+        assert!(at_rest([0.0, 0.0], true));
+        assert!(!at_rest([0.0, 0.0], false), "in the air");
+        assert!(!at_rest([0.0, 1.0], true), "walking");
     }
 
     #[test]

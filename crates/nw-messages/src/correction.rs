@@ -24,8 +24,8 @@ pub struct CorrectionLimits {
 }
 
 impl CorrectionLimits {
-    /// The retail client's limits. A client patched by `scripts/patch-client.py` has looser
-    /// ones; a test checks against these, the strictest.
+    /// The retail client's limits. The client patch (`scripts/patch-client.py`) leaves them as
+    /// they are.
     pub const RETAIL: Self = Self {
         threshold_m: 0.01,
         idle_horizontal_m: 0.3,
@@ -35,12 +35,44 @@ impl CorrectionLimits {
         max_missed_states: 5,
     };
 
-    /// The limits of the client patched by `scripts/patch-client.py` (`CORRECTION_LIMIT_M`, since
-    /// 2026-12-01): the correction threshold and the idle horizontal threshold raised to 0.5 m,
-    /// the others retail's.
-    pub const PATCHED: Self = Self {
-        threshold_m: 0.5,
-        idle_horizontal_m: 0.5,
-        ..Self::RETAIL
-    };
+    /// Whether the client corrects its own place toward the server's own place across a gap of
+    /// `horizontal_m` on the ground plane and `height_m` in height (Observed, `FUN_144870090`):
+    /// at rest on the ground (`at_rest`), not while the gap is within both idle limits; else past
+    /// the correction threshold.
+    pub fn corrects(&self, horizontal_m: f32, height_m: f32, at_rest: bool) -> bool {
+        let within_idle =
+            horizontal_m <= self.idle_horizontal_m && height_m.abs() <= self.idle_vertical_m;
+        !(at_rest && within_idle) && horizontal_m.hypot(height_m) > self.threshold_m
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LIMITS: CorrectionLimits = CorrectionLimits::RETAIL;
+
+    #[test]
+    fn a_moving_client_corrects_past_one_centimetre() {
+        assert!(!LIMITS.corrects(0.005, 0.005, false), "0.007 m");
+        assert!(LIMITS.corrects(0.02, 0.0, false), "0.02 m");
+        assert!(LIMITS.corrects(0.0, -0.02, false), "0.02 m below");
+    }
+
+    #[test]
+    fn a_client_at_rest_keeps_a_gap_within_its_idle_limits() {
+        assert!(!LIMITS.corrects(0.25, 0.4, true), "within both idle limits");
+        assert!(
+            LIMITS.corrects(0.25, 0.4, false),
+            "the same gap while moving"
+        );
+        assert!(
+            LIMITS.corrects(0.35, 0.0, true),
+            "past the idle horizontal limit"
+        );
+        assert!(
+            LIMITS.corrects(0.0, -0.6, true),
+            "past the idle vertical limit"
+        );
+    }
 }

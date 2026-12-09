@@ -464,8 +464,7 @@ fn place_difference(
          {height_m:.METRE_DIGITS$} m)",
         distance_m(left, right)
     );
-    let limits = CorrectionLimits::RETAIL;
-    if ground_m <= limits.idle_horizontal_m && height_m <= limits.idle_vertical_m {
+    if !CorrectionLimits::RETAIL.corrects(ground_m, height_m, true) {
         out.notes
             .push(format!("{gap}: within the retail client's rest limits"));
     } else {
