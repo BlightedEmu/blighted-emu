@@ -109,7 +109,7 @@ struct Verb {
 }
 
 /// Every command, in the order of `!help`.
-const VERBS: [Verb; 36] = [
+const VERBS: [Verb; 37] = [
     Verb {
         name: "help",
         usage: "!help",
@@ -424,6 +424,15 @@ const VERBS: [Verb; 36] = [
         },
     },
     Verb {
+        name: "echo",
+        usage: "!echo <text>",
+        read: |words| {
+            (!words.is_empty()).then(|| Command::Echo {
+                text: words.join(" "),
+            })
+        },
+    },
+    Verb {
         name: "events",
         usage: "!events",
         read: |words| words.is_empty().then_some(Command::Events),
@@ -570,6 +579,10 @@ enum Command {
         count: u32,
     },
     Despawn,
+    /// Answers with `text` and changes nothing: a mark a bot that reads the chat panel finds.
+    Echo {
+        text: String,
+    },
     StartEvent {
         event: String,
     },
@@ -1222,6 +1235,7 @@ impl SimWorld {
             Command::StopEvent { event } => {
                 self.answer_of(&AdminAction::StopEvent { event }, now_ms)
             }
+            Command::Echo { text } => vec![text],
             Command::Events => self.answer_of(&AdminAction::ListEvents, now_ms),
             Command::QuestState { target, objective } => match self.gm_target(&target, number) {
                 Some(entity) => self.quest_state_lines(entity, &objective),
@@ -1631,6 +1645,19 @@ pub(super) mod tests {
         assert!(lines.iter().all(|line| {
             line.channel == ChatChannel::System.wire() && line.sender_name.is_empty()
         }));
+    }
+
+    #[test]
+    fn echo_answers_its_text_and_needs_some() {
+        let mut world = world();
+        assert_eq!(
+            chat(&mut world, GM, "!echo  mark-0042   two"),
+            Some(GmChat::Answered)
+        );
+        let lines = answers(&mut world, GM);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].body, "mark-0042 two");
+        assert_eq!(read("!echo"), Some(Err("Usage: !echo <text>".to_owned())));
     }
 
     #[test]

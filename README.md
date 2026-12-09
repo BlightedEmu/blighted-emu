@@ -651,6 +651,7 @@ The client has no menu or console command for its GM calls, so a game master typ
 |---|---|
 | `!help` | Lists the commands |
 | `!where [player]` | Says x, y and z |
+| `!echo <text>` | Answers with the text and changes nothing; a bot that reads the chat panel uses it as a mark |
 | `!level <level> [player]` | Sets the level |
 | `!xp <amount> [player]` | Gives experience |
 | `!coins <amount> [player]` | Sets the coins |
