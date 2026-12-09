@@ -1963,22 +1963,11 @@ impl Character {
         }
     }
 
-    /// Puts it at `at`, keeping its motion (the camera check found it elsewhere in a jump).
-    pub const fn place(&mut self, at: Position) {
-        self.position = at;
-    }
-
-    /// Puts it on a floor at `at`, keeping its speed (the camera check found its floor).
+    /// Puts it on a floor at `at`, keeping its speed (an attack the server learns late takes
+    /// its records again from where they began, [`crate::TrackedBody`]).
     pub const fn land_at(&mut self, at: Position) {
         self.position = at;
         self.vertical = Vertical::Grounded;
-    }
-
-    /// Lowers its speed to at most `speed_mps` (the client's body went slower than the keys).
-    pub const fn slow_to(&mut self, speed_mps: f32) {
-        if speed_mps < self.speed_mps {
-            self.speed_mps = speed_mps;
-        }
     }
 
     /// Puts it at `at` standing on its floor (a server move: a spawn, a teleport, a push).
@@ -1989,12 +1978,6 @@ impl Character {
         self.dodge = None;
         self.landing = None;
         self.step_up = None;
-    }
-
-    /// Puts it at `at` falling, keeping its speed (the camera check found it past an edge).
-    pub const fn fall_from(&mut self, at: Position) {
-        self.position = at;
-        self.vertical = Vertical::Falling(0.0);
     }
 
     /// Puts it at `at` in the air: from there it falls to the floor it finds (a server move that

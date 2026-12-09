@@ -1552,7 +1552,6 @@ mod tests {
     }
 
     /// A retail replay: a 1 m terrain grid and the input records' keys with the retail places.
-    /// The records' camera columns are read past: the server never takes the body from them.
     struct Replay {
         x0: f32,
         y0: f32,
@@ -1586,15 +1585,15 @@ mod tests {
     }
 
     /// The replay of `text` (`testdata/*.txt`: a grid line, its heights, a start line, then one
-    /// line per record: frame_s yaw pitch, the camera's x y z, the keys forward back left right
-    /// jump walk_toggle, the boom key, action_started, then the retail place x y z or "-").
+    /// line per record: frame_s yaw, the keys forward back left right jump walk_toggle,
+    /// action_started, then the retail place x y z or "-").
     fn parse_replay(text: &str) -> Replay {
-        /// The record columns before the keys: frame_s, yaw, pitch and the camera's x y z.
-        const KEYS_FROM: usize = 6;
-        /// The key columns, the boom key included.
-        const KEY_COLUMNS: usize = 8;
+        /// The record columns before the keys: frame_s and yaw.
+        const KEYS_FROM: usize = 2;
+        /// The key columns, `action_started` last.
+        const KEY_COLUMNS: usize = 7;
         /// The column of `action_started` among the keys.
-        const ACTION_STARTED: usize = 7;
+        const ACTION_STARTED: usize = 6;
         let mut lines = text.lines().filter(|line| !line.starts_with('#'));
         let numbers = |line: &str| -> Vec<f32> {
             line.split_whitespace()

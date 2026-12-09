@@ -193,22 +193,15 @@ Query speed (one thread, 1,000,000 random queries near bodies, phase-1 file): op
   players and mobs on `LevelGround` (`crates/nw-sim-core/src/level_ground.rs`): the higher of
   the terrain and the structure floor; `Ground::blocked` is the terrain's or a solid on a line,
   too steep to stand on.
-- (History: the camera body is off since 2026-12-01; the player body comes from the slayer
-  engine, `crates/nw-sim-core/src/cage_runner.rs`. The camera rule below is no longer used for
-  players.)
-- `crates/nw-sim-core/src/tracking.rs`: the height is the level's floor; the camera's height
-  only picks which floor at the body's place (the highest one at most 1.3 m above the camera's
-  body), and is the height only where the level has neither height data nor a structure. In a
-  jump the body keeps its own height and the camera's pull-back moves it on the ground plane
-  (before this, a pull-back in a jump was lost: over the Fury Bay ledge gap the body flew on
-  0.58 m beside retail's place and fell into the gap).
+- The player body moves by its keys, the slayer engine's root motion
+  (`crates/nw-sim-core/src/cage_runner.rs`) and the level physics
+  (`crates/nw-sim-core/src/tracking.rs`); the camera never places it.
 - `crates/nw-sim-core/src/character.rs`: a body walks off edges and falls on any floor. A wall
   stops it only where a solid too steep to stand on still stands at the step-up's highest
   detection height (1.3 m) over its feet, a capsule radius ahead, and it slides along the wall
   (`stop_at_walls`, run-15 note 2026-09-22; a stop at the level's solids a step above the feet
   erred by 0.73 m against 0.22 m: the client's capsule steps onto low rocks and rails, and with
-  no wall at all run 15 walked the body into the 4 m block under the beach stair landing). The
-  camera check does not carry the body across such a wall either. The speed is along the slope: on the
+  no wall at all run 15 walked the body into the 4 m block under the beach stair landing). The speed is along the slope: on the
   terrain by the floor's rise in the record; on a structure by the rise across the player's
   capsule (`PLAYER_RADIUS_M` 0.41 ahead and behind) and only uphill (6.1).
 - The tutorial's asset entities (5.1).

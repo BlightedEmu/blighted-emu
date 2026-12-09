@@ -3204,11 +3204,11 @@ impl SimWorld {
     /// ([`start_attack_motion`]): its moves of that message are taken again with the motion,
     /// over the ground its body moves on (the level with the solids shown to it, the mobs'
     /// capsules), and the server's place takes the body's new place. With the aim `aim`, the
-    /// attack's `Homing` clip takes a body that is not from the camera to its target instead
+    /// attack's `Homing` clip takes the body to its target instead
     /// ([`homing_body`], [`nw_sim_core::TrackedBody::start_attack`]). Gives where the attack
     /// started; `None` for an attack that leaves the motion to the keys.
     ///
-    /// Observed (attack motion study 2026-11-21, `camerabody` fresh 1 s windows of the retail
+    /// Observed (attack motion study 2026-11-21, fresh 1 s key-only windows of the retail
     /// newchar tutorial and 11 open world ledgers): retail's place went a median 0.84 m in a
     /// standing swing's second, where the keys alone left the body standing; with the motion
     /// the keys-only body erred by 0.55/1.90 m (median/90th percentile) in the tutorial's
