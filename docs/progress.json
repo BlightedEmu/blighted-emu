@@ -893,6 +893,10 @@
               "proof": "none"
             },
             {
+              "check": "A jump into a ledge finds the climb along the keys, as the client does (2026-12-09, tests, also on the real level). The client looks for the climb along the way the keys ask for, takes the top 1 m ahead and the edge at that top. The server looked along its slide down the wall, so it missed the climb and the client was pulled back. Of the client's air climbs in a live play, the server now finds most at its own place; the rest come from a place gap before the climb.",
+              "proof": "tests"
+            },
+            {
               "check": "Not done: the zero lunges of some held great sword chains (no body or mob in the way).",
               "proof": "none"
             },
@@ -1313,11 +1317,15 @@
               "proof": "tests"
             },
             {
-              "check": "A jump goes to the fall about 1.5 s after it starts on retail (230 of 230); ours at 0.5 s: not done (the jump rows and their landing rule are not in the content yet).",
+              "check": "A jump shows its jump through an early fall and goes to the fall about 1.5 s after it starts, as retail (2026-12-09, tests). Retail own jumps went to the fall 1,516 to 1,551 ms after the start (230 of 230); the server sent the fall at about 0.5 s and took the client over to it.",
+              "proof": "tests"
+            },
+            {
+              "check": "Walking off an edge: ours starts the fall up to 7 records before the client; not done. Live 2026-12-09: the client body dropped from the edge at once, but its fall animation came up to 7 records later. The client's ground test sits in the closed physics library: Unknown.",
               "proof": "none"
             },
             {
-              "check": "Walking off an edge: ours starts the fall 1 to 4 records before the client; not done (no single retail rule found).",
+              "check": "Open: after a sprint stop, a move key plays one record of the strafe start before the sprint start on retail (most retail stops), and straight from the idle it plays the sprint start at once. The server plays the sprint start at once in both, so the client is taken over. Which speed the game's `MoveSpeed` test reads there is Unknown.",
               "proof": "none"
             },
             {
@@ -5813,6 +5821,7 @@
     }
   ],
   "nextSteps": [
+    "**Live check of the 2026-12-09 evening fixes (tests only):** jump into town ledges and walls with the forward key held, also at an angle (the climb must start as on the client, no pull back); jump off a high spot (the jump must show until the fall). Count the take-overs and pulls with the client trace on.",
     "**Live check of the 2026-12-09 night fixes (tests only):** hold the ice gauntlet heavy while strafing (no light after the heavy); musket and bow reload, ready and hip fire; lie on an inn bed and get up; read a note and talk with the weapon sheathed (it stays away); walk into a supply cart table and a deck rail (no clip); jump on a deck ramp. Count the take-overs and pulls with the client trace on.",
     "**Live check of the 2026-12-09 afternoon fixes (tests only):** walk into, around and through the Monarch's Bluffs trading post (no fall through the floor, no invisible wall, no walking through walls); press musket R, then shoot a mob (the shot must burn). Count the take-overs with the client trace on.",
     "**Live check of the 2026-12-09 held heavy fix (tests only):** hold the heavy attack with the life staff, fire staff, ice gauntlet and void gauntlet; no light cast may come between two heavies. Count the take-overs with the client trace on.",
@@ -6237,5 +6246,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-09",
-  "lastCommit": "b6a76650"
+  "lastCommit": "321e8f9c"
 }
