@@ -1271,6 +1271,10 @@
             {
               "check": "Open (live 2026-12-08, client trace): after the unstuck and a jump, the server holds a strafe while the client starts a sprint, about 30 take-overs. Cause not known yet.",
               "proof": "none"
+            },
+            {
+              "check": "The client patch leaves the client's own place correction limits at retail's: 0.01 m while moving, 0.3 m over the ground at rest (2026-12-09, tests). The 0.5 m limits of 2026-12-01 did not stop the cast and sheathe restarts and hid smaller gaps; they are gone. The server's `player pull` log line uses the retail rule, so every gap the retail client corrects shows.",
+              "proof": "tests"
             }
           ]
         },
@@ -5815,6 +5819,7 @@
     "**Anti-cheat, next steps.**\n\n- Deploy order: global migration 0011 and world migrations 0050 to 0052, then the sims, director and social service, then the admin site, then its `[staff]` config section.\n- Live check: use a teleporter, check in at an inn, open town storage and move items, respawn at a shrine, and fight as normal; each must still work.\n- Send a player report from the game client and look at it on the admin site staff page.\n- Test the flag score with bots on a bad connection."
   ],
   "done": [
+    "Retail correction limits back (2026-12-09, tests): the client patch no longer raises the client's own place correction limits to 0.5 m, and the server's pull log uses the retail client's rule (0.01 m while moving, 0.3 m at rest). Live traces from 2026-12-01 to 2026-12-09 come from a client with the 0.5 m limits.",
     "Night fixes (2026-12-08, tests): a held attack key no longer takes key-locked steps, the musket stance aim keeps its upper-body state, the unstuck kneel holds the body, a body in the air lands only near its feet, and the musket trap toss lands on open ground. The rain of arrows hits once in the game data; it has no damage over time.",
     "Retail bot (2026-12-08, tests and one live run): `retail-bot` sends a recorded retail play to our server as it was sent and judges our answers against retail's. The old test bot parts that followed the server's own movement, and the `sim live-replay` tool, are removed. Their scores are not proof.",
     "Game pad strafe (2026-12-08, tests): with the pad's strafe camera option on and a drawn weapon, the stick now strafes as the keys do, so a side sprint reversed after a short stop plays the sprint 180 turn.",
@@ -6125,5 +6130,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-09",
-  "lastCommit": "56c9d917"
+  "lastCommit": "78d9dcc5"
 }
