@@ -1563,8 +1563,13 @@ fn wall_ahead(
 /// search finds a structure's top a crack's width before its face, `CollisionIndex::floor_at`),
 /// when `free` (a floor within the plain step there) holds at the slide's end; else at `from`.
 /// With no face on the way the rise is a top beside the path that the floor search reads (the
-/// body passes a structure's corner): the body goes on to `to`, as before the slide. The height
-/// stays `from`'s. Observed (live 2026-12-03 17:33:04 UTC, a loot crate 0.50 m high, sim player
+/// body passes a structure's corner): the body goes on to `to`, as before the slide, when its
+/// capsule fits there ([`capsule_fits`]); else it stays at `from`: a top over the probe with
+/// open space under it, such as a table, holds the body's upper part. The height stays
+/// `from`'s. Observed (live 2026-12-09 17:12 UTC, an iron supply cart's table, top 0.77 m over
+/// the feet; client trace records 6748 to 6772): the client stopped at the table, while ours
+/// walked 1.13 m on under its top, pulled the client 0.92 m into it and then stepped onto a
+/// part of it. Observed (live 2026-12-03 17:33:04 UTC, a loot crate 0.50 m high, sim player
 /// record 8785): strafing into it with a side key alone, the client stayed on the ground and
 /// moved along the crate. Observed (rubber1 log 2026-12-03 18:56:17, sim record 2038): a body
 /// that passed a box 1.06 m high facing it stood with its feet at 44.97 m in the box, whose top
@@ -1578,7 +1583,12 @@ fn slide_off_rise(
 ) -> Position {
     let probe_z = from.z + (STEP_UP_M + rise) / 2.0;
     let Some(normal) = wall_ahead(ground, from, to, probe_z) else {
-        return to;
+        let feet = Position { z: from.z, ..to };
+        return if capsule_fits(ground, feet, CapsuleShape::Default) {
+            to
+        } else {
+            from
+        };
     };
     let step = [to.x - from.x, to.y - from.y];
     let into = (step[0] * normal[0] + step[1] * normal[1]).min(0.0);
@@ -5802,6 +5812,104 @@ mod tests {
                 );
                 assert!(at.y < FACE_Y, "{forward:?} stays out of the box: {at:?}");
             }
+        }
+    }
+
+    #[test]
+    fn a_table_top_too_high_to_step_up_stops_the_body_with_keyboard_and_controller() {
+        // Live 2026-12-09 17:12 UTC (an iron supply cart): a table top 0.77 m over the feet,
+        // with open space under it, stopped the client; ours walked on under it. A top from
+        // 0.70 to 0.77 m whose south edge runs along y = 3.
+        const UNDERSIDE_M: f32 = 0.70;
+        const TOP_M: f32 = 0.77;
+        const FACE_Y: f32 = 3.0;
+        let ground = blocks(&[Block {
+            face: [0.0, FACE_Y],
+            turn: 0.0,
+            half_width_m: WALL_HALF_WIDTH_M,
+            half_depth_m: WALL_HALF_DEPTH_M,
+            bottom_m: UNDERSIDE_M,
+            top_m: TOP_M,
+        }]);
+        for forward in devices(1, 0, |_| ()) {
+            let mut character = Character::new(origin());
+            for _ in 0..SETTLE {
+                character.step(forward, &ground, SEA);
+                let at = character.position();
+                assert!(
+                    at.z.abs() < CLOSE,
+                    "{forward:?} stays on the ground: {at:?}"
+                );
+                assert!(
+                    at.y < FACE_Y,
+                    "{forward:?} stays out from under the table: {at:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_jump_against_a_rail_over_a_deck_starts_from_the_deck_with_keyboard_and_controller() {
+        // Live 2026-12-09 17:12:44 UTC (player record 7312, a deck ramp 1.78 m over the
+        // terrain): our level reads a rail top 0.98 m over the feet across 0.17 m of the path,
+        // with the ramp under it and the ramp's edge 0.2 m past it. The client stayed on the ramp
+        // and its jump rose 0.87 m; ours walked on under the rail (its body held 109.84 m at
+        // records 7309 to 7311 over floors of 110.83 and 110.67 m), off the edge, and the jump
+        // key of 7312 found it falling. The rail's underside is Unknown: this one stands over the
+        // face probe, so the body meets no face, as ours met none.
+        const DECK_M: f32 = 1.78;
+        const RAIL_FACE_Y: f32 = 3.0;
+        const RAIL_DEPTH_M: f32 = 0.17;
+        const RAIL_UNDERSIDE_M: f32 = 0.70;
+        const RAIL_TOP_M: f32 = 0.98;
+        const DECK_PAST_RAIL_M: f32 = 0.2;
+        let deck_north_y = RAIL_FACE_Y + RAIL_DEPTH_M + DECK_PAST_RAIL_M;
+        let deck_south_y = -WALL_HALF_WIDTH_M;
+        let ground = blocks(&[
+            Block {
+                face: [0.0, deck_south_y],
+                turn: 0.0,
+                half_width_m: WALL_HALF_WIDTH_M,
+                half_depth_m: (deck_north_y - deck_south_y) / 2.0,
+                bottom_m: 0.0,
+                top_m: DECK_M,
+            },
+            Block {
+                face: [0.0, RAIL_FACE_Y],
+                turn: 0.0,
+                half_width_m: WALL_HALF_WIDTH_M,
+                half_depth_m: RAIL_DEPTH_M / 2.0,
+                bottom_m: DECK_M + RAIL_UNDERSIDE_M,
+                top_m: DECK_M + RAIL_TOP_M,
+            },
+        ]);
+        let on_the_deck = Position {
+            z: DECK_M,
+            ..origin()
+        };
+        for (forward, jump_press) in devices(1, 0, |_| ())
+            .into_iter()
+            .zip(devices(1, 0, |intent| intent.jump = true))
+        {
+            let mut character = Character::new(on_the_deck);
+            for _ in 0..SETTLE {
+                character.step(forward, &ground, SEA);
+                let at = character.position();
+                assert!(
+                    character.is_grounded() && (at.z - DECK_M).abs() < CLOSE,
+                    "{forward:?} stays on the deck: {at:?}"
+                );
+                assert!(
+                    at.y < RAIL_FACE_Y,
+                    "{forward:?} stays out from under the rail: {at:?}"
+                );
+            }
+            character.step(jump_press, &ground, SEA);
+            assert!(
+                character.is_jumping(),
+                "{jump_press:?} starts a jump from the deck: {:?}",
+                character.position()
+            );
         }
     }
 
