@@ -639,10 +639,10 @@ impl TrackedBody {
         self.character.set_traversal(traversal, clip);
     }
 
-    /// The direction of the body's motion (a unit vector in the ground plane): the way its
-    /// traversal detection looks ([`crate::traversal::TraversalFacts::ahead`]).
-    pub const fn heading(&self) -> [f32; 2] {
-        self.character.heading()
+    /// The way the body's traversal detection looks
+    /// ([`crate::traversal::TraversalFacts::ahead`], [`Character::traversal_way`]).
+    pub const fn traversal_way(&self) -> [f32; 2] {
+        self.character.traversal_way()
     }
 
     /// Its equip load category.

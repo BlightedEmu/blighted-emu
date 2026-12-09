@@ -1372,6 +1372,9 @@ pub struct Character {
     speed_mps: f32,
     /// The direction of its motion (a unit vector in the ground plane).
     heading: [f32; 2],
+    /// The direction its last record's motion went before a wall turned it: the way its
+    /// traversal detection looks ([`Character::traversal_way`]).
+    traversal_way: [f32; 2],
     walking: bool,
     vertical: Vertical,
     jump_held: bool,
@@ -1600,6 +1603,57 @@ fn slide_off_rise(
     if free(&slid) { slid } else { from }
 }
 
+/// Where a body at `from` stops whose step to `to` meets a floor `floor` that rises `rise` over
+/// its feet, a rise it does not step onto. A rise of the terrain is an obstacle the body stays
+/// out of: it keeps its place (VM 2026-11-30 05:46:18: a player climbing a slope at 8213.9
+/// 4979.8 stood 1.05 m under the terrain, 68.03, with no floor over the feet). A structure is
+/// one too: the body slides along its face, and passes a top beside its path that has no face
+/// on its way (the beach rocks; [`slide_off_rise`], with `free` its test of the slide's end).
+fn stay_out_of_rise(
+    ground: &(impl Ground + ?Sized),
+    from: Position,
+    to: Position,
+    (floor, rise): (f32, f32),
+    free: impl Fn(&Position) -> bool,
+) -> Position {
+    let terrain_rise = ground
+        .height_at(to.x, to.y)
+        .is_some_and(|terrain| (terrain - floor).abs() <= f32::EPSILON);
+    if terrain_rise {
+        Position {
+            x: from.x,
+            y: from.y,
+            ..to
+        }
+    } else {
+        slide_off_rise(ground, from, to, rise, free)
+    }
+}
+
+/// Where a body in the air at `from` stops whose step goes to `to`: a top more than the plain
+/// step [`STEP_UP_M`] over its feet there is the side of an obstacle, not a floor it reaches
+/// ([`Character::fly`]), and the body stays out of it as a walking body does
+/// ([`stay_out_of_rise`]). Observed (patched client trace, live 2026-12-09 20:39:37 UTC, records
+/// 6937 to 6949, a jump at a box 1.05 m high): the client's body met the box's side in the
+/// jump's fourth record and slid along it, while ours flew on into the box at the jump's speed
+/// for 9 records (1.1 m apart), mantled from inside it and took the client over; the wall test
+/// of [`stop_at_walls`] looks [`WALL_HEIGHT_M`] over the feet, above the box.
+fn stop_at_side_in_air(ground: &(impl Ground + ?Sized), from: Position, to: Position) -> Position {
+    let rise_at = |at: &Position| {
+        ground
+            .floor_at(at.x, at.y, from.z)
+            .map(|floor| (floor, floor - from.z))
+    };
+    match rise_at(&to) {
+        Some((floor, rise)) if rise > STEP_UP_M => {
+            stay_out_of_rise(ground, from, to, (floor, rise), |at| {
+                rise_at(at).is_none_or(|(_, rise)| rise <= STEP_UP_M)
+            })
+        }
+        _ => to,
+    }
+}
+
 /// Whether the automatic step-up takes a body at `from` that moves along `way` (a unit vector
 /// in the ground plane) onto the step whose edge is at `edge` and whose top stands at `top_m`
 /// (the client's step-up detection, `FUN_1441601e0`): its high cast is free
@@ -1723,6 +1777,7 @@ impl Character {
             position,
             speed_mps: 0.0,
             heading: [0.0, 1.0],
+            traversal_way: [0.0, 1.0],
             walking: false,
             vertical: Vertical::Grounded,
             jump_held: false,
@@ -1844,6 +1899,14 @@ impl Character {
     /// The direction of its motion (a unit vector in the ground plane).
     pub const fn heading(&self) -> [f32; 2] {
         self.heading
+    }
+
+    /// The way its traversal detection looks ([`TraversalFacts::ahead`]): its last record's
+    /// motion before a wall turned it into a slide. Observed: the client's detection reads the
+    /// controller's velocity (`FUN_1441651a0`), and live (2026-12-09, records 5419 and 7756) the
+    /// client mantled a ledge into the wall it slid along, where the slide's way held no ledge.
+    pub const fn traversal_way(&self) -> [f32; 2] {
+        self.traversal_way
     }
 
     /// How it holds itself.
@@ -2170,6 +2233,7 @@ impl Character {
             self.start_jump(intent.jump, blocked);
         }
         let start = self.position;
+        self.traversal_way = self.heading;
         let free = Position {
             x: start.x + self.heading[0] * distance,
             y: start.y + self.heading[1] * distance,
@@ -2227,11 +2291,13 @@ impl Character {
                 }
             }
             Vertical::Jumping(rise) => {
+                next = stop_at_side_in_air(ground, start, next);
                 self.vertical = self
                     .fly(&mut next, rise, GRAVITY_MPS2, dt_s, ground)
                     .map_or(Vertical::Grounded, Vertical::Jumping);
             }
             Vertical::Falling(rise) => {
+                next = stop_at_side_in_air(ground, start, next);
                 self.vertical = self
                     .fly(&mut next, rise, FALL_GRAVITY_MPS2, dt_s, ground)
                     .map_or(Vertical::Grounded, Vertical::Falling);
@@ -3238,8 +3304,10 @@ impl Character {
 
     /// Starts the climb of the traversal action `traversal` its runner started (with the vault
     /// clip `clip`) over the obstacle of that type ahead ([`TraversalFacts::ahead`] along
-    /// its way): the step-up's clip and kept speed, the mantle's even move onto the top, or the
-    /// vault's over it. No obstacle of that type ahead: no climb (the runner read the same facts
+    /// [`Character::traversal_way`], the way the climb then moves): the step-up's clip and kept
+    /// speed, the mantle's even move onto the top, or the vault's over it. Live 2026-12-09
+    /// (records 5424 to 5455): a vault that moved along a wall slide's way went beside the
+    /// ledge, stuck and fell; the client climbed straight in. No obstacle of that type ahead: no climb (the runner read the same facts
     /// before the body moved, so this holds only where the two were built apart).
     fn start_traversal(
         &mut self,
@@ -3249,7 +3317,8 @@ impl Character {
         ground: &(impl Ground + ?Sized),
     ) {
         let at = self.position;
-        let Some(ledge) = TraversalFacts::ahead(ground, at, self.heading).of(traversal) else {
+        let Some(ledge) = TraversalFacts::ahead(ground, at, self.traversal_way).of(traversal)
+        else {
             return;
         };
         let onto_top_m = ledge.face_m + PLAYER_RADIUS_M;
@@ -3280,7 +3349,7 @@ impl Character {
         self.vertical = Vertical::Grounded;
         self.step_up = Some(StepUp {
             climb,
-            direction: self.heading,
+            direction: self.traversal_way,
             from_m: at.z,
             rise_m: ledge.rise_m,
             kept_mps,
@@ -3454,20 +3523,7 @@ impl Character {
                 auto_step_up_holds(ground, start, self.heading, edge, top_m)
             });
         if !steps_up {
-            // A rise of the terrain is an obstacle the body stays out of: it keeps its place
-            // (VM 2026-11-30 05:46:18: a player climbing a slope at 8213.9 4979.8 stood 1.05 m
-            // under the terrain, 68.03, with no floor over the feet). A structure is one too:
-            // the body slides along its face, and passes a top beside its path that has no face
-            // on its way (the beach rocks).
-            let terrain_rise = ground
-                .height_at(next.x, next.y)
-                .is_some_and(|terrain| (terrain - floor).abs() <= f32::EPSILON);
-            if terrain_rise {
-                next.x = start.x;
-                next.y = start.y;
-            } else {
-                *next = slide_off_rise(ground, start, *next, rise, within_plain_step);
-            }
+            *next = stay_out_of_rise(ground, start, *next, (floor, rise), within_plain_step);
             return;
         }
         if -rise > STEP_DOWN_M {
@@ -3857,6 +3913,64 @@ mod tests {
         assert!(z < TOP_M - STEP_UP_M, "not on the top: {z}");
         let (rise, z) = over_the_stone(1.0);
         assert_eq!((rise, z), (None, TOP_M), "feet near the top land on it");
+    }
+
+    /// A body in the air that meets the side of a box lower than the wall test's height
+    /// ([`WALL_HEIGHT_M`]) stays out of it under its top: it stops when it jumps straight at it,
+    /// and slides along it when it jumps at it at a slant ([`stop_at_side_in_air`]). Live
+    /// 2026-12-09 (records 6937 to 6949): ours flew 1.1 m into a box 1.05 m high where the
+    /// client slid along its side.
+    #[test]
+    fn a_body_in_the_air_stays_out_of_a_box_lower_than_a_wall() {
+        const TOP_M: f32 = 1.05;
+        const FACE_X: f32 = 1.0;
+        /// A run start far enough back to reach full speed.
+        const START_X: f32 = -8.0;
+        /// The jump key goes down this far before the face.
+        const JUMP_LEAD_M: f32 = 1.2;
+        const RECORDS: usize = 90;
+        struct LowBox;
+        impl Ground for LowBox {
+            fn height_at(&self, _: f32, _: f32) -> Option<f32> {
+                Some(0.0)
+            }
+            fn floor_at(&self, x: f32, _: f32, z: f32) -> Option<f32> {
+                Some(if x >= FACE_X && TOP_M <= z + FLOOR_SEARCH_ABOVE_M {
+                    TOP_M
+                } else {
+                    0.0
+                })
+            }
+            fn wall(&self, from: Position, to: Position) -> Option<[f32; 2]> {
+                (from.z < TOP_M && from.x < FACE_X && to.x >= FACE_X).then_some([-1.0, 0.0])
+            }
+        }
+        for (forward, slides) in [(0, false), (1, true)] {
+            let mut character = Character::new(Position {
+                x: START_X,
+                ..origin()
+            });
+            let mut met_in_air = false;
+            let mut jumped = false;
+            for _ in 0..RECORDS {
+                let mut jump = input(forward, 1);
+                let before = character.position();
+                jump.intent.jump = !jumped && before.x >= FACE_X - JUMP_LEAD_M;
+                jumped |= jump.intent.jump;
+                character.step(jump, &LowBox, SEA);
+                let at = character.position();
+                if at.z < TOP_M - STEP_UP_M {
+                    assert!(at.x < FACE_X, "forward {forward}: in the box at {at:?}");
+                }
+                if character.is_lifted() && at.x > FACE_X - PLAYER_RADIUS_M {
+                    met_in_air = true;
+                    if slides {
+                        assert!(at.y > before.y, "slides along the side: {at:?}");
+                    }
+                }
+            }
+            assert!(met_in_air, "forward {forward}: the jump met the box");
+        }
     }
 
     #[test]
@@ -4593,7 +4707,11 @@ mod tests {
 
     /// Steps `character` through its traversal with `keys`; gives the seconds it took, the
     /// record that started it included (the climb moves in its start record).
-    fn traverse(character: &mut Character, keys: CharacterInput, ground: &BlockAhead) -> f32 {
+    fn traverse(
+        character: &mut Character,
+        keys: CharacterInput,
+        ground: &(impl Ground + ?Sized),
+    ) -> f32 {
         let mut seconds = DT;
         while character.is_stepping_up() {
             character.step(keys, ground, SEA);
@@ -5721,6 +5839,66 @@ mod tests {
         // A record moves at the speed of the record before, so the slide builds one record
         // later than the push into the face.
         assert!(at.x > 0.5, "it slid east along the face: {at:?}");
+    }
+
+    #[test]
+    fn a_body_sliding_along_a_ledge_looks_for_its_climb_along_its_keys() {
+        // Live 2026-12-09 20:38 and 20:40 UTC (records 5419 and 7756): the server's body met a ledge about
+        // 1.6 m high first and slid along it. Its detection looked along the slide and found no
+        // mantle; the client mantled into the face along its keys.
+        const LEDGE_M: f32 = 1.6;
+        const FACE_Y: f32 = 3.0;
+        /// The face turned 30 degrees.
+        const TURN: f32 = std::f32::consts::FRAC_PI_6;
+        const KEYS_WAY: [f32; 2] = [0.0, 1.0];
+        const RECORDS: usize = 90;
+        let ground = walled(LEDGE_M, FACE_Y, TURN);
+        let along = |way: [f32; 2], other: [f32; 2]| way[0] * other[0] + way[1] * other[1];
+        for forward in devices(1, 0, |_| ()) {
+            let mut character = Character::new(origin());
+            for _ in 0..RECORDS {
+                if character.wall_slid {
+                    break;
+                }
+                character.step(forward, &ground, SEA);
+            }
+            assert!(character.wall_slid, "{forward:?} slid along the face");
+            assert!(
+                along(character.heading(), KEYS_WAY) < 1.0 - CLOSE,
+                "{forward:?} moves along the face: {:?}",
+                character.heading()
+            );
+            assert!(
+                (along(character.traversal_way(), KEYS_WAY) - 1.0).abs() < CLOSE,
+                "{forward:?} looks along its keys: {:?}",
+                character.traversal_way()
+            );
+            let at = character.position();
+            assert!(
+                TraversalFacts::ahead(&ground, at, character.traversal_way())
+                    .mantle
+                    .is_some(),
+                "{forward:?} finds the ledge along its keys"
+            );
+            assert!(
+                TraversalFacts::ahead(&ground, at, character.heading())
+                    .mantle
+                    .is_none(),
+                "{forward:?} finds none along the slide"
+            );
+            character.set_traversal(Some(Traversal::Mantle), TraversalClip::MantleLow);
+            character.step(forward, &ground, SEA);
+            traverse(&mut character, forward, &ground);
+            let on_top = character.position();
+            assert!(
+                (on_top.z - LEDGE_M).abs() < CLOSE,
+                "{forward:?} on the top: {on_top:?}"
+            );
+            assert!(
+                (on_top.x - at.x).abs() < CLOSE && on_top.y > at.y,
+                "{forward:?} climbed along its keys: {at:?} to {on_top:?}"
+            );
+        }
     }
 
     #[test]

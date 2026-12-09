@@ -302,7 +302,7 @@ pub(super) fn step(
         traversal: TraversalFacts::ahead(
             ground,
             player.tracked.position(),
-            player.tracked.heading(),
+            player.tracked.traversal_way(),
         ),
         interaction_request: player.interaction,
     };
@@ -680,6 +680,8 @@ mod tests {
     /// moves into the wall's face (Observed: `FUN_14415f540` gives `FUN_144168a60` the face's
     /// normal, negated); along the body's own way one side sample fell in a 3.5 cm crack of the
     /// top, ours found no mantle and jumped (1207), then climbed a record late from the jump.
+    /// The top slopes up from the face: the mantle's top is the floor its cast down finds a
+    /// metre ahead (Observed: `FUN_14415f540`), 125.8 m there.
     #[cfg(feature = "local-data")]
     #[test]
     fn the_town_wall_a_player_climbed_live_holds_a_mantle() {
@@ -691,7 +693,7 @@ mod tests {
             z: 123.311_07,
         };
         const YAW: f32 = 3.124;
-        const WALL_TOP_M: f32 = 125.55;
+        const WALL_TOP_M: f32 = 125.8;
         const TOP_TOLERANCE_M: f32 = 0.05;
         let layout = nw_content::layout::repo_layout();
         let (ground, _) =
@@ -705,5 +707,57 @@ mod tests {
             (FEET.z + mantle.rise_m - WALL_TOP_M).abs() <= TOP_TOLERANCE_M,
             "the mantle's top is the wall's: {mantle:?}"
         );
+    }
+
+    /// Live 2026-12-09 (player record 5419 at 20:38:46 UTC, 7756 at 20:40:04 UTC): the server's
+    /// body met a ledge first and slid along it, and its detection looked along the slide. The
+    /// client mantled into the face along its keys; the server jumped and pulled it back down.
+    /// Along the keys each ledge holds a mantle, along the slide the first holds none.
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn the_ledges_a_player_mantled_live_while_the_server_slid_hold_a_mantle_along_the_keys() {
+        use nw_sim_core::movement::Position;
+        use nw_sim_core::traversal::TraversalFacts;
+        /// Server feet, the record's view yaw, and the slide's way (none: the slide ran along
+        /// the keys there).
+        const LEDGES: [(Position, f32, Option<[f32; 2]>); 2] = [
+            (
+                Position {
+                    x: 7_339.458_5,
+                    y: 3_777.312_7,
+                    z: 122.886_12,
+                },
+                3.099_564,
+                Some([-1.0, 0.0]),
+            ),
+            (
+                Position {
+                    x: 7_295.922,
+                    y: 3_746.883,
+                    z: 126.524_96,
+                },
+                -1.567_585,
+                None,
+            ),
+        ];
+        let layout = nw_content::layout::repo_layout();
+        let (ground, _) =
+            nw_sim_core::player_level_ground(&layout, nw_world::dungeon_scripts::OPEN_WORLD_LEVEL)
+                .expect("the open world");
+        for (feet, yaw, slide) in LEDGES {
+            let keys_way = [-yaw.sin(), yaw.cos()];
+            assert!(
+                TraversalFacts::ahead(&ground, feet, keys_way)
+                    .mantle
+                    .is_some(),
+                "{feet:?} holds a mantle along the keys"
+            );
+            if let Some(slide) = slide {
+                assert!(
+                    TraversalFacts::ahead(&ground, feet, slide).mantle.is_none(),
+                    "{feet:?} holds none along the slide"
+                );
+            }
+        }
     }
 }

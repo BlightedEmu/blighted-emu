@@ -78,6 +78,8 @@ const VAULT_MAX_LENGTH_M: f32 = 1.75;
 const VAULT_MAX_LANDING_DIFF_M: f32 = 0.2;
 /// How far along its way the controller looks for a mantle, m (`m_mantleDetectionRange` 1.0).
 const MANTLE_DETECTION_RANGE_M: f32 = 1.0;
+/// The radius of the mantle's ledge cast, m (`m_mantleLedgeCastRadius` 0.5).
+const MANTLE_LEDGE_CAST_RADIUS_M: f32 = 0.5;
 /// The lowest and highest top a mantle detects over the feet, m (`m_mantlingMinDetectionHeight`
 /// 1.2, `m_mantlingMaxDetectionHeight` 3.0).
 const MANTLE_MIN_HEIGHT_M: f32 = 1.2;
@@ -163,10 +165,11 @@ impl TraversalFacts {
     /// - a vault: the same heights and range, the high cast free, a top [`VAULT_MIN_LENGTH_M`] to
     ///   [`VAULT_MAX_LENGTH_M`] long, and a landing past it within [`VAULT_MAX_LANDING_DIFF_M`]
     ///   of the feet's height;
-    /// - a mantle: [`MANTLE_MIN_HEIGHT_M`] to [`MANTLE_MAX_HEIGHT_M`] within
-    ///   [`MANTLE_DETECTION_RANGE_M`], the top holds a body that moves into the face
+    /// - a mantle: the top its cast down finds [`MANTLE_DETECTION_RANGE_M`] ahead
+    ///   ([`mantle_top`]), its edge at that top ([`mantle_edge`]), and that top holds a body
+    ///   that moves into the face from that edge
     ///   (`m_checkMantleStandingSpace`; Observed: `FUN_14415f540` gives the standing space
-    ///   `FUN_144168a60` the face's normal, negated, as its way).
+    ///   `FUN_144168a60` the face's normal, negated, as its way, and the top's height).
     #[must_use]
     pub fn ahead(ground: &(impl Ground + ?Sized), feet: Position, way: [f32; 2]) -> Self {
         let Some((edge, rise_m, into_face)) = face_ahead(ground, feet, way) else {
@@ -191,10 +194,14 @@ impl TraversalFacts {
                 length_m: Some(length_m),
                 ..ledge
             });
-        let mantle = ((MANTLE_MIN_HEIGHT_M..=MANTLE_MAX_HEIGHT_M).contains(&rise_m)
-            && within(MANTLE_DETECTION_RANGE_M)
-            && top_holds_body(ground, edge, into_face, top_m))
-        .then_some(ledge);
+        let mantle = mantle_top(ground, feet, way).and_then(|top_m| {
+            let edge = mantle_edge(ground, feet, way, top_m)?;
+            top_holds_body(ground, edge, into_face, top_m).then(|| Ledge {
+                face_m: (edge.x - feet.x).hypot(edge.y - feet.y),
+                rise_m: top_m - feet.z,
+                length_m: None,
+            })
+        });
         Self {
             step_up,
             vault,
@@ -323,6 +330,69 @@ fn face_ahead(
     None
 }
 
+/// The top of a mantle ahead of a body whose feet stand at `feet` and whose way is `way`: the
+/// floor a cast down finds [`MANTLE_DETECTION_RANGE_M`] along the way, from
+/// [`MANTLE_MAX_HEIGHT_M`] and the sphere's buffer and radius over the feet down to
+/// [`MANTLE_MIN_HEIGHT_M`] and the sphere's radius over them. Observed (`FUN_14415f540`, the
+/// params `m_mantleDetectionRange` +0x40, `m_mantlingMinDetectionHeight` +0x44,
+/// `m_mantlingMaxDetectionHeight` +0x48): the client's cast runs from 3.28 m down to 1.34 m over
+/// the feet at the full range, and the ledge and its standing space take that hit's height.
+/// Live 2026-12-09 (record 5419): a ledge top that slopes up from 124.21 m at its edge to
+/// 124.66 m a metre ahead; measured from the edge, two standing space samples lay 0.43 and
+/// 0.48 m over the top and the server found no mantle where the client mantled.
+fn mantle_top(ground: &(impl Ground + ?Sized), feet: Position, way: [f32; 2]) -> Option<f32> {
+    let at = along(feet, way, MANTLE_DETECTION_RANGE_M);
+    let cast_to_m = feet.z + MANTLE_MIN_HEIGHT_M + TRAVERSAL_SPHERE_RADIUS_M;
+    mantle_floor(ground, feet, &at)
+        .filter(|top_m| (cast_to_m..=mantle_cast_from_m(feet)).contains(top_m))
+}
+
+/// The height over which the mantle's casts down start: [`MANTLE_MAX_HEIGHT_M`] and the
+/// sphere's buffer and radius over the feet `feet` (`FUN_14415f540`).
+fn mantle_cast_from_m(feet: Position) -> f32 {
+    feet.z + MANTLE_MAX_HEIGHT_M + TRAVERSAL_SPHERE_BUFFER_M + TRAVERSAL_SPHERE_RADIUS_M
+}
+
+/// The floor at `at` that a mantle's cast down from over the feet `feet` finds.
+fn mantle_floor(ground: &(impl Ground + ?Sized), feet: Position, at: &Position) -> Option<f32> {
+    ground.floor_at(at.x, at.y, mantle_cast_from_m(feet) - FLOOR_SEARCH_ABOVE_M)
+}
+
+/// The edge of a mantle's top at `top_m` ahead of the feet `feet` along `way`: the first place
+/// where the floor stands within [`MANTLE_LEDGE_CAST_RADIUS_M`] of the top (at the feet's
+/// height). Observed (`FUN_14415f540`): the client casts its ledge sphere at the top's height
+/// from behind the feet towards the top, and its standing space starts from that hit. Inferred:
+/// the sphere meets a face where the face stands within its radius of its middle; a straight
+/// face gives its own edge, a steep slope a place up the slope. Live 2026-12-09 (record 7756):
+/// a box step and a slope from 127.4 to 128.3 m under a 128.3 m top; from the slope's foot the
+/// standing space lay 0.9 m under the top, and the server found no mantle where the client
+/// mantled.
+fn mantle_edge(
+    ground: &(impl Ground + ?Sized),
+    feet: Position,
+    way: [f32; 2],
+    top_m: f32,
+) -> Option<Position> {
+    let reaches = |at: &Position| {
+        mantle_floor(ground, feet, at)
+            .is_some_and(|floor| floor >= top_m - MANTLE_LEDGE_CAST_RADIUS_M)
+    };
+    let samples = (MANTLE_DETECTION_RANGE_M / PROBE_STEP_M).ceil() as u16;
+    let mut before = feet;
+    for sample in 1..=samples {
+        let at = along(
+            feet,
+            way,
+            (f32::from(sample) * PROBE_STEP_M).min(MANTLE_DETECTION_RANGE_M),
+        );
+        if reaches(&at) {
+            return Some(edge_between(before, at, reaches));
+        }
+        before = at;
+    }
+    None
+}
+
 /// Whether the high cast of a body at `feet` along `way` is free: no solid of `ground` on it
 /// ([`STEP_UP_HIGH_CAST_M`] over the feet, [`STEP_UP_DETECTION_RANGE_M`] and the sphere's radius
 /// along the way).
@@ -444,6 +514,72 @@ mod tests {
         let length = vault.length_m.expect("its length");
         assert!((length - 0.3).abs() < CLOSE, "{length}");
         assert_eq!(facts.step_up, None, "the thin top holds no body");
+    }
+
+    /// A ledge whose face at [`BlockAhead::FACE_X`] stands `face_m` high and whose top then
+    /// rises evenly to `top_m` over `slope_m` east.
+    struct SlopedLedge {
+        face_m: f32,
+        top_m: f32,
+        slope_m: f32,
+    }
+
+    impl Ground for SlopedLedge {
+        fn height_at(&self, x: f32, _: f32) -> Option<f32> {
+            let into_m = x - BlockAhead::FACE_X;
+            Some(if into_m < 0.0 {
+                0.0
+            } else {
+                self.face_m + (self.top_m - self.face_m) * (into_m / self.slope_m).min(1.0)
+            })
+        }
+
+        fn wall(&self, from: Position, to: Position) -> Option<[f32; 2]> {
+            let face_top_m = self.height_at(to.x, to.y).unwrap_or_default();
+            (from.x < BlockAhead::FACE_X && to.x >= BlockAhead::FACE_X && from.z < face_top_m)
+                .then_some([-1.0, 0.0])
+        }
+    }
+
+    #[test]
+    fn a_mantle_takes_its_top_a_metre_ahead_and_its_edge_at_that_top() {
+        // Live 2026-12-09: records 5419 (a face 1.33 m high whose top rises 0.45 m over the
+        // first 0.3 m) and 7756 (in a jump, a step 0.9 m over the feet, then a slope to 1.8 m).
+        // The client mantled both; measured from the face's foot, the standing space lay too
+        // far under the top.
+        const TOP_M: f32 = 1.8;
+        let cases = [
+            (
+                SlopedLedge {
+                    face_m: 1.33,
+                    top_m: TOP_M,
+                    slope_m: 0.3,
+                },
+                0.5,
+            ),
+            (
+                SlopedLedge {
+                    face_m: 0.9,
+                    top_m: TOP_M,
+                    slope_m: 0.6,
+                },
+                0.4,
+            ),
+        ];
+        for (ledge, face_ahead_m) in cases {
+            let mantle =
+                TraversalFacts::ahead(&ledge, feet_at(BlockAhead::FACE_X - face_ahead_m), EAST)
+                    .mantle
+                    .expect("a mantle");
+            assert!(
+                (mantle.rise_m - TOP_M).abs() < CLOSE,
+                "the top a metre ahead: {mantle:?}"
+            );
+            assert!(
+                mantle.face_m >= face_ahead_m - CLOSE,
+                "the edge on the face or up its slope: {mantle:?}"
+            );
+        }
     }
 
     #[test]
