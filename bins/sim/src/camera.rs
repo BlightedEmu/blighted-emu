@@ -58,8 +58,8 @@ pub fn record_views(records: &[InputRecord]) -> Vec<RecordView> {
         .collect()
 }
 
-/// The movement input of `record` with its view `seen`; `None` without view angles (a client
-/// that sends only a point: the test client, the load-test bots). A game pad's stick runs the
+/// The movement input of `record` with its view `seen`; `None` without view angles (no view
+/// known yet: the record moves nothing). A game pad's stick runs the
 /// body where it points ([`Intent::toward_stick`]) unless `stick_strafes`: then the stick
 /// strafes as the direction keys do, facing the camera.
 pub fn track_input(

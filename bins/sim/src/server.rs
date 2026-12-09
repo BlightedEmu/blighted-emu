@@ -3621,7 +3621,7 @@ mod tests {
         client_message(connection, TIME_SYNC_REQUEST_TYPE_INDEX, writer.finish())
     }
 
-    /// A position-only input to `x`.
+    /// A position-only input to `x`: a test build of the sim puts the body there.
     fn move_to(connection: ConnectionRef, x: f32) -> SimInput {
         move_to_point(connection, [x, Y, Z])
     }

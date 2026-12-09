@@ -2505,9 +2505,10 @@ impl SimWorld {
     /// record's keys and holds it to the record's camera ([`nw_sim_core::TrackedBody`],
     /// [`crate::camera`]), then checks the place ([`Self::move_to`]). A record not newer than the
     /// last one read is an old copy. While the inventory camera holds the client's camera, the
-    /// records move nothing (retail held the player still). A client that sends no view angles
-    /// (the test client, the load-test bots, which number no records) moves the body to each of
-    /// its camera points. The places the bodies stand on are walked floors (where a push may go).
+    /// records move nothing (retail held the player still). A record with no view angles moves
+    /// nothing: the server never takes a body's place from the client. Only a test build moves a
+    /// body to the camera point of a point-only input. The places the
+    /// bodies stand on are walked floors (where a push may go).
     /// Gives the result and the place checked; `None` when no record was new or there is no such
     /// player.
     pub fn move_from_input(
@@ -2630,7 +2631,9 @@ impl SimWorld {
                     nw_sim_core::cage_runner::GAMEPAD_STRAFE_SETTING,
                 );
             let Some(mut input) = crate::camera::track_input(record, seen, stick_strafes) else {
-                // No view angles: the test client's point, with no counter (0 in every record).
+                // Test builds only: a point-only input (`ClientInputMsg::position`) puts the body
+                // at its camera point in one step (a test's handoff, border crossing or resume).
+                #[cfg(any(test, feature = "test-util"))]
                 if let Some(camera) = seen.camera {
                     read_any = true;
                     if !held {
@@ -12744,7 +12747,7 @@ mod tests {
 
     #[test]
     fn a_client_that_numbers_no_records_gets_numbers_on_the_clock() {
-        // The test client and the load-test bots send counter 0 and no view angles.
+        // A client that has numbered no record yet (counter 0, no view angles).
         let mut world = two_players();
         let a = connection(1);
         let spawned = NOW + OWN_CARD_DELAY_MS;
@@ -15554,7 +15557,7 @@ mod tests {
 
     /// The left stick pushed all the way forward (right, forward).
     const STICK_FORWARD: [f32; 2] = [0.0, 1.0];
-    /// The boom of the test clients' camera.
+    /// The boom of the tests' client camera.
     const TEST_BOOM_M: f32 = 4.0;
 
     /// Input record `counter` of a client whose controls are `controls` after its record
@@ -16340,9 +16343,9 @@ mod tests {
     }
 
     #[test]
-    fn a_client_without_view_angles_moves_to_each_of_its_points() {
-        // The test client and the load-test bots send one point per input and number no
-        // records (counter 0 in each).
+    fn a_point_only_input_moves_a_test_body_to_each_point() {
+        // A test build moves a body to the camera point of a point-only input (counter 0, no
+        // view angles); the live server moves nothing by it.
         let mut world = world();
         let a = connection(1);
         join(&mut world, 1, 0.0);

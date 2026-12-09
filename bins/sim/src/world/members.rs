@@ -759,9 +759,8 @@ fn members_hex(group: &BundleGroup) -> String {
     members.join(" ")
 }
 
-/// Milliseconds per own state number of a client that does not number its input records (the
-/// test client, the load-test bots): one per 33 ms, retail's pace (live capture 117010 to 117112
-/// ms).
+/// Milliseconds per own state number of a client that has numbered no input record yet: one per
+/// 33 ms, retail's pace (live capture 117010 to 117112 ms).
 pub(super) const OWN_STATE_MS: u64 = 33;
 
 /// A move of the client's own player by the server (retail moves the player into the water so):

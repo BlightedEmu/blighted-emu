@@ -1389,8 +1389,8 @@ const STATE_MASK: u64 = 0xffff;
 const SECOND_STATE_SHIFT: u32 = 16;
 
 impl ClientInputMsg {
-    /// An input with an empty head and one record that holds only `position`, as the test client
-    /// sends it.
+    /// An input with an empty head and one record that holds only `position` (a camera point and
+    /// no view): the live server moves nothing by it; a test build of the sim puts the body there.
     pub fn position(position: InputPosition) -> Self {
         Self {
             records: vec![InputRecord {
