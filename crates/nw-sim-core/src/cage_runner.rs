@@ -594,9 +594,11 @@ struct Running {
     /// ([`RunnerState::record_start_us`], [`Running::fragment_elapsed_ms`]).
     fragment_us: u64,
     /// The runner clock its layer state started at, microseconds: the start the client gets
-    /// ([`LayerPlay::started_ms`]). The record of its install or of its fragment switch, as its
-    /// fragment's; an action a transition clip asked for plays its fragment from the clip's
-    /// record and starts its state in the record after ([`TransitionAsk`]).
+    /// ([`LayerPlay::started_ms`]). The record of its install, or of a fragment switch that
+    /// changes its layer state: a switch in the same state keeps the start
+    /// ([`CageRunner::switch_fragment`]); an action a transition clip asked for plays its
+    /// fragment from the clip's record and starts its state in the record after
+    /// ([`TransitionAsk`]).
     layer_start_us: u64,
     /// How its fragment's end is read: a hit reaction's (`SetReactionFragment`) reaches it,
     /// every other passes it ([`FragmentEnd`]).
@@ -1997,14 +1999,21 @@ impl CageRunner {
         let running = &mut state.running[index];
         running.state_fragment.clone_from(&fragment);
         running.case_state = None;
+    /// Its layer start moves only when the switch changes its layer state. Observed (retail
+    /// captures, 2026-12-09): a fragment step in one state kept the layer start in 1,283 of
+    /// 1,283 matched steps (`Reload_Start` to `Reload_Finish` 896 of 896); the live client kept
+    /// it where ours sent a new one (2026-12-09 17:0x UTC, records 9636 and 10193).
         running.fragment_step = Self::fragment_cooldowns(self.action(running.entry), &fragment)
             .next()
             .is_some();
         running.fragment = fragment;
         running.fragment_us = started_us;
-        running.layer_start_us = started_us;
+        if self.slayer_state(running) != state_before {
+            running.layer_start_us = started_us;
+        }
         running.fragment_end = FragmentEnd::Passed;
         running.row = None;
+        let state_before = self.slayer_state(&state.running[index]);
         running.sequence = None;
         running.scopes = scopes;
         running.clips_ms = None;
@@ -4586,6 +4595,60 @@ mod tests {
         };
         let runner = runner_of(one_list(
             vec![performing],
+    /// A fragment switch in the same layer state keeps the layer start, and one into another
+    /// state starts it in the switch record ([`CageRunner::switch_fragment`]). Observed (retail
+    /// captures, 2026-12-09): `Firearm_Reload_Start` to `Firearm_Reload_Finish` kept the layer
+    /// start in 896 of 896 steps.
+    #[test]
+    fn a_fragment_switch_keeps_the_layer_start_only_in_the_same_state() {
+        const FINISH: &str = "Attack_Finish";
+        const OTHER: &str = "Attack_Other_State";
+        const RECORDS_BEFORE_SWITCH: usize = 3;
+        let attack = action(
+            ATTACK,
+            ATTACK,
+            Condition::Input(InputTest::named(ATTACK_KEY)),
+        );
+        let runner = CageRunner::new(
+            Arc::new(one_list(
+                vec![attack],
+                &[ATTACK],
+                vec![
+                    row(ATTACK, ATTACK_MS, false),
+                    row(FINISH, ATTACK_MS, false),
+                    row(OTHER, ATTACK_MS, false),
+                ],
+                Vec::new(),
+            )),
+            Arc::new(slayer()),
+            Arc::new(FragmentStates {
+                fragments: vec![
+                    body_state(ATTACK, ATTACK_STATE),
+                    body_state(FINISH, ATTACK_STATE),
+                    body_state(OTHER, IDLE_STATE),
+                ],
+            }),
+        );
+        let engine = NoEngine;
+        let mut state = RunnerState::default();
+        runner.step(&mut state, &frame(&[ATTACK_KEY], &[], &engine));
+        let installed_us = state.running[0].layer_start_us;
+        for _ in 0..RECORDS_BEFORE_SWITCH {
+            runner.step(&mut state, &frame(&[], &[], &engine));
+        }
+        runner.switch_fragment(&mut state, 0, FINISH.to_owned(), vec![FULL_BODY.to_owned()]);
+        assert_eq!(
+            state.running[0].layer_start_us, installed_us,
+            "a switch in the same state keeps the start"
+        );
+        runner.switch_fragment(&mut state, 0, OTHER.to_owned(), vec![FULL_BODY.to_owned()]);
+        assert_eq!(
+            state.running[0].layer_start_us, state.record_start_us,
+            "a switch into another state starts it in the switch record"
+        );
+        assert_ne!(state.record_start_us, installed_us);
+    }
+
             &[ATTACK],
             vec![row(ATTACK, ATTACK_MS, false)],
             Vec::new(),
