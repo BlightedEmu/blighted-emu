@@ -8,21 +8,23 @@
 //! (live 2026-11-09). Observed in 932 retail cards of 13 settlements: the card, the buildable
 //! controller (component 1), the place (2), the ownership (3), the trading post state (4), the
 //! placement obstruction (5) and two interact states (6 and 7); retail sends them in any order.
-//! On the same point retail spawns the trading post's building ([`BUILDING_ASSET`]).
+//! On the same point retail spawns the trading post's building ([`TRADING_POST_BUILDING`]).
 //!
-//! The building's steps, porch, floor and walls stand in every player's ground
-//! ([`solids`]): the level collision keeps them only as the deferred slice that a settlement's
-//! spawner places on the trading post's point ([`LEVEL_SLICES`]). Without them the server's body
-//! walked through the steps on the terrain under the building (live 2026-12-08 16:51:19 to
-//! 16:51:58 UTC, Prydwen: the server held the body on the terrain at 111.41 m while the client
-//! stood on the steps up to 113.1 m, then took the server's place and sank under the floor; the
-//! deferred slice's floor there is 112.17 m).
+//! The building's steps, floors and walls stand in every player's ground ([`solids`]): the open
+//! world's collision keeps them as a deferred slice at the origin of the building's own frame,
+//! and each building's retail place moves and turns them. Without them the server's body walked
+//! through the steps on the terrain under the building (live 2026-12-08 16:51:19 to 16:51:58
+//! UTC). The level's own `settlement_trading_post_master` slice on the trading post's point is
+//! not what the client shows: with its solids the server held the body on its floor at 112.17 m
+//! inside while the client stood on the building's at 112.70 m, stopped the body at its rails
+//! where the client walked on the terrain, and let it run where the building has walls (live
+//! 2026-12-09, Monarch's Bluffs, patched client trace: 370 client places on the building's
+//! floors against 172 on the master slice's).
 //!
 //! The trading post state holds the counts of the world's buy and sell orders. This server
 //! keeps no such counts in the sim, so it sends 0 and 0 (Unknown: what the client shows from
 //! them; the search answers carry the orders themselves).
 
-use nw_messages::DYNAMIC_SLICE_SUB_ID;
 use nw_messages::buildables::{BuildableControllerState, PlacementObstructionState};
 use nw_messages::items::FIRST_VERSION;
 use nw_messages::keyed_list::KeyedList;
@@ -32,7 +34,8 @@ use nw_messages::{
     PositionInTheWorldReplicatedState, Rotation, RotationComponent, WorldPosition,
 };
 use nw_sim_core::Position;
-use nw_world::collision::Body;
+use nw_world::collision::{Affine, Body, compose, place_of};
+use nw_world::settlements::TRADING_POST_BUILDING;
 
 use super::crafting::{CARD_COMPONENT, CHECK_FOUNDATION_EVENTS, Station, dynamic_ref, unowned};
 use crate::asset_solids::SliceSolids;
@@ -45,27 +48,10 @@ const TRADING_POST_ASSET: AssetId = AssetId {
     ],
     sub_id: 2,
 };
-/// The trading post building, `craftingstation_t5_tradingpost_complete`: the second entity
-/// retail spawns on a trading post's point, with a card and a place only (1,314 retail cards of
-/// the same 13 settlements). It is what a player sees; without it the trading post did not show
-/// (live 2026-11-10).
-const BUILDING_ASSET: AssetId = AssetId {
-    id: [
-        0x8e, 0xf7, 0x68, 0x55, 0x69, 0x5d, 0x54, 0x52, 0x9c, 0x2c, 0xb3, 0xe7, 0x27, 0x28, 0x0b,
-        0xbf,
-    ],
-    sub_id: 2,
-};
-/// `settlement_trading_post_master`: the slice that a settlement's level spawner places later
-/// on a trading post's point (the `Trading_Post` entity of the settlement footprint slices).
-const MASTER_SLICE: [u8; 16] = [
-    0xfd, 0x4e, 0x0c, 0x61, 0x4e, 0x52, 0x5c, 0x8b, 0xb2, 0x45, 0x99, 0x04, 0xc8, 0xba, 0x9b, 0x71,
-];
-/// The deferred slices of the level collision that stand on a trading post's point, in the
-/// order they are looked for (Observed in the build's open world collision file: the master
-/// slice with 82 solids at 12 of the 13 points, the trading post's own slice with 84 solids at
-/// the 13th, 4789.8, 6894.7).
-const LEVEL_SLICES: [[u8; 16]; 2] = [MASTER_SLICE, TRADING_POST_ASSET.id];
+/// Where the open world's collision keeps the building's solids: the origin of its own frame.
+const BUILDING_FRAME_ORIGIN: [f32; 3] = [0.0; 3];
+/// A building stands at its own size.
+const BUILDING_SCALE: f32 = 1.0;
 /// Names the ids this server makes for trading posts.
 const TRADING_POST_NAMESPACE: u64 = 0x7472_6164_696e_6770;
 /// The components of the group's states.
@@ -320,19 +306,23 @@ pub(super) fn stations() -> Vec<Station> {
         .collect()
 }
 
-/// The solids of the trading post buildings, as they stand in the players' ground: at each
-/// trading post's point, those of the first of [`LEVEL_SLICES`] that the level of `slices`
-/// places there. A point where the level places none has none.
+/// The solids of the trading post buildings, as they stand in the players' ground: those of
+/// the building's slice that the level of `slices` keeps at the origin of its own frame, moved
+/// and turned to each building's retail place. A level without the slice has none.
 pub(super) fn solids(slices: &SliceSolids) -> Vec<Body> {
+    let building = slices.bodies_of(
+        TRADING_POST_BUILDING.id,
+        TRADING_POST_BUILDING.sub_id,
+        BUILDING_FRAME_ORIGIN,
+    );
     TRADING_POSTS
         .iter()
-        .flat_map(|post| {
-            let Position { x, y, z } = post.position();
-            LEVEL_SLICES
-                .iter()
-                .map(|slice| slices.bodies_of(*slice, DYNAMIC_SLICE_SUB_ID, [x, y, z]))
-                .find(|bodies| !bodies.is_empty())
-                .unwrap_or_default()
+        .filter_map(Place::building_place)
+        .flat_map(|place| {
+            building.iter().map(move |body| Body {
+                geometry: body.geometry,
+                place: compose(&place, &body.place),
+            })
         })
         .collect()
 }
@@ -345,6 +335,21 @@ impl Place {
             y: self.y,
             z_raw: self.z_raw,
         }
+    }
+
+    /// Where its building stands and how it is turned, as the building's retail place state
+    /// carries it; `None` when that state holds no place or no turn.
+    fn building_place(&self) -> Option<Affine> {
+        let (member, _) = BundleMember::read_from(self.building).ok()?;
+        let MemberState::Position(state) = member.state else {
+            return None;
+        };
+        let (at, rotation) = (state.position?, state.rotation?);
+        Some(place_of(
+            rotation.quaternion(),
+            BUILDING_SCALE,
+            [at.x, at.y, at.z()],
+        ))
     }
 
     /// Its place in metres.
@@ -362,7 +367,7 @@ fn building_members(gde_ref: [u8; RAW_ID_LEN], place: &[u8]) -> Vec<BundleMember
     let card = BundleMember {
         component: CARD_COMPONENT,
         state: MemberState::GdeMetadata(GdeMetadataReplicatedState {
-            asset: Some(BUILDING_ASSET),
+            asset: Some(TRADING_POST_BUILDING),
             gde_ref: Some(gde_ref),
         }),
     };
@@ -445,6 +450,8 @@ fn members(gde_ref: [u8; RAW_ID_LEN], at: WorldPosition, post: &Place) -> Vec<Bu
 
 #[cfg(test)]
 mod tests {
+    use nw_world::collision::transform_point;
+
     use super::*;
 
     /// The Prydwen trading post.
@@ -504,33 +511,30 @@ mod tests {
     /// The building group of `12a_msq_16_fasttravel` at 113.8 s: the card, then its place.
     #[test]
     fn the_prydwen_trading_post_building_is_the_retail_one() {
-        let hex = group_of(PRYDWEN, BUILDING_ASSET);
+        let hex = group_of(PRYDWEN, TRADING_POST_BUILDING);
         assert_eq!(hex.len(), 2);
         assert!(hex[0].starts_with("000a01038ef76855695d54529c2cb3e727280bbf00000002"));
         assert_eq!(hex[1], "010d010345e5aba94569fb6d19c803986b");
     }
 
-    /// A level whose spawners place a box of the slice `slice` on the trading post `post`'s
-    /// point, and its solids.
-    fn level_with(slice: [u8; 16], post: &Place) -> SliceSolids {
+    /// A level that keeps a box of the slice `slice` at the origin of the slice's own frame,
+    /// 2 m east of that origin, and its solids.
+    fn level_with(slice: [u8; 16]) -> SliceSolids {
         use std::sync::Arc;
 
         use nw_world::collision::{DeferredSlice, Geometry, IDENTITY_AFFINE, LevelCollision};
         use nw_world::collision_index::CollisionIndex;
 
-        let Position { x, y, z } = post.position();
         let mut place = IDENTITY_AFFINE;
-        place[0][3] = x;
-        place[1][3] = y;
-        place[2][3] = z;
+        place[0][3] = BOX_EAST_M;
         let collision = LevelCollision {
             geometries: vec![Geometry::Box {
                 half_extents: [1.0, 1.0, 1.0],
             }],
             deferred: vec![DeferredSlice {
                 slice,
-                sub_id: DYNAMIC_SLICE_SUB_ID,
-                origin: [x, y, z],
+                sub_id: TRADING_POST_BUILDING.sub_id,
+                origin: BUILDING_FRAME_ORIGIN,
                 bodies: vec![Body { geometry: 0, place }],
                 healthy: Vec::new(),
                 depleted: Vec::new(),
@@ -541,25 +545,40 @@ mod tests {
         SliceSolids::of(&collision, &index)
     }
 
+    /// How far east of the building's origin the test box stands, m.
+    const BOX_EAST_M: f32 = 2.0;
+
+    /// Each trading post's building stands with the building slice's solids, moved to its retail
+    /// place and turned as retail sent it: the Prydwen building (retail place state
+    /// `010d010345e5aba94569fb6d19c803986b`: z of the turn 39,019 of 65,535) is turned 22 degrees
+    /// counter-clockwise, which the client's own places at the building proved (live 2026-12-09).
     #[test]
-    fn a_trading_post_stands_on_the_master_slice_its_point_holds() {
+    fn each_trading_post_building_stands_with_its_slice_turned_to_its_retail_place() {
+        const PRYDWEN_TURN_DEG: f32 = 22.0;
+        const TOLERANCE: f32 = 0.01;
+        let solids = solids(&level_with(TRADING_POST_BUILDING.id));
+        assert_eq!(solids.len(), TRADING_POSTS.len());
         let prydwen = &TRADING_POSTS[1];
         assert_eq!((prydwen.x, prydwen.y), PRYDWEN);
-        assert_eq!(solids(&level_with(MASTER_SLICE, prydwen)).len(), 1);
+        let Position { x, y, z } = prydwen.position();
+        let (sin, cos) = PRYDWEN_TURN_DEG.to_radians().sin_cos();
+        let centre = transform_point(&solids[1].place, [0.0; 3]);
+        let expected = [x + BOX_EAST_M * cos, y + BOX_EAST_M * sin, z];
+        for (axis, (got, want)) in centre.iter().zip(expected).enumerate() {
+            assert!(
+                (got - want).abs() < TOLERANCE,
+                "axis {axis}: {got} against {want}"
+            );
+        }
     }
 
     #[test]
-    fn a_trading_post_stands_on_its_own_slice_where_its_point_holds_no_master() {
-        let post = &TRADING_POSTS[3];
-        assert_eq!(solids(&level_with(TRADING_POST_ASSET.id, post)).len(), 1);
-    }
-
-    #[test]
-    fn a_trading_post_has_no_solids_of_another_slice_or_another_point() {
-        let other_slice = [0x5a; 16];
-        assert!(solids(&level_with(other_slice, &TRADING_POSTS[1])).is_empty());
-        let elsewhere = place(0.0, 0.0, 0, 0, false, &[]);
-        assert!(solids(&level_with(MASTER_SLICE, &elsewhere)).is_empty());
+    fn a_level_without_the_building_slice_has_no_trading_post_solids() {
+        let master_slice = [
+            0xfd, 0x4e, 0x0c, 0x61, 0x4e, 0x52, 0x5c, 0x8b, 0xb2, 0x45, 0x99, 0x04, 0xc8, 0xba,
+            0x9b, 0x71,
+        ];
+        assert!(solids(&level_with(master_slice)).is_empty());
     }
 
     #[test]

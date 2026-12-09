@@ -60,7 +60,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use nw_content::layout::{COLLISION, ContentLayout};
+use nw_content::layout::{COLLISION, ContentLayout, OPEN_WORLD_LEVEL};
 use nw_formats::asset_catalog::{
     ASSET_CATALOG_ENTRY, AssetCatalogError, DYNAMIC_SLICE_EXTENSION, GUID_LEN, paths_of,
     slice_assets_in,
@@ -81,6 +81,7 @@ use nw_world::collision::{
 use nw_world::collision_index::CollisionIndex;
 use nw_world::level_script::{LAYER_ASSIGNMENTS_NAME, TIMELINE_TYPE};
 use nw_world::records::WorldFile;
+use nw_world::settlements::TRADING_POST_BUILDING;
 use nw_world::slice_data::spawned_gde_id;
 use nw_world::water::WaterMap;
 
@@ -1688,7 +1689,9 @@ pub enum PlacementKind {
         /// The placement of the spawner's slice, by index into [`BodyOrigins::placements`].
         by: u32,
     },
-    /// A piece of a generated level ([`build_slices_collision`]).
+    /// A slice the server places itself: a piece of a generated level
+    /// ([`build_slices_collision`]), or a building the open world's sim spawns
+    /// ([`server_placed_slices`]).
     Generated,
 }
 
@@ -1804,9 +1807,50 @@ fn level_collision(
     };
     let rows = distribution_placements(index, level, &catalog, layout, &mut report)?;
     placements.extend(rows);
-    let (collision, origins) =
-        collide(index, &catalog, level, placements, Vec::new(), &mut report)?;
+    let server_placed = server_placed_slices(level);
+    placements.extend(at_own_origins(&server_placed));
+    let (collision, origins) = collide(
+        index,
+        &catalog,
+        level,
+        placements,
+        own_origins(&server_placed),
+        &mut report,
+    )?;
     Ok((collision, origins, report))
+}
+
+/// The slices the sim of `level` places itself, which no spawner of the level places: each is a
+/// deferred slice of the level's collision at the origin of its own frame, and the sim moves
+/// its solids to each place it spawns it at. The open world's: the trading post building
+/// ([`TRADING_POST_BUILDING`]).
+fn server_placed_slices(level: &str) -> Vec<AssetKey> {
+    if level == OPEN_WORLD_LEVEL {
+        vec![(TRADING_POST_BUILDING.id, TRADING_POST_BUILDING.sub_id)]
+    } else {
+        Vec::new()
+    }
+}
+
+/// `slices` to place, each the deferred slice of its index at the origin of its own frame
+/// (with the slices it spawns).
+fn at_own_origins(slices: &[AssetKey]) -> impl Iterator<Item = Pending> + '_ {
+    slices.iter().enumerate().map(|(deferred, slice)| Pending {
+        slice: *slice,
+        place: IDENTITY_AFFINE,
+        depth: 0,
+        deferred: Some(deferred),
+        variant: None,
+        meta: None,
+        entity: None,
+        kind: PlacementKind::Generated,
+        distribution_row: None,
+    })
+}
+
+/// The deferred slices of `slices` ([`at_own_origins`]): each at the origin.
+fn own_origins(slices: &[AssetKey]) -> Vec<(AssetKey, [f32; AXES])> {
+    slices.iter().map(|slice| (*slice, [0.0; AXES])).collect()
 }
 
 /// Builds, writes and reloads the collision file of `level` whose solids are those of the
@@ -1825,27 +1869,18 @@ pub fn build_slices_collision(
     layout: &ContentLayout,
 ) -> Result<CollisionReport, CollisionError> {
     let catalog = index.read(ASSET_CATALOG_ENTRY)?;
-    let pending: Vec<Pending> = slices
-        .iter()
-        .enumerate()
-        .map(|(deferred, slice)| Pending {
-            slice: *slice,
-            place: IDENTITY_AFFINE,
-            depth: 0,
-            deferred: Some(deferred),
-            variant: None,
-            meta: None,
-            entity: None,
-            kind: PlacementKind::Generated,
-            distribution_row: None,
-        })
-        .collect();
-    let origins = slices.iter().map(|slice| (*slice, [0.0; AXES])).collect();
     let mut report = CollisionReport {
         level: level.to_owned(),
         ..CollisionReport::default()
     };
-    let (collision, _) = collide(index, &catalog, level, pending, origins, &mut report)?;
+    let (collision, _) = collide(
+        index,
+        &catalog,
+        level,
+        at_own_origins(slices).collect(),
+        own_origins(slices),
+        &mut report,
+    )?;
     save_collision(&collision, layout, report)
 }
 
@@ -3057,6 +3092,22 @@ mod tests {
                 vec![list("Configuration", vec![vector("Dimensions", size)])],
             ),
         ])
+    }
+
+    /// The open world's collision keeps the trading post building, which no spawner of the level
+    /// places, as a deferred slice at the origin of its own frame; no other level has one.
+    #[test]
+    fn the_open_world_keeps_the_trading_post_building_at_its_own_origin() {
+        let building = (TRADING_POST_BUILDING.id, TRADING_POST_BUILDING.sub_id);
+        let slices = server_placed_slices(OPEN_WORLD_LEVEL);
+        assert_eq!(slices, [building]);
+        let pending: Vec<Pending> = at_own_origins(&slices).collect();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].slice, building);
+        assert_eq!(pending[0].place, IDENTITY_AFFINE);
+        assert_eq!(pending[0].deferred, Some(0));
+        assert_eq!(own_origins(&slices), [(building, [0.0; AXES])]);
+        assert!(server_placed_slices(nw_content::layout::TUTORIAL_LEVEL).is_empty());
     }
 
     #[test]

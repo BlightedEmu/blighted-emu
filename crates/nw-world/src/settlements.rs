@@ -3,6 +3,22 @@
 //! ids that the trading post and the storage name.
 
 use nw_messages::wire::RAW_ID_LEN;
+use nw_messages::{AssetId, DYNAMIC_SLICE_SUB_ID};
+
+/// The trading post building, `craftingstation_t5_tradingpost_complete`: the second entity
+/// retail spawns on a trading post's point, with a card and a place only (1,314 retail cards of
+/// 13 settlements). The level places it nowhere, so the open world's collision keeps its solids
+/// as a deferred slice at the origin of its own frame, and the open world's sim turns them to
+/// each building's place. Observed (live 2026-12-09, patched client trace): the client stood on
+/// this building's floors, turned as retail sent it, at the Monarch's Bluffs trading post
+/// (112.70 m inside, where the level's `settlement_trading_post_master` slice has 112.17 m).
+pub const TRADING_POST_BUILDING: AssetId = AssetId {
+    id: [
+        0x8e, 0xf7, 0x68, 0x55, 0x69, 0x5d, 0x54, 0x52, 0x9c, 0x2c, 0xb3, 0xe7, 0x27, 0x28, 0x0b,
+        0xbf,
+    ],
+    sub_id: DYNAMIC_SLICE_SUB_ID,
+};
 
 /// The slice folder of the settlements' capitals.
 const SETTLEMENT_FOLDER: &str = "structures/settlements/v2_settlements/";

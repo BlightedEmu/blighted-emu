@@ -121,6 +121,18 @@ impl Rotation {
             w_negative: w < 0.0,
         }
     }
+
+    /// The unit quaternion (x, y, z, w) of the wire form: each `u16` back over `[-1, 1]`, and
+    /// `w` the rest of the unit length, negated when [`Rotation::w_negative`] says so.
+    pub fn quaternion(&self) -> [f32; 4] {
+        let [x, y, z] = self.components.map(|component| match component {
+            RotationComponent::Zero => 0.0,
+            RotationComponent::One => 1.0,
+            RotationComponent::Value(value) => f32::from(value) / ROTATION_STEPS * 2.0 - 1.0,
+        });
+        let w = (1.0 - x * x - y * y - z * z).max(0.0).sqrt();
+        [x, y, z, if self.w_negative { -w } else { w }]
+    }
 }
 
 /// The `scale` child.
@@ -392,6 +404,32 @@ mod tests {
             ]
         );
         assert!(!other.w_negative);
+    }
+
+    /// The wire form reads back as the quaternion it came from, to the `u16` step.
+    #[test]
+    fn a_rotation_reads_back_as_its_quaternion() {
+        /// One `u16` step over `[-1, 1]`, and a little more for the root of `w`.
+        const STEP: f32 = 2.0 / ROTATION_STEPS * 4.0;
+        let camp = [
+            0.0,
+            0.0,
+            f32::from_bits(0x3f5f_dd61),
+            f32::from_bits(0xbef8_5bf1),
+        ];
+        let read = Rotation::of_quaternion(camp).quaternion();
+        for (read, asked) in read.iter().zip(camp) {
+            assert!((read - asked).abs() < STEP, "{read} against {asked}");
+        }
+        let turned = Rotation {
+            components: [
+                RotationComponent::Zero,
+                RotationComponent::One,
+                RotationComponent::Zero,
+            ],
+            w_negative: false,
+        };
+        assert_eq!(turned.quaternion(), [0.0, 1.0, 0.0, 0.0]);
     }
 
     fn encode(state: &PositionInTheWorldReplicatedState) -> Vec<u8> {

@@ -270,27 +270,27 @@ mod tests {
 
     #[test]
     fn a_trading_post_building_stands_in_the_players_ground_without_any_station_slot() {
+        use nw_messages::WorldPosition;
         use nw_world::collision::{DeferredSlice, Geometry, IDENTITY_AFFINE, LevelCollision};
-        /// The Prydwen trading post's point (retail cards) and its master slice.
-        const PRYDWEN: [f32; 3] = [7349.4575, 3743.714, 111.512];
-        const MASTER: &str = "fd4e0c614e525c8bb2459904c8ba9b71";
-        /// The building's floor over its point, m (the master slice's floor under the live
-        /// client at 7344.48, 3735.00 stood 0.66 m over the point).
+        use nw_world::settlements::TRADING_POST_BUILDING;
+        /// The Prydwen trading post building's point (its retail place state).
+        const PRYDWEN: WorldPosition = WorldPosition {
+            x: 7349.4575,
+            y: 3743.714,
+            z_raw: 6600,
+        };
+        /// Half the height of the test building's floor over its own origin, m.
         const FLOOR_HALF_M: f32 = 0.33;
         let mut place = IDENTITY_AFFINE;
-        place[0][3] = PRYDWEN[0];
-        place[1][3] = PRYDWEN[1];
-        place[2][3] = PRYDWEN[2] + FLOOR_HALF_M;
-        let mut slice = [0; 16];
-        hex::decode_to_slice(MASTER, &mut slice).expect("asset id");
+        place[2][3] = FLOOR_HALF_M;
         let collision = LevelCollision {
             geometries: vec![Geometry::Box {
                 half_extents: [6.0, 10.0, FLOOR_HALF_M],
             }],
             deferred: vec![DeferredSlice {
-                slice,
-                sub_id: DYNAMIC_SLICE_SUB_ID,
-                origin: PRYDWEN,
+                slice: TRADING_POST_BUILDING.id,
+                sub_id: TRADING_POST_BUILDING.sub_id,
+                origin: [0.0; 3],
                 bodies: vec![Body { geometry: 0, place }],
                 healthy: Vec::new(),
                 depleted: Vec::new(),
@@ -312,10 +312,10 @@ mod tests {
             .and_then(|player| player.solids.clone())
             .expect("the trading post's solids");
         let floor = solids
-            .floor_at(PRYDWEN[0] - 5.0, PRYDWEN[1] - 8.7, PRYDWEN[2] + 1.0)
-            .expect("the floor under the live client's place");
+            .floor_at(PRYDWEN.x, PRYDWEN.y, PRYDWEN.z() + 1.0)
+            .expect("the building's floor");
         assert!(
-            (floor - (PRYDWEN[2] + 2.0 * FLOOR_HALF_M)).abs() < 1e-3,
+            (floor - (PRYDWEN.z() + 2.0 * FLOOR_HALF_M)).abs() < 1e-3,
             "{floor}"
         );
     }
@@ -398,21 +398,22 @@ mod retail_tests {
     /// 13 settlements x 10 crafts (town crafting stations study, 2026-11-14).
     const RETAIL_SLOTS: usize = 130;
 
-    /// The solids of the 13 trading post buildings in the build's open world collision: 82 of
-    /// the master slice at 12 points, 84 of the trading post's own slice at one.
-    const TRADING_POST_SOLIDS: usize = 12 * 82 + 84;
-    /// The live client's own places at the Prydwen trading post (client trace
-    /// `ownaction-body-20261208a`, records 7335 and 7639: at the porch's steps and under the
-    /// floor inside, where it sank after it took the server's place), and the floor of the
-    /// building there, m. The server held the body on the terrain, 111.41 m, at both.
-    const PRYDWEN_FLOORS: [([f32; 3], f32); 2] = [
-        ([7351.268, 3748.203, 111.583], 113.266),
-        ([7344.478, 3735.003, 111.062], 112.173),
+    /// The solids of the 13 trading post buildings: the building slice's 84, at each.
+    const TRADING_POST_SOLIDS: usize = 13 * 84;
+    /// The live client's own places on the Prydwen trading post building's floors, where it
+    /// stood (patched client trace, live 2026-12-09, records 3034, 3195 and 2605). The server,
+    /// on the level's master slice, held the body 0.53 m under the client at the first two
+    /// (112.17 m) and on a floor 0.49 m over it at the third.
+    const PRYDWEN_FEET: [[f32; 3]; 3] = [
+        [7346.745, 3734.968, 112.705],
+        [7347.876, 3737.624, 112.703],
+        [7352.421, 3742.146, 111.680],
     ];
     /// How far over the client's feet the floor search starts, m.
     const SEARCH_ABOVE_M: f32 = 0.5;
-    /// How far the server's floor may lie from the building's, m.
-    const FLOOR_TOLERANCE_M: f32 = 0.01;
+    /// How far the server's floor may lie from the client's feet, m (the place's height is a
+    /// `u16` step of 0.03 m on the wire).
+    const FLOOR_TOLERANCE_M: f32 = 0.04;
 
     #[test]
     fn every_retail_trading_post_building_stands_in_the_players_ground() {
@@ -423,13 +424,13 @@ mod retail_tests {
         );
         world.tick_town_stations();
         let solids = world.town_stations.solids.clone().expect("the solids");
-        for ([x, y, feet], floor) in PRYDWEN_FLOORS {
+        for [x, y, feet] in PRYDWEN_FEET {
             let found = solids
                 .floor_at(x, y, feet + SEARCH_ABOVE_M)
                 .unwrap_or_else(|| panic!("no floor at {x}, {y}"));
             assert!(
-                (found - floor).abs() < FLOOR_TOLERANCE_M,
-                "{x}, {y}: {found} against {floor}"
+                (found - feet).abs() < FLOOR_TOLERANCE_M,
+                "{x}, {y}: {found} against the client's {feet}"
             );
         }
     }
