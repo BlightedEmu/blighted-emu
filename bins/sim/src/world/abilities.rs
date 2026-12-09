@@ -5860,6 +5860,54 @@ mod tests {
                 assert!(armed, "Powder Burn arms {ARMED_TAG}");
             }
 
+            /// Live 2026-12-09 14:24:18 UTC (`c=13909..13931`): after Powder Burn armed
+            /// `GenericTagC`, the next hip fire shot hit with `MusketAttack_Hipfire`; the player
+            /// saw "nothing happen". `player_rifle.adb` (build 25810808) gives the
+            /// `[2H_Ranged, GenericTagC]` entry of `Firearm_Shoot_HipFire` the
+            /// `Musket_Damage_PowderBurn` row (retail shot entities: ranged attack 299, 858 seen).
+            #[test]
+            fn a_shot_after_powder_burn_hits_with_the_powder_burn_row() {
+                const POWDER_BURN: &str = "Ability_Musket_PowderBurn";
+                const ARMED_TAG: &str = "GenericTagC";
+                const POWDER_BURN_ROW: &str = "Musket_Damage_PowderBurn";
+                const LOAD_ACTIONS: [&str; 2] =
+                    ["Musket_PowderBurn", "Musket_PowderBurn_Upperbody"];
+                let mut driven = musket(POWDER_BURN);
+                driven.read(&[Q]);
+                driven.keys_up();
+                for _ in 0..=RUN_MS / TICK_MS {
+                    if driven.tag_on(ARMED_TAG)
+                        && !LOAD_ACTIONS.iter().any(|action| driven.runs(action))
+                    {
+                        break;
+                    }
+                    driven.read(&[]);
+                }
+                assert!(driven.tag_on(ARMED_TAG), "Powder Burn arms {ARMED_TAG}");
+                let mut rows: Vec<String> = Vec::new();
+                rows.extend(
+                    driven
+                        .read(&[CLICK])
+                        .attacks
+                        .into_iter()
+                        .map(|attack| attack.damage_row),
+                );
+                for _ in 0..=RUN_MS / TICK_MS {
+                    rows.extend(
+                        driven
+                            .read(&[])
+                            .attacks
+                            .into_iter()
+                            .map(|attack| attack.damage_row),
+                    );
+                }
+                assert_eq!(
+                    rows.first().map(String::as_str),
+                    Some(POWDER_BURN_ROW),
+                    "{rows:?}"
+                );
+            }
+
             /// `playeractions_ability_voidgauntlet.actionlist`: the void blade's start installs
             /// `VoidGauntlet_Blade_Active`, which sets `TEMP_WeaponMaster` while the blade is out
             /// (the client plays the `..._TEMP_WeaponMaster` moves then). Live 2026-12-03

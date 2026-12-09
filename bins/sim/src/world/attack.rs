@@ -3051,7 +3051,6 @@ impl SimWorld {
         let fired_attack = fired.into_iter().next().map(|shot| {
             stance
                 .and_then(|stance| stance.fired_shot(&shot.attack))
-                .cloned()
                 .unwrap_or(*shot.attack)
         });
         let lock_target = records.first().and_then(InputRecord::lock_target);
