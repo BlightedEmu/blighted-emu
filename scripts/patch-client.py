@@ -72,15 +72,6 @@ seventh one with ``--aws-proxy``:
    becomes 0 too. The launcher proxy checks the server's mirror certificate, and
    passes the plain HTTP region pings to the server.
 
-8. Own-movement correction limits. The client predicts its own movement and
-   corrects it toward the own place the server sends whenever the two differ by
-   more than 0.01 m while it moves (0.3 m over the ground at rest), and each
-   correction plays its newest inputs again: a cast, a sheathe or an open loot
-   window starts over. Retail's server and client agree to the centimetre; the
-   emulator's server is within 0.15 to 0.3 m. The tool raises the two limits to
-   0.5 m: the client still takes the server's place past that distance. The
-   defaults are found by the bytes of the constructor that writes them.
-
 No change alters the file length. See ``docs/client-patch.md`` for the
 procedure, the reasoning, and how to re-derive a signature if a build changes it.
 
@@ -564,57 +555,6 @@ def plan_account_link_gates(data: bytes) -> "list[tuple[str, int, bytes]]":
     ]
 
 
-# The local-player movement correction defaults (build 25810808: the game settings constructor
-# writes them at 0x140FEC21A; FUN_141031800 registers them as the g_localPlayer_* console
-# variables): MOV dword ptr [RDI + field], imm32 each, in this order.
-MOV_DWORD_RDI = bytes.fromhex("c787")
-MOV_IMMEDIATE_OFFSET = len(MOV_DWORD_RDI) + DWORD_LEN
-CORRECTION_THRESHOLD_FIELD = 0x2F0
-IDLE_HORIZONTAL_THRESHOLD_FIELD = 0x2F8
-CORRECTION_DEFAULTS = (
-    # g_localPlayer_CorrectionThreshold: no correction below this total correction, m.
-    (CORRECTION_THRESHOLD_FIELD, struct.pack("<f", 0.01)),
-    # g_localPlayer_IdleVerticalCorrectionThreshold and IdleHorizontalCorrectionThreshold, m.
-    (0x2F4, struct.pack("<f", 0.5)),
-    (IDLE_HORIZONTAL_THRESHOLD_FIELD, struct.pack("<f", 0.3)),
-    # g_localPlayer_AddedErrorDistancePerMissedServerState, m, and its MaxMissedServerStates.
-    (0x2FC, struct.pack("<f", 0.4)),
-    (0x300, struct.pack("<I", 5)),
-    # g_localPlayer_ErrorDistanceForFullCorrection: a full correction (a snap) past this, m.
-    (0x304, struct.pack("<f", 1.0)),
-    # g_localPlayer_FailedCorrectionsBeforeSnap.
-    (0x308, struct.pack("<I", 4)),
-    # g_localPlayer_RequiredPhysicalCorrectionFraction.
-    (0x30C, struct.pack("<f", 0.5)),
-)
-CORRECTION_DEFAULTS_SIGNATURE = b"".join(
-    MOV_DWORD_RDI + struct.pack("<I", field) + value for field, value in CORRECTION_DEFAULTS
-)
-MOV_IMMEDIATE_LEN = MOV_IMMEDIATE_OFFSET + DWORD_LEN
-# The patched limit, m: the client corrects its own movement toward the server's place only
-# past this distance, moving or at rest. A client trace of 2026-12-01 with the retail limits and
-# the server's own states numbered as retail numbers them: the client stood 0.16 m (median) to
-# 0.3 m from the server's place at rest and changed its correction 3.5 times a second; a staff
-# cast, the sheathe key, the loot window and the idle pose started over each time. Lower it as
-# the server's movement comes nearer to the client's.
-CORRECTION_LIMIT_M = 0.5
-
-
-def plan_corrections(data: bytes) -> "list[tuple[str, int, bytes]]":
-    """The edits that raise the local-player correction threshold, moving and at rest."""
-    defaults = find_unique(data, CORRECTION_DEFAULTS_SIGNATURE, "local-player correction defaults")
-    fields = [field for field, _ in CORRECTION_DEFAULTS]
-
-    def immediate(field: int) -> int:
-        return defaults + fields.index(field) * MOV_IMMEDIATE_LEN + MOV_IMMEDIATE_OFFSET
-
-    limit = struct.pack("<f", CORRECTION_LIMIT_M)
-    return [
-        ("correction threshold", immediate(CORRECTION_THRESHOLD_FIELD), limit),
-        ("idle horizontal correction threshold", immediate(IDLE_HORIZONTAL_THRESHOLD_FIELD), limit),
-    ]
-
-
 def plan_patches(data: bytes, aws_proxy: bool) -> "list[tuple[str, int, bytes]]":
     """The (name, file offset, new bytes) edits that make the patched copy from `data`; with
     `aws_proxy`, also the AWS proxy edits."""
@@ -629,7 +569,6 @@ def plan_patches(data: bytes, aws_proxy: bool) -> "list[tuple[str, int, bytes]]"
         *plan_typed_chat(data),
         *plan_account_link(data),
         *plan_account_link_gates(data),
-        *plan_corrections(data),
     ]
     return edits + plan_aws_proxy(data) if aws_proxy else edits
 

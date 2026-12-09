@@ -309,22 +309,24 @@ at once (`FUN_144870090`); it plays no input again. The input replay (a cast, a 
 loot window or the idle pose starting over) comes from another check: a slayer layer of the own
 state that differs from the client's own (`FUN_1421ae2c0`). The retail limits are 0.01 m while
 the player moves and 0.3 m over the ground at rest; retail's server and client agree to the
-centimetre. The server keeps both sets of limits in `nw_messages::correction`
-(`CorrectionLimits::RETAIL` and `CorrectionLimits::PATCHED`).
+centimetre. The server keeps the limits and the client's rule in `nw_messages::correction`
+(`CorrectionLimits::RETAIL`, `CorrectionLimits::corrects`); its `player pull` log line uses
+them.
 
-Since 2026-12-01 the server alone places the player body and numbers its own states as retail
-does, so the client takes the server's place. The server's movement is within 0.15 to 0.3 m of
-the client's, not yet within 0.01 m. The tool therefore raises two limits to 0.5 m:
-`g_localPlayer_CorrectionThreshold` and `g_localPlayer_IdleHorizontalCorrectionThreshold`. The
-client still takes the server's place past that distance, and a full correction still happens
-past `ErrorDistanceForFullCorrection`. Lower the value (`CORRECTION_LIMIT_M` in the tool) as the
-server's movement comes nearer to the client's. Every traced live play since 2026-12-01 ran with
-these 0.5 m limits: a pull count of such a play under the retail limits says what an unpatched
-client would do, not what the live client did.
+The tool leaves these limits as they are. The server must come within them; a gap past them is
+a pull to fix in the server's movement, not a limit to raise.
 
-History: a version of September 2026 raised the correction threshold and the full correction
-distance to 100,000 m (the client never took the server's place); that change was removed on
-2026-09-28.
+History:
+
+- A version of September 2026 raised the correction threshold and the full correction distance
+  to 100,000 m (the client never took the server's place); that change was removed on
+  2026-09-28.
+- On 2026-12-01 the tool raised the correction threshold and the idle horizontal threshold to
+  0.5 m, to stop the cast, sheathe and idle pose restarts. A live play with that copy the same
+  day showed the restarts went on: they come from the layer check, not the place limit. The
+  change was removed on 2026-12-09. Live traces from 2026-12-01 to 2026-12-09 come from a client
+  with these 0.5 m limits: they are patched client traces, and a gap under 0.5 m in them gave no
+  correction.
 
 These are the eight correction variables of the client. The game settings
 constructor writes their defaults (build 25810808: `MOV dword ptr [RDI + field], imm32` at

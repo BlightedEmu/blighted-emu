@@ -47,12 +47,16 @@ readonly CHAT_FLAG_OFFSET=$((CHAT_SITE_OFFSET + 0x15))
 readonly SHADOW_CHECK_HEX="40534883ec20488bd9e811111111""85c07510""39835c020000""7508b001""4883c4205bc3""32c04883c4205bc3"
 readonly SHADOW_CHECK_OFFSET=$((0x410))
 readonly SHADOW_YES_OFFSET=$((SHADOW_CHECK_OFFSET + 0x1b))
+# The local-player correction defaults in .text (eight MOV dword ptr [RDI + field], imm32, ten
+# bytes each), and the immediates of the first (the correction threshold, 0.01 m) and the third
+# (the idle horizontal correction threshold, 0.3 m). The tool leaves them at retail's values.
+readonly CORRECTION_DEFAULTS_OFFSET=$((0xA40))
+readonly CORRECTION_DEFAULT_LEN=10
+readonly CORRECTION_IMM_OFFSET=6
+readonly CORRECTION_THRESHOLD_IMM_OFFSET=$((CORRECTION_DEFAULTS_OFFSET + CORRECTION_IMM_OFFSET))
+readonly IDLE_HORIZONTAL_IMM_OFFSET=$((CORRECTION_DEFAULTS_OFFSET + 2 * CORRECTION_DEFAULT_LEN + CORRECTION_IMM_OFFSET))
 # AGID console variables: the enable bool is the same creation shape as the chat restriction
 # variable (MOV R8B,1); the two cooldowns share an int32 shape (MOV R8D,imm32).
-# The local-player correction defaults in .text (eight MOV dword ptr [RDI + field], imm32), and
-# the immediate of the first one (the correction threshold, 0.01 m).
-readonly CORRECTION_DEFAULTS_OFFSET=$((0xA40))
-readonly CORRECTION_THRESHOLD_IMM_OFFSET=$((CORRECTION_DEFAULTS_OFFSET + 6))
 readonly AGID_ENABLE_NAME="javelin.enable-agid-account-linking"
 readonly AGID_SECS_NAME="javelin.agid-link-modal-cooldown-secs"
 readonly AGID_BUTTON_NAME="javelin.agid-link-modal-button-cooldown"
@@ -138,7 +142,7 @@ make_bin64() {
     "$S3_TAIL_HEX" "$KINESIS_LEAD_HEX" "$KINESIS_TAIL_HEX" "$STS_LEAD_HEX" "$STS_TAIL_HEX" \
     "$NEWS_LEAD_HEX" "$NEWS_TAIL_HEX" "$PING_LEAD_HEX" "$PING_TAIL_HEX" \
     "$S3_VERIFY_HEX" "$CHAT_NAME" "$CHAT_NAME_OFFSET" "$CHAT_SITE_OFFSET" \
-    "$SHADOW_CHECK_HEX" "$SHADOW_CHECK_OFFSET" \
+    "$SHADOW_CHECK_HEX" "$SHADOW_CHECK_OFFSET" "$CORRECTION_DEFAULTS_OFFSET" \
     "$AGID_ENABLE_NAME" "$AGID_ENABLE_NAME_OFFSET" "$AGID_ENABLE_SITE_OFFSET" \
     "$AGID_SECS_NAME" "$AGID_SECS_NAME_OFFSET" "$AGID_SECS_SITE_OFFSET" \
     "$AGID_BUTTON_NAME" "$AGID_BUTTON_NAME_OFFSET" "$AGID_BUTTON_SITE_OFFSET" <<'PY'
@@ -146,7 +150,7 @@ import struct, sys
 (path, with_sig, with_steam, with_proxy, with_ticket, with_agid, get_ticket, handler, sig, sonic,
  steam, steam_va, ctor, s3_lead, s3_tail, kinesis_lead, kinesis_tail, sts_lead, sts_tail,
  news_lead, news_tail, ping_lead, ping_tail, s3_verify, chat_name, chat_name_offset, chat_site,
- shadow_check, shadow_check_offset,
+ shadow_check, shadow_check_offset, correction_defaults_offset,
  agid_enable_name, agid_enable_name_offset, agid_enable_site,
  agid_secs_name, agid_secs_name_offset, agid_secs_site,
  agid_button_name, agid_button_name_offset, agid_button_site) = sys.argv[1:]
@@ -208,7 +212,7 @@ name_rel = struct.pack("<i", chat_name_va - (va(chat_site) + 7))
 put(chat_site, "488d15" + name_rel.hex() + "488d8dd8950000" "e811111111" "41b001" "488d95d8950000")
 put(int(shadow_check_offset), shadow_check)
 # The local-player correction defaults: the fields and values the game settings constructor writes.
-put(0xA40, "".join("c787" + struct.pack("<I", field).hex() + value.hex() for field, value in (
+put(int(correction_defaults_offset), "".join("c787" + struct.pack("<I", field).hex() + value.hex() for field, value in (
     (0x2F0, struct.pack("<f", 0.01)), (0x2F4, struct.pack("<f", 0.5)),
     (0x2F8, struct.pack("<f", 0.3)), (0x2FC, struct.pack("<f", 0.4)),
     (0x300, struct.pack("<I", 5)), (0x304, struct.pack("<f", 1.0)),
@@ -300,6 +304,10 @@ check_bytes "the AGID link cooldown secs variable starts at 0x7FFFFFFF" \
   "$((AGID_SECS_IMM_OFFSET - 2))" "41b8ffffff7f488d9520100000"
 check_bytes "the AGID link button cooldown variable starts at 0x7FFFFFFF" \
   "$((AGID_BUTTON_IMM_OFFSET - 2))" "41b8ffffff7f488d9520100000"
+check_bytes "the correction threshold keeps retail's 0.01 m" \
+  "$CORRECTION_THRESHOLD_IMM_OFFSET" "0ad7233c"
+check_bytes "the idle horizontal correction threshold keeps retail's 0.3 m" \
+  "$IDLE_HORIZONTAL_IMM_OFFSET" "9a99993e"
 
 # 2) --verify passes on the patched copy, and fails after tampering.
 if run_patch "$bin64" --verify >/dev/null; then
@@ -346,15 +354,6 @@ else
   pass "--verify fails when the AGID button cooldown is tampered back to 20 seconds"
 fi
 
-# --verify must fail when the correction threshold is tampered back to 0.01 m.
-run_patch "$bin64" >/dev/null
-printf '\x0a\xd7\x23\x3c' | dd of="$bin64/BlightedNewWorld.exe" bs=1 seek="$CORRECTION_THRESHOLD_IMM_OFFSET" count=4 conv=notrunc 2>/dev/null
-if run_patch "$bin64" --verify >/dev/null; then
-  fail "--verify fails when the correction threshold is tampered back to 0.01 m"
-else
-  pass "--verify fails when the correction threshold is tampered back to 0.01 m"
-fi
-run_patch "$bin64" >/dev/null
 
 # A build without any AGID variable creation sites must be refused loudly.
 no_agid="$work_dir/no-agid/Bin64"
