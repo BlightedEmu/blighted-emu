@@ -583,8 +583,10 @@ struct Running {
     /// [`CageRunner::change_to_fragment_case`]).
     state_fragment: String,
     /// The layer and state a fragment case keeps: the state the action played in before the
-    /// case, when retail also played the case's fragment there; `None` when its state is
-    /// [`Running::state_fragment`]'s ([`CageRunner::slayer_state`]).
+    /// case, when retail also played the case's fragment there; the state of the action whose
+    /// transition clip started it, when retail never started its fragment
+    /// ([`CageRunner::install`]); `None` when its state is [`Running::state_fragment`]'s
+    /// ([`CageRunner::slayer_state`]).
     case_state: Option<(u8, u8)>,
     /// The runner clock its fragment started at, microseconds: the start of the frame of the
     /// record that started it, so the fragment's time counts that record's frame
@@ -784,6 +786,9 @@ pub struct RunnerState {
     /// The entries that a transition clip of an ability step asked for in this record, each with
     /// the step's entry.
     handed_on: Vec<(usize, usize)>,
+    /// The entries that a transition clip asked for in this record, each with the layer and
+    /// state the asking action played in ([`CageRunner::install`]).
+    handed_states: Vec<(usize, (u8, u8))>,
 }
 
 /// A status effect change a running action asks of the character (`ModifyStatusEffects`).
@@ -1692,12 +1697,26 @@ impl CageRunner {
         let fragment_step = Self::fragment_cooldowns(action, &fragment.played)
             .next()
             .is_some();
+        // An action a transition clip asked for plays in the asking action's layer and state
+        // when retail never started its fragment (no row in the table). Observed (live
+        // 2026-12-09 02:07:38 UTC, patched client trace): `Musket_ShootersStance_Ready` went on
+        // to `Musket_ShootersStance_Aim_SubState`, the client played
+        // `Ability_Musket_ShootersStance_Aim` on layer 1 while ours sent no upper-body action,
+        // and each own state took the client over (the jerky stance). Retail (own ability
+        // rows, `combat/player-sequences.json`, 21 uses): the stance's second slot changed only
+        // its sequence, from the ready's to the aim's, 267 ms after the start.
+        let case_state = state
+            .handed_states
+            .iter()
+            .find(|(to, _)| *to == entry)
+            .map(|&(_, layer_state)| layer_state)
+            .filter(|_| self.states.of(played_fragment(&fragment.state)).is_none());
         state.running.push(Running {
             entry,
             installed_us: state.clock_us,
             fragment: fragment.played,
             state_fragment: fragment.state,
-            case_state: None,
+            case_state,
             fragment_us: state.record_start_us,
             fragment_end: FragmentEnd::Passed,
             row: None,
@@ -1961,6 +1980,7 @@ impl CageRunner {
         state.held_virtual.truncate(INPUT_HISTORY_RECORDS);
         state.records = state.records.saturating_add(1);
         state.handed_on.clear();
+        state.handed_states.clear();
         self.read_ability_keys(state, frame);
         state.kept = std::mem::take(&mut state.wishes);
         state.exiting.clear();
@@ -2281,6 +2301,9 @@ impl CageRunner {
                 if let Some(next) = next {
                     asked.push(next);
                     finished.push(index);
+                    if let Some(layer_state) = self.slayer_state(&running) {
+                        state.handed_states.push((next, layer_state));
+                    }
                     // A step of an ability hands the ability on to the action its transition clip
                     // asks for in its own list (the great axe's `GreatAxe_Engage` to its swings);
                     // an action of another list is no step of it (`Musket_PowderBurn` to the
@@ -4915,6 +4938,65 @@ mod tests {
         assert_eq!(
             state.running[0].fragment_us, started,
             "one fragment plays on"
+        );
+    }
+
+    /// An action a transition clip starts plays in the starting action's layer and state when
+    /// retail never started its fragment (the musket's stance: ready, then aim in the same
+    /// slot), and in its own fragment's state when the table has it.
+    #[test]
+    fn a_step_with_no_retail_state_plays_in_the_state_of_the_action_that_started_it() {
+        const READY: &str = "Ready";
+        const AIM_STEP: &str = "Aim_SubState";
+        const READY_KEY: &str = "ready";
+        /// After the ready's transition clip.
+        const STEP_RECORDS: usize = 3;
+        let ready_row = FragmentRow {
+            transitions: vec![FragmentTransition {
+                to: TransitionTo::Action(AIM_STEP.to_owned()),
+                input: None,
+                condition: None,
+                start_ms: FRAME_MS,
+                end_ms: None,
+                buffer_start_ms: None,
+                locked_key: None,
+            }],
+            ..row(IDLE, 0, true)
+        };
+        let cage = || {
+            one_list(
+                vec![
+                    action(READY, IDLE, Condition::Input(InputTest::named(READY_KEY))),
+                    action(AIM_STEP, ATTACK, Condition::Not(Box::new(Condition::True))),
+                ],
+                &["Idle", "Idle"],
+                vec![ready_row.clone(), row(ATTACK, 0, true)],
+                Vec::new(),
+            )
+        };
+        let played_after = |states: FragmentStates| {
+            let runner = CageRunner::new(Arc::new(cage()), Arc::new(slayer()), Arc::new(states));
+            let engine = NoEngine;
+            let mut state = RunnerState::default();
+            let mut plays = runner.step(&mut state, &frame(&[READY_KEY], &[], &engine));
+            for _ in 0..STEP_RECORDS {
+                plays = runner.step(&mut state, &frame(&[], &[], &engine));
+            }
+            assert_eq!(running_names(&runner, &state), [AIM_STEP]);
+            first_layer(&plays)
+        };
+        let aim_sequence = Some(ATTACK_SEQUENCE);
+        assert_eq!(
+            played_after(FragmentStates {
+                fragments: vec![body_state(IDLE, IDLE_STATE)],
+            }),
+            Some((IDLE_STATE, aim_sequence)),
+            "no row: the ready's state"
+        );
+        assert_eq!(
+            played_after(states()),
+            Some((ATTACK_STATE, aim_sequence)),
+            "a row: its own state"
         );
     }
 
