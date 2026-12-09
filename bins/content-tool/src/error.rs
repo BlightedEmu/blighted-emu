@@ -101,6 +101,9 @@ pub enum ToolError {
     /// The camp slice file cannot be written.
     #[error(transparent)]
     CampSlices(#[from] nw_world::camps::CampSlicesError),
+    /// The interaction animation file cannot be written.
+    #[error(transparent)]
+    InteractionAnimations(#[from] nw_world::interaction_animations::InteractionAnimationsError),
     /// The seasonal spawn group file cannot be written.
     #[error(transparent)]
     SeasonalSpawns(#[from] nw_world::seasonal_spawns::SeasonalSpawnsError),

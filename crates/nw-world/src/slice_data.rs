@@ -51,7 +51,7 @@ const FLOAT_BYTES: usize = 4;
 /// Bytes of an asset GUID.
 pub const GUID_LEN: usize = 16;
 /// The file suffix of a dynamic slice.
-const DYNAMIC_SLICE_SUFFIX: &str = ".dynamicslice";
+pub(crate) const DYNAMIC_SLICE_SUFFIX: &str = ".dynamicslice";
 
 /// A 3x3 basis (rotation and uniform scale) by rows.
 pub(crate) type Basis = [[f64; AXES]; AXES];
@@ -173,6 +173,11 @@ impl SliceSpawners {
             self.by_slice.entry(slice).or_insert(list);
         }
         Ok(())
+    }
+
+    /// Every spawner entry of every slice, in no set order.
+    pub fn entries(&self) -> impl Iterator<Item = &SliceSpawner> {
+        self.by_slice.values().flatten()
     }
 
     /// The slices the slice `slice` (variant `variant`) spawns, any case. The data names a

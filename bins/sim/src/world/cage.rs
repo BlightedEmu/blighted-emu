@@ -14,6 +14,7 @@ use nw_formats::mannequin::{
     CageWorld, CooldownTest, EngineTest, ManaCompare, StatusTest, ValueCompare,
 };
 use nw_formats::objectstream::lowercase_crc32;
+use nw_messages::client_input::PLAY_INTERACTION_ANIMATION_KIND;
 use nw_messages::paperdoll::slot;
 use nw_messages::{InputRecord, MAX_MAPPED_SLOTS};
 use nw_sim_core::EquipLoad;
@@ -152,6 +153,19 @@ impl CageWorld for CageEngine<'_> {
     fn other(&self, test: &EngineTest) -> bool {
         self.body.answer(test).unwrap_or_default()
     }
+}
+
+/// The start fragment of the object whose interaction animation `record` asks for (a request of
+/// kind [`PLAY_INTERACTION_ANIMATION_KIND`]): the `Interaction` source of the player's
+/// `InteractionAnimation` ([`nw_content::player_cage::INTERACTION_SOURCE`]). The client asks in
+/// each record while the player holds the key (Observed: retail `09a_m5_defendsettlement`,
+/// 631.096 s to 632.033 s, one request in each record). `None` for another record or an object
+/// with no animation.
+fn animation_fragment<'c>(content: &'c PlayerContent, record: &InputRecord) -> Option<&'c str> {
+    let request = record.bit_8.as_ref()?.interaction()?;
+    (request.kind == PLAY_INTERACTION_ANIMATION_KIND)
+        .then(|| content.interaction_animations.fragment_of(request.target_entity))
+        .flatten()
 }
 
 /// How far the feet of `player` are over the floor of `ground` under them while it is off the
@@ -299,6 +313,7 @@ pub(super) fn step(
         runner.cage(),
         (gather.action, gather.fragment),
         player.station.as_deref(),
+        animation_fragment(content, record),
     );
     let active_slot = player.gear.as_ref().map_or(0, |gear| {
         let slot_id = gear.drawn().unwrap_or_else(|| gear.active());
@@ -398,6 +413,70 @@ mod tests {
     use super::super::tests::{NOW, camera_record, connection, join, runner_world, tick};
     use super::super::{Body, gear};
     use super::*;
+
+    /// A record that asks for the interaction animation of an inn's mirrored bed (kind 64, the
+    /// live target of 2026-12-09 17:11:14 UTC) gives the runner's `Interaction` source the bed's
+    /// start fragment; the same record with another kind or an object with no animation gives
+    /// none, so `InteractionAnimation` plays its own fragment there.
+    #[test]
+    fn a_kind_64_record_gives_the_start_fragment_of_its_object() {
+        use nw_messages::client_input::{Bit8, InteractionRequest, LORE_KIND};
+        use nw_world::WorldFile;
+        use nw_world::interaction_animations::{ObjectAnimations, SliceAnimations, slice_key};
+        use nw_world::slice_data::SpawnedSlice;
+        use std::collections::{BTreeMap, HashMap};
+        const BED: u64 = 0x4460_f10e_8d27_337f;
+        const OTHER_OBJECT: u64 = 0x8c80_f10e_97a7_35c7;
+        const BED_SLICE: &str = "slices/pois/interactfurniture/poi_interactfurniture_bed_mirrored";
+        const BED_ANIMATION: &str = "HousingItemLieOnBedMirror";
+        const BED_FRAGMENT: &str = "Interact_Bed_Mirror";
+        const INTERACTION: u64 = 1;
+        let world = WorldFile {
+            spawned: vec![SpawnedSlice {
+                id: BED,
+                slice: BED_SLICE.to_owned(),
+                ..SpawnedSlice::default()
+            }],
+            ..WorldFile::default()
+        };
+        let slices = SliceAnimations {
+            by_slice: BTreeMap::from([(slice_key(BED_SLICE), BED_ANIMATION.to_owned())]),
+        };
+        let fragments = HashMap::from([(BED_ANIMATION.to_lowercase(), BED_FRAGMENT.to_owned())]);
+        let content = PlayerContent {
+            interaction_animations: ObjectAnimations::build(&world, &slices, &fragments),
+            ..PlayerContent::default()
+        };
+        let record = |kind: u8, target_entity: u64| InputRecord {
+            bit_8: Some(
+                Bit8::of_interaction(
+                    InteractionRequest {
+                        target: [0; nw_messages::wire::RAW_ID_LEN],
+                        target_entity,
+                        interaction: INTERACTION,
+                        kind,
+                        gatherable: None,
+                    },
+                    &[],
+                )
+                .expect("body"),
+            ),
+            ..InputRecord::default()
+        };
+        assert_eq!(
+            animation_fragment(&content, &record(PLAY_INTERACTION_ANIMATION_KIND, BED)),
+            Some(BED_FRAGMENT)
+        );
+        assert_eq!(
+            animation_fragment(&content, &record(LORE_KIND, BED)),
+            None
+        );
+        assert_eq!(
+            animation_fragment(&content, &record(PLAY_INTERACTION_ANIMATION_KIND, OTHER_OBJECT)),
+            None
+        );
+        assert_eq!(animation_fragment(&content, &InputRecord::default()), None);
+    }
 
     /// The sheathe key at rest takes the sword's tags out of the tag state in its own record
     /// (`Sheathe_MainHand_1_UB` unsets the paper doll tags of `MAIN_HAND_OPTION_1` and sets

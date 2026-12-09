@@ -125,6 +125,8 @@ pub const LEVEL_DOORS_LEVELS: [&str; 1] = [OPEN_WORLD_LEVEL];
 pub const QUEST_VOLUMES_LEVELS: [&str; COLLISION_LEVEL_COUNT] = COLLISION_LEVELS;
 /// The level of the collision file `catacomb-tiles` builds.
 const CATACOMB_TILES_LEVELS: [&str; 1] = [CATACOMB_LEVEL];
+/// The level whose world file names the slices of `interaction-animations`.
+const INTERACTION_ANIMATIONS_LEVELS: [&str; 1] = [OPEN_WORLD_LEVEL];
 
 /// The topic folder of a content file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -382,6 +384,8 @@ content_files! {
     CLAIM_PLOTS: BuildFile = "claim-plots", OpenWorld, "claim-plots.json", Scope::Build, Install;
     /// The camp slices.
     CAMP_SLICES: BuildFile = "camp-slices", OpenWorld, "camp-slices.json", Scope::Build, Install;
+    /// The interaction animation of each open world slice that the player can lie, sit or pet on.
+    INTERACTION_ANIMATIONS: BuildFile = "interaction-animations", OpenWorld, "interaction-animations.json", Scope::Build, Install;
     /// The seasonal spawn groups.
     SEASONAL_SPAWNS: BuildFile = "seasonal-spawns", OpenWorld, "seasonal-spawns.json", Scope::Build, Install;
     /// The hit boxes of the damageable structures that the open world's spawn groups spawn.
@@ -471,6 +475,8 @@ pub enum Step {
     MusicCharts,
     /// `camp-slices`.
     CampSlices,
+    /// `interaction-animations`.
+    InteractionAnimations,
     /// `seasonal-spawns`.
     SeasonalSpawns,
     /// `structure-boxes`.
@@ -579,7 +585,7 @@ const fn install_step(
 }
 
 /// Every step, in build order: each step's inputs come from steps before it or the pack.
-pub const STEPS: [StepSpec; 28] = [
+pub const STEPS: [StepSpec; 29] = [
     install_step(
         Step::RetailBundle,
         "build",
@@ -622,7 +628,12 @@ pub const STEPS: [StepSpec; 28] = [
         "collision",
         StepLevels::Named(&COLLISION_LEVELS),
         &[StepFile::Level(COLLISION)],
-        &[StepFile::Level(WORLD), StepFile::Level(WATER)],
+        &[
+            StepFile::Level(WORLD),
+            StepFile::Level(WATER),
+            StepFile::Build(TOWN_PROPS),
+            StepFile::Build(TOWN_STATIONS),
+        ],
     ),
     install_step(
         Step::Roads,
@@ -714,6 +725,13 @@ pub const STEPS: [StepSpec; 28] = [
         StepLevels::None,
         &[StepFile::Build(CAMP_SLICES)],
         &[],
+    ),
+    install_step(
+        Step::InteractionAnimations,
+        "interaction-animations",
+        StepLevels::Named(&INTERACTION_ANIMATIONS_LEVELS),
+        &[StepFile::Build(INTERACTION_ANIMATIONS)],
+        &[StepFile::Level(WORLD)],
     ),
     install_step(
         Step::SeasonalSpawns,

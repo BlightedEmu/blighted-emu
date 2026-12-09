@@ -39,6 +39,7 @@ use nw_world::claim_plots::ClaimPlots;
 use nw_world::collision::{LevelCollision, QueryFilter};
 use nw_world::collision_index::{CollisionIndex, NavMarkIndex};
 use nw_world::dungeon_scripts::{DungeonScripts, Encounter, TargetSlice};
+use nw_world::interaction_animations::{ObjectAnimations, SliceAnimations, start_fragments};
 use nw_world::quest_volumes::LevelQuestVolumes;
 use nw_world::quick_courses::QuickCoursePaths;
 use nw_world::records::VitalsSpawn;
@@ -474,6 +475,17 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
             CampSlices::default()
         }
     };
+    let slice_animations = SliceAnimations::load(&layout).map_err(|error| runner_table(&error))?;
+    content.interaction_animations = ObjectAnimations::build(
+        &world_file,
+        &slice_animations,
+        &start_fragments(&bundle.tables),
+    );
+    tracing::info!(
+        slices = slice_animations.by_slice.len(),
+        objects = content.interaction_animations.len(),
+        "interaction animations: the beds, chairs, rugs and pets a player can use"
+    );
     content.seasonal_spawns = match nw_world::seasonal_spawns::SeasonalSpawns::load(&layout) {
         Ok(spawns) => {
             tracing::info!(groups = spawns.groups.len(), "seasonal spawn groups");

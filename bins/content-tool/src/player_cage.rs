@@ -19,7 +19,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use nw_content::generated::Tables;
 use nw_content::player_attacks::stance_tags;
-use nw_content::player_cage::{CageAction, CageList, GATHERABLE_SOURCE, PlayerCage};
+use nw_content::player_cage::{
+    CageAction, CageList, GATHERABLE_SOURCE, INTERACTION_SOURCE, PlayerCage,
+};
 use nw_formats::mannequin::{
     ActionList, GridList, ReactionRow, StateActivity, StateCase, shared_conditions,
 };
@@ -170,6 +172,12 @@ fn has_case(activity: &StateActivity, wanted: impl Fn(&StateCase) -> bool) -> bo
 /// plays them for the action: `nw_sim_core::cage_runner`):
 /// - as they take the tags of a gatherable (`SetMannequinTagFromSource` [`GATHERABLE_SOURCE`]),
 ///   every gatherable's `GatheringFragment` of `tables` (`start_fragment`);
+/// - as they take the tags of the interaction ([`INTERACTION_SOURCE`]), every start fragment of
+///   `javelindata_interactionanimations` (`PlayerMannequinFragmentStartInteraction`): the bed,
+///   chair, rug, pet and quest animations an object names (`start_fragment`). Each row's
+///   transitions bring its exit (`Interact_Bed` to `Interact_Bed_Exit` on a move key or
+///   `ui_interact`, `player.adb`). Without the row the runner plays no fragment entry for the
+///   object (live 2026-12-09: `InteractionAnimation` played only its own `Interact_Bed`);
 /// - as they play a reaction (`SetReactionFragment`), every fragment of the reaction table
 ///   `reactions` (`play_reaction`). Without its row the runner knows no length for the fragment,
 ///   so `IfFragmentDone` never holds and an action that ends only on it never ends (live
@@ -187,11 +195,22 @@ fn in_place_fragments(
         .filter(|fragment| !fragment.is_empty())
         .collect();
     let reacted: BTreeSet<&str> = reactions.iter().map(|row| row.fragment.as_str()).collect();
+    let animated: BTreeSet<&str> = tables
+        .interaction_animation_data
+        .iter()
+        .flat_map(|table| &table.rows)
+        .map(|row| row.player_mannequin_fragment_start_interaction.as_str())
+        .filter(|fragment| !fragment.is_empty())
+        .collect();
     let takes_gatherable = |case: &StateCase| {
         matches!(case, StateCase::SourceTags { source, .. }
             if source.eq_ignore_ascii_case(GATHERABLE_SOURCE))
     };
     let plays_reaction = |case: &StateCase| matches!(case, StateCase::ReactionFragment { .. });
+    let takes_interaction = |case: &StateCase| {
+        matches!(case, StateCase::SourceTags { source, .. }
+            if source.eq_ignore_ascii_case(INTERACTION_SOURCE))
+    };
     list.actions
         .iter()
         .flat_map(|action| {
@@ -202,10 +221,14 @@ fn in_place_fragments(
             let reacts = activities
                 .iter()
                 .any(|activity| has_case(activity, plays_reaction));
+            let interacts = activities
+                .iter()
+                .any(|activity| has_case(activity, takes_interaction));
             gathered
                 .iter()
                 .filter(move |_| gathers)
                 .chain(reacted.iter().filter(move |_| reacts))
+                .chain(animated.iter().filter(move |_| interacts))
                 .map(|fragment| (action.name.clone(), (*fragment).to_owned()))
         })
         .collect()
@@ -556,6 +579,52 @@ mod tests {
         assert_eq!(
             in_place_fragments(&list, &Tables::default(), &reactions),
             [played("r_B0"), played("r_R0_L")]
+        );
+        assert!(in_place_fragments(&list, &Tables::default(), &[]).is_empty());
+    }
+
+    /// An action that takes the interaction's tags (`playeractions_interact`:
+    /// `InteractionAnimation`, its own fragment `Interact_Bed`) takes the start fragment of each
+    /// row of `javelindata_interactionanimations` once, so the list mines their rows: the inn's
+    /// mirrored bed plays `Interact_Bed_Mirror`, a chair `Interact_Chair` (live 2026-12-09: the
+    /// runner had only `Interact_Bed`).
+    #[test]
+    fn an_action_that_takes_the_interaction_takes_every_animation_start_fragment() {
+        use nw_content::generated::InteractionAnimationData;
+        use nw_content::table::Table;
+        const LIST: &str = r#"<ActionList><Actions>
+            <Action Name="InteractionAnimation" FragmentName="Interact_Bed"><Activities>
+              <SetMannequinTagFromSource ResetWhenReinstalled="false">
+                <Default TagSource="Interaction" OnEnter="Set" OnExit="Unset"/>
+              </SetMannequinTagFromSource>
+            </Activities></Action>
+            <Action Name="Idle" FragmentName="Idle"><Activities/></Action>
+        </Actions></ActionList>"#;
+        let list = ActionList::parse(LIST).expect("list");
+        let animation = |id: &str, fragment: &str| InteractionAnimationData {
+            interactable_timeline_end_interaction: "Interact_End".to_owned(),
+            interactable_timeline_start_interaction: "Interact_Start".to_owned(),
+            interaction_animation_id: id.to_owned(),
+            notes: String::new(),
+            player_mannequin_fragment_start_interaction: fragment.to_owned(),
+        };
+        let tables = Tables {
+            interaction_animation_data: vec![Table {
+                source_path: String::new(),
+                unique_id: String::new(),
+                rows: vec![
+                    animation("HousingItemLieOnBedMirror", "Interact_Bed_Mirror"),
+                    animation("HousingItemSitOnChair", "Interact_Chair"),
+                    animation("HousingItemSitOnChair_Snapped", "Interact_Chair"),
+                    animation("Unused", ""),
+                ],
+            }],
+            ..Tables::default()
+        };
+        let played = |fragment: &str| ("InteractionAnimation".to_owned(), fragment.to_owned());
+        assert_eq!(
+            in_place_fragments(&list, &tables, &[]),
+            [played("Interact_Bed_Mirror"), played("Interact_Chair")]
         );
         assert!(in_place_fragments(&list, &Tables::default(), &[]).is_empty());
     }

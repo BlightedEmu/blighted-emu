@@ -28,6 +28,7 @@ pub mod effect_areas;
 pub mod error;
 pub mod extra_members;
 pub mod ftue_entities;
+pub mod interaction_animations;
 pub mod leaderboards;
 pub mod level_doors;
 pub mod map_tiles;

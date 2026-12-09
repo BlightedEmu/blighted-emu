@@ -32,6 +32,14 @@ use crate::player_abilities::AbilityList;
 pub const GATHERABLE_SOURCE: &str = "InteractingGatherable";
 /// See [`GATHERABLE_SOURCE`].
 pub const STATION_SOURCE: &str = "InteractingCraftingStation";
+/// The tag source of the interaction the player asks for (`playeractions_interact`:
+/// `InteractionAnimation`, `CommittedInteraction`, `DelayedInteraction`). For an interaction
+/// animation (`PlayInteractionAnimation`) it gives the start fragment of the object's
+/// `InteractionAnimationID` row of `javelindata_interactionanimations`
+/// (`PlayerMannequinFragmentStartInteraction`). Observed (retail
+/// `sitting_and_lying_down`, own ALC state): a chair started `Interact_Chair` (sequence 3794),
+/// a bed `Interact_Bed` (3802); the action's own fragment is `Interact_Bed` for every object.
+pub const INTERACTION_SOURCE: &str = "Interaction";
 
 /// A bad table file.
 #[derive(Debug, thiserror::Error)]

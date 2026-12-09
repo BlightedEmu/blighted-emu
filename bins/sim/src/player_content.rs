@@ -1067,6 +1067,13 @@ pub struct PlayerContent {
     pub instanced_gathers: InstancedGathers,
     /// The interact tags of the level's objects, for `TaskInteract`.
     pub interact_tags: InteractTags,
+    /// The start fragment of the interaction animation of each of the level's objects (its
+    /// bed, chair, rug or pet), for the player script runner's `Interaction` source
+    /// ([`nw_world::interaction_animations`]); set with [`SliceAnimations`] after
+    /// [`PlayerContent::new`].
+    ///
+    /// [`SliceAnimations`]: nw_world::interaction_animations::SliceAnimations
+    pub interaction_animations: nw_world::interaction_animations::ObjectAnimations,
     /// The level's quest trigger volumes, for `TaskTriggerArea` (their `m_targetTag` is a place
     /// the player is in while its body is inside); set with [`Self::set_quest_volumes`].
     pub quest_volumes: Vec<QuestVolume>,
@@ -1974,6 +1981,7 @@ impl PlayerContent {
                     .map(|slice| (slice.id, slice.variant.as_str())),
             ),
             interact_tags: level_interact_tags(tables, level),
+            interaction_animations: nw_world::interaction_animations::ObjectAnimations::default(),
             instanced_gathers: level_instanced_gathers(level),
             quest_volumes: Vec::new(),
             zone_plots: zone_plots(level),

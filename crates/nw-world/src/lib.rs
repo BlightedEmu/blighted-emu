@@ -19,6 +19,7 @@ pub mod effect_areas;
 pub mod gather_points;
 pub mod height;
 pub mod instanced_loot;
+pub mod interaction_animations;
 pub mod interact_tags;
 pub mod level_script;
 pub mod map_tiles;

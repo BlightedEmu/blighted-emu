@@ -31,8 +31,8 @@ use nw_content::recipe_cooldowns::{CooldownCount, RecipeCooldownCounts};
 use nw_formats::mannequin_motion::Traversal;
 use nw_messages::client_input::{
     CRAFTING_STATION_KIND, GATHER_KIND, LOOT_KIND, LORE_KIND, PLAY_CINEMATIC_VIDEO_KIND,
-    REVIVE_PLAYER_KIND, TALK_KIND, TOWN_BOARD_KIND, TRIGGER_KIND, WAR_BOARD_KIND,
-    WATER_GATHER_KIND,
+    PLAY_INTERACTION_ANIMATION_KIND, REVIVE_PLAYER_KIND, TALK_KIND, TOWN_BOARD_KIND,
+    TRIGGER_KIND, WAR_BOARD_KIND, WATER_GATHER_KIND,
 };
 use nw_messages::entity_ids::IdHolder;
 use nw_messages::items::{FIRST_VERSION, FullList};
@@ -4916,8 +4916,9 @@ impl SimWorld {
                 }
                 // Retail `99B_MSQ_02_meetgalahad`: the journal's video interaction is taken at
                 // once (3743 status 1); its interact tags count at the client's end after the
-                // video ([`Self::interaction_ended`]).
-                PLAY_CINEMATIC_VIDEO_KIND => {
+                // video ([`Self::interaction_ended`]). Retail `sitting_and_lying_down`: a chair's
+                // interaction animation is taken with the same 3743 status 1 (kind 64).
+                PLAY_CINEMATIC_VIDEO_KIND | PLAY_INTERACTION_ANIMATION_KIND => {
                     let accepted = gather_answer(number, request, INTERACTION_ACCEPTED, name);
                     self.send_to(entity, &[accepted]);
                 }

@@ -54,10 +54,10 @@ const REGION_METADATA_FILE: &str = "region.metadata";
 const METADATA_EXTENSION: &str = ".metadata";
 const CAPITALS_EXTENSION: &str = ".capitals.json";
 /// Each region's list of the slices that slices spawn (GDE id note).
-const SLICE_DATA_FILE: &str = "region.slicedata";
+pub(crate) const SLICE_DATA_FILE: &str = "region.slicedata";
 const REGION_FOLDER_PREFIX: &str = "r_+";
 const REGION_FOLDER_SEPARATOR: &str = "_+";
-const PATH_SEPARATOR: char = '/';
+pub(crate) const PATH_SEPARATOR: char = '/';
 
 /// The files of one level, by path relative to the level folder.
 pub type LevelFiles = BTreeMap<String, Vec<u8>>;
@@ -680,7 +680,7 @@ fn add_spawner_paths(world: &mut WorldFile, spawners: &HashMap<AssetKey, Spawner
 }
 
 /// The asset catalog of `source`; `None` when the paks hold none.
-fn asset_catalog(source: &GameSource) -> Result<Option<Vec<u8>>, ToolError> {
+pub(crate) fn asset_catalog(source: &GameSource) -> Result<Option<Vec<u8>>, ToolError> {
     let mut catalog = None;
     source.for_each_entry(
         |path| path == ASSET_CATALOG_ENTRY,

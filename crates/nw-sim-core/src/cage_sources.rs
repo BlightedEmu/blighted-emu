@@ -10,7 +10,7 @@
 
 use nw_content::combat::CombatData;
 use nw_content::player_attacks::stance_tags;
-use nw_content::player_cage::{GATHERABLE_SOURCE, PlayerCage, STATION_SOURCE};
+use nw_content::player_cage::{GATHERABLE_SOURCE, INTERACTION_SOURCE, PlayerCage, STATION_SOURCE};
 use nw_messages::paperdoll::slot;
 
 use crate::cage_runner::SHEATHED_HAND_TAG;
@@ -141,30 +141,35 @@ impl SlotTags {
     }
 }
 
-/// What the gatherable and the crafting station the player uses give its runner
-/// ([`GATHERABLE_SOURCE`], [`STATION_SOURCE`]): their Mannequin tags, and the gatherable's
-/// fragment.
+/// What the gatherable, the crafting station and the interaction animation the player uses give
+/// its runner ([`GATHERABLE_SOURCE`], [`STATION_SOURCE`], [`INTERACTION_SOURCE`]): the
+/// gatherable's and the station's Mannequin tags, the gatherable's fragment and the interaction
+/// animation's start fragment.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Interacting<'a> {
     gatherable: Option<&'a str>,
     gatherable_fragment: Option<&'a str>,
     station: Option<&'a str>,
+    animation_fragment: Option<&'a str>,
 }
 
 impl<'a> Interacting<'a> {
     /// The sources of a player that gathers with gathering action `gather_action` and fragment
-    /// `gather_fragment` (the gatherable's `GatheringAction` and `GatheringFragment`) and uses
+    /// `gather_fragment` (the gatherable's `GatheringAction` and `GatheringFragment`), uses
     /// the crafting station of entry `station` (`m_craftingStationEntry`), as the player grid
-    /// `cage` names their tags ([`PlayerCage::gather_tag`], [`PlayerCage::station_tag`]).
+    /// `cage` names their tags ([`PlayerCage::gather_tag`], [`PlayerCage::station_tag`]), and
+    /// asks for the interaction animation whose start fragment is `animation_fragment`.
     pub fn of(
         cage: &'a PlayerCage,
         (gather_action, gather_fragment): (Option<&str>, Option<&'a str>),
         station: Option<&str>,
+        animation_fragment: Option<&'a str>,
     ) -> Self {
         Self {
             gatherable: gather_action.and_then(|action| cage.gather_tag(action)),
             gatherable_fragment: gather_fragment,
             station: station.and_then(|entry| cage.station_tag(entry)),
+            animation_fragment,
         }
     }
 
@@ -180,12 +185,16 @@ impl<'a> Interacting<'a> {
         }
     }
 
-    /// The fragment of source `source` (any case): the gatherable's, none for another source.
+    /// The fragment of source `source` (any case): the gatherable's, the interaction
+    /// animation's, none for another source.
     pub fn fragment_of(&self, source: &str) -> Option<&'a str> {
-        source
-            .eq_ignore_ascii_case(GATHERABLE_SOURCE)
-            .then_some(self.gatherable_fragment)
-            .flatten()
+        if source.eq_ignore_ascii_case(GATHERABLE_SOURCE) {
+            self.gatherable_fragment
+        } else if source.eq_ignore_ascii_case(INTERACTION_SOURCE) {
+            self.animation_fragment
+        } else {
+            None
+        }
     }
 }
 
@@ -240,6 +249,7 @@ mod tests {
             &cage,
             (Some("mining"), Some("Emote_Pondering")),
             Some("SMELTING3"),
+            None,
         );
         let none = |_: &str| Vec::new();
         assert_eq!(
@@ -258,6 +268,21 @@ mod tests {
         let idle = Interacting::default();
         assert!(source_tags((GATHERABLE_SOURCE, ""), none, &idle).is_empty());
         assert_eq!(idle.fragment_of(GATHERABLE_SOURCE), None);
+        assert_eq!(using.fragment_of(INTERACTION_SOURCE), None);
+    }
+
+    /// The inn bed of live play 2026-12-09 (17:11:14 UTC, kind 64): its slice names
+    /// `HousingItemLieOnBedMirror`, whose start fragment is `Interact_Bed_Mirror`; the source
+    /// gives no tag (the client function that answers its tags is Unknown).
+    #[test]
+    fn the_interaction_source_gives_the_animation_start_fragment_and_no_tag() {
+        const BED_MIRROR_FRAGMENT: &str = "Interact_Bed_Mirror";
+        let cage = cage();
+        let lying = Interacting::of(&cage, (None, None), None, Some(BED_MIRROR_FRAGMENT));
+        assert_eq!(lying.fragment_of("interaction"), Some(BED_MIRROR_FRAGMENT));
+        assert_eq!(lying.fragment_of(GATHERABLE_SOURCE), None);
+        let none = |_: &str| Vec::new();
+        assert!(source_tags((INTERACTION_SOURCE, ""), none, &lying).is_empty());
     }
 
     #[test]

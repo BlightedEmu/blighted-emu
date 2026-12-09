@@ -286,6 +286,11 @@ pub const EXIT_DUNGEON_KIND: u8 = 74;
 /// 81, `PlayCinematicVideo`; retail `99B_MSQ_02_meetgalahad`: the Galahad journal, answered with
 /// 3743 status 1, then the client's 2473 after the video).
 pub const PLAY_CINEMATIC_VIDEO_KIND: u8 = 81;
+/// The interaction kind of an object the player lies, sits or pets on (`InteractionUIActions`
+/// value 64, `PlayInteractionAnimation`; retail `sitting_and_lying_down`: a chair's request at
+/// 15.14 s, answered with 3743 kind 64 status 1 at 15.73 s; `20261008-195114-465`: a pig's at
+/// 2801.36 s).
+pub const PLAY_INTERACTION_ANIMATION_KIND: u8 = 64;
 /// The interaction kind of a lore note the player reads (retail 2026-09-18: Kubikiri's
 /// Occupation and La Rousette's Manifest on the start beach).
 pub const LORE_KIND: u8 = 47;

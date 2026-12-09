@@ -18,6 +18,7 @@ use content_tool::ai_trace::{
 use content_tool::breach_tiers::build_breach_tiers;
 use content_tool::build::run_build;
 use content_tool::camp_slices::build_camp_slices;
+use content_tool::interaction_animations::build_interaction_animations;
 use content_tool::capture::CaptureReport;
 use content_tool::catacomb_tiles::build_catacomb_tiles;
 use content_tool::catacombs::{
@@ -71,6 +72,7 @@ use nw_content::combat::{CombatData, CombatRows};
 use nw_content::creature_animations::write_rows;
 use nw_content::layout::{
     ABILITY_INSTANCES, AI_DATA, BREACH_TIERS, CAMP_SLICES, CATACOMB_LEVEL, CATACOMB_TILES,
+    INTERACTION_ANIMATIONS,
     CLAIM_PLOTS, COLLISION, COLLISION_LEVELS, CONTENT_DIR_ENV, CREATURE_ANIMATIONS, ContentLayout,
     DEFAULT_CONTENT_DIR, DUNGEON_GATES, DUNGEON_SCRIPTS, EFFECT_AREAS, FTUE_ENTITIES, FileRef,
     LEADERBOARDS, LEVEL_DOORS, LEVEL_DOORS_LEVELS, LevelFile, MOB_PREFABS, MUSIC_CHARTS,
@@ -323,6 +325,9 @@ enum Command {
     /// Writes the camp slice file: the spawn group components, asset id and respawn point of
     /// every camp slice, from the game paks.
     CampSlices,
+    /// Writes the interaction animation file: the `InteractionAnimationID` of each slice that
+    /// the open world's spawners and capitals name, from the game paks and the open world file.
+    InteractionAnimations,
     /// Writes the seasonal spawn group file: the area spawner, the spawned slice and the world
     /// place of each location of every seasonal spawn group capital of the open world (the
     /// Winter Convergence lost presents) and of every gimmick spawn group capital (the explosive
@@ -778,6 +783,19 @@ fn run_step(
             );
             vec![FileRef::build(CAMP_SLICES)]
         }
+        Step::InteractionAnimations => {
+            let report = build_interaction_animations(&source()?, layout)?;
+            println!(
+                "{}: {} slice names of {} slices with an interaction animation ({} slices with \
+                 more than one left out: {:?})",
+                report.path.display(),
+                report.names,
+                report.slices,
+                report.ambiguous.len(),
+                report.ambiguous
+            );
+            vec![FileRef::build(INTERACTION_ANIMATIONS)]
+        }
         Step::SeasonalSpawns => {
             let report = build_seasonal_spawns(&paks()?, layout)?;
             println!(
@@ -976,6 +994,7 @@ fn run(cli: Cli) -> Result<(), ToolError> {
         Command::MusicCharts => with_build_levels(Step::MusicCharts)?,
         Command::CatacombTiles => with_build_levels(Step::CatacombTiles)?,
         Command::CampSlices => with_build_levels(Step::CampSlices)?,
+        Command::InteractionAnimations => with_build_levels(Step::InteractionAnimations)?,
         Command::SeasonalSpawns => with_build_levels(Step::SeasonalSpawns)?,
         Command::StructureBoxes => with_build_levels(Step::StructureBoxes)?,
         Command::ClaimPlots => with_build_levels(Step::ClaimPlots)?,
