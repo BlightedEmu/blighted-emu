@@ -531,6 +531,9 @@ pub struct ChargeStep {
     pub charged_at_ms: Option<u64>,
     /// ...this one.
     pub charged: Option<BasicAttack>,
+    /// How its charge moves its player ([`Stance::charge_motion`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub charge_motion: Option<AttackMotion>,
 }
 
 impl ChargeStep {
@@ -627,6 +630,14 @@ pub struct Stance {
     pub charged_at_ms: Option<u64>,
     /// ...starts then.
     pub charged: Option<BasicAttack>,
+    /// How the charge of its first combo step moves its player: the root motion of the charge
+    /// fragment's clip (its action's `AnimationDrivenMotion`, as for the attacks), from the
+    /// charge's start; `None` when the charge has no such action or clip. Inferred from the
+    /// data (build 25810808): the hatchet's second and fourth charges move 0.82 m, the great
+    /// sword's third 0.89 m, the war hammer's 0.80 m, the rapier's 1.50 m; the sword's and the
+    /// spear's do not move.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub charge_motion: Option<AttackMotion>,
     /// The light attack of each of its combo steps comes as soon as an input record holds
     /// neither the key's `attack_primary` nor its `attack_primary_hold` input: the step's charge
     /// fragment takes its light on a "not held" test (`Attack_Heavy_NotHeld`,
@@ -857,6 +868,15 @@ impl Stance {
                 charged: self.charged.as_ref(),
             }),
             Some(later) => self.combo.get(later).map(ChargeStep::schedule),
+        }
+    }
+
+    /// How the charge of combo step `step` (0 for the stance's own) moves its player
+    /// ([`Self::charge_motion`]).
+    pub fn step_charge_motion(&self, step: usize) -> Option<&AttackMotion> {
+        match step.checked_sub(1) {
+            None => self.charge_motion.as_ref(),
+            Some(later) => self.combo.get(later)?.charge_motion.as_ref(),
         }
     }
 
@@ -1160,6 +1180,7 @@ mod tests {
             heavy: Some(melee("Attack_Heavy")),
             charged_at_ms: Some(667),
             charged: Some(melee("Attack_Heavy_Charged")),
+            charge_motion: None,
             light_when_not_held: false,
             dodge_invulnerable_ms: Some([0, 500]),
             sheathe_ms: Some(833),
@@ -1175,12 +1196,35 @@ mod tests {
                 heavy: Some(melee("Attack_Heavy_C2")),
                 charged_at_ms: None,
                 charged: None,
+                charge_motion: None,
             }],
             variants: Vec::new(),
             aimed: None,
             aimed_charged: None,
             reactions: Vec::new(),
         }
+    }
+
+    /// A combo step's charge motion is its own: the stance's for step 0, the combo's after.
+    #[test]
+    fn a_step_s_charge_motion_is_its_own() {
+        const STEP_MS: f32 = 100.0;
+        const OWN_WAY_M: f32 = 0.16;
+        const SECOND_WAY_M: f32 = 0.89;
+        const NO_SUCH_STEP: usize = 2;
+        let motion = |way_m: f32| AttackMotion {
+            step_ms: STEP_MS,
+            offsets: vec![[0.0, 0.0], [0.0, way_m]],
+            inherit_velocity: false,
+            inherit_max_mps: None,
+            decel_mps2: [0.0; 2],
+        };
+        let mut stance = greatsword();
+        stance.charge_motion = Some(motion(OWN_WAY_M));
+        stance.combo[0].charge_motion = Some(motion(SECOND_WAY_M));
+        assert_eq!(stance.step_charge_motion(0), Some(&motion(OWN_WAY_M)));
+        assert_eq!(stance.step_charge_motion(1), Some(&motion(SECOND_WAY_M)));
+        assert_eq!(stance.step_charge_motion(NO_SUCH_STEP), None);
     }
 
     #[test]

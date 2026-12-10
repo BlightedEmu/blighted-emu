@@ -17,7 +17,7 @@ use nw_content::creature_animations::CreatureAnimations;
 use nw_content::layout::ContentLayout;
 use nw_content::mob_prefabs::ASSET_ID_LEN;
 use nw_content::mounts::MountStaminaRules;
-use nw_content::player_attacks::{BasicAttack, Stance};
+use nw_content::player_attacks::{AttackMotion, BasicAttack, Stance};
 use nw_content::player_sequences::PlayerSequences;
 use nw_messages::{
     BodyCodec, ClientInputMsg, InputRecord, MountState, RECEIVE_INPUT_FROM_CLIENT_TYPE_INDEX,
@@ -373,10 +373,18 @@ pub fn key_moves<'a>(
                 facing: newest.2.view.map(|look| look.yaw),
             });
         }
-        if charge_play != last_charge || matches!(charge_play, sim::world::ChargePlay::Plays(_)) {
+        if charge_play != last_charge || matches!(charge_play, sim::world::ChargePlay::Plays { .. })
+        {
+            let root = match charge_play {
+                sim::world::ChargePlay::Plays { step, .. } => stance
+                    .and_then(|stance| stance.step_charge_motion(step))
+                    .map(|motion| Arc::new(motion.clone())),
+                sim::world::ChargePlay::None | sim::world::ChargePlay::Waits => None,
+            };
             moves.charges.push(ChargeHold {
                 message_ms,
                 play: charge_play,
+                root,
             });
         }
         last_charge = charge_play;
@@ -386,13 +394,15 @@ pub fn key_moves<'a>(
 
 /// Whether the charge of a combo step plays after one input message
 /// ([`sim::world::AttackKeys::charge_play`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ChargeHold {
     /// The time of the input message, ms from the first ledger record: the sim holds the body
     /// once that message's records moved it.
     pub message_ms: u64,
     /// What plays after its newest record.
     pub play: sim::world::ChargePlay,
+    /// The root motion of the charge that plays ([`Stance::step_charge_motion`]).
+    pub root: Option<Arc<AttackMotion>>,
 }
 
 impl ChargeHold {
@@ -407,10 +417,10 @@ impl ChargeHold {
         match self.play {
             sim::world::ChargePlay::None => body.end_charge(),
             sim::world::ChargePlay::Waits => {}
-            sim::world::ChargePlay::Plays(played_ms) => {
+            sim::world::ChargePlay::Plays { played_ms, .. } => {
                 // A charge of a few seconds.
                 #[allow(clippy::cast_precision_loss)]
-                body.start_charge(played_ms as f32, ground, sea_level_m);
+                body.start_charge(self.root.as_deref(), played_ms as f32, ground, sea_level_m);
             }
         }
     }

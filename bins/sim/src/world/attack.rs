@@ -407,9 +407,14 @@ pub struct KeyAttack {
 pub enum ChargePlay {
     /// None plays.
     None,
-    /// A melee stance's charge has played this long, ms: the key is down and its attack has
-    /// not started.
-    Plays(u64),
+    /// A melee stance's charge of combo step `step` (0 for the stance's own) has played
+    /// `played_ms`: the key is down and its attack has not started.
+    Plays {
+        /// How long it has played, ms.
+        played_ms: u64,
+        /// Its combo step.
+        step: usize,
+    },
     /// The key was let go and its buffered attack waits for its start: what played goes on.
     Waits,
 }
@@ -495,7 +500,10 @@ impl AttackKeys {
             (Some(charge), _)
                 if holds && !charge.charged && charge.since_press_ms() >= charge.from_ms =>
             {
-                ChargePlay::Plays(charge.since_press_ms() - charge.from_ms)
+                ChargePlay::Plays {
+                    played_ms: charge.since_press_ms() - charge.from_ms,
+                    step: charge.step,
+                }
             }
             (None, Some(_)) => ChargePlay::Waits,
             _ => ChargePlay::None,
@@ -2827,6 +2835,16 @@ impl SimWorld {
         else {
             return;
         };
+        let root = match charge_play {
+            ChargePlay::Plays { step, .. } => {
+                let data = Arc::clone(&self.combat.data);
+                let (_, stance, _) = self.key_stance(&data, entity);
+                stance
+                    .and_then(|stance| stance.step_charge_motion(step))
+                    .cloned()
+            }
+            ChargePlay::None | ChargePlay::Waits => None,
+        };
         let characters = self.character_bodies_near(at);
         let level = Arc::clone(&self.ground);
         let sea_level_m = self.settings.ocean_level_m;
@@ -2837,7 +2855,7 @@ impl SimWorld {
             match charge_play {
                 ChargePlay::None => player.tracked.end_charge(),
                 ChargePlay::Waits => {}
-                ChargePlay::Plays(played_ms) => {
+                ChargePlay::Plays { played_ms, .. } => {
                     let with_solids = player
                         .solids
                         .clone()
@@ -2852,7 +2870,9 @@ impl SimWorld {
                     };
                     #[allow(clippy::cast_precision_loss, reason = "a charge of a few seconds")]
                     let since_ms = played_ms as f32;
-                    player.tracked.start_charge(since_ms, &ground, sea_level_m);
+                    player
+                        .tracked
+                        .start_charge(root.as_ref(), since_ms, &ground, sea_level_m);
                 }
             }
             player.tracked.position()
@@ -2862,6 +2882,49 @@ impl SimWorld {
         {
             tracing::debug!(?refusal, "charge hold move refused");
         }
+    }
+    /// How the attack key of `entity` fires, the stance it attacks with and, for a spread-shot
+    /// weapon in the hand, the main-hand slot of the melee option it swings: the weapon in the
+    /// hand, else, while the hand holds a spread-shot weapon (which fires through its own
+    /// request), the melee option; the stance's variant of a stance effect the player holds.
+    fn key_stance<'d>(
+        &self,
+        data: &'d CombatData,
+        entity: Entity,
+    ) -> (KeyFire, Option<&'d Stance>, Option<u32>) {
+        let held = self.held_weapon(entity).map(|(weapon, _)| weapon);
+        let fire = KeyFire::of(data, held.as_ref());
+        let (stance, hand) = if fire == KeyFire::SpreadShot {
+            let melee = self.world.get::<Player>(entity).and_then(|player| {
+                let gear = player.gear.as_ref()?;
+                let slot_id = gear.option_with(|item| {
+                    data.weapon_of_item(item)
+                        .and_then(|weapon| data.stance(weapon.stance))
+                        .is_some_and(Self::swings)
+                })?;
+                let weapon = data.weapon_of_item(gear.worn_item(slot_id)?)?;
+                Some((data.stance(weapon.stance)?, slot_id))
+            });
+            match melee {
+                Some((stance, slot_id)) => (Some(stance), Some(slot_id)),
+                None => (None, None),
+            }
+        } else {
+            let weapon = held.unwrap_or(*data.weapon());
+            (data.stance(weapon.stance), None)
+        };
+        // A stance effect the player holds (the great sword's `Greatsword_Stance_Offense`)
+        // gives the stance's variant: its own attacks and charge times.
+        let stance = stance.map(|stance| {
+            let effects = self
+                .world
+                .get::<Player>(entity)
+                .map(|player| &player.status_effects);
+            stance.with_effects(|effect| {
+                effects.is_some_and(|effects| effects.holds(lowercase_crc32(effect)))
+            })
+        });
+        (fire, stance, hand)
     }
 
     /// Reads the attack keys of one input message ([`SimWorld::attack_input`]).
@@ -2911,43 +2974,11 @@ impl SimWorld {
             }
             return Vec::new();
         }
-        // The weapon the attack key uses: the one in the hand, else, while the hand holds a
-        // spread-shot weapon (which fires through its own request), the melee option.
         let data = Arc::clone(&self.combat.data);
+        let (fire, stance, hand) = self.key_stance(&data, entity);
         let held = self.held_weapon(entity).map(|(weapon, _)| weapon);
-        let fire = KeyFire::of(&data, held.as_ref());
         let spread = fire == KeyFire::SpreadShot;
         let shoots_as_seen = fire == KeyFire::SeenShots;
-        let (stance, hand) = if spread {
-            let melee = self.world.get::<Player>(entity).and_then(|player| {
-                let gear = player.gear.as_ref()?;
-                let slot_id = gear.option_with(|item| {
-                    data.weapon_of_item(item)
-                        .and_then(|weapon| data.stance(weapon.stance))
-                        .is_some_and(Self::swings)
-                })?;
-                let weapon = data.weapon_of_item(gear.worn_item(slot_id)?)?;
-                Some((data.stance(weapon.stance)?, slot_id))
-            });
-            match melee {
-                Some((stance, slot_id)) => (Some(stance), Some(slot_id)),
-                None => (None, None),
-            }
-        } else {
-            let weapon = held.unwrap_or(*data.weapon());
-            (data.stance(weapon.stance), None)
-        };
-        // A stance effect the player holds (the great sword's `Greatsword_Stance_Offense`)
-        // gives the stance's variant: its own attacks and charge times.
-        let stance = stance.map(|stance| {
-            let effects = self
-                .world
-                .get::<Player>(entity)
-                .map(|player| &player.status_effects);
-            stance.with_effects(|effect| {
-                effects.is_some_and(|effects| effects.holds(lowercase_crc32(effect)))
-            })
-        });
         let ability_owns_attack = self
             .world
             .get::<Player>(entity)
@@ -5706,7 +5737,7 @@ mod tests {
                     true,
                 );
                 assert_eq!(attack, None, "the hold is shorter than the charge");
-                let ChargePlay::Plays(played_ms) = keys.charge_play() else {
+                let ChargePlay::Plays { played_ms, .. } = keys.charge_play() else {
                     panic!("{device:?} record {counter}: {:?}", keys.charge_play());
                 };
                 assert!(last_played.is_none_or(|last| played_ms > last));
@@ -5727,7 +5758,7 @@ mod tests {
                 true,
             );
             assert!(
-                !matches!(keys.charge_play(), ChargePlay::Plays(_)),
+                !matches!(keys.charge_play(), ChargePlay::Plays { .. }),
                 "the release ends the charge: {:?}",
                 keys.charge_play()
             );

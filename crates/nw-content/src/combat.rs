@@ -2602,6 +2602,7 @@ mod tests {
             heavy: None,
             charged_at_ms: None,
             charged: None,
+            charge_motion: None,
             light_when_not_held: false,
             dodge_invulnerable_ms: Some([0, 500]),
             sheathe_ms: None,

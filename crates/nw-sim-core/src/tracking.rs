@@ -81,12 +81,17 @@ const CHARGE_KEPT_DECEL_MPS2: f32 = 15.0;
 /// velocity, as a cosine (the row's condition `IfFacingVelocityAngleDiff` at most 45 degrees).
 const CHARGE_KEPT_MIN_COS: f32 = std::f32::consts::FRAC_1_SQRT_2;
 
-/// The motion of a charge: it stands, and keeps the velocity of a body that ran forward
+/// The motion of a charge: the root motion of its clip (`root`, from the content; it stands
+/// without one), and the velocity of a body that ran forward, which it keeps
 /// ([`TrackedBody::start_charge`]).
-fn charge_motion() -> AttackMotion {
+fn charge_motion(root: Option<&AttackMotion>) -> AttackMotion {
+    let (step_ms, offsets) = root.map_or_else(
+        || (MS_PER_SECOND, vec![[0.0; 2]; 2]),
+        |root| (root.step_ms, root.offsets.clone()),
+    );
     AttackMotion {
-        step_ms: MS_PER_SECOND,
-        offsets: vec![[0.0; 2]; 2],
+        step_ms,
+        offsets,
         inherit_velocity: true,
         inherit_max_mps: Some(CHARGE_KEPT_MAX_MPS),
         decel_mps2: [CHARGE_KEPT_DECEL_MPS2; 2],
@@ -278,10 +283,12 @@ impl TrackedBody {
     /// 2026-12-01 (`navspeed` over 284 retail ledgers): with the forward key held through three
     /// or more attack presses retail's speed was a median 0.0 m/s for 1.5 s (1,238 cases), and
     /// from a sprint it fell 3.4, 1.6, 0.8, 0.4, 0.0 m/s in steps of 100 ms (120 cases).
-    /// Own rule: the charge's own root motion is 0 (the content table has no motion of the
-    /// charge fragments; retail went about 0.45 m in one 0.4 s charge).
+    /// The charge's clip moves the body by its root motion (`root`, [`charge_motion`]), as an
+    /// attack's clip does (Inferred: the charge actions drive the body by their animation, and
+    /// the clips of some move it, up to 1.5 m for the rapier); a charge without one stands.
     pub fn start_charge(
         &mut self,
+        root: Option<&AttackMotion>,
         since_ms: f32,
         ground: &(impl Ground + ?Sized),
         sea_level_m: f32,
@@ -289,7 +296,7 @@ impl TrackedBody {
         if self.is_charging() || self.charge_broken {
             return;
         }
-        let motion = Arc::new(charge_motion());
+        let motion = Arc::new(charge_motion(root));
         self.start_play(
             |at_ms| AttackPlay {
                 charge: true,
@@ -1237,7 +1244,7 @@ mod tests {
     fn a_charge_holds_the_body_against_its_keys_with_keyboard_and_controller() {
         for pad in [false, true] {
             let mut body = TrackedBody::new(start());
-            body.start_charge(0.0, &Flat, SEA);
+            body.start_charge(None, 0.0, &Flat, SEA);
             assert!(body.is_charging());
             for _ in 0..CHARGE_RECORDS {
                 body.record(forward_key_or_stick(pad), &Flat, SEA);
@@ -1260,6 +1267,35 @@ mod tests {
         }
     }
 
+    /// A charge whose clip moves goes the clip's way from its start, and its keys add nothing
+    /// ([`TrackedBody::start_charge`]).
+    #[test]
+    fn a_charge_goes_its_clip_s_way_whatever_its_keys_with_keyboard_and_controller() {
+        /// The clip's way forward, m, over two steps of 100 ms.
+        const CLIP_WAY_M: f32 = 0.8;
+        const CLIP_STEP_MS: f32 = 100.0;
+        let root = AttackMotion {
+            step_ms: CLIP_STEP_MS,
+            offsets: vec![[0.0, 0.0], [0.0, CLIP_WAY_M / 2.0], [0.0, CLIP_WAY_M]],
+            inherit_velocity: false,
+            inherit_max_mps: None,
+            decel_mps2: [0.0; 2],
+        };
+        for pad in [false, true] {
+            let mut body = TrackedBody::new(start());
+            body.start_charge(Some(&root), 0.0, &Flat, SEA);
+            for _ in 0..CHARGE_RECORDS {
+                body.record(forward_key_or_stick(pad), &Flat, SEA);
+            }
+            let went = body.position().y - start().y;
+            assert!(
+                (went - CLIP_WAY_M).abs() < CLOSE,
+                "pad {pad}: it went {went} m, the clip {CLIP_WAY_M} m"
+            );
+            assert!(body.position().x.abs() - start().x.abs() < CLOSE);
+        }
+    }
+
     /// A body that runs along its facing keeps its velocity into the charge and brakes; one
     /// that runs back stops at once.
     #[test]
@@ -1272,7 +1308,7 @@ mod tests {
             let speed = body.velocity()[0].hypot(body.velocity()[1]);
             assert!(speed > 3.0, "pad {pad}: it runs at {speed} m/s");
             let from = body.position();
-            body.start_charge(0.0, &Flat, SEA);
+            body.start_charge(None, 0.0, &Flat, SEA);
             for _ in 0..CHARGE_RECORDS {
                 body.record(forward_key_or_stick(pad), &Flat, SEA);
             }
@@ -1292,7 +1328,7 @@ mod tests {
             back.record(keys(-1, 0.0), &Flat, SEA);
         }
         let from = back.position();
-        back.start_charge(0.0, &Flat, SEA);
+        back.start_charge(None, 0.0, &Flat, SEA);
         for _ in 0..CHARGE_RECORDS {
             back.record(keys(-1, 0.0), &Flat, SEA);
         }
@@ -1314,7 +1350,7 @@ mod tests {
         assert!(body.position().y - start().y > CLOSE, "the keys moved it");
         #[allow(clippy::cast_precision_loss, reason = "three records")]
         let since_ms = LATE_RECORDS as f32 * DT * MS_PER_SECOND;
-        body.start_charge(since_ms, &Flat, SEA);
+        body.start_charge(None, since_ms, &Flat, SEA);
         assert!(
             body.position().horizontal_distance(start()) < CLOSE,
             "the charge held it from its start: {:?}",
@@ -1328,16 +1364,16 @@ mod tests {
     fn a_dodge_or_a_block_ends_the_charge_until_the_next_one() {
         for ends_by_block in [false, true] {
             let mut body = TrackedBody::new(start());
-            body.start_charge(0.0, &Flat, SEA);
+            body.start_charge(None, 0.0, &Flat, SEA);
             let mut record = keys(1, 0.0);
             record.character.intent.block = ends_by_block;
             record.character.intent.dodge = !ends_by_block;
             body.record(record, &Flat, SEA);
             assert!(!body.is_charging(), "block {ends_by_block}");
-            body.start_charge(0.0, &Flat, SEA);
+            body.start_charge(None, 0.0, &Flat, SEA);
             assert!(!body.is_charging(), "the broken charge does not come back");
             body.end_charge();
-            body.start_charge(0.0, &Flat, SEA);
+            body.start_charge(None, 0.0, &Flat, SEA);
             assert!(body.is_charging(), "the next charge holds it");
         }
     }
@@ -1346,7 +1382,7 @@ mod tests {
     #[test]
     fn an_attack_takes_the_place_of_the_charge() {
         let mut body = TrackedBody::new(start());
-        body.start_charge(0.0, &Flat, SEA);
+        body.start_charge(None, 0.0, &Flat, SEA);
         body.start_attack(lunge(), (NO_KEYS_MS, None), None, 0.0, &Flat, SEA);
         assert!(!body.is_charging());
         for _ in 0..LUNGE_RECORDS {

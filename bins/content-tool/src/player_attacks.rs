@@ -1276,6 +1276,44 @@ struct Transition<'a> {
     action: &'a str,
 }
 
+/// How the charge action `charge_action` moves a player of `tags` ([`Stance::charge_motion`]):
+/// the [`attack_motion`] of its fragment's entry for `tags` over the entry's length; `None` when
+/// the action drives no motion or the stance has no entry with a clip.
+///
+/// # Errors
+///
+/// Returns why when a clip file of the entry is missing or has no frame time.
+fn charge_motion_of(
+    sources: &AnimationSources,
+    tags: &[&str],
+    charge_action: &str,
+) -> Result<Option<AttackMotion>, String> {
+    let driven = sources
+        .action(charge_action)
+        .and_then(|action| action.driven_motion.as_ref());
+    let fragment = charge_fragment(sources, tags, charge_action);
+    let (Some(driven), Some(fragment)) = (driven, fragment) else {
+        return Ok(None);
+    };
+    let Some(body_clip) = fragment.main_animation() else {
+        return Ok(None);
+    };
+    let length_s = sources
+        .bodies
+        .fragment_length_s(fragment)
+        .ok_or_else(|| format!("{charge_action}: an animation clip file is missing"))?;
+    attack_motion(
+        sources,
+        driven,
+        body_clip,
+        &[(fragment, ClipContext::Character)],
+        tags,
+        ms(length_s),
+    )
+    .map(Some)
+    .map_err(|why| format!("{charge_action}: {why}"))
+}
+
 /// The charge fragment entry of action `action` for `tags` (not the default entry).
 fn charge_fragment<'a>(
     sources: &'a AnimationSources,
@@ -1437,6 +1475,11 @@ fn stance_of(
             .unwrap_or_default();
         let [light, heavy, charged] = schedule_of(&transitions);
         light_conditions.extend(light.map(|transition| transition.condition));
+        let charge_motion =
+            charge_motion_of(sources, &tags, &charge_action).unwrap_or_else(|why| {
+                skipped.push((label.clone(), why));
+                None
+            });
         let mut build = |transition: Option<&Transition>| {
             let action = transition?.action;
             let built = attack_of(sources, rows, weapon, body.as_ref(), &tags, action).and_then(
@@ -1461,6 +1504,7 @@ fn stance_of(
             heavy: build(heavy),
             charged_at_ms: charged.map(|transition| transition.start_ms),
             charged: build(charged),
+            charge_motion,
         });
     }
     let dodge = sources
@@ -1507,7 +1551,8 @@ fn stance_of(
         heavy_from_ms: first.as_ref().and_then(|step| step.heavy_from_ms),
         heavy: first.as_ref().and_then(|step| step.heavy.clone()),
         charged_at_ms: first.as_ref().and_then(|step| step.charged_at_ms),
-        charged: first.and_then(|step| step.charged),
+        charged: first.as_ref().and_then(|step| step.charged.clone()),
+        charge_motion: first.and_then(|step| step.charge_motion),
         light_when_not_held: lights_when_not_held(&light_conditions),
         dodge_invulnerable_ms: dodge,
         sheathe_ms,
@@ -1880,7 +1925,8 @@ mod tests {
     /// uses (`player_sword.adb` and `player.adb`, build 25810808), with a perk-only clip, the
     /// combo links of the light attacks (`Attack_Primary` to `Attack_Start_Charge_C2`, buffered
     /// from 333 ms to the instant clip at 533 ms), the light attack's translation marker for
-    /// its first half second, and a stance whose `GenericTagA` charges sooner.
+    /// its first half second, a second charge whose clip moves, and a stance whose
+    /// `GenericTagA` charges sooner.
     const PLAYER_ADB: &str = r#"<AnimDB><FragmentList>
  <Attack_Start_Charge><Fragment Tags="1H_Melee+Sword"><ProcLayer>
   <Blend ExitTime="0"/><Procedural type="CAGE-TransitionInstant"><ProceduralParams><Condition value="Attack_Heavy_NotHeld"/><NewAction value="Attack_Primary_C1"/></ProceduralParams></Procedural>
@@ -1893,7 +1939,9 @@ mod tests {
   <Blend ExitTime="0"/><Procedural type="CAGE-TransitionInstant"><ProceduralParams><Condition value="Attack_Heavy_NotHeld"/><NewAction value="Attack_Primary_C1"/></ProceduralParams></Procedural>
   <Blend ExitTime="0.5"/><Procedural type="CAGE-TransitionInstant"><ProceduralParams><Condition value=""/><NewAction value="Attack_Heavy_Charged"/></ProceduralParams></Procedural>
  </ProcLayer></Fragment></Attack_Start_Charge>
- <Attack_Start_Charge_C2><Fragment Tags="1H_Melee+Sword"><ProcLayer>
+ <Attack_Start_Charge_C2><Fragment Tags="1H_Melee+Sword"><AnimLayer>
+  <Blend ExitTime="0" StartTime="0" Duration="0.2"/><Animation name="swing"/>
+ </AnimLayer><ProcLayer>
   <Blend ExitTime="0"/><Procedural type="CAGE-TransitionInstant"><ProceduralParams><Condition value="Attack_Heavy_NotHeld"/><NewAction value="Attack_Primary_C2"/></ProceduralParams></Procedural>
  </ProcLayer></Fragment></Attack_Start_Charge_C2>
  <Attack_Primary><Fragment Tags="1H_Melee+Sword"><AnimLayer>
@@ -1971,7 +2019,9 @@ mod tests {
 
     const ACTIONS: &str = r#"<ActionList><Actions>
  <Action Name="Attack_Start_Charge" FragmentName="Attack_Start_Charge"/>
- <Action Name="Attack_Start_Charge_C2" FragmentName="Attack_Start_Charge_C2"/>
+ <Action Name="Attack_Start_Charge_C2" FragmentName="Attack_Start_Charge_C2"><Activities><AnimationDrivenMotion>
+  <Default/>
+ </AnimationDrivenMotion></Activities></Action>
  <Action Name="Attack_Primary_C1" FragmentName="Attack_Primary"><Activities><AnimationDrivenMotion>
   <Default MotionMultiplier="1.00" Decel="9,9,9" InheritVelocity="false"/>
   <Conditional Name="Attack_Translation_Sword" MotionMultiplier="2.0" InheritVelocity="true" InheritVelocityMaxSpeed="6"/>
@@ -2122,6 +2172,30 @@ mod tests {
             second.map(|attack| attack.motion.is_some()),
             Some(false),
             "an action without a driven motion"
+        );
+    }
+
+    /// A charge whose action drives the body by its clip moves by the clip's root; one with no
+    /// driven motion or no clip has none ([`Stance::charge_motion`]).
+    #[test]
+    fn a_charge_moves_by_its_clip_s_root_when_its_action_drives_the_body() {
+        const CLOSE: f32 = 1e-4;
+        /// The test clip's root way forward over its 30 frames, m.
+        const CLIP_WAY_M: f32 = 1.0;
+        const CLIP_END_MS: f32 = 1_000.0;
+        let (stances, _) = build_stances(&sources(), &rows());
+        let sword = sword(&stances);
+        assert_eq!(
+            sword.charge_motion, None,
+            "the first charge has no driven motion"
+        );
+        let second = sword
+            .step_charge_motion(1)
+            .expect("the second charge's driven motion");
+        let [right, forward] = second.offset_at(CLIP_END_MS);
+        assert!(
+            right.abs() < CLOSE && (forward - CLIP_WAY_M).abs() < CLOSE,
+            "{forward}"
         );
     }
 

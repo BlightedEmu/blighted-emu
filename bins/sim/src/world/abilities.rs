@@ -5171,7 +5171,7 @@ mod tests {
             use super::*;
             use crate::combat::test_support::{
                 BLUNDERBUSS, BOW, FIRE_STAFF, FLAIL, HATCHET, ICE_GAUNTLET, LIFE_STAFF, MUSKET,
-                SWORD, VOID_GAUNTLET, WEAPONS,
+                SWORD, VOID_GAUNTLET, WAR_HAMMER, WEAPONS,
             };
             use crate::world::tests::runner_world;
 
@@ -6997,6 +6997,65 @@ mod tests {
                         assert!(force_walk, "{label}: the upper-body throw sets ForceWalk");
                     }
                 }
+            }
+
+            /// A held war hammer charge moves the body by its clip's root before the charged
+            /// attack (`Attack_Start_Charge`, `AnimationDrivenMotion`; the clip goes 0.80 m in
+            /// its first 0.53 s). The server body stood still in the charge, the client's went the
+            /// clip's way, and the next correction pulled the client back. With keyboard and
+            /// controller.
+            #[test]
+            fn a_held_war_hammer_charge_goes_its_clip_s_way_with_keyboard_and_controller() {
+                /// 500 ms: before the charged attack at 667 ms.
+                const HELD_RECORDS: usize = 15;
+                /// The most the body's way may differ from the clip's: about one record's step.
+                const WAY_TOLERANCE_M: f32 = 0.1;
+                /// The way the test needs at least, m: the clip moves.
+                const LEAST_WAY_M: f32 = 0.5;
+                for device in [InputDevice::Keys, InputDevice::Pad] {
+                    let mut driven = Driven::new(RETAIL, &[Armed::of(WAR_HAMMER, &[])]);
+                    let charge = driven_charge_motion(&driven, WAR_HAMMER);
+                    driven.device = device;
+                    driven.frame_s = CLIENT_FRAME_S;
+                    let place = |driven: &Driven| {
+                        driven
+                            .world
+                            .world
+                            .get::<Body>(driven.entity)
+                            .expect("body")
+                            .motion
+                            .position()
+                    };
+                    let from = place(&driven);
+                    driven.hold(CLICK);
+                    for _ in 0..HELD_RECORDS {
+                        driven.read(&[]);
+                    }
+                    #[allow(clippy::cast_precision_loss, reason = "a few records")]
+                    let held_ms = HELD_RECORDS as f32 * CLIENT_FRAME_S * 1_000.0;
+                    let clip_way = charge.offset_at(held_ms)[1];
+                    let way = place(&driven).horizontal_distance(from);
+                    assert!(
+                        clip_way > LEAST_WAY_M && (way - clip_way).abs() < WAY_TOLERANCE_M,
+                        "{device:?}: the body went {way} m, the clip {clip_way} m"
+                    );
+                }
+            }
+
+            /// The charge motion of `weapon`'s stance in the attack table of `driven`'s world.
+            fn driven_charge_motion(
+                driven: &Driven,
+                weapon: crate::combat::test_support::Weapon,
+            ) -> nw_content::player_attacks::AttackMotion {
+                driven
+                    .world
+                    .combat
+                    .data
+                    .stance(nw_content::player_attacks::stance_key(
+                        &weapon.tags.join(","),
+                    ))
+                    .and_then(|stance| stance.charge_motion.clone())
+                    .expect("the stance's charge motion")
             }
 
             /// Live 2026-12-08 (replay `test-20261208c`, counters 5268 to 5322): with Berserk on,
