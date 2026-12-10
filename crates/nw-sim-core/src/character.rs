@@ -1638,19 +1638,52 @@ fn stay_out_of_rise(
 /// jump's fourth record and slid along it, while ours flew on into the box at the jump's speed
 /// for 9 records (1.1 m apart), mantled from inside it and took the client over; the wall test
 /// of [`stop_at_walls`] looks [`WALL_HEIGHT_M`] over the feet, above the box.
-fn stop_at_side_in_air(ground: &(impl Ground + ?Sized), from: Position, to: Position) -> Position {
+fn stop_at_side_in_air(
+    ground: &(impl Ground + ?Sized),
+    from: Position,
+    to: Position,
+    shape: CapsuleShape,
+) -> Position {
     let rise_at = |at: &Position| {
         ground
             .floor_at(at.x, at.y, from.z)
             .map(|floor| (floor, floor - from.z))
     };
-    match rise_at(&to) {
+    let stop = match rise_at(&to) {
         Some((floor, rise)) if rise > STEP_UP_M => {
             stay_out_of_rise(ground, from, to, (floor, rise), |at| {
                 rise_at(at).is_none_or(|(_, rise)| rise <= STEP_UP_M)
             })
         }
         _ => to,
+    };
+    keep_head_room(ground, from, stop, shape)
+}
+
+/// `to`, the end of a step from `from`, when the body has head room there ([`has_head_room`],
+/// the feet at the higher of the two heights); else `from`'s place at `to`'s height: the body
+/// stays out from under a solid lower than itself, as it stays out of a rise. Live 2026-12-10
+/// 02:52:38 UTC (sim records 5834 to 5852 at 9585.4 2559.4): the floors under the feet let a
+/// walking, then falling body go on under a rock's overhang 0.5 to 0.8 m over its feet, into
+/// the hill, where the client stood beside the rock.
+fn keep_head_room(
+    ground: &(impl Ground + ?Sized),
+    from: Position,
+    to: Position,
+    shape: CapsuleShape,
+) -> Position {
+    let feet = Position {
+        z: from.z.max(to.z),
+        ..to
+    };
+    if from.horizontal_distance(to) <= f32::EPSILON || has_head_room(ground, feet, shape) {
+        to
+    } else {
+        Position {
+            x: from.x,
+            y: from.y,
+            ..to
+        }
     }
 }
 
@@ -1724,28 +1757,40 @@ pub fn capsule_fits(ground: &(impl Ground + ?Sized), feet: Position, shape: Caps
                 .first_solid(Position { x, y, z: from }, Position { x, y, z: to })
                 .is_none()
     };
-    free(
-        feet.x,
-        feet.y,
-        feet.z + STEP_UP_M,
-        line_top + PLAYER_RADIUS_M,
-    ) && (0..CAPSULE_RING_LINES).all(|line| {
-        let turn = f32::from(line) * std::f32::consts::TAU / f32::from(CAPSULE_RING_LINES);
-        let (sin, cos) = turn.sin_cos();
-        let (x, y) = (
-            feet.x + cos * PLAYER_RADIUS_M,
-            feet.y + sin * PLAYER_RADIUS_M,
-        );
-        let floor = ground
-            .floor_at(x, y, feet.z)
-            .map_or(feet.z, |floor| floor.max(feet.z));
-        free(
-            x,
-            y,
-            (floor + STEP_UP_M).max(feet.z + PLAYER_RADIUS_M),
-            line_top,
-        )
-    })
+    has_head_room(ground, feet, shape)
+        && (0..CAPSULE_RING_LINES).all(|line| {
+            let turn = f32::from(line) * std::f32::consts::TAU / f32::from(CAPSULE_RING_LINES);
+            let (sin, cos) = turn.sin_cos();
+            let (x, y) = (
+                feet.x + cos * PLAYER_RADIUS_M,
+                feet.y + sin * PLAYER_RADIUS_M,
+            );
+            let floor = ground
+                .floor_at(x, y, feet.z)
+                .map_or(feet.z, |floor| floor.max(feet.z));
+            free(
+                x,
+                y,
+                (floor + STEP_UP_M).max(feet.z + PLAYER_RADIUS_M),
+                line_top,
+            )
+        })
+}
+
+/// Whether the middle line of the capsule of `shape` with its feet at `feet` is free of the
+/// solids of `ground`, from the plain step [`STEP_UP_M`] over the feet (a lower solid is one the
+/// body steps onto) to the capsule's top: no roof, beam or rock over the feet lower than the
+/// body ([`capsule_fits`]).
+fn has_head_room(ground: &(impl Ground + ?Sized), feet: Position, shape: CapsuleShape) -> bool {
+    let top = feet.z + 2.0 * (PLAYER_RADIUS_M + shape.half_line_m());
+    let from = Position {
+        z: feet.z + STEP_UP_M,
+        ..feet
+    };
+    from.z >= top
+        || ground
+            .first_solid(from, Position { z: top, ..feet })
+            .is_none()
 }
 
 /// The unit vector in the ground plane of the keys of `intent` with camera yaw `yaw`, when they
@@ -2291,13 +2336,13 @@ impl Character {
                 }
             }
             Vertical::Jumping(rise) => {
-                next = stop_at_side_in_air(ground, start, next);
+                next = stop_at_side_in_air(ground, start, next, self.capsule_shape());
                 self.vertical = self
                     .fly(&mut next, rise, GRAVITY_MPS2, dt_s, ground)
                     .map_or(Vertical::Grounded, Vertical::Jumping);
             }
             Vertical::Falling(rise) => {
-                next = stop_at_side_in_air(ground, start, next);
+                next = stop_at_side_in_air(ground, start, next, self.capsule_shape());
                 self.vertical = self
                     .fly(&mut next, rise, FALL_GRAVITY_MPS2, dt_s, ground)
                     .map_or(Vertical::Grounded, Vertical::Falling);
@@ -3497,7 +3542,36 @@ impl Character {
     /// cosine leaves them 0.02 to 0.04 m long. (With the camera leading the body, before
     /// 2026-12-01: the climb across the capsule 0.226 m from retail's own place in the
     /// tutorial, a climb or descent 0.026 m worse; level-collision note 2026-09-20.)
+    /// One record on the ground ([`Self::walk_floor`]); a step that ends under a solid lower
+    /// than the body is not taken: the body stays at its place and on its footing
+    /// ([`keep_head_room`]).
     fn walk(
+        &mut self,
+        next: &mut Position,
+        distance: f32,
+        ground: &(impl Ground + ?Sized),
+        swim_climbs: (f32, bool),
+    ) {
+        let (start, vertical) = (self.position, self.vertical);
+        self.walk_floor(next, distance, ground, swim_climbs);
+        let kept = keep_head_room(ground, start, *next, self.capsule_shape());
+        if kept != *next {
+            *next = start;
+            self.vertical = vertical;
+        }
+    }
+
+    /// The capsule shape of the body now: the mount's, else its posture's.
+    const fn capsule_shape(&self) -> CapsuleShape {
+        match (self.mount, self.posture) {
+            (Some(_), _) => CapsuleShape::Mount,
+            (None, Posture::Stand) => CapsuleShape::Default,
+            (None, Posture::Crouch) => CapsuleShape::Crouch,
+            (None, Posture::Prone) => CapsuleShape::Prone,
+        }
+    }
+
+    fn walk_floor(
         &mut self,
         next: &mut Position,
         distance: f32,
@@ -3643,6 +3717,53 @@ mod tests {
     fn run(character: &mut Character, records: usize, forward: i8, right: i8) {
         for _ in 0..records {
             character.step(input(forward, right), &Flat, SEA);
+        }
+    }
+
+    /// Flat ground at 0 m, and north of [`Overhang::EDGE_Y`] a slab of rock whose underside
+    /// stands [`Overhang::UNDERSIDE_M`] over the ground: too low for the body, with no face at
+    /// the feet that the walls see. Live 2026-12-10 02:52:38 UTC (sim records 5834 to 5852 at
+    /// 9585.4 2559.4): a body walked off a low rock into a gap, fell, and went on under the
+    /// overhang of a higher rock 0.5 to 0.8 m over its feet; it stood there in the hill.
+    struct Overhang;
+
+    impl Overhang {
+        const EDGE_Y: f32 = 1.0;
+        const UNDERSIDE_M: f32 = 0.8;
+        const TOP_M: f32 = 2.0;
+    }
+
+    impl Ground for Overhang {
+        fn height_at(&self, _: f32, _: f32) -> Option<f32> {
+            Some(0.0)
+        }
+
+        fn first_solid(&self, from: Position, to: Position) -> Option<(Position, Option<u64>)> {
+            let (low, high) = (from.z.min(to.z), from.z.max(to.z));
+            (from.y.max(to.y) > Self::EDGE_Y && low < Self::TOP_M && high > Self::UNDERSIDE_M)
+                .then_some((
+                    Position {
+                        z: low.max(Self::UNDERSIDE_M),
+                        ..to
+                    },
+                    None,
+                ))
+        }
+    }
+
+    #[test]
+    fn a_body_does_not_walk_or_fall_under_a_rock_too_low_for_it() {
+        for start_z in [0.0, Overhang::UNDERSIDE_M / 2.0] {
+            // From the ground, and falling from a rock top beside the slab.
+            let mut character = Character::new(Position {
+                z: start_z,
+                ..origin()
+            });
+            for _ in 0..30 {
+                character.step(input(1, 0), &Overhang, SEA);
+            }
+            let at = character.position();
+            assert!(at.y <= Overhang::EDGE_Y, "start {start_z}: {at:?}");
         }
     }
 
