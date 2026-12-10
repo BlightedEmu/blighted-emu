@@ -6169,9 +6169,10 @@ mod tests {
             z: DECK_M,
             ..origin()
         };
-        for (forward, jump_press) in devices(1, 0, |_| ())
-            .into_iter()
-            .zip(devices(1, 0, |intent| intent.jump = true))
+        for (forward, jump_press) in
+            devices(1, 0, |_| ())
+                .into_iter()
+                .zip(devices(1, 0, |intent| intent.jump = true))
         {
             let mut character = Character::new(on_the_deck);
             for _ in 0..SETTLE {
