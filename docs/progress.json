@@ -861,7 +861,7 @@
               "proof": "tests"
             },
             {
-              "check": "The key physics measure (2026-11-21): the fresh-start replay tool now takes the equip load from retail's own dodges, gives abilities their own class, puts the mobs in the way and warms up 4 s. Over 1 s windows the key-only body is 0.01/0.79 m (open world) and 0.06/1.23 m (tutorial) from retail, the camera body 0.03/0.45 and 0.08/0.59 m. No retail ledger has controller input, so the pad numbers use a stick made from keys.",
+              "check": "The key physics measure (2026-11-21): the fresh-start replay tool now takes the equip load from retail's own dodges, gives abilities their own class, puts the mobs in the way and warms up 4 s. Over 1 s windows the key-only body is 0.01/0.79 m (open world) and 0.06/1.23 m (tutorial) from retail. No retail ledger has controller input, so the pad numbers use a stick made from keys.",
               "proof": "tests"
             },
             {
@@ -1355,7 +1355,7 @@
               "proof": "tests"
             },
             {
-              "check": "A controller player's attacks show to other players (tests only, 2026-11-17): the server's own attack starts, combo steps and charges for other players read the trigger's first held record as its press, as the hits do. Live before the fix, the trigger's attacks hit but other players saw none of the server's starts for them. Still open live: other players see each other's moves, jumps, dodges and attacks wrong; the server now logs each input record (keys, stick, actions, the server's body and the camera's body) to find where they part.",
+              "check": "A controller player's attacks show to other players (tests only, 2026-11-17): the server's own attack starts, combo steps and charges for other players read the trigger's first held record as its press, as the hits do. Live before the fix, the trigger's attacks hit but other players saw none of the server's starts for them. Still open live: other players see each other's moves, jumps, dodges and attacks wrong; the server now logs each input record (keys, stick, actions and the server's body) to find where they part.",
               "proof": "tests"
             },
             {
@@ -1387,10 +1387,6 @@
               "proof": "tests"
             },
             {
-              "check": "A dodge or a jump no longer lifts the body other players see (tests only, 2026-11-17): in a dodge, a jump and the third of a second after them the camera's height picks no floor the level lacks, and at rest the camera may stand up to 1.5 m above the known floor (live on open ground: 0.9 m and 1.07 m). Before, a dodge lifted the body 2.9 m, the others saw a fall and no roll, and a jump landed twice.",
-              "proof": "tests"
-            },
-            {
               "check": "The end of a stop no longer replaces a running attack for other players (tests only, 2026-11-17): a player who stopped walking and held the heavy attack showed the stand two records after the charge, and the others saw no heavy attack.",
               "proof": "tests"
             },
@@ -1419,10 +1415,6 @@
               "proof": "tests"
             },
             {
-              "check": "Removed 2026-12-09 with the camera body: the server never moves the body toward the camera. Before: a controller player's body follows its camera smoothly and does not float (tests only, 2026-11-17): a pad's camera body is noisy while it moves (back and forth in 7.3 % of its moving records against 1.4 % with keys, and once 3.9 m above flat ground). The body now takes a quarter of the way to the camera in a record, and a pad's move finds no floor the level lacks.",
-              "proof": "tests"
-            },
-            {
               "check": "Another player's states carry its client's time (tests only, 2026-11-18): retail stamps them exactly 33.3 or 50.0 ms apart, by the client's frame times; ours stamped the time each input record came, and a controller's records in bursts left stamps up to 1,132 ms old, then a jump. The stamp now steps by the records' frame times, at most 100 ms behind the sim's clock.",
               "proof": "tests"
             },
@@ -1447,10 +1439,6 @@
               "proof": "tests"
             },
             {
-              "check": "An aiming body moves by its keys alone (tests only, 2026-11-18): a bow's or a gun's aim moves the camera to a 1 m boom, and the server read that as body motion (2.46 m off, median, in a replay of the retail tutorial); with the keys alone during the aim and 0.7 s after, 0.41 m.",
-              "proof": "tests"
-            },
-            {
               "check": "Other players' states go on a steady beat (tests only, 2026-11-18): at each tick and half a tick later, about 16.7 ms apart, as retail's 12 to 16 ms. The viewer's client sets its delay for another player from the gaps between arrivals; sending at each input put a third of the gaps under 8 ms.",
               "proof": "tests"
             },
@@ -1463,7 +1451,7 @@
               "proof": "tests"
             },
             {
-              "check": "Melee swings that miss a mob the player stands close to on its own screen (open): in the live misses of 2026-11-18 only the range failed (the server body 4.5 m from the boar, retail hits land about 2.0 m away; facing, hit timing and the boar's place were right). The body followed a camera body 0.56 m above the floor, the sign of a short boom: likely the far-from-origin boom fault fixed on 2026-11-19, not proven (those logs hold no boom). Fixed on 2026-11-19 too: an attack's lunge with no key or stick now moves the body at once (replay of 11 retail ledgers: standing swings 0.76 to 0.64 m off, 90th percentile). Needs one live session of swings at a boar.",
+              "check": "Melee swings that miss a mob the player stands close to on its own screen (open): in the live misses of 2026-11-18 only the range failed (the server body 4.5 m from the boar, retail hits land about 2.0 m away; facing, hit timing and the boar's place were right). Fixed on 2026-11-19 too: an attack's lunge with no key or stick now moves the body at once (replay of 11 retail ledgers: standing swings 0.76 to 0.64 m off, 90th percentile). Needs one live session of swings at a boar.",
               "proof": "none"
             },
             {
@@ -1475,31 +1463,11 @@
               "proof": "live"
             },
             {
-              "check": "A body far from the level's middle keeps its camera boom (tests only, 2026-11-19): the boom solve ran in level coordinates in f32 and stepped by 0.9 m about 7,300 m out, and a controller player's dodge roll went back and forth and snapped back 1.1 m; the live records replayed now stay within 0.41 m.",
-              "proof": "tests"
-            },
-            {
               "check": "Other players' states go unreliable on channel 1 as retail's (on the VM since 2026-11-19, not checked live yet; the PC stack scripts still set `NW_RELIABLE_BUNDLES=1`): before, the VM stack scripts started the sims with NW_RELIABLE_BUNDLES=1, so a lost datagram held every later state about 230 ms until its resend (34 holds in a 2.5 min client trace).",
               "proof": "none"
             },
             {
               "check": "Another player leaves the floor in a jump or fall and lands on the viewer's screen (tests only, 2026-11-19): bit 4 of ALC child 41 says \"on a floor\"; retail clears it 167 to 333 ms into a jump and at a fall's start and sets it at the landing; ours sent it set in every state, so the client held the other player on the floor (likely cause of the floating). Tests with keys and a controller.",
-              "proof": "tests"
-            },
-            {
-              "check": "A controller player's dodge roll keeps the server's body with its client (tests only, 2026-11-19): the pad's B button sends `ui_cancel` with the dodge, and the server took it for a camera zoom key, so each controller roll freed the boom and shrank it (live: 8.0 to 1.5 m over four rolls); the body then stood about 6 m short of the client along the view, and the others saw the player meters away and snapping back. Retail replay in pad mode: dodges 1.09/2.71 to 0.56/1.01 m off (median/90th percentile).",
-              "proof": "tests"
-            },
-            {
-              "check": "Removed 2026-12-09 with the camera body: the server never moves the body toward the camera. Before: a controller player's body keeps its camera boom while it moves (tests only, 2026-11-19): a pad's move went a quarter of the way to the camera's body from where the record began and dropped the stick's own step, so the body ran three records of its speed behind its client and the camera check shortened the boom toward it (replay of the retail tutorial with the moves as a pad's stick: 4.0 to 2.75 m in 10 s, a still block 0.98 m off). The quarter now starts from the stick's step: a still block 0.01 m off, a walk 0.27 m instead of 0.40 m in the tutorial and 0.26 m instead of 0.52 m in 11 open-world ledgers, as with keys.",
-              "proof": "tests"
-            },
-            {
-              "check": "Not fixed: a roll's stop steps back about 0.36 m in one record, with keys and now with a pad: the camera's trail uses the server's roll speed, which goes on for two records after the client's camera stops. Three trail models cut the back steps but made other moves' error larger in the retail replays.",
-              "proof": "none"
-            },
-            {
-              "check": "An ability's aim view holds the camera as the right-click aim does (tests only, 2026-11-19): Penetrating Shot's aim and Rain of Arrows' targeting changed the camera boom with no key, and the server body slid up to 5.9 m from a still client (proven with a client trace).",
               "proof": "tests"
             },
             {
@@ -1519,11 +1487,7 @@
               "proof": "tests"
             },
             {
-              "check": "A resting body comes back onto the floor (tests only, 2026-11-19): against a client trace of a retail town session, heights off by more than 0.3 m fell from 7.3 % to 5.1 % of records. Not fixed: a walking or climbing body under a too short camera boom can still float.",
-              "proof": "tests"
-            },
-            {
-              "check": "Open after the retail comparison (2026-11-20): child 36 (aim accuracy), interaction state 29, two contents in one stamp (the half-tick send), a walking body under a too short camera boom on stairs, and the step back at a roll's end.",
+              "check": "Open after the retail comparison (2026-11-20): child 36 (aim accuracy), interaction state 29, and two contents in one stamp (the half-tick send).",
               "proof": "none"
             },
             {
@@ -1539,7 +1503,7 @@
               "proof": "tests"
             },
             {
-              "check": "A walking body stands on no floor the level lacks under a too short boom, and town stations' floors stand in the body's ground (tests only, 2026-11-20): towns against a retail client trace, heights off by more than 0.3 m 5.06 to 4.49 % of records.",
+              "check": "Town stations' floors stand in the body's ground (tests only, 2026-11-20).",
               "proof": "tests"
             },
             {
@@ -4345,7 +4309,7 @@
               "proof": "tests"
             },
             {
-              "check": "A rider's server body moves by the keys alone, never by the camera (2026-12-09, tests): the mount's speeds on its surface, and the dash by the dash key and the mount stamina as the server runs them. Retail Hermit's Rally in 1 s windows from retail's own place: 0.43 m off (median), 1.23 m (90 %), 0.09 m in height. Before, the replay guard measured the old camera body and the dash came from no key: 3.62 m off. Open: the mount's turn rates.",
+              "check": "A rider's server body moves by the keys alone, never by the camera (2026-12-09, tests): the mount's speeds on its surface, and the dash by the dash key and the mount stamina as the server runs them. Retail Hermit's Rally in 1 s windows from retail's own place: 0.43 m off (median), 1.23 m (90 %), 0.09 m in height. Before, the dash came from no key. Open: the mount's turn rates.",
               "proof": "tests"
             },
             {
@@ -5927,7 +5891,7 @@
     "**Live check of the beach play test 2 fixes (`ba675453`).**\n\nConfirmed live: the skinning knife crafts with no \"Crafting attempt failed\" message, and crafting no longer fails over and over. Fixed in code but not seen live yet: food from the quick slot gives its buff, the watchtower crate gives loot, growths get retail's break gather state (the explosion is still to see), and mobs no longer walk into walls or climb more than 0.6 m in a step. The level's terrain cookies (height stamps the client puts on its terrain) are now in our terrain; at La Roussette, 83 % of retail player feet samples now sit on our ground (62 % before). Not a bug: crewmate loot drops about 1 kill in 25, as on retail (`[combat] loot_drop_multiplier` scales it; 1.0 is retail). Still open: hits from behind (our reach matches retail; what the client draws is Unknown), the road float on the way to Hapless Howe, the skip potions (no retail capture). Notes: `local-data/findings/2026-10-03-beach-playtest-notes.md`.",
     "**Close the new player bugs (tutorial and starting beach).**\n\nEvery new player goes through both. The tutorial is the `ftue_v2` level (ship, quick time event, sailors, legionnaires, corruption, Damned Commander). The starting beach is open world. Found on the beach (play test 2026-10-01, 18 issues): player hits that miss (boars, Janszoon, mariners), bosses whose melee does no damage, mobs that swing from 3 to 4.5 m, mobs sunk in the ground or stuck in walls (Janszoon, the cave), a mob back to full health, debuffs shown as 10,957 days, no food buff, no fall damage, the watchtower crate gives nothing, growths with no break effect, deck boars not asleep. Fixed since, live check needed: the food buff, the watchtower crate, the growths' break state (`ba675453`), the ground at La Roussette (`4c1a219f`). The others: not checked again. Level not yet checked: temple door wall.",
     "**Make own movement match retail (to-do `t1`).**\n\nThe server body is still off from the client: median 0.156 m in the open world, 0.219 m in the tutorial. Small drifts cause missed hits and bad walls.",
-    "**Close the collision gaps: attack motion, camera, physics.**\n\nThe server already has the slayer state, its own movement checks, and a collision file of the whole open world from the client's paks (`25810808/levels/newworld_vitaeeterna/collision.bin`, floor and ray queries). Still open: (1) the client moves the body by an attack's root motion (`AnimationDrivenMotion`); our body stops it at walls (`SetHaltMotionOnCollision`), but not yet at an enemy's capsule, and the live server body does not use it yet (only the replay tool). Wired before the capsule halt and the camera boom, it made the camera-follow parts worse (2026-09-26). (2) Camera collision and the fight camera boom (0.9 to 5 m) are not built; ship fights are 0.94 m median off. (3) The server checks rules against the collision mesh; it runs no full physics engine. Whether the retail servers run one: Unknown. Notes: `local-data/findings/2026-11-01-movement-review.md`.",
+    "**Close the collision gaps: attack motion, camera, physics.**\n\nThe server already has the slayer state, its own movement checks, and a collision file of the whole open world from the client's paks (`25810808/levels/newworld_vitaeeterna/collision.bin`, floor and ray queries). Still open: (1) the client moves the body by an attack's root motion (`AnimationDrivenMotion`); our body stops it at walls (`SetHaltMotionOnCollision`), but not yet at an enemy's capsule, and the live server body does not use it yet (only the replay tool). (2) The server checks rules against the collision mesh; it runs no full physics engine. Whether the retail servers run one: Unknown. Notes: `local-data/findings/2026-11-01-movement-review.md`.",
     "**Make the first open world hours work.**\n\nAfter the beach: main story quests, gathering, crafting, shops, fast travel. The code exists, but nobody played it live.",
     "**Finish combat: ranged, magic, block, status effects.**\n\nAll of this is in tests only; none of it is checked with the game client. Block has the guard break, no stamina regen while held, 2218 only in the tutorial and cross-sim hits (2026-10-30). A mob projectile is blocked only by a weapon with `CanBlockRanged`, with its ranged block health and stamina scales (from the data; no retail ranged block was captured). From the data (2026-11-01): unblockable attacks pass a block, empower buffs raise block stamina, and about 20 status effect columns now act (stun, root, silence, rend, weakness, heal mods, food attributes, stamina regen). Still open: the block rise delay of about 1 s (retail evidence conflicts), the facing arc (the yaw convention of the input view is Unknown), the passive ability triggers (`OnBlockedHitTaken`, `OnBlockBreak`, `OnHit`: no trigger engine yet; `AbilityData` has 288 columns and no code reads `AbilityTrigger`; not started on 2026-11-04), mobs that block (`VitalsData` block columns).",
     "**Expeditions (dungeons) and instances.**\n\nThe group content of the game. Instance code exists, but it is not tested live.",
@@ -5961,7 +5925,7 @@
   "done": [
     "Held heavy and bow hip fire (2026-12-09, tests): held great sword heavies step to the next charge in retail's records, and a bow hip shot starts its aim pose in retail's record, so the client keeps its own state.",
     "No camera body (2026-12-09, tests): the sim no longer has a body from the camera, no switch and no test mode. The camera gives only the look direction (key-relative moves and the aim). Removed: the camera check's boom solve, the follow, the camera floors, the aim camera hold, the boom keys and the pull log's camera estimate. The config key `player_body_from_camera` is refused: the sim does not start with it, so the VM's `sim.toml` must lose the key with the new binary. The tutorial replay guard is now keys-only 1 s windows (walk 0.19 and 0.27 m off at the median, 0.95 and 1.47 m at 90 %); the whole-run replay by the keys alone drifts (27.8 m median) and is gone.",
-    "Mounted movement guard by the keys (2026-12-09, tests): the retail ride replay no longer measures the old camera body. It runs the keys alone from retail's own place in 1 s windows, and the mount's dash comes from the dash key and the mount stamina by the server's own code. The ride is 0.43 m off (median) and 1.23 m (90 %); the old measure said 3.62 m.",
+    "Mounted movement guard by the keys (2026-12-09, tests): the retail ride replay runs the keys alone from retail's own place in 1 s windows, and the mount's dash comes from the dash key and the mount stamina by the server's own code. The ride is 0.43 m off (median) and 1.23 m (90 %).",
     "Held heavy casts (2026-12-09, tests): a staff or gauntlet heavy held from its press no longer casts a light between heavies. The server ended the life staff's heavy one record early and started the next charge in the cast's last record; the client rests its upper body one record first, took over and lost the held key.",
     "Retail correction limits back (2026-12-09, tests): the client patch no longer raises the client's own place correction limits to 0.5 m, and the server's pull log uses the retail client's rule (0.01 m while moving, 0.3 m at rest). Live traces from 2026-12-01 to 2026-12-09 come from a client with the 0.5 m limits.",
     "Night fixes (2026-12-08, tests): a held attack key no longer takes key-locked steps, the musket stance aim keeps its upper-body state, the unstuck kneel holds the body, a body in the air lands only near its feet, and the musket trap toss lands on open ground. The rain of arrows hits once in the game data; it has no damage over time.",
@@ -6013,7 +5977,6 @@
     "Other players (2026-11-19, tests only): upper-body animations play through, stamps stay near the send time, runs start and jumps hold as retail's, a resting body comes back onto the floor; abilities' dashes move the body; the bow's aims clear their tag groups.",
     "Bow (2026-11-19, tests only): Penetrating Shot, Splinter Shot, Rain of Arrows and Poison Shot fire; arrows aim at the crosshair point; an ability's aim no longer slides the body.",
     "Admin teleport (2026-11-19, tests only): the GM page and the Live page's GM tools list every settlement, outpost, fort, spirit shrine, expedition, raid and trial entrance of the world by region, with names from the game data; a click sends the picked player there. Each other player has Bring here and Go to, and Bring everyone here moves every other player (not bots) to the picked one.",
-    "Other players (2026-11-19, tests only): a controller player's body no longer falls behind its client while it moves, so its camera boom holds and a still block stands with the client (0.98 m off before in the replay).",
     "Other players (2026-11-19, tests only): a controller player's dodge no longer counts as a camera zoom key, so the server keeps that player's body with the client in and after rolls; the VM sends other players' states unreliable as retail.",
     "Admin site (2026-11-19, live): picking a player on the Live page no longer crashes the Brave tab; the Selected drawer opens when the row's press ends.",
     "Mob hit reactions (2026-11-19, tests only): a mob's reaction now lasts the stun of the hit that made it and its clip plays at the speed that ends it then, as retail; an attack's lunge with no key or stick moves the player's body on the server at once.",

@@ -57,8 +57,7 @@ use crate::road_route::road_route;
 /// The boom of the bot's camera, m: the 4 m zoom length, one of the client's resting booms
 /// ([`ZOOM_BOOMS_M`]).
 pub const CAMERA_BOOM_M: f32 = ZOOM_BOOMS_M[2];
-/// The pitch of the bot's view, radians: a little down, toward the ground ahead (our choice; the
-/// camera check holds any pitch).
+/// The pitch of the bot's view, radians: a little down, toward the ground ahead (our choice).
 pub const VIEW_PITCH: f32 = 0.3;
 /// The bot is at its goal within this, m, and holds no key.
 pub const ARRIVED_M: f32 = 0.3;
@@ -1474,8 +1473,8 @@ mod tests {
         }
     }
 
-    /// Each record's camera puts the last server place back on the client's boom, as the
-    /// server's camera check reads it with no velocity.
+    /// Each record's camera stands on the client's boom behind the last server place, as a
+    /// client's camera does, with no velocity.
     #[test]
     fn each_records_camera_puts_the_last_server_place_back_on_its_boom() {
         let mut walker = RecordWalker::new(start(), InputDevice::Keys);
