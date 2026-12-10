@@ -2876,8 +2876,11 @@ impl CageRunner {
                     .collect::<Vec<bool>>(),
             )
         };
-        let state_changes =
-            On::changes(&state.running[index].states_on, &mut states_now, state.clock_us);
+        let state_changes = On::changes(
+            &state.running[index].states_on,
+            &mut states_now,
+            state.clock_us,
+        );
         let sheathing: Vec<String> = state_changes
             .iter()
             .filter_map(|(case, enter)| match case {
@@ -2903,7 +2906,8 @@ impl CageRunner {
         let mut tags_now = {
             let world = RunnerWorld::of(self, state, frame)
                 .of_running(index)
-                .with_sheathing(&sheathing);
+                .with_sheathing(&sheathing)
+                .with_clips_now();
             On::next(
                 &action.tag_activities,
                 &state.running[index].tags_on,
@@ -2934,7 +2938,9 @@ impl CageRunner {
             self.change_tag(&mut tags_after, &case.tag, change);
         }
         let clips = {
-            let world = RunnerWorld::of(self, state, frame).of_running(index);
+            let world = RunnerWorld::of(self, state, frame)
+                .of_running(index)
+                .with_clips_now();
             let running = &state.running[index];
             let row = self.row(
                 running.entry,
@@ -3575,10 +3581,15 @@ struct RunnerWorld<'r> {
     /// grid rules, and `FUN_14484d5f0` for each installed action: its deactivation and
     /// activities). Observed (`FUN_146dea220`): a clip installs in the update whose summed frame
     /// time reaches its start, with no look-ahead (findings 6.27 of `2026-12-03-cage-engine.md`).
-    /// So an activation, a deactivation, a grid rule, an activity or a cast sees the clips
-    /// installed by the start of the record ([`RunnerState::record_start_us`]); a fragment that
-    /// starts in the record shows its markers of 0 ms; a transition clip's condition and the
-    /// readers after the record see this record's clips ([`RunnerWorld::with_clips_now`]).
+    /// So an activation, a deactivation or a grid rule sees the clips installed by the start of
+    /// the record ([`RunnerState::record_start_us`]); a fragment that starts in the record shows
+    /// its markers of 0 ms; a transition clip's condition, the activities and casts of the
+    /// running actions ([`CageRunner::activities_of`]) and the readers after the record see this
+    /// record's clips ([`RunnerWorld::with_clips_now`]). Observed (retail own ledgers,
+    /// `seqmine-2026-11-17/attackseq3`): the bow's `AimPose` started 1 record after its hip shot
+    /// in 247 of 247 hip shots; it needs `HipAim`, which a tag activity of the hip shot sets on
+    /// its `EnableAiming` marker at 2/30 s, so that activity saw the marker in the record that
+    /// reached it. Inferred: the activities tick (`FUN_142a689f0`) runs after the clips install.
     /// Observed (retail own rifle ledgers, findings 6.12): the musket's reload starts 8 records
     /// after the shot's start record on the shot's `ForceReload` marker at 8/30 s. Observed
     /// (patched client trace, live play 2026-12-08 19:42 to 21:22 UTC): the client left
@@ -4842,7 +4853,9 @@ mod tests {
             runner.step(&mut state, &frame(&[], &[], &engine));
             if state.tags().iter().any(|tag| tag == HIP_AIM) {
                 assert!(
-                    running_names(&runner, &state).iter().any(|name| name == AIM),
+                    running_names(&runner, &state)
+                        .iter()
+                        .any(|name| name == AIM),
                     "the aim starts in the record its tag came on"
                 );
                 return;
@@ -8286,11 +8299,7 @@ mod tests {
                 .collect(),
         };
         let recipe = |name: &str, tags: &[&str]| SlayerRecipe {
-            name: Some(
-                [&[name][..], tags]
-                    .concat()
-                    .join(SEQUENCE_NAME_SEPARATOR),
-            ),
+            name: Some([&[name][..], tags].concat().join(SEQUENCE_NAME_SEPARATOR)),
             tags: tags.iter().map(|tag| (*tag).to_owned()).collect(),
             ..SlayerRecipe::default()
         };

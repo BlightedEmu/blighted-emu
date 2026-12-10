@@ -6581,16 +6581,14 @@ mod tests {
                 }
 
                 /// The casts of the rain that the shots make: for each start of the rain's
-                /// cooldown (its shot starts it), one plain cast in the record after the one that
-                /// reaches the shot's [`RAIN_CAST_MARKER`]. The cast's marker test
-                /// (`IfMannequinMarker`) runs in the action update, which reads the clips that
-                /// the controller updates of the records before installed (the runner's
-                /// `RunnerWorld::clips_us`).
+                /// cooldown (its shot starts it), one plain cast in the record that reaches the
+                /// shot's [`RAIN_CAST_MARKER`]. The cast is an activity of the action, and the
+                /// activities read the clips of their own record (`CageRunner::activities_of`).
                 fn rain_casts_of_the_shots(&self) -> Vec<(u64, CastKind)> {
                     self.cooldowns_of(RAIN_OF_ARROWS)
                         .into_iter()
                         .filter_map(|shot| self.record_reaching(shot, self.rain_cast_ms))
-                        .filter_map(|record| self.times.get(record + 1).copied())
+                        .filter_map(|record| self.times.get(record).copied())
                         .map(|at| (at, CastKind::Plain))
                         .collect()
                 }
@@ -7379,6 +7377,47 @@ mod tests {
                             fragment_start_ms(pressed_ms)
                         )],
                         "{device:?}: the hip shot at the press, no swing"
+                    );
+                }
+            }
+
+            /// A bow hip click plays its aim pose one record after the hip shot's start record:
+            /// the shot's `EnableAiming` marker (2/30 s) sets `HipAim`, which `AimPose` needs.
+            /// Observed (retail own ledgers, `seqmine-2026-11-17/attackseq3`): the aim layer
+            /// (`19=46 21=4170`) started 1 record after the hip shot (`17` of `18=4720`) in 247
+            /// of 247 hip shots. Live 2026-12-09 22:10 UTC (patched client trace, records 5354 to
+            /// 5406): the client started the aim pose 1 record after the shot, ours 2; the client
+            /// took the server's state for each such record, lost its shot, and replayed the
+            /// server's: the hip shot looked like rapid fire.
+            #[test]
+            fn a_bow_hip_click_plays_its_aim_pose_one_record_after_the_shot_with_keyboard_and_controller()
+             {
+                const HIP_SHOT: &str = "Bow_Shoot_HipFire";
+                const AIM_POSE: &str = "AimPose";
+                /// A live click: down in its press record and the next, up in the third.
+                const CLICK_RECORDS: usize = 2;
+                const AIM_AFTER_SHOT_RECORDS: usize = 1;
+                const WATCH_RECORDS: usize = 10;
+                for device in [InputDevice::Keys, InputDevice::Pad] {
+                    let mut driven = Driven::new(RETAIL, &[Armed::of(BOW, &[])]);
+                    driven.device = device;
+                    driven.frame_s = CLIENT_FRAME_S;
+                    driven.press(CLICK, Some(CLICK_RECORDS));
+                    let (mut shot, mut aim) = (None, None);
+                    for record in 0..WATCH_RECORDS {
+                        driven.read(&[]);
+                        if shot.is_none() && driven.runs(HIP_SHOT) {
+                            shot = Some(record);
+                        }
+                        if aim.is_none() && driven.runs(AIM_POSE) {
+                            aim = Some(record);
+                        }
+                    }
+                    let shot = shot.expect("the click shoots at the hip");
+                    assert_eq!(
+                        aim,
+                        Some(shot + AIM_AFTER_SHOT_RECORDS),
+                        "{device:?}: the aim pose one record after the shot at record {shot}"
                     );
                 }
             }
