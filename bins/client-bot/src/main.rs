@@ -191,6 +191,9 @@ enum Command {
         /// kit and has a bag.
         #[arg(long)]
         backstory: Option<String>,
+        /// The character the bot plays; a new name makes a new character on the account.
+        #[arg(long)]
+        character: Option<String>,
         /// Quests a game master line starts at the setup, past their requirements, comma-
         /// separated: the start of a test after a chain a player already played live. An entry
         /// that starts with `!` is a game master line sent as it is (`!schedule Admiral2 2`).
@@ -391,6 +394,7 @@ async fn steps(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
             minutes,
             account,
             backstory,
+            character,
             gm_start,
             pvp_foe,
             game_master,
@@ -399,6 +403,9 @@ async fn steps(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
             if let Some(account) = account {
                 bot.character_name = format!("{}{PLAY_CHARACTER_MARK}", account);
                 bot.account = account;
+            }
+            if let Some(character) = character {
+                bot.character_name = character;
             }
             if let Some(backstory) = backstory {
                 bot.creation_params = nw_rep_client::creation::bot_creation_params(&backstory)

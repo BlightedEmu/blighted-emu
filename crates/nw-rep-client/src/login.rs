@@ -6,9 +6,9 @@ use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use nw_protocol::game_api::{
-    CHARACTERS_SEGMENT, CreateCharacterReply, CreateCharacterRequest, CreateCharacterRequestBody,
-    GATEWAY_STAGE, GET_LOGIN_INFO_PATH, LoginInfoReply, QUEUE_LOGIN_PATH, SESSION_PREFIX,
-    WORLDS_PATH,
+    CHARACTERS_SEGMENT, CharacterSummary, CreateCharacterReply, CreateCharacterRequest,
+    CreateCharacterRequestBody, GATEWAY_STAGE, GET_LOGIN_INFO_PATH, LoginInfoReply,
+    QUEUE_LOGIN_PATH, SESSION_PREFIX, WORLDS_PATH,
 };
 use nw_protocol::launcher_api::{
     LOGIN_PATH, LauncherSession, PLAY_PATH, PasswordCredentials, PlayReply, REGISTER_PATH,
@@ -38,10 +38,23 @@ pub struct WalkSettings {
     pub account: String,
     /// Account password.
     pub password: String,
-    /// Name of the character the walk creates when the account has none.
+    /// Name of the character the walk logs in; it creates it when the account has none of that
+    /// name in the world (an account holds more than one character).
     pub character_name: String,
     /// The creation settings of that character ([`CHARACTER_CREATION_PARAMS`]: none).
     pub creation_params: String,
+}
+
+/// The character named `name` in world `world`, whatever the case of its letters.
+fn named_character<'a>(
+    characters: &'a [CharacterSummary],
+    world: &str,
+    name: &str,
+) -> Option<&'a CharacterSummary> {
+    let normalized = name.to_lowercase();
+    characters
+        .iter()
+        .find(|character| character.world_id == world && character.normalized_name == normalized)
 }
 
 /// A failed HTTPS step.
@@ -139,11 +152,7 @@ pub async fn walk(
         .ok_or(WalkError::NoWorld)?
         .world_id
         .clone();
-    let existing = list
-        .characters
-        .iter()
-        .find(|character| character.world_id == world)
-        .cloned();
+    let existing = named_character(&list.characters, &world, &settings.character_name).cloned();
     let character = match existing {
         Some(character) => character,
         None => {
@@ -292,6 +301,35 @@ mod tests {
     const GENERATE_TIME: f64 = 1_782_067_831.0;
     const GENERATE_SECONDS: u32 = 1_782_067_831;
     const NEGATIVE: i64 = -1;
+
+    #[test]
+    fn the_walk_logs_in_the_character_of_its_name_in_its_world() {
+        const WORLD: &str = "world-a";
+        let character = |id: &str, name: &str, world: &str| CharacterSummary {
+            character_id: id.to_owned(),
+            created_date: String::new(),
+            name: name.to_owned(),
+            normalized_name: name.to_lowercase(),
+            persona_id: String::new(),
+            world_id: world.to_owned(),
+            published_data: None,
+        };
+        let characters = [
+            character("1", "Firstone", WORLD),
+            character("2", "Secondone", WORLD),
+            character("3", "Secondone", "world-b"),
+        ];
+        let id = |name| {
+            named_character(&characters, WORLD, name).map(|found| found.character_id.as_str())
+        };
+        assert_eq!(id("Secondone"), Some("2"));
+        assert_eq!(
+            id("SECONDONE"),
+            Some("2"),
+            "the case of the letters does not count"
+        );
+        assert_eq!(id("Thirdone"), None, "a new name makes a new character");
+    }
 
     #[test]
     fn a_queue_token_maps_to_the_v3_fields() {
