@@ -580,6 +580,15 @@ pub(crate) const fn teleport(at: [f32; 3]) -> Act {
     Act::Teleport(at)
 }
 
+/// A setup step of `what`: a teleport to `at`, proved by its landing. It is a step of its own,
+/// so it counts as setup ([`crate::play::setup_steps`]) and goes as a game master line in retail
+/// mode too (plan rule 5); a teleport in the step of the first call is a walk in retail mode
+/// (live 2026-12-09: the harvest walked 5.4 km toward the level's first flint node and the inn
+/// walked until the hold ended).
+fn setup_teleport(what: String, at: [f32; 3]) -> Step {
+    step(what, vec![teleport(at)], Proof::Landed, LANDING_WAIT)
+}
+
 /// A facet call `call` of component `component` for the bot's entity.
 fn facet(make: impl Fn(FacetHeader) -> ClientFacetMsg + 'static, component: u64) -> Act {
     Act::Call(Box::new(move |own| {
@@ -990,14 +999,19 @@ fn harvest(data: &ActivityData<'_>) -> Result<Vec<Step>, String> {
         .enumerate()
         .find(|(_, point)| point.gatherable_id == gatherable)
         .ok_or("the level has no node of the retail flint gather")?;
-    Ok(gather_steps(
-        HARVESTED_GATHERABLE,
-        GatherNode {
-            gatherable,
-            at: point.position,
-        },
-        node,
-    ))
+    let (target, target_entity) = node_id(node);
+    let mut steps = vec![setup_teleport(
+        format!("go to a {HARVESTED_GATHERABLE} node"),
+        point.position,
+    )];
+    steps.extend(gather_of(
+        format!("gather the {HARVESTED_GATHERABLE} node"),
+        Vec::new(),
+        target,
+        target_entity,
+        gatherable,
+    ));
+    Ok(steps)
 }
 
 /// Goes to `node` (its index in the level's gatherables, which names it to the server as a
@@ -1469,15 +1483,13 @@ fn inn(data: &ActivityData<'_>) -> Result<Vec<Step>, String> {
     };
     let position = capital.position;
     Ok(vec![
+        setup_teleport("go to an inn".to_owned(), position),
         step(
-            "go to an inn and open it",
-            vec![
-                teleport(position),
-                Act::Interact {
-                    request: request(OPEN_INN_KIND),
-                    name: Vec::new(),
-                },
-            ],
+            "open the inn",
+            vec![Act::Interact {
+                request: request(OPEN_INN_KIND),
+                name: Vec::new(),
+            }],
             Proof::Accepted,
             STEP_WAIT,
         ),
@@ -1524,8 +1536,20 @@ fn shrine(data: &ActivityData<'_>) -> Result<Vec<Step>, String> {
                 .map(|territory| (landmark, *territory))
         })
         .ok_or("the level has no landmark in a fast travel territory")?;
-    let (landmark_type, position) = (landmark.landmark_type, landmark.position);
-    Ok(vec![
+    Ok(shrine_steps(
+        territory,
+        landmark.landmark_type,
+        landmark.position,
+    ))
+}
+
+/// The steps of a fast travel to the shrine of territory `territory`, a landmark of type
+/// `landmark_type` at `position`: azoth for the trip, the shrine's discovery and the travel.
+pub fn shrine_steps(territory: u16, landmark_type: u8, position: [f32; 3]) -> Vec<Step> {
+    vec![
+        // The azoth goes first: a game master line after the first call is help, which retail
+        // mode does not send (live 2026-12-09: the shrine stopped as not played).
+        gm_done(format!("!masteryxp {AZOTH} {AZOTH_GIVEN}")),
         step(
             "enter the shrine's territory (its discovery)",
             vec![facet(
@@ -1542,7 +1566,6 @@ fn shrine(data: &ActivityData<'_>) -> Result<Vec<Step>, String> {
             Proof::Sent,
             Duration::ZERO,
         ),
-        gm_done(format!("!masteryxp {AZOTH} {AZOTH_GIVEN}")),
         step(
             format!("fast travel to the shrine of territory {territory}"),
             vec![fast_travel(LandmarkRef {
@@ -1553,7 +1576,7 @@ fn shrine(data: &ActivityData<'_>) -> Result<Vec<Step>, String> {
             Proof::Message(TELEPORT_WITH_LOADING_SCREEN_TYPE_INDEX),
             LONG_WAIT,
         ),
-    ])
+    ]
 }
 
 /// The door whose card names the lowest `GdeRef` of the level (one door for every run): the bot
@@ -2896,6 +2919,11 @@ mod tests {
                 .all(|target| Some(*target) == capital_id(INNKEEPER)),
             "{targets:?}"
         );
+        assert_eq!(
+            crate::play::setup_steps(&steps),
+            1,
+            "the teleport to the inn is setup, so retail mode does not walk there"
+        );
     }
 
     #[test]
@@ -3021,17 +3049,43 @@ mod tests {
             .steps
             .expect("a node");
         let (target, entity) = node_id(1);
+        assert!(matches!(
+            steps[0].acts.as_slice(),
+            [Act::Teleport([5.0, 6.0, 7.0])]
+        ));
         assert!(
             matches!(
-                steps[0].acts.as_slice(),
-                [
-                    Act::Teleport([5.0, 6.0, 7.0]),
-                    Act::Interact { request, .. }
-                ] if request.target == target
+                steps[1].acts.as_slice(),
+                [Act::Interact { request, .. }] if request.target == target
                     && request.target_entity == entity
                     && request.gatherable == Some(lowercase_crc32(HARVESTED_GATHERABLE))
             ),
             "an empty node id names the first node anyone gathered with it"
+        );
+        assert_eq!(
+            crate::play::setup_steps(&steps),
+            1,
+            "the teleport is setup, so retail mode does not walk to the node"
+        );
+    }
+
+    #[test]
+    fn the_shrine_gets_its_azoth_in_the_setup() {
+        /// A made-up shrine territory and landmark type.
+        const TERRITORY: u16 = 7;
+        const LANDMARK_TYPE: u8 = 3;
+        let steps = shrine_steps(TERRITORY, LANDMARK_TYPE, [1.0, 2.0, 3.0]);
+        assert_eq!(crate::play::setup_steps(&steps), 1);
+        assert!(matches!(
+            steps[0].acts.as_slice(),
+            [Act::Gm(line)] if line.starts_with("!masteryxp")
+        ));
+        assert!(
+            steps[1..]
+                .iter()
+                .flat_map(|step| &step.acts)
+                .all(|act| !matches!(act, Act::Gm(_))),
+            "no help line after the setup"
         );
     }
 

@@ -1422,7 +1422,7 @@ impl RunningSteps {
 /// The number of leading steps of `steps` that only set the bot up: game master lines, teleports
 /// and pauses before the activity's first call, walk or fight (an arena's `!god off` and the
 /// duelists' meeting, a trade's coins and mastery). A game master line after them is help.
-fn setup_steps(steps: &[Step]) -> usize {
+pub(crate) fn setup_steps(steps: &[Step]) -> usize {
     steps
         .iter()
         .take_while(|step| {
