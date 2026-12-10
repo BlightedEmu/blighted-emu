@@ -224,6 +224,10 @@ const SWING_INTERVAL: Duration = Duration::from_millis(600);
 const REACH_M: f32 = 2.5;
 /// How near the bot walks up to a mob before it swings, metres.
 const STAND_OFF_M: f32 = REACH_M / 2.0;
+/// A walking bot fights a mob that hit it while the mob stays this near, metres; a mob farther
+/// away is left, and the walk goes on (our choice: a player on its way fights what attacks it
+/// and does not chase it far).
+const DEFEND_LEASH_M: f32 = 30.0;
 /// How far inside the edge of its fight area the bot stays at the least, metres.
 const AREA_EDGE_M: f32 = 0.1;
 /// The level of the mobs the bot spawns for a kill step.
@@ -1647,6 +1651,10 @@ struct Player {
     ground_level: Option<String>,
     /// It asked for an unstuck on its walk instead of a teleport ([`Self::traveling`]).
     unstuck_asked: bool,
+    /// The mob a walking bot fights because it hit the bot ([`Self::defend_on_walk`]).
+    defending: Option<u64>,
+    /// The hits the bot took that its walk saw ([`crate::view::CombatView::hits_taken`]).
+    hits_taken_seen: u64,
     /// Its last walk instead of a teleport ended stuck, in words: the step that needed the walk
     /// fails, and the bot does not act from where it stands (runs8 2026-11-29: a gather sent
     /// from 1204 m short of its vine was refused nine times).
@@ -1970,6 +1978,18 @@ fn fight_target(
         .or_else(|| in_fight.iter().copied().min_by(nearest))
 }
 
+/// The place of mob `attacker` that hit a walking bot at `own`, while the bot fights it: the mob
+/// is in view (`mobs`; a dead mob leaves the view) and within [`DEFEND_LEASH_M`].
+fn defended_mob(
+    attacker: u64,
+    mut mobs: impl Iterator<Item = (u64, nw_messages::WorldPosition)>,
+    own: Position,
+) -> Option<nw_messages::WorldPosition> {
+    mobs.find(|(entity, _)| *entity == attacker)
+        .map(|(_, mob)| mob)
+        .filter(|mob| planar([own.x, own.y, own.z], [mob.x, mob.y]) <= DEFEND_LEASH_M)
+}
+
 /// Whether a mob (or a foe) at `at` is one the bot at `from` does not reach on foot: farther
 /// than [`CHASE_TELEPORT_M`] or on another floor ([`CHASE_HEIGHT_M`]).
 fn out_of_reach(from: [f32; 3], at: &nw_messages::WorldPosition) -> bool {
@@ -2180,6 +2200,7 @@ impl Player {
         }
         self.dead_since = Some(since);
         self.traveling = None;
+        self.defending = None;
         self.mover.halt();
         let died_at = self.own_place().map(|at| [at.x, at.y, at.z]);
         let (type_index, body) = respawn_request(own, died_at)?;
@@ -2313,6 +2334,9 @@ impl Player {
         if let Some(goal) = self.traveling {
             // Retail mode walks where the game master mode teleports: the play waits until the
             // body is there, or its walk is stuck (a finding).
+            if self.defend_on_walk(goal, since)? {
+                return Ok(());
+            }
             if self.mover.stuck() && !self.unstuck_asked {
                 // A player stuck on the way asks the game to free it (the unstuck, 1615), once
                 // for each walk, and walks on from where it lands: runs9 2026-11-30, a body at
@@ -3549,6 +3573,37 @@ impl Player {
             }
             self.same_plan = 1;
             self.last_plan = Some(plan);
+        }
+    }
+
+    /// A walking bot that a mob hits fights it, as a player on its way does (live 2026-12-09: two
+    /// mobs near 5017 5460 hit the walking bot four times, 4,031 health at most, and it walked on
+    /// and died). It fights the mob while the mob is in view and within [`DEFEND_LEASH_M`], then
+    /// walks on to `goal`; whether it fights this tick.
+    fn defend_on_walk(&mut self, goal: Position, since: Duration) -> Result<bool, BotError> {
+        let taken = self.combat.hits_taken();
+        if taken > self.hits_taken_seen {
+            self.hits_taken_seen = taken;
+            if let Some(attacker) = self.combat.last_attacker() {
+                self.defending = Some(attacker);
+            }
+        }
+        let Some(attacker) = self.defending else {
+            return Ok(false);
+        };
+        let own = self.own_place();
+        match own
+            .and_then(|own| defended_mob(attacker, self.combat.mobs(), own).map(|mob| (own, mob)))
+        {
+            Some((own, mob)) => {
+                self.close_and_swing(own, mob, since)?;
+                Ok(true)
+            }
+            None => {
+                self.defending = None;
+                self.mover.go_to(goal, 0.0);
+                Ok(false)
+            }
         }
     }
 
@@ -5185,6 +5240,8 @@ impl Player {
             activity_setup: false,
             ground_level: None,
             unstuck_asked: false,
+            defending: None,
+            hits_taken_seen: 0,
             stuck_on_way: None,
             traveling: None,
             dead_since: None,
@@ -5745,6 +5802,37 @@ mod tests {
         assert!(!player.down_since_plan);
         player.count_try(PLAN.to_owned(), false);
         assert_eq!(player.same_plan, 2);
+    }
+
+    #[test]
+    fn a_walking_bot_fights_the_mob_that_hit_it_while_it_is_near_and_alive() {
+        const ATTACKER: u64 = 9;
+        const OTHER: u64 = 10;
+        let own = Position {
+            x: 5000.0,
+            y: 5000.0,
+            z: FLAT_GROUND_M,
+        };
+        let mob_at = |east_m: f32| {
+            nw_messages::WorldPosition::from_metres(own.x + east_m, own.y, own.z)
+                .expect("a place in the world")
+        };
+        let near = [(OTHER, mob_at(1.0)), (ATTACKER, mob_at(5.0))];
+        assert_eq!(
+            defended_mob(ATTACKER, near.into_iter(), own).map(|mob| mob.x),
+            Some(own.x + 5.0),
+            "the mob that hit it, not the nearest"
+        );
+        let far = [(ATTACKER, mob_at(DEFEND_LEASH_M + 1.0))];
+        assert!(
+            defended_mob(ATTACKER, far.into_iter(), own).is_none(),
+            "too far"
+        );
+        let dead = [(OTHER, mob_at(1.0))];
+        assert!(
+            defended_mob(ATTACKER, dead.into_iter(), own).is_none(),
+            "gone"
+        );
     }
 
     #[test]

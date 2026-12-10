@@ -344,6 +344,8 @@ pub struct CombatView {
     /// The hits this bot took from each attacker (by entity number): how many, and the damage
     /// of all of them.
     hits_from: BTreeMap<u64, (u64, f32)>,
+    /// The entity of the newest hit this bot took.
+    last_attacker: Option<u64>,
     deaths: u64,
     /// The bot's own newest vitals said it is dead: no health left, or the dead block.
     own_dead: bool,
@@ -532,6 +534,7 @@ impl CombatView {
                     let (hits, taken) = self.hits_from.entry(attacker).or_default();
                     *hits += 1;
                     *taken += damage;
+                    self.last_attacker = Some(attacker);
                 }
                 let (counter, number) = match event {
                     CombatEvent::Dealt { attacker } => (&mut self.hits_dealt, attacker),
@@ -632,6 +635,11 @@ impl CombatView {
     /// The hits (3601) this bot took from entity `attacker`: how many, and their damage.
     pub fn hits_from(&self, attacker: u64) -> (u64, f32) {
         self.hits_from.get(&attacker).copied().unwrap_or_default()
+    }
+
+    /// The entity of the newest hit (3601) this bot took.
+    pub const fn last_attacker(&self) -> Option<u64> {
+        self.last_attacker
     }
 
     /// 4299 messages for this bot's deaths.
