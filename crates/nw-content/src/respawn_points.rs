@@ -53,6 +53,11 @@ const OPEN_WORLD_RESPAWN_POINTS: [(u64, [f32; 3]); 38] = [
     (17_808_084_344_869_652_339, [8745.4, 9900.5, 547.3]),
 ];
 
+/// Each Observed open-world respawn point: its id and where retail put the player.
+pub fn respawn_points() -> &'static [(u64, [f32; 3])] {
+    &OPEN_WORLD_RESPAWN_POINTS
+}
+
 /// Where the open-world respawn point `id` puts a player, when a retail capture showed it.
 pub fn respawn_point(id: u64) -> Option<[f32; 3]> {
     OPEN_WORLD_RESPAWN_POINTS

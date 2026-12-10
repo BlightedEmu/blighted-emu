@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use nw_messages::{
     BodyCodec, ClientInputMsg, ClientKey, InputDevice, RECEIVE_INPUT_FROM_CLIENT_TYPE_INDEX,
-    REQUEST_RESPAWN_TYPE_INDEX, RequestRespawnMsg, WorldPosition,
+    WorldPosition,
 };
 use nw_reflect::REGISTRATION_STATUS_AUTHORIZED;
 use nw_sim_core::{Ground, Position, yaw_toward};
@@ -32,6 +32,7 @@ use crate::fleet::{
 use crate::pair::{Check, INPUT_CHANNEL, SEND_INTERVAL};
 use crate::record_walk::{Mover, WalkGround};
 use crate::rep::RepClient;
+use crate::respawn::respawn_request;
 use crate::udp::RepOutcome;
 use crate::view::CombatView;
 use tokio::sync::watch;
@@ -602,12 +603,13 @@ impl FleetBot for HuntBot {
                 self.mover.look([yaw, LEVEL_PITCH]);
                 self.mover.press(&ATTACK_FRAMES);
             }
-            Some(HuntAction::Respawn) => client.send_message(
-                INPUT_CHANNEL,
-                true,
-                REQUEST_RESPAWN_TYPE_INDEX,
-                RequestRespawnMsg::default().encode()?,
-            )?,
+            Some(HuntAction::Respawn) => {
+                if let Some(own) = self.view.own_number() {
+                    let died_at = self.mover.place().map(|at| [at.x, at.y, at.z]);
+                    let (type_index, body) = respawn_request(own, died_at)?;
+                    client.send_message(INPUT_CHANNEL, true, type_index, body)?;
+                }
+            }
         }
         match self.mover.frame(since) {
             Some(input) => send_input(client, &input),

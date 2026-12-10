@@ -38,6 +38,7 @@ use nw_content::progression::{MasteryKind, Progression};
 use nw_content::shop::{ShopCatalog, ShopOffer};
 use nw_content::starter::StarterKits;
 use nw_formats::objectstream::lowercase_crc32;
+use nw_messages::WarSignupClientMsg;
 use nw_messages::buildables::GuildCrest;
 use nw_messages::client_input::REVIVE_PLAYER_KIND;
 use nw_messages::contracts::{
@@ -55,7 +56,6 @@ use nw_messages::social::players::{ONLINE_STATE_CHANGE_TYPE_INDEX, PlayerCall};
 use nw_messages::social::{SocialFacet, SocialPush};
 use nw_messages::war_signup::{SIDE_ATTACKER, SIDE_DEFENDER};
 use nw_messages::wire::RAW_ID_LEN;
-use nw_messages::{BodyCodec, WarSignupClientMsg};
 use nw_messages::{ClientFacetMsg, FacetHeader, InteractionRequest, MessageError, PointsClientMsg};
 use nw_protocol::gm_text::{SHEET_ATTRIBUTES, SHEET_LINE, SHEET_POINTS, SHEET_STORAGE};
 use nw_world::capitals::capital_id;
@@ -75,6 +75,7 @@ use crate::group_finder::GROUP_FINDER_BOTS;
 use crate::play::{CALL_COMPONENT, SALVAGE_FIRST, SALVAGE_ONE, SALVAGE_UNKNOWN};
 use crate::random_queue::RANDOM_QUEUE_BOTS;
 use crate::rep::Received;
+use crate::respawn::respawn_request;
 
 /// A check of `client-bot systems`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -1883,11 +1884,7 @@ pub(crate) fn respawn_if_dead() -> Act {
         if !sight.dead {
             return Some(Ok(Vec::new()));
         }
-        Some(
-            nw_messages::RequestRespawnMsg::default()
-                .encode()
-                .map(|body| vec![(nw_messages::REQUEST_RESPAWN_TYPE_INDEX, body)]),
-        )
+        Some(respawn_request(sight.own, sight.place).map(|call| vec![call]))
     }))
 }
 

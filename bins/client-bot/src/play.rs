@@ -41,9 +41,8 @@ use nw_messages::travel::{
     FAST_TRAVEL_LANDMARK_TYPE_INDEX, TravelClientMsg, component as travel_component,
 };
 use nw_messages::{
-    AfkWarningMsg, Bit8, BodyCodec, ClientFacetMsg, ClientKey, ConversationClientMsg, FacetHeader,
-    InputDevice, InteractionRequest, PersistentAttributes, PointsClientMsg,
-    REQUEST_RESPAWN_TYPE_INDEX, RequestRespawnMsg, ServerMessage,
+    AfkWarningMsg, Bit8, ClientFacetMsg, ClientKey, ConversationClientMsg, FacetHeader,
+    InputDevice, InteractionRequest, PersistentAttributes, PointsClientMsg, ServerMessage,
 };
 use nw_reflect::LoginToken;
 use nw_sim_core::{CameraView, Position, yaw_toward};
@@ -74,6 +73,7 @@ use crate::record_walk::{
     ARRIVED_M, CAMERA_BOOM_M, InteractionEnd, LevelGrounds, Mover, is_server_put,
 };
 use crate::rep::{Received, RepClient, RepError};
+use crate::respawn::respawn_request;
 use crate::retail_compare::{ActionKind, Compare, OWN_MOVE, RetailCards};
 use crate::udp::RepOutcome;
 use crate::view::{CombatView, InteractionAnswer, WorldView};
@@ -2167,6 +2167,7 @@ impl Player {
     fn respawn_when_dead(
         &mut self,
         client: &mut RepClient,
+        own: u64,
         since: Duration,
     ) -> Result<(), BotError> {
         if self.game_master || !self.combat.own_dead() {
@@ -2180,12 +2181,9 @@ impl Player {
         self.dead_since = Some(since);
         self.traveling = None;
         self.mover.halt();
-        Ok(client.send_message(
-            INPUT_CHANNEL,
-            true,
-            REQUEST_RESPAWN_TYPE_INDEX,
-            RequestRespawnMsg::default().encode()?,
-        )?)
+        let died_at = self.own_place().map(|at| [at.x, at.y, at.z]);
+        let (type_index, body) = respawn_request(own, died_at)?;
+        Ok(client.send_message(INPUT_CHANNEL, true, type_index, body)?)
     }
 
     /// The bot's body takes what the server said of it: each new own state (a far one moves
@@ -2306,7 +2304,7 @@ impl Player {
         ) {
             self.spend_attribute_points(client, own)?;
         }
-        self.respawn_when_dead(client, since)?;
+        self.respawn_when_dead(client, own, since)?;
         if plays_no_step_while_down(self.game_master, self.combat.own_dead(), &self.phase) {
             self.down_since_plan = true;
             self.drop_gather_when_down(since);

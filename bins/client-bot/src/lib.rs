@@ -27,6 +27,7 @@ pub mod pair;
 pub mod play;
 pub mod random_queue;
 pub mod record_walk;
+pub mod respawn;
 pub mod retail_compare;
 pub mod road_route;
 pub mod route;

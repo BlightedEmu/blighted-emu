@@ -644,6 +644,11 @@ impl CombatView {
         self.own_dead
     }
 
+    /// The own entity number, once the entry message named it.
+    pub const fn own_number(&self) -> Option<u64> {
+        self.own.own_number()
+    }
+
     /// The bot's own achievements.
     pub const fn achievements(&self) -> &OwnAchievements {
         &self.achievements
