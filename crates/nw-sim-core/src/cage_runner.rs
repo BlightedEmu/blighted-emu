@@ -149,6 +149,23 @@ const FALL_STATE: u8 = 12;
 /// it came from the jump state (`FUN_1423eff80` compares the state before with the jump state's
 /// member, script + 0xb90). Inferred: the script keeps the jump's sequence through that fall.
 const JUMP_FALL_HOLD_MS: u64 = 1_533;
+/// How many records after the first record of its instant clip a step with a buffered clip
+/// starts, when its input and condition hold in that record with no press kept from the buffer
+/// window (a held key). Inferred: the held key fired the buffered clip in its window, and the
+/// step starts at the buffered clip's exit, not in the instant clip's update. Observed (C text,
+/// findings `2026-12-07-runner-live-test.md`): the buffered clip's exit (`FUN_14257e550`) starts
+/// the transition when the clip ran to its end and still owns the request. A press kept from the
+/// window takes the step in the instant clip's first record: the musket's aimed shots keep
+/// retail's 1,734 ms gap (`a_musket_fires_one_aimed_shot_per_reload_however_fast_the_presses_come`
+/// of the sim). Observed (retail own ledgers, `seqmine-2026-11-17/attackseq3`, the key held):
+/// the great sword's step from
+/// `Attack_Heavy_Charged` (700 ms) to `Attack_Start_Charge_C2` came 22 records after the heavy's
+/// start in 2,031 of 2,120; from `Attack_Heavy_Charged_C2` (500 ms) to `Attack_Start_Charge_C3`
+/// 16 in 1,323 of 1,443; from `Attack_Primary` (700 ms) to `Attack_Start_Charge_C2` 22 in 90 of
+/// 151; the war hammer's heavy (1,000 ms) 31 in 90 of 112. A step with no buffered clip, the
+/// great sword's `Attack_Start_Charge` to `Attack_Heavy_Charged` at 667 ms, came 19 records
+/// after its start in 2,464 of 2,524, as the runner's instant step does.
+const BUFFERED_EXIT_RECORDS: u8 = 2;
 /// The full-body states in which the upper-body layer with no action plays no state at all,
 /// not [`UPPER_REST_STATE`]: death (0), swim (5), mount up (19) and the station and other
 /// interactions (23). Observed (retail census of the own states, 725 ledgers of
@@ -666,6 +683,18 @@ struct Running {
     /// The transitions of its fragment, by index, whose input and condition held while their
     /// buffered clip played: each is taken once its instant clip starts.
     buffered: Vec<usize>,
+    /// The step of its fragment that waits for its buffered clip's exit
+    /// ([`BUFFERED_EXIT_RECORDS`]).
+    buffered_exit: Option<BufferedExit>,
+}
+
+/// A step that waits for its buffered clip's exit ([`BUFFERED_EXIT_RECORDS`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BufferedExit {
+    /// The transition, by its index in the fragment row.
+    transition: usize,
+    /// The records left before it starts, this one counted.
+    records_left: u8,
 }
 
 impl Running {
@@ -1838,6 +1867,7 @@ impl CageRunner {
             clips_ms: None,
             charge_taken: false,
             buffered: Vec::new(),
+            buffered_exit: None,
         });
         self.change_to_fragment_case(state, frame, state.running.len() - 1);
         state.ability_effects.push(AbilityEffect::Started {
@@ -2060,6 +2090,7 @@ impl CageRunner {
         running.scopes = scopes;
         running.clips_ms = None;
         running.buffered.clear();
+        running.buffered_exit = None;
         let action = self.order[running.entry];
         state.ability_effects.push(AbilityEffect::Fragment(action));
     }
@@ -2397,12 +2428,12 @@ impl CageRunner {
             // until its instant clip starts (`CAGE-TransitionBuffered`, [`FragmentTransition`]):
             // the flail's abilities chain from presses in the buffer window of the one before.
             // In the buffer window only a press of the attack key counts, not the held key
-            // (Observed, traced live tries 2026-12-07 and 2026-12-08: the great sword with the
-            // key held took `Attack_Heavy_Charged`'s step about 764 ms in, not at the buffered
-            // clip's end at 700 ms; the great sword and the flail with the key let go inside the
-            // window took no step, findings `2026-12-07-runner-live-test.md`; the client's
-            // buffered clip starts the step at its end when it fired in the window,
-            // `FUN_14257e550`).
+            // (Observed, traced live try 2026-12-08: the great sword and the flail with the key
+            // let go inside the window took no step, findings `2026-12-07-runner-live-test.md`).
+            // A step with a buffered clip that holds in the first record of its instant clip
+            // starts at the buffered clip's exit, [`BUFFERED_EXIT_RECORDS`] later (the great
+            // sword with the key held took `Attack_Heavy_Charged`'s step about 764 ms in, traced
+            // live try 2026-12-07).
             // A transition clip acts in the controller update that installs it, after the
             // action update: its condition sees the clips of this record
             // ([`RunnerWorld::clips_us`]).
@@ -2441,17 +2472,41 @@ impl CageRunner {
                     &clip_world
                 }
             };
-            let switched = row
-                .transitions
-                .iter()
-                .enumerate()
-                .find(|(at, transition)| {
-                    transition.on_at(elapsed)
-                        && (running.buffered.contains(at)
-                            || newly_buffered.contains(at)
-                            || holds(transition, instant_world(transition)))
-                })
-                .map(|(_, transition)| transition);
+            let waiting = running.buffered_exit;
+            let candidate = row.transitions.iter().enumerate().find(|(at, transition)| {
+                waiting.is_none_or(|exit| exit.transition != *at)
+                    && transition.on_at(elapsed)
+                    && (running.buffered.contains(at)
+                        || newly_buffered.contains(at)
+                        || holds(transition, instant_world(transition)))
+            });
+            let elapsed_before = running.fragment_elapsed_ms(state.record_start_us);
+            let (switched, buffered_exit) = match (waiting, candidate) {
+                (Some(exit), _) if exit.records_left <= 1 => {
+                    (row.transitions.get(exit.transition), None)
+                }
+                (_, Some((at, transition)))
+                    if transition.buffer_start_ms.is_some()
+                        && !transition.on_at(elapsed_before)
+                        && !running.buffered.contains(&at)
+                        && !newly_buffered.contains(&at) =>
+                {
+                    let exit = BufferedExit {
+                        transition: at,
+                        records_left: BUFFERED_EXIT_RECORDS,
+                    };
+                    (None, Some(exit))
+                }
+                (_, Some((_, transition))) => (Some(transition), None),
+                (Some(exit), None) => (
+                    None,
+                    Some(BufferedExit {
+                        records_left: exit.records_left - 1,
+                        ..exit
+                    }),
+                ),
+                (None, None) => (None, None),
+            };
             let switch = switched.map(|transition| &transition.to);
             let next_fragment = match switch {
                 Some(TransitionTo::Fragment(fragment)) => Some((
@@ -2472,6 +2527,7 @@ impl CageRunner {
             let layer = self.slayer_state(&running).map(|(layer, _)| layer);
             let done = switch.is_none() && played_out && layer != Some(AIM_LAYER);
             state.running[index].buffered.extend(newly_buffered);
+            state.running[index].buffered_exit = buffered_exit;
             // The action update of the record comes before its controller update, where the
             // transition clip acts: the action that its transition moves on runs its activities
             // of the record first ([`CageRunner::activities_of`]).
@@ -5776,7 +5832,7 @@ mod tests {
             }],
             ..row(CHARGED_HEAVY, CHARGED_HEAVY_MS, false)
         };
-        let cage = one_list(
+        let mut cage = one_list(
             vec![
                 heavy,
                 action(
@@ -5789,6 +5845,7 @@ mod tests {
             vec![heavy_row, row(NEXT_CHARGE, CHARGED_HEAVY_MS, false)],
             Vec::new(),
         );
+        cage.virtual_inputs = vec![attack_virtual_input()];
         runner_of(cage)
     }
 
@@ -5808,38 +5865,41 @@ mod tests {
         running_names(runner, &state)
     }
 
-    /// The charged heavy goes on to the next charge while the key stays held, as the client's
-    /// walk did live (2026-12-07 22:58 UTC, 764 ms), with a keyboard and with a pad; a key let
-    /// go or a held block gives no next charge.
+    /// The charged heavy goes on to the next charge while the key stays held, with a keyboard and
+    /// with a pad, [`BUFFERED_EXIT_RECORDS`] records after the first record whose time reaches
+    /// the step's time (retail: 22 records after the heavy's start in 2,031 of 2,120 great sword
+    /// heavies); a key let go or a held block gives no next charge.
     #[test]
-    fn a_held_attack_key_goes_on_to_the_next_charge_with_keyboard_and_controller() {
+    fn a_held_attack_key_goes_on_to_the_next_charge_at_the_buffered_exit_with_keyboard_and_controller()
+     {
+        /// The records watched after the buffered exit.
+        const WATCH_AFTER: u64 = 5;
         let runner = charged_heavy_runner();
         let engine = NoEngine;
         let blocking: Vec<&str> = KEYBOARD_ATTACK_HOLD
             .into_iter()
             .chain([BLOCK_HOLD_INPUT])
             .collect();
-        let cases: [(&[&str], &[&str]); 4] = [
-            (&KEYBOARD_ATTACK_HOLD, &[NEXT_CHARGE]),
-            (&PAD_ATTACK_HOLD, &[NEXT_CHARGE]),
-            (&[], &[CHARGED_HEAVY]),
-            (&blocking, &[CHARGED_HEAVY]),
+        let cases: [(&[&str], bool); 4] = [
+            (&KEYBOARD_ATTACK_HOLD, true),
+            (&PAD_ATTACK_HOLD, true),
+            (&[], false),
+            (&blocking, false),
         ];
-        for (held, after) in cases {
+        // The press record is record 0, and its frame counts in the fragment's time.
+        let instant_record = NEXT_CHARGE_FROM_MS.div_ceil(FRAME_MS) - 1;
+        let exit_record = instant_record + u64::from(BUFFERED_EXIT_RECORDS);
+        for (held, steps) in cases {
             let mut state = RunnerState::default();
             runner.step(&mut state, &frame(&[ATTACK_PRESS_KEY], &[], &engine));
-            while state.now_ms() + FRAME_MS < NEXT_CHARGE_FROM_MS {
+            let mut started = None;
+            for record in 1..=exit_record + WATCH_AFTER {
                 runner.step(&mut state, &frame(held, &[], &engine));
-                assert_eq!(
-                    running_names(&runner, &state),
-                    [CHARGED_HEAVY],
-                    "{held:?}: before the window"
-                );
+                if started.is_none() && running_names(&runner, &state) == [NEXT_CHARGE] {
+                    started = Some(record);
+                }
             }
-            for _ in 0..3 {
-                runner.step(&mut state, &frame(held, &[], &engine));
-            }
-            assert_eq!(running_names(&runner, &state), after, "{held:?}");
+            assert_eq!(started, steps.then_some(exit_record), "{held:?}");
         }
     }
 

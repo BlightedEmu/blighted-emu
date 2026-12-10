@@ -7129,6 +7129,58 @@ mod tests {
                 }
             }
 
+            /// A great sword attack key held from its press charges, swings the charged heavy, and
+            /// goes on to the next charge as retail does. Observed (retail own ledgers,
+            /// `seqmine-2026-11-17/attackseq3`): `Attack_Start_Charge` to `Attack_Heavy_Charged`
+            /// 19 records after its start (2,464 of 2,524); the heavy to `Attack_Start_Charge_C2`
+            /// 22 (2,031 of 2,120); `Attack_Start_Charge_C2` to `Attack_Heavy_Charged_C2` 19
+            /// (1,783 of 1,824); that heavy to `Attack_Start_Charge_C3` 16 (1,323 of 1,443). Live
+            /// 2026-12-09 22:12 UTC (patched client trace, records 9286 to 9545): the client's own
+            /// steps had these counts, ours went on to each charge 2 records early, and the client
+            /// took the server's states (the rollbacks in the held heavies).
+            #[test]
+            fn a_held_great_sword_key_chains_its_charges_and_heavies_in_retail_records_with_keyboard_and_controller()
+             {
+                use crate::combat::test_support::GREAT_SWORD;
+                const CHAIN: [(&str, usize); 5] = [
+                    ("Attack_Start_Charge", 0),
+                    ("Attack_Heavy_Charged", 19),
+                    ("Attack_Start_Charge_C2", 22),
+                    ("Attack_Heavy_Charged_C2", 19),
+                    ("Attack_Start_Charge_C3", 16),
+                ];
+                /// More records than the chain plays.
+                const MOST_RECORDS: usize = 120;
+                for device in [InputDevice::Keys, InputDevice::Pad] {
+                    let mut driven = Driven::new(RETAIL, &[Armed::of(GREAT_SWORD, &[])]);
+                    driven.device = device;
+                    driven.frame_s = CLIENT_FRAME_S;
+                    driven.hold(CLICK);
+                    let mut starts: Vec<(&str, usize)> = Vec::new();
+                    for record in 0..MOST_RECORDS {
+                        driven.read(&[]);
+                        if let Some((action, _)) =
+                            CHAIN.iter().find(|(action, _)| driven.runs(action)).filter(
+                                |(action, _)| starts.last().is_none_or(|(last, _)| last != action),
+                            )
+                        {
+                            starts.push((action, record));
+                        }
+                    }
+                    let steps: Vec<(&str, usize)> = starts
+                        .iter()
+                        .take(CHAIN.len())
+                        .enumerate()
+                        .map(|(at, (action, record))| {
+                            let before =
+                                at.checked_sub(1).map_or(*record, |before| starts[before].1);
+                            (*action, record - before)
+                        })
+                        .collect();
+                    assert_eq!(steps, CHAIN, "{device:?}: the held chain's steps");
+                }
+            }
+
             /// Live 2026-12-08 (replay `test-20261208c`): a weapon key with the weapon away
             /// played the weapon's stand and its draw in the key's own record (records 3429 and
             /// 3751: hatchet stand `4077`, draw `3249`), and the draw's slot rested 25 records
