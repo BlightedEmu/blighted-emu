@@ -224,6 +224,16 @@ pub enum ActivityKind {
     Unstuck,
 }
 
+impl ActivityKind {
+    /// The quest the activity needs done first: the mount's [`MOUNT_QUEST`] unlocks the horse.
+    pub const fn needed_quest(self) -> Option<&'static str> {
+        match self {
+            Self::Mount => Some(MOUNT_QUEST),
+            _ => None,
+        }
+    }
+}
+
 /// One call of a step, written once the bot knows its own entity number.
 pub type Call = Box<dyn Fn(u64) -> Result<(u64, Vec<u8>), MessageError>>;
 

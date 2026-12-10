@@ -1978,6 +1978,17 @@ fn fight_target(
         .or_else(|| in_fight.iter().copied().min_by(nearest))
 }
 
+/// Why activity `kind` is not played after the run's quest plays `plays`: the quest it needs
+/// ([`ActivityKind::needed_quest`]) was played in this run and did not end (live 2026-12-09: the
+/// mount ran after its quest broke at `9401_Torch` and failed on "quest not done").
+fn needed_quest_not_done(kind: ActivityKind, plays: &[QuestPlay]) -> Option<String> {
+    let quest = kind.needed_quest()?;
+    plays
+        .iter()
+        .any(|play| play.quest == quest && play.verdict != Verdict::Completed)
+        .then(|| format!("its quest {quest} did not end in this run"))
+}
+
 /// The place of mob `attacker` that hit a walking bot at `own`, while the bot fights it: the mob
 /// is in view (`mobs`; a dead mob leaves the view) and within [`DEFEND_LEASH_M`].
 fn defended_mob(
@@ -3420,6 +3431,14 @@ impl Player {
                 // The quests after activities that came first (none left: the play is done).
                 return self.ask(client, own, Ask::State, since);
             };
+            if let Some(why) = needed_quest_not_done(activity.kind, &self.plays) {
+                self.activity_plays.push(QuestPlay {
+                    quest: format!("{:?}", activity.kind),
+                    verdict: Verdict::NotPlayed(why),
+                    actions: Vec::new(),
+                });
+                return Ok(());
+            }
             match activity.steps {
                 Ok(steps) => {
                     self.running = Some((activity.kind, RunningSteps::of_activity(steps)));
@@ -5833,6 +5852,26 @@ mod tests {
             defended_mob(ATTACKER, dead.into_iter(), own).is_none(),
             "gone"
         );
+    }
+
+    #[test]
+    fn an_activity_whose_quest_broke_in_the_run_is_not_played() {
+        let play = |verdict| QuestPlay {
+            quest: "9401_BefriendHorse".to_owned(),
+            verdict,
+            actions: Vec::new(),
+        };
+        let broke = [play(Verdict::Broken("stuck".to_owned()))];
+        assert!(
+            needed_quest_not_done(ActivityKind::Mount, &broke)
+                .is_some_and(|why| why.contains("9401_BefriendHorse"))
+        );
+        assert!(needed_quest_not_done(ActivityKind::Mount, &[play(Verdict::Completed)]).is_none());
+        assert!(
+            needed_quest_not_done(ActivityKind::Mount, &[]).is_none(),
+            "done before the run"
+        );
+        assert!(needed_quest_not_done(ActivityKind::Harvest, &broke).is_none());
     }
 
     #[test]
