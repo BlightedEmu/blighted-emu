@@ -7474,6 +7474,62 @@ mod tests {
                 }
             }
 
+            /// A bow hip click in the shot's buffer window plays the shot again at its own
+            /// transition clip (`Bow_Shoot_HipFire` to itself: buffered from 400 ms, at
+            /// 1,000 ms), and its upper layer starts anew in that record. Observed (patched
+            /// client trace, live 2026-12-10 01:02:36 UTC, records 5635 to 5664): the client
+            /// started its own upper layer anew at the replay; ours kept the first shot's start,
+            /// and the client took the server's state and replayed the old shot: the rapid
+            /// twitch and the repeated sound.
+            #[test]
+            fn a_bow_hip_shot_played_again_starts_its_upper_layer_anew_with_keyboard_and_controller()
+             {
+                const HIP_SHOT: &str = "Bow_Shoot_HipFire";
+                const UPPER_LAYER: u8 = 1;
+                /// A live click: down in its press record and the next, up in the third.
+                const CLICK_RECORDS: usize = 2;
+                /// The second click 500 ms after the first: inside the shot's buffer window.
+                const SECOND_CLICK_RECORD: usize = 15;
+                /// Past the replay at 1,000 ms.
+                const WATCH_RECORDS: usize = 40;
+                let upper_start = |driven: &Driven| {
+                    driven
+                        .player()
+                        .slayer
+                        .cage_plays()
+                        .iter()
+                        .find(|play| play.layer == UPPER_LAYER && play.fragment == HIP_SHOT)
+                        .map(|play| play.started_ms)
+                };
+                for device in [InputDevice::Keys, InputDevice::Pad] {
+                    let mut driven = Driven::new(RETAIL, &[Armed::of(BOW, &[])]);
+                    driven.device = device;
+                    driven.frame_s = CLIENT_FRAME_S;
+                    driven.press(CLICK, Some(CLICK_RECORDS));
+                    let mut starts = Vec::new();
+                    for record in 0..WATCH_RECORDS {
+                        if record == SECOND_CLICK_RECORD {
+                            driven.press(CLICK, Some(CLICK_RECORDS));
+                        }
+                        driven.read(&[]);
+                        if let Some(start) = upper_start(&driven)
+                            && starts.last() != Some(&start)
+                        {
+                            starts.push(start);
+                        }
+                    }
+                    assert!(
+                        driven.runs(HIP_SHOT),
+                        "{device:?}: the hip shot still plays"
+                    );
+                    assert_eq!(
+                        starts.len(),
+                        2,
+                        "{device:?}: the first shot's start, then the replay's: {starts:?}"
+                    );
+                }
+            }
+
             /// Live 2026-12-01 (VM, 20:42:47 to 20:43:21 UTC): a bow that the inventory screen
             /// gave back to the hand shot nothing, at the hip or aimed; the server started no
             /// slayer state for 34 s of presses. The client sends the close again after the

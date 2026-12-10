@@ -2060,10 +2060,16 @@ impl CageRunner {
 
     /// The running action at `index` goes on with `fragment` on `scopes` from the runner time:
     /// its clips and its buffered transitions start again with it ([`AbilityEffect::Fragment`]).
-    /// Its layer start moves only when the switch changes its layer state. Observed (retail
-    /// captures, 2026-12-09): a fragment step in one state kept the layer start in 1,283 of
-    /// 1,283 matched steps (`Reload_Start` to `Reload_Finish` 896 of 896); the live client kept
-    /// it where ours sent a new one (2026-12-09 17:0x UTC, records 9636 and 10193).
+    /// Its layer start moves when the switch changes its layer state or plays its fragment
+    /// again. Observed (retail captures, 2026-12-09): a step to another fragment in one state
+    /// kept the layer start in 1,283 of 1,283 matched steps (`Reload_Start` to `Reload_Finish`
+    /// 896 of 896); the live client kept it where ours sent a new one (2026-12-09 17:07 UTC,
+    /// records 9636 and 10193, `Firearm_Reload_Finish_UpperBody`). Observed (patched client
+    /// trace, live 2026-12-10 01:02:36 UTC, record 5664): the bow's hip shot played itself
+    /// again through its own transition clip and the client started its upper layer anew in
+    /// that record; ours kept the old start, and the client replayed the old shot (the rapid
+    /// twitch and sound). Retail (`seqmine-2026-11-17/attackseq3`): 1,471 upper-layer steps
+    /// kept the state and sequence with a new start.
     fn switch_fragment(
         &self,
         state: &mut RunnerState,
@@ -2073,6 +2079,7 @@ impl CageRunner {
     ) {
         let started_us = state.record_start_us;
         let state_before = self.slayer_state(&state.running[index]);
+        let plays_again = state.running[index].fragment == fragment;
         let running = &mut state.running[index];
         running.state_fragment.clone_from(&fragment);
         running.case_state = None;
@@ -2081,7 +2088,7 @@ impl CageRunner {
             .is_some();
         running.fragment = fragment;
         running.fragment_us = started_us;
-        if self.slayer_state(running) != state_before {
+        if plays_again || self.slayer_state(running) != state_before {
             running.layer_start_us = started_us;
         }
         running.fragment_end = FragmentEnd::Passed;
@@ -4777,12 +4784,14 @@ mod tests {
         assert_eq!(shown(&mut state, LATER_MS, &fall), fall);
     }
 
-    /// A fragment switch in the same layer state keeps the layer start, and one into another
-    /// state starts it in the switch record ([`CageRunner::switch_fragment`]). Observed (retail
-    /// captures, 2026-12-09): `Firearm_Reload_Start` to `Firearm_Reload_Finish` kept the layer
-    /// start in 896 of 896 steps.
+    /// A fragment switch to another fragment in the same layer state keeps the layer start;
+    /// one into another state, or one that plays the fragment again, starts it in the switch
+    /// record ([`CageRunner::switch_fragment`]). Observed (retail captures, 2026-12-09):
+    /// `Firearm_Reload_Start` to `Firearm_Reload_Finish` kept the layer start in 896 of 896
+    /// steps. Observed (patched client trace, live 2026-12-10, record 5664): the bow's hip shot
+    /// that played itself again started its layer anew.
     #[test]
-    fn a_fragment_switch_keeps_the_layer_start_only_in_the_same_state() {
+    fn a_fragment_switch_keeps_the_layer_start_only_for_another_fragment_in_the_same_state() {
         const FINISH: &str = "Attack_Finish";
         const OTHER: &str = "Attack_Other_State";
         const RECORDS_BEFORE_SWITCH: usize = 3;
@@ -4829,6 +4838,14 @@ mod tests {
             "a switch into another state starts it in the switch record"
         );
         assert_ne!(state.record_start_us, installed_us);
+        let other_start_us = state.record_start_us;
+        runner.step(&mut state, &frame(&[], &[], &engine));
+        runner.switch_fragment(&mut state, 0, OTHER.to_owned(), vec![FULL_BODY.to_owned()]);
+        assert_eq!(
+            state.running[0].layer_start_us, state.record_start_us,
+            "a switch that plays the fragment again starts it in the switch record"
+        );
+        assert_ne!(state.record_start_us, other_start_us);
     }
 
     /// A walk that started an action is followed by one more in the record ([`RECORD_WALKS`]):
