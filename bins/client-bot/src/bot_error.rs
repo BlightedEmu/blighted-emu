@@ -20,4 +20,12 @@ pub enum BotError {
     /// The route of a walking client cannot be walked.
     #[error(transparent)]
     Route(#[from] RouteError),
+    /// The character has no bag (it was made with no archetype pick): the setup's gear, weapon
+    /// and tools never reach it, and it cannot fight or gather.
+    #[error(
+        "the character has no bag (it was made with no archetype pick): the setup gives it no \
+         gear, weapon or tools; play with a new account made with `--account <name> --backstory \
+         Archetype_Soldier`"
+    )]
+    NoBag,
 }

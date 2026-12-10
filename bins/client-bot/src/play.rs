@@ -126,6 +126,19 @@ fn setup_lines(gm_start: &[String], game_master: bool) -> Vec<String> {
         .collect()
 }
 
+/// The server's answer to an item line (`!give`, `!gearup`) for a character with no bag.
+const NO_BAG_ANSWER: &str = "the player has no bag (its character has no starter kit)";
+
+/// A character with no bag stops the run ([`BotError::NoBag`]): live 2026-12-09, every setup
+/// item line answered [`NO_BAG_ANSWER`], and the bot walked on with no weapon and no armour and
+/// died to two mobs.
+fn refuse_no_bag(lines: &[String]) -> Result<(), BotError> {
+    if lines.iter().any(|line| line == NO_BAG_ANSWER) {
+        return Err(BotError::NoBag);
+    }
+    Ok(())
+}
+
 /// Whether `received` is the server's AFK warning (2139 with its flag set), not the message that
 /// takes the warning back.
 fn is_afk_warning(received: &Received) -> bool {
@@ -2253,7 +2266,9 @@ impl Player {
         let (system, heard): (Vec<_>, Vec<_>) = chat_lines(&outcome.messages[self.read..])
             .into_iter()
             .partition(is_system);
+        let lines_before = self.lines.len();
         self.lines.extend(system.into_iter().map(|line| line.body));
+        refuse_no_bag(&self.lines[lines_before..])?;
         self.heard.extend(heard.into_iter().map(|line| line.body));
         self.read = outcome.messages.len();
         self.answers.extend(self.combat.take_interactions());
@@ -5732,6 +5747,15 @@ mod tests {
         assert!(!player.down_since_plan);
         player.count_try(PLAN.to_owned(), false);
         assert_eq!(player.same_plan, 2);
+    }
+
+    #[test]
+    fn a_character_with_no_bag_stops_the_run() {
+        assert!(refuse_no_bag(&["Done.".to_owned()]).is_ok());
+        assert!(matches!(
+            refuse_no_bag(&["Done.".to_owned(), NO_BAG_ANSWER.to_owned()]),
+            Err(BotError::NoBag)
+        ));
     }
 
     #[test]
