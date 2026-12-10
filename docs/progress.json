@@ -1756,6 +1756,10 @@
             {
               "check": "A basic melee hit's window counts from the start of the record in which the swing started, in the client's frame times (2026-12-07, tests): in retail captures 923 of 1,393 hits came in that record's count, and a rapier's third hit 33 of 38 times. Before, the window counted from the key's own time inside the record.",
               "proof": "tests"
+            },
+            {
+              "check": "A held heavy steps on to the next charge in retail's records (2026-12-09, tests only; keyboard and pad). A step whose clip has a buffer window and that the held key takes now starts 2 records after the plain step's record, at the buffered clip's end. Great sword, retail own records: heavy to the second charge 22 records (2,031 of 2,120), second heavy to the third charge 16 (1,323 of 1,443); ours went 2 records early and the client took the server's state (the rollbacks in held great sword heavies). A press kept from the window still steps at once.",
+              "proof": "tests"
             }
           ]
         },
@@ -2304,6 +2308,10 @@
             {
               "check": "The musket's range is the data's 125 m (2026-12-09, code): retail shots hit up to 94 m; the live shots flew about 61 m.",
               "proof": "code"
+            },
+            {
+              "check": "A bow hip shot no longer fires again and again (2026-12-09, tests only; keyboard and pad). The aim pose now starts 1 record after the hip shot, as on retail (247 of 247 retail hip shots); ours came 2 records after, the client took the server's state and played the shot again. The runner's activities now read the clips of their own record.",
+              "proof": "tests"
             }
           ]
         },
@@ -5821,6 +5829,7 @@
     }
   ],
   "nextSteps": [
+    "**Live check of the 2026-12-09 late fixes (tests only):** bow hip shots (one shot per click), great sword heavies with the key held (no rollback at the second and third charge). Then play with the client trace v7 and read its `COND kind=move` lines: most town take-overs (sprint start against strafe after a sprint jump, stop against idle while aiming) wait on what the client's `MoveSpeed` test reads (Unknown: the asked-for move or the measured move).",
     "**Live check of the 2026-12-09 evening fixes (tests only):** jump into town ledges and walls with the forward key held, also at an angle (the climb must start as on the client, no pull back); jump off a high spot (the jump must show until the fall). Count the take-overs and pulls with the client trace on.",
     "**Live check of the 2026-12-09 night fixes (tests only):** hold the ice gauntlet heavy while strafing (no light after the heavy); musket and bow reload, ready and hip fire; lie on an inn bed and get up; read a note and talk with the weapon sheathed (it stays away); walk into a supply cart table and a deck rail (no clip); jump on a deck ramp. Count the take-overs and pulls with the client trace on.",
     "**Live check of the 2026-12-09 afternoon fixes (tests only):** walk into, around and through the Monarch's Bluffs trading post (no fall through the floor, no invisible wall, no walking through walls); press musket R, then shoot a mob (the shot must burn). Count the take-overs with the client trace on.",
@@ -5932,6 +5941,7 @@
     "**Mount turn rates:** the server's rider turns at once. The game data gives each surface turn rates at the mount's slow, middle and top speed, for keys and for a game pad (`OnRoadTurnRateAtMaxSpeed` and the others); their unit is not known yet. The worst ridden windows of the retail ride replay show heading errors of 6 to 8 degrees."
   ],
   "done": [
+    "Held heavy and bow hip fire (2026-12-09, tests): held great sword heavies step to the next charge in retail's records, and a bow hip shot starts its aim pose in retail's record, so the client keeps its own state.",
     "No camera body (2026-12-09, tests): the sim no longer has a body from the camera, no switch and no test mode. The camera gives only the look direction (key-relative moves and the aim). Removed: the camera check's boom solve, the follow, the camera floors, the aim camera hold, the boom keys and the pull log's camera estimate. The config key `player_body_from_camera` is refused: the sim does not start with it, so the VM's `sim.toml` must lose the key with the new binary. The tutorial replay guard is now keys-only 1 s windows (walk 0.19 and 0.27 m off at the median, 0.95 and 1.47 m at 90 %); the whole-run replay by the keys alone drifts (27.8 m median) and is gone.",
     "Mounted movement guard by the keys (2026-12-09, tests): the retail ride replay no longer measures the old camera body. It runs the keys alone from retail's own place in 1 s windows, and the mount's dash comes from the dash key and the mount stamina by the server's own code. The ride is 0.43 m off (median) and 1.23 m (90 %); the old measure said 3.62 m.",
     "Held heavy casts (2026-12-09, tests): a staff or gauntlet heavy held from its press no longer casts a light between heavies. The server ended the life staff's heavy one record early and started the next charge in the cast's last record; the client rests its upper body one record first, took over and lost the held key.",
@@ -6246,5 +6256,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-09",
-  "lastCommit": "321e8f9c"
+  "lastCommit": "bc285d34"
 }
