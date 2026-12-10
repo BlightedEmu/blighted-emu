@@ -66,6 +66,12 @@ pub const ARRIVED_M: f32 = 0.3;
 /// unstuck, a respawn), not a walk: the bot's way, route and detour start again (Inferred, our
 /// choice: above the distance of a few states at the sprint speed).
 const SERVER_PUT_M: f32 = 3.0;
+
+/// Whether a server place `to` after the place `from` is a put of the server (a teleport, a
+/// door, an unstuck, a respawn): it is farther than [`SERVER_PUT_M`]. A nearer one is a walk.
+pub fn is_server_put(from: Position, to: Position) -> bool {
+    from.horizontal_distance(to) > SERVER_PUT_M
+}
 /// The velocity the bot's camera boom is set with, m/s: none, as the bot knows no velocity of
 /// its body (the server moves it).
 const NO_VELOCITY: [f32; 2] = [0.0, 0.0];
@@ -359,7 +365,7 @@ impl RecordWalker {
     /// Takes the server's place of its body, `server`: its place from now on. A place farther
     /// than [`SERVER_PUT_M`] from the last one is a put of the server ([`Self::stand_at`]).
     pub fn follow_server(&mut self, server: Position) {
-        if self.place.horizontal_distance(server) > SERVER_PUT_M {
+        if is_server_put(self.place, server) {
             self.stand_at(server);
         } else {
             self.place = server;
@@ -1517,6 +1523,22 @@ mod tests {
 
     /// Every server place is the walker's place and goes on its track; one farther than
     /// [`SERVER_PUT_M`] from the last is a put, and the walk's detour starts again.
+    #[test]
+    fn only_a_place_farther_than_a_few_states_of_sprint_is_a_server_put() {
+        let here = start();
+        let step = Position {
+            y: here.y + SERVER_PUT_M,
+            ..here
+        };
+        let put = Position {
+            y: here.y + SERVER_PUT_M * 2.0,
+            ..here
+        };
+        assert!(!is_server_put(here, here));
+        assert!(!is_server_put(here, step));
+        assert!(is_server_put(here, put));
+    }
+
     #[test]
     fn every_server_place_is_taken_and_a_far_one_starts_the_walk_again() {
         let mut walker = RecordWalker::new(start(), InputDevice::Keys);

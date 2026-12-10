@@ -70,7 +70,9 @@ use crate::gm_help::{GmLines, gives_no_help};
 use crate::group::{GroupSeat, accept_call, convert_to_raid_call, invite_call};
 use crate::hunt::{ATTACK_FRAMES, MAX_SWINGS_WITHOUT_HIT, planar, send_input};
 use crate::pair::{INPUT_CHANNEL, PairError, session_with};
-use crate::record_walk::{ARRIVED_M, CAMERA_BOOM_M, InteractionEnd, LevelGrounds, Mover};
+use crate::record_walk::{
+    ARRIVED_M, CAMERA_BOOM_M, InteractionEnd, LevelGrounds, Mover, is_server_put,
+};
 use crate::rep::{Received, RepClient, RepError};
 use crate::retail_compare::{ActionKind, Compare, OWN_MOVE, RetailCards};
 use crate::udp::RepOutcome;
@@ -2187,7 +2189,16 @@ impl Player {
                 };
                 self.watch
                     .server_place(at, since, self.mover.ground(), self.mover.sea_level_m());
-                self.compare.got(OWN_MOVE, since);
+                // Only a state that moved the body is the move retail's answers name: the own
+                // states before it hold the place before it (live 2026-12-09: the first own state
+                // after an unstuck request came before its accept and read as an early move).
+                if self
+                    .mover
+                    .place()
+                    .is_none_or(|before| is_server_put(before, at))
+                {
+                    self.compare.got(OWN_MOVE, since);
+                }
                 if self
                     .teleported_to
                     .is_some_and(|target| target.horizontal_distance(at) <= TELEPORT_SETTLED_M)
