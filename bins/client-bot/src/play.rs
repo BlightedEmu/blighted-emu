@@ -2294,6 +2294,7 @@ impl Player {
         self.respawn_when_dead(client, since)?;
         if plays_no_step_while_down(self.game_master, self.combat.own_dead(), &self.phase) {
             self.down_since_plan = true;
+            self.drop_gather_when_down(since);
             return Ok(());
         }
         if let Some(goal) = self.traveling {
@@ -3536,6 +3537,24 @@ impl Player {
             self.same_plan = 1;
             self.last_plan = Some(plan);
         }
+    }
+
+    /// A gather the bot was on its way to when it went down is not played: the death ended its
+    /// walk, and the respawn puts the body far from the node (live 2026-12-09: the bot sent the
+    /// torch gather of `9401_Torch` 1 s after each respawn, and the server refused it as out of
+    /// reach). Once up, the bot asks for its state and walks to a node again from where it is.
+    fn drop_gather_when_down(&mut self, since: Duration) {
+        if self.phase != Phase::Gather {
+            return;
+        }
+        self.gather = None;
+        if let Some(index) = self.node_gather.take() {
+            self.tried_nodes.remove(&index);
+        }
+        self.phase = Phase::Pause {
+            until: since,
+            then: Ask::State,
+        };
     }
 
     /// Whether the refused gather `why` of the running item step's node is one to play again:
@@ -5713,6 +5732,32 @@ mod tests {
         assert!(!player.down_since_plan);
         player.count_try(PLAN.to_owned(), false);
         assert_eq!(player.same_plan, 2);
+    }
+
+    #[test]
+    fn a_gather_the_bot_went_down_on_is_played_again_from_where_it_gets_up() {
+        const NODE: usize = 3;
+        let since = Duration::from_secs(417);
+        let mut player = retail_player();
+        player.phase = Phase::Gather;
+        player.gather = Some(("a torch".to_owned(), RunningSteps::of(Vec::new())));
+        player.node_gather = Some(NODE);
+        player.tried_nodes.insert(NODE);
+        player.drop_gather_when_down(since);
+        assert!(player.gather.is_none());
+        assert!(player.node_gather.is_none());
+        assert!(!player.tried_nodes.contains(&NODE), "the node is not tried");
+        assert_eq!(
+            player.phase,
+            Phase::Pause {
+                until: since,
+                then: Ask::State
+            }
+        );
+        let fishing = Phase::Fish;
+        player.phase = fishing.clone();
+        player.drop_gather_when_down(since);
+        assert_eq!(player.phase, fishing, "only a gather is dropped");
     }
 
     #[test]
