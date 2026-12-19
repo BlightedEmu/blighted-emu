@@ -2609,8 +2609,8 @@ impl SimWorld {
     }
 
     /// Reads one input message of the player of `connection`, received at `now_ms`: the travel
-    /// keys, the mount keys (a dash or a ride changes the speeds the move takes), the move
-    /// ([`Self::move_from_input`]), the interaction, the swings at quest objects, the fishing
+    /// keys, the mount keys (a dash or a ride changes the speeds the move takes), the interaction,
+    /// the move ([`Self::move_from_input`]), the swings at quest objects, the fishing
     /// pole, and the attacks once per rising edge of the attack bits (M6-B spec section 6) unless
     /// a fishing pole or a song holds the attack key. Each record holds the fields it leaves out
     /// as the record before it in the input ([`ClientInputMsg::filled_records`]): an older record
@@ -2633,8 +2633,11 @@ impl SimWorld {
         parts.input(InputPart::Travel);
         self.mount_input(connection, records, now_ms);
         parts.input(InputPart::Mount);
-        let moved = self.move_from_input(connection, records, now_ms);
-        parts.input(InputPart::Move);
+        // The interaction runs before the move (chest-loot pose fix): `move_from_input` builds
+        // the cage facts — its `gather` comes from the open gathers `interact` pushes — and steps
+        // the runner. After the move, the tick a gather starts stepped with `gather: None`, so
+        // the `InteractingGatherable` source gave no tags, the row pick fell to the untagged
+        // default row (the crouch), and the standing row won only a tick later.
         match request {
             Some(request) => {
                 self.note_summoning_choice(connection, input.interaction_action());
@@ -2644,6 +2647,8 @@ impl SimWorld {
             None => {}
         }
         parts.input(InputPart::Interaction);
+        let moved = self.move_from_input(connection, records, now_ms);
+        parts.input(InputPart::Move);
         self.swing_at_quest_objects(connection, records, now_ms);
         parts.input(InputPart::QuestSwings);
         // With the fishing pole out the attack key casts and reels, and while performing it
