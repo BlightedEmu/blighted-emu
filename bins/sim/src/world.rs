@@ -1027,6 +1027,10 @@ struct Player {
     aim: Option<(Position, u64)>,
     /// The view angles the newest own state carried back to its client.
     view_sent: Option<LookDir>,
+    /// The body's facing the newest own state carried back to its client (`rotation`), so the
+    /// next own state only re-sends it when it changes. The own state's rotation is the facing,
+    /// not the camera yaw: the client reconciles its own body to it at rest (the snap fix).
+    facing_sent: Option<f32>,
     /// Its slayer state: the action its client started, then the server's follow-up, or its
     /// movement ([`slayer`]).
     slayer: slayer::SlayerTrack,
@@ -3104,6 +3108,9 @@ impl SimWorld {
                     input.character.yaw,
                     seen.view.map(|view| view.yaw),
                     player.tracked.attack_yaw(),
+                    // A drawn weapon with the pad's strafe setting keeps the keys on the camera;
+                    // otherwise the keys face the way the body moves (freeform).
+                    !stick_strafes,
                 );
                 player.camera = seen.camera;
             }
@@ -6396,6 +6403,7 @@ impl SimWorld {
                     camera: None,
                     aim: None,
                     view_sent: None,
+                    facing_sent: None,
                     slayer: slayer::SlayerTrack::default(),
                     remote_plan: replica::RemotePlan::default(),
                     throttle: input_throttle::OwnThrottle::default(),
@@ -7132,6 +7140,7 @@ impl Neighbourhood<'_> {
                 (true, None) => OwnCard::Spawn,
                 (true, Some(_)) => OwnCard::Migrated(OwnMigration {
                     teleport_id: teleport_and_migration_id(player.teleports, player.migrations),
+                    facing: player.facing.yaw,
                     view: player.view,
                     posture: player.slayer.remote_posture(),
                     ground_distance: player.footing.ground_distance,
@@ -7143,6 +7152,7 @@ impl Neighbourhood<'_> {
                 player.life_ms = self.server_time;
                 if let OwnCard::Migrated(migration) = own_card {
                     player.view_sent = migration.view;
+                    player.facing_sent = migration.facing;
                     player.footing_sent = player.footing;
                     player.slayer.migrated();
                 } else {
@@ -7578,9 +7588,16 @@ impl Neighbourhood<'_> {
                         .own_floor
                         .data_bits(plain_tick, throttle_bits, on_floor),
                     slayer,
-                    // Retail sent `rotation` and `lookDir` in most own states; the lock holds
-                    // only while the client has a current look (lock-on note, section 15.2).
+                    // The look direction for the lock: retail sent it in most own states, and the
+                    // lock holds only while the client has a current look (lock-on note, 15.2).
                     view: player.view.filter(|view| Some(*view) != player.view_sent),
+                    // The body's facing for the `rotation`: the client reconciles its own body to
+                    // it at rest, so it must be the facing, not the camera yaw (the S-run snap).
+                    // Re-sent when it changes, like retail (it sent the rotation in 79% of states).
+                    facing: player
+                        .facing
+                        .yaw
+                        .filter(|yaw| Some(*yaw) != player.facing_sent),
                     // Retail's server moves carry no slot 1: a change waits for a plain state.
                     footing: if plain_tick {
                         player.footing.change_since(player.footing_sent)
@@ -7590,6 +7607,9 @@ impl Neighbourhood<'_> {
                 };
                 if tick.view.is_some() {
                     player.view_sent = tick.view;
+                }
+                if tick.facing.is_some() {
+                    player.facing_sent = tick.facing;
                 }
                 let plain_step = own_card == OwnCard::Without && teleport.is_none();
                 if let Some(mut group) = own_group(
@@ -9763,7 +9783,11 @@ mod tests {
             yaw: 0.5,
             pitch: 0.1,
         };
-        world.world.get_mut::<Player>(entity).expect("player").view = Some(view);
+        let mut player = world.world.get_mut::<Player>(entity).expect("player");
+        player.view = Some(view);
+        // The own state's `rotation` is the body's facing (the snap fix), not the camera yaw, so it
+        // goes back when the facing changes: change the facing so the rotation goes back too.
+        player.facing.yaw = Some(0.3);
         let first = own_children(&mut world, card_at + 66);
         assert!(
             first.contains(&ROTATION_CHILD) && first.contains(&LOOK_DIR_CHILD),

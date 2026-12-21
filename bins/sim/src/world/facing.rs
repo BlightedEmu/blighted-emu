@@ -46,14 +46,17 @@ impl Facing {
     /// left it) and yaw `record_yaw`, with the camera at `view_yaw` and the body lunging along
     /// `attack_yaw` ([`nw_sim_core::TrackedBody::attack_yaw`]): the lunge's way while an attack
     /// moves the body, which a pad keeps after it; a stick tilted past [`NAV_STICK_MIN_TILT`]
-    /// with no block turns it to the stick; a key, a block, or a still body that last faced the
-    /// camera faces the camera; a still or barely tilted stick keeps it.
+    /// with no block turns it to the stick; a freeform keyboard run (`freeform`) faces its
+    /// movement way — the keys' `right.atan2(forward)` off the camera — and keeps it at rest; a
+    /// key, a block, or a still body that last faced the camera faces the camera; a still or
+    /// barely tilted stick keeps it.
     pub(super) fn after(
         self,
         intent: Intent,
         record_yaw: f32,
         view_yaw: Option<f32>,
         attack_yaw: Option<f32>,
+        freeform: bool,
     ) -> Self {
         if let Some(yaw) = attack_yaw {
             return Self {
@@ -68,6 +71,18 @@ impl Facing {
             Self {
                 yaw: Some(record_yaw),
                 held: true,
+            }
+        } else if freeform && keys_move && !intent.block {
+            if let Some(view) = view_yaw {
+                Self {
+                    yaw: Some(view - (intent.right as f32).atan2(intent.forward as f32)),
+                    held: true,
+                }
+            } else {
+                Self {
+                    yaw: view_yaw,
+                    held: false,
+                }
             }
         } else if keys_move || intent.block || !self.held {
             Self {
@@ -111,7 +126,16 @@ mod tests {
     }
 
     fn after(facing: Facing, (intent, yaw): (Intent, f32), attack_yaw: Option<f32>) -> Facing {
-        facing.after(intent, yaw, Some(CAMERA_YAW), attack_yaw)
+        facing.after(intent, yaw, Some(CAMERA_YAW), attack_yaw, false)
+    }
+
+    /// [`after`] with the freeform keyboard-facing setting on (the strafe setting off).
+    fn after_freeform(
+        facing: Facing,
+        (intent, yaw): (Intent, f32),
+        attack_yaw: Option<f32>,
+    ) -> Facing {
+        facing.after(intent, yaw, Some(CAMERA_YAW), attack_yaw, true)
     }
 
     fn turned_by(facing: Facing) -> f32 {
@@ -169,5 +193,30 @@ mod tests {
         }
         let still = after(Facing::default(), keys(0), None);
         assert_eq!(still.yaw, Some(CAMERA_YAW), "a still keyboard player");
+    }
+
+    #[test]
+    fn another_player_sees_a_freeform_key_run_face_its_way_and_keep_it() {
+        // With the strafe setting off (`freeform`), a keyboard run faces its movement way — the
+        // keys' right.atan2(forward) off the camera — and keeps it at rest, the way a stick run
+        // faces its stick. (The live 2026-12-20 snap: a run that faced the camera turned away the
+        // moment its keys were released.)
+        let run = Intent {
+            forward: 1,
+            right: 1,
+            ..Intent::default()
+        };
+        let ran = after_freeform(Facing::default(), (run, CAMERA_YAW), None);
+        let expected = CAMERA_YAW - (1.0f32).atan2(1.0);
+        assert!(
+            (ran.yaw.expect("a facing") - expected).abs() < CLOSE,
+            "{ran:?}"
+        );
+        assert!(ran.held, "a freeform run holds its facing");
+        assert_eq!(
+            after_freeform(ran, keys(0), None),
+            ran,
+            "a freeform run keeps its way at rest"
+        );
     }
 }
