@@ -78,14 +78,16 @@ use nw_content::passive_abilities::Trigger;
 use nw_content::resets::ResetCycle;
 use nw_content::tradeskill_xp::NEUTRAL_MODIFIER;
 use nw_formats::objectstream::lowercase_crc32;
+use nw_messages::combat_effects::CombatEffectMsg;
 use nw_messages::items::{SYNC_GATHERED, SYNC_MOVED};
 use nw_messages::player_components::{NAME_TAG_GATHERING, NAME_TAG_IDLE, name_tag_member};
+use nw_messages::projectile_state::ProjectileState;
 use nw_messages::timeline_state::TimelineState;
 use nw_messages::wire::RAW_ID_LEN;
 use nw_messages::{
-    BundleGroup, BundleMember, GatherableControllerState, GdeMetadataReplicatedState,
+    BundleGroup, BundleMember, FacetHeader, GatherableControllerState, GdeMetadataReplicatedState,
     InteractState, InteractionEndedMsg, InteractionRequest, MemberState, ServerMessage,
-    entity_of_raw_id,
+    entity_of_raw_id, facet_of_raw_id,
 };
 use nw_sim_core::Position;
 
@@ -96,6 +98,7 @@ use super::gear::ItemReason;
 use super::loot_bag::{EntryRange, LimitsSent};
 use super::passives::EventCause;
 use super::quest_objects::gain_experience;
+use super::shot_entity::ProjectileSpawn;
 use super::slots::Slot;
 use super::statics::{
     GatherCounters, GatherRun, gather_ended, gather_started, gatherers_changed, interactor_target,
@@ -160,7 +163,7 @@ const CANNON_SPAWNER_BODY: [u8; 5] = [0x01, 0x03, 0xff, 0xff, 0x00];
 /// The ownership of every retail card: nobody owns it, permission rule 1, no structure name.
 const CANNON_PERMISSION_RULE: u8 = 1;
 const CANNON_STRUCTURE_NAME: &str = "";
-/// How long the cannon's timeline plays from the gather's end: it ends 30 s later stopped at
+/// How long the cannon's timeline plays from its start: it ends 30 s later stopped at
 /// its end (retail `12a_msq_08_destroyrune` 93.925 s to 123.890 s, play head 30.0; every use of
 /// the gimmick scan stopped 32.05 to 32.18 s after its request). The timeline fires the cannon
 /// and breaks the wall (its slice's timeline entities `Cannon_VFX_Fuse`, `Cannon_VFX_MuzzleFlash`,
@@ -168,11 +171,76 @@ const CANNON_STRUCTURE_NAME: &str = "";
 /// with its `MinRespawnRate` of 31 s (retail 124.840 s; the scan 33.03 to 33.17 s after the
 /// request).
 const CANNON_TIMELINE_MS: u64 = 30_000;
+/// How long after the cannon's depletion its timeline starts to play (retail capture
+/// `canonfire_marked` 2026-12-17: the depletion card with the timeline stopped at its end at
+/// 129.376 s, the playing start at 129.444 s — 68 ms, two ticks at 30 Hz. Retail then re-sent
+/// the playing state about 8 times over roughly 120 ms; our bundles are reliably delivered and
+/// versioned, so we do not re-send).
+const CANNON_PLAY_DELAY_MS: u64 = 68;
+/// How long the cannon's fuse burns from its timeline's start to the shot (retail
+/// `canonfire_marked`: the playing starts 129.444 s, the shot's 2900 at 131.430 s — 1,986 ms;
+/// `12a_msq_08_destroyrune` likewise about 2 s).
+const CANNON_FUSE_MS: u64 = 2_000;
+/// The version the cannon's timeline list starts at: retail timeline versions never start at 0
+/// (gates start at twice their timeline count, mob timelines "number from 2", and the captured
+/// cannon played at 768). Each timeline start and end adds one.
+const CANNON_TIMELINE_START_VERSION: u32 = 2;
+/// How long the projectile flies from the spawner to the wall, ms (retail `canonfire_marked`:
+/// the shot's 2900 spawns at 131.457 s and its impact lands on the wall at 131.865 s — about
+/// 408 ms; the later "wall stop" at 132.763 s was a misread — interests 13 and 23 are the
+/// capital's loot and mineral entities leaving view, not the wall).
+const CANNON_FLIGHT_MS: u64 = 410;
+/// The Fire Cannon's projectile slice asset and the component of its projectile state (retail:
+/// the shot entity of `12a_msq_08_destroyrune` at 131.457 s, card asset
+/// `0310ade24a3b5af186e90e0132c7618a` sub 2, state on component 2).
+const CANNON_PROJECTILE_ASSET: [u8; 16] = [
+    0x03, 0x10, 0xad, 0xe2, 0x4a, 0x3b, 0x5a, 0xf1, 0x86, 0xe9, 0x0e, 0x01, 0x32, 0xc7, 0x61, 0x8a,
+];
+const CANNON_PROJECTILE_COMPONENT: u64 = 2;
+/// The facet rule of the cannon's projectile spawner, for the shot's 2900 header (retail: the
+/// 2900 of `12a_msq_08_destroyrune` at 131.430 s, target `694c8ae037ef5b1c` on entity
+/// `61cabd37b98a2a5b`). A spawner facet's target is `(entity ^ xor) + component`; with the
+/// capture's single equation the xor is folded into the component, assuming the spawner is a
+/// plain child of the cannon (Inferred: to verify against the live client).
+const CANNON_SPAWNER_FACET_COMPONENT: u64 = 0x0781_cda8_7e65_30c1;
+/// How far ahead of the cannon the wall stands, m: the retail impact is 5.58 m from the cannon
+/// along its +Y forward (`canonfire_marked`: the impact at 131.865 s lands at (7816.0, 3602.2),
+/// 5.581 m from the cannon at (7813.305, 3606.887), along the cannon's forward turned by its
+/// rotation). The distance never varies between placements, so it is a constant; the direction is
+/// each cannon's +Y forward turned by its capital's rotation.
+const CANNON_WALL_DISTANCE_M: f32 = 5.58;
+
+/// How long after a shot lands the wall it broke goes back: the cave mouth re-closes this many ms
+/// after the cannon opened it. The wall's body index is tombstoned in the level collision while it
+/// is down (`CollisionIndex::remove_body`), so players walk through the gap; this is the delay the
+/// body is restored after.
+const CANNON_WALL_RESPAWN_MS: u64 = 30_000;
 
 /// The cannon timeline's play head at its end, seconds ([`CANNON_TIMELINE_MS`]).
 #[allow(clippy::cast_precision_loss, reason = "a timeline of seconds")]
 fn cannon_timeline_end_s() -> f32 {
     CANNON_TIMELINE_MS as f32 / MS_PER_SECOND
+}
+
+/// The Fire Cannon projectile's flight time in seconds ([`CANNON_FLIGHT_MS`]).
+#[allow(clippy::cast_precision_loss, reason = "a flight time of seconds")]
+fn cannon_flight_s() -> f32 {
+    CANNON_FLIGHT_MS as f32 / MS_PER_SECOND
+}
+
+/// The unit +Y forward turned by a quaternion `q` (x, y, z, w): the direction a Fire Cannon's
+/// shot leaves along — the cannon's forward axis in world space. Retail's impact is along it
+/// (`canonfire_marked`: the cannon at (7813.305, 3606.887) with rotation
+/// `[-0.012233, 0.038173, 0.965559, -0.257078]` sends its shot to (7816.0, 3602.2), which is
+/// 5.58 m along `(0.4955, -0.8650, 0.0800)` — +Y turned by that rotation).
+fn rotated_forward(q: [f32; 4]) -> [f32; 3] {
+    let [qx, qy, qz, qw] = q;
+    // v = +Y = (0, 1, 0); t = 2 (q × v) = 2 (-qz, 0, qx); v' = v + w t + (q × t).
+    let (tx, ty, tz) = (-2.0 * qz, 0.0, 2.0 * qx);
+    let cx = qy * tz - qz * ty;
+    let cy = qz * tx - qx * tz;
+    let cz = qx * ty - qy * tx;
+    [qw * tx + cx, 1.0 + qw * ty + cy, qw * tz + cz]
 }
 
 /// The status of a refused gather request (gather note: retail 2 for a node another player
@@ -1288,7 +1356,7 @@ impl SimWorld {
     /// back, and the gathered start objects whose delayed event ended go
     /// ([`super::encounter_roots::EncounterObjects::tick`]).
     pub(super) fn gathers_due(&mut self, now_ms: u64) {
-        self.nodes.tick(now_ms);
+        let fired = self.nodes.tick(now_ms);
         self.encounter_objects.tick(now_ms, self.server_ms);
         self.use_owed_objects(now_ms);
         let (mobs, objects) = (&self.mobs, &self.encounter_objects);
@@ -1321,6 +1389,104 @@ impl SimWorld {
                 0
             };
             self.end_gather(&gather, ended_before, now_ms);
+        }
+        // A Fire Cannon whose fuse ran out fires its projectile at the wall, and the shots in the
+        // air that met it go in.
+        for cannon in fired {
+            self.fire_cannon_gimmick(&cannon, now_ms);
+        }
+        self.land_cannon_shots(now_ms);
+    }
+
+    /// A Fire Cannon whose fuse ran out fires its projectile at the wall: the spawner's 2900 goes
+    /// to every viewer, the projectile leaves for the wall, and it meets the wall when its flight
+    /// time comes ([`SimWorld::land_cannon_shots`]). The wall itself is the client's to break —
+    /// the shot's impact is the signal it waits for.
+    fn fire_cannon_gimmick(&mut self, cannon: &FiredCannon, now_ms: u64) {
+        let muzzle = cannon.position;
+        let flight_s = cannon_flight_s();
+        // The shot leaves along the cannon's +Y forward, turned by its placement's rotation, and
+        // meets the wall [`CANNON_WALL_DISTANCE_M`] ahead (retail: the impact is 5.58 m along the
+        // cannon's forward, ~408 ms after the spawn). A cannon with no capital rotation falls back
+        // to the identity so the shot still flies.
+        let rotation = match self.content.cannon_rotation(muzzle) {
+            Some(rotation) => rotation,
+            None => {
+                tracing::warn!(
+                    x = muzzle.x,
+                    y = muzzle.y,
+                    "a Fire Cannon fired with no capital rotation; the shot flies +Y"
+                );
+                [0.0, 0.0, 0.0, 1.0]
+            }
+        };
+        let forward = rotated_forward(rotation);
+        let speed = CANNON_WALL_DISTANCE_M / flight_s;
+        let velocity = [forward[0] * speed, forward[1] * speed, forward[2] * speed];
+        let at = Position {
+            x: muzzle.x + forward[0] * CANNON_WALL_DISTANCE_M,
+            y: muzzle.y + forward[1] * CANNON_WALL_DISTANCE_M,
+            z: muzzle.z + forward[2] * CANNON_WALL_DISTANCE_M,
+        };
+        let spawn = ProjectileSpawn {
+            asset: CANNON_PROJECTILE_ASSET,
+            component: CANNON_PROJECTILE_COMPONENT,
+            position_component: None,
+            state: ProjectileState {
+                velocity: Some(velocity),
+                ..ProjectileState::default()
+            },
+            muzzle,
+            flying_ms: CANNON_FLIGHT_MS,
+            stuck_ms: 0,
+        };
+        let Some((entity, _gde_ref)) = self.spawn_projectile(spawn, now_ms) else {
+            return;
+        };
+        // The spawner's 2900 to every viewer: the projectile leaves the cannon's spawner.
+        let spawner = facet_of_raw_id(&cannon.gde_ref);
+        let header = FacetHeader {
+            target: spawner.wrapping_add(CANNON_SPAWNER_FACET_COMPONENT),
+            entity: spawner,
+        };
+        self.send_to_all(&[ServerMessage::CombatEffect(
+            CombatEffectMsg::ProjectileServerSpawn { header },
+        )]);
+        self.nodes.arm_shot(
+            &cannon.gde_ref,
+            CannonShot {
+                entity,
+                land_ms: now_ms.saturating_add(CANNON_FLIGHT_MS),
+                at,
+            },
+        );
+    }
+
+    /// The Fire Cannon shots whose flight time came at `now_ms` meet the wall: the projectile hits
+    /// and is removed after its stuck time, and the client breaks the wall on the impact. The shot's
+    /// impact also opens the cave mouth server-side: the wall-cylinder body at the impact is
+    /// tombstoned in the level collision (players walk through the gap) and goes back after
+    /// [`CANNON_WALL_RESPAWN_MS`].
+    fn land_cannon_shots(&mut self, now_ms: u64) {
+        let landed = self.nodes.take_landed_shots(now_ms);
+        for (_gde_ref, shot) in landed {
+            self.shot_entity_impact(shot.entity, None, shot.at, now_ms);
+            if let Some(index) = self.ground.remove_wall_at(shot.at) {
+                self.pending_wall_respawns
+                    .push((index, now_ms.saturating_add(CANNON_WALL_RESPAWN_MS)));
+            }
+        }
+        if !self.pending_wall_respawns.is_empty() {
+            let pending = std::mem::take(&mut self.pending_wall_respawns);
+            let mut still_pending: Vec<(usize, u64)> = Vec::new();
+            for (index, respawn_ms) in pending {
+                if respawn_ms <= now_ms {
+                    self.ground.restore_wall(index);
+                } else {
+                    still_pending.push((index, respawn_ms));
+                }
+            }
+            self.pending_wall_respawns = still_pending;
         }
     }
 
@@ -2194,12 +2360,15 @@ impl KeptGathers {
 /// `Enabled` off with `HasInteractors` 0 (`01030000000000`, 1,483 slots).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NodeChange {
-    /// Its gatherable or interact state or its timeline (a growth, a timeline's end).
+    /// Its gatherable or interact state (a growth, a restored depletion).
     States,
     /// Its interactor count alone (a gather's start or stop).
     Interactors,
     /// The harvest that depleted it and ended its gather.
     Harvest,
+    /// The Fire Cannon's timeline alone, its start or its end: retail sent the playing state
+    /// as a group of one member 68 ms after the depletion card (capture 2026-12-17).
+    Timeline,
 }
 
 /// The interact state's component of a node of `layout`.
@@ -2228,7 +2397,17 @@ struct Node {
     layout: Option<NodeLayout>,
     /// When the timeline of a [`NodeLayout::BreakingWallsCannon`] stops, while it plays.
     timeline_ends_at_ms: Option<u64>,
-    /// The node version at which its timeline last started or stopped.
+    /// When a [`NodeLayout::BreakingWallsCannon`]'s fuse runs out and it fires, while it burns
+    /// ([`CANNON_FUSE_MS`]); `None` for any other node or while no fuse burns.
+    fuse_at_ms: Option<u64>,
+    /// When a [`NodeLayout::BreakingWallsCannon`]'s timeline starts to play after its depletion
+    /// ([`CANNON_PLAY_DELAY_MS`]); `None` when no start is pending or for any other node.
+    timeline_start_at_ms: Option<u64>,
+    /// The Fire Cannon's projectile in flight, waiting to meet the wall; `None` when no shot is
+    /// in the air.
+    shot: Option<CannonShot>,
+    /// The version of its timeline list: from [`CANNON_TIMELINE_START_VERSION`], one more at
+    /// each timeline start and end (retail never plays a timeline at version 0).
     timeline_version: u32,
     /// Counts its state changes, so each player gets each one once.
     version: u32,
@@ -2236,6 +2415,26 @@ struct Node {
     last_change: NodeChange,
     /// Its depletion is not saved yet.
     unsaved: bool,
+}
+
+/// A Fire Cannon's projectile in flight, waiting to meet the wall.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct CannonShot {
+    /// Its slot key.
+    entity: u64,
+    /// When it meets the wall, ms.
+    land_ms: u64,
+    /// Where it meets the wall.
+    at: Position,
+}
+
+/// A Fire Cannon whose fuse ran out: the world fires its projectile at the wall.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct FiredCannon {
+    /// Its id (`GdeRef`).
+    gde_ref: [u8; RAW_ID_LEN],
+    /// Where it stands (the shot's muzzle).
+    position: Position,
 }
 
 /// A depleted gather node as the world database keeps it, so a sim restart does not grow it
@@ -2279,7 +2478,7 @@ impl Node {
             return (self.interactors() > 0).then(|| self.interactors());
         }
         match self.last_change {
-            NodeChange::States => None,
+            NodeChange::States | NodeChange::Timeline => None,
             NodeChange::Harvest => Some(0),
             NodeChange::Interactors => Some(self.interactors()),
         }
@@ -2341,12 +2540,6 @@ impl Node {
     /// The Fire Cannon's own states: its timeline, and with its card the projectile spawner and
     /// the ownership, as every retail card sent them (gimmick scan of 2026-11-12).
     fn cannon_members(&self, with_card: bool) -> Vec<BundleMember> {
-        let version = u64::from(self.timeline_version);
-        let timeline = if self.timeline_ends_at_ms.is_some() {
-            TimelineState::start(version)
-        } else {
-            TimelineState::end(version, cannon_timeline_end_s())
-        };
         let card_states = with_card.then(|| {
             [
                 BundleMember {
@@ -2365,10 +2558,23 @@ impl Node {
                 },
             ]
         });
-        timeline_member(CANNON_TIMELINE_COMPONENT, &timeline)
-            .into_iter()
+        std::iter::once(self.cannon_timeline_member())
             .chain(card_states.into_iter().flatten())
             .collect()
+    }
+
+    /// The cannon's timeline member: playing while its timeline runs, else stopped at its end.
+    /// Retail sent the playing state as a group of one member on its own, 68 ms after the
+    /// depletion card (capture `canonfire_marked` 2026-12-17), not within it.
+    fn cannon_timeline_member(&self) -> BundleMember {
+        let version = u64::from(self.timeline_version);
+        let timeline = if self.timeline_ends_at_ms.is_some() {
+            TimelineState::start(version)
+        } else {
+            TimelineState::end(version, cannon_timeline_end_s())
+        };
+        timeline_member(CANNON_TIMELINE_COMPONENT, &timeline)
+            .expect("a one-entry timeline body always encodes")
     }
 }
 
@@ -2514,7 +2720,10 @@ impl Nodes {
                     respawn_at_ms: None,
                     layout,
                     timeline_ends_at_ms: None,
-                    timeline_version: 0,
+                    fuse_at_ms: None,
+                    timeline_start_at_ms: None,
+                    shot: None,
+                    timeline_version: CANNON_TIMELINE_START_VERSION,
                     version: 0,
                     last_change: NodeChange::States,
                     unsaved: false,
@@ -2538,7 +2747,12 @@ impl Nodes {
         }
         if !node.gatherers.contains(&player) {
             node.gatherers.push(player);
-            node.interactors_changed();
+            // Retail (capture `canonfire_marked` 2026-12-17): a Fire Cannon sends nothing at
+            // its gather's start — its node first appears in the depletion card. Keeping its
+            // version at 0 holds it out of `numbers_near` until then.
+            if node.layout != Some(NodeLayout::BreakingWallsCannon) {
+                node.interactors_changed();
+            }
         }
         Ok(node.gatherers.len())
     }
@@ -2599,9 +2813,9 @@ impl Nodes {
     }
 
     /// Node `gde_ref` was harvested at `now_ms`: depleted until `respawn_at_ms`, and a group
-    /// node's work starts over. A Fire Cannon's timeline plays from now for
-    /// [`CANNON_TIMELINE_MS`]. The other gathers of a group node that end with the same harvest
-    /// change nothing more.
+    /// node's work starts over. A Fire Cannon's timeline starts to play
+    /// [`CANNON_PLAY_DELAY_MS`] later and plays for [`CANNON_TIMELINE_MS`]. The other gathers
+    /// of a group node that end with the same harvest change nothing more.
     pub(super) fn deplete(&mut self, gde_ref: &[u8; RAW_ID_LEN], now_ms: u64, respawn_at_ms: u64) {
         if let Some(node) = self
             .by_ref
@@ -2618,8 +2832,10 @@ impl Nodes {
             node.last_change = NodeChange::Harvest;
             node.unsaved = true;
             if node.layout == Some(NodeLayout::BreakingWallsCannon) {
-                node.timeline_ends_at_ms = Some(now_ms.saturating_add(CANNON_TIMELINE_MS));
-                node.timeline_version = node.version;
+                // Retail (capture `canonfire_marked` 2026-12-17): the depletion card carries
+                // the timeline stopped at its end; the timeline starts to play
+                // [`CANNON_PLAY_DELAY_MS`] later and the fuse burns from that playing start.
+                node.timeline_start_at_ms = Some(now_ms.saturating_add(CANNON_PLAY_DELAY_MS));
             }
         }
     }
@@ -2645,7 +2861,9 @@ impl Nodes {
 
     /// Holds again the saved depleted node `saved`, which grows back at sim ms `respawn_at_ms`;
     /// a node or point this sim already holds is left as it is. Its depleted state goes to the
-    /// players near it in the slots of `layout`, its gatherable's.
+    /// players near it in the slots of `layout`, its gatherable's. A restored Fire Cannon does
+    /// not replay its timeline (the client reloaded the level, so the wall stands until the node
+    /// grows back and is gathered again).
     pub(super) fn restore(
         &mut self,
         saved: &DepletedNode,
@@ -2664,7 +2882,10 @@ impl Nodes {
             respawn_at_ms: Some(respawn_at_ms),
             layout,
             timeline_ends_at_ms: None,
-            timeline_version: 1,
+            fuse_at_ms: None,
+            timeline_start_at_ms: None,
+            shot: None,
+            timeline_version: CANNON_TIMELINE_START_VERSION,
             version: 1,
             last_change: NodeChange::States,
             unsaved: false,
@@ -2690,22 +2911,64 @@ impl Nodes {
         }
     }
 
-    /// The depleted nodes whose time came at `now_ms` grow back, and the Fire Cannon timelines
-    /// whose time came stop at their end.
-    pub(super) fn tick(&mut self, now_ms: u64) {
+    /// The depleted nodes whose time came at `now_ms` grow back, the Fire Cannons whose pending
+    /// timeline start came start to play ([`CANNON_PLAY_DELAY_MS`] after their depletion), the
+    /// Fire Cannon timelines whose time came stop at their end, and the Fire Cannons whose fuse
+    /// ran out fire — each fired cannon comes back as a [`FiredCannon`] for the world to send
+    /// its shot.
+    pub(super) fn tick(&mut self, now_ms: u64) -> Vec<FiredCannon> {
+        let mut fired = Vec::new();
         for node in &mut self.nodes {
+            if node.timeline_start_at_ms.is_some_and(|at| now_ms >= at) {
+                node.timeline_start_at_ms = None;
+                node.version += 1;
+                node.timeline_version += 1;
+                node.timeline_ends_at_ms = Some(now_ms.saturating_add(CANNON_TIMELINE_MS));
+                node.fuse_at_ms = Some(now_ms.saturating_add(CANNON_FUSE_MS));
+                node.last_change = NodeChange::Timeline;
+            }
             if node.timeline_ends_at_ms.is_some_and(|at| now_ms >= at) {
                 node.timeline_ends_at_ms = None;
                 node.version += 1;
-                node.timeline_version = node.version;
-                node.last_change = NodeChange::States;
+                node.timeline_version += 1;
+                node.last_change = NodeChange::Timeline;
+            }
+            if node.fuse_at_ms.is_some_and(|at| now_ms >= at) {
+                node.fuse_at_ms = None;
+                fired.push(FiredCannon {
+                    gde_ref: node.gde_ref,
+                    position: node.position,
+                });
             }
             if node.respawn_at_ms.is_some_and(|at| now_ms >= at) {
                 node.respawn_at_ms = None;
+                node.shot = None;
                 node.version += 1;
                 node.last_change = NodeChange::States;
             }
         }
+        fired
+    }
+
+    /// The Fire Cannon `gde_ref` has a projectile in flight.
+    fn arm_shot(&mut self, gde_ref: &[u8; RAW_ID_LEN], shot: CannonShot) {
+        if let Some(index) = self.by_ref.get(gde_ref) {
+            self.nodes[*index].shot = Some(shot);
+        }
+    }
+
+    /// The Fire Cannon shots whose flight time came at `now_ms`, cleared from their nodes.
+    fn take_landed_shots(&mut self, now_ms: u64) -> Vec<([u8; RAW_ID_LEN], CannonShot)> {
+        let mut landed = Vec::new();
+        for node in &mut self.nodes {
+            if let Some(shot) = node.shot
+                && now_ms >= shot.land_ms
+            {
+                node.shot = None;
+                landed.push((node.gde_ref, shot));
+            }
+        }
+        landed
     }
 
     /// The slot keys of the nodes shown to a player at `position`: those that left their default
@@ -2741,11 +3004,14 @@ impl Nodes {
         if !slot.new && known == Some(node.version) {
             return None;
         }
-        let members = if !slot.new
-            && node.last_change == NodeChange::Interactors
-            && known == node.version.checked_sub(1)
-        {
-            vec![node.interactors_member(layout)]
+        let members = if !slot.new && known == node.version.checked_sub(1) {
+            match (node.last_change, layout) {
+                (NodeChange::Interactors, _) => vec![node.interactors_member(layout)],
+                (NodeChange::Timeline, NodeLayout::BreakingWallsCannon) => {
+                    vec![node.cannon_timeline_member()]
+                }
+                _ => node.members(layout, slot.new),
+            }
         } else {
             node.members(layout, slot.new)
         };
@@ -5338,39 +5604,50 @@ pub(crate) mod tests {
         world.content = Arc::new(content);
         place_nodes(&mut world, NUMBER, &[CANNON]);
         world.gather_open_world(entity, NUMBER, request(1, 0x3c, CANNON), &[], NOW);
+        // Retail (capture `canonfire_marked` 2026-12-17): the gather's start sends nothing —
+        // the cannon's node first appears in its depletion card.
+        let at = world
+            .world
+            .get::<Body>(entity)
+            .map(|body| body.motion.position())
+            .expect("body");
+        assert!(
+            world.nodes.numbers_near(at, RADIUS_M).next().is_none(),
+            "the gathering cannon is not shown yet"
+        );
         let end_ms = world
             .open_gathers
             .first()
             .expect("the cannon is used")
             .end_ms;
         world.gathers_due(end_ms);
-        let at = world
-            .world
-            .get::<Body>(entity)
-            .map(|body| body.motion.position())
-            .expect("body");
         let number = world
             .nodes
             .numbers_near(at, RADIUS_M)
             .next()
-            .expect("the used cannon is shown");
+            .expect("the depleted cannon is shown");
+        // The depletion is the node's first showing: a full card with the timeline stopped at
+        // its end, as retail's card at 129.376 s carried it — the depleted gatherable, the
+        // interact off, the projectile spawner and ownership, all in the cannon's own slots.
         let mut sent = HashMap::new();
         let new = Slot {
             interest: 9,
             new: true,
         };
         let card = world.nodes.group(number, new, &mut sent).expect("card");
-        let node = &world.nodes.nodes[0];
-        let playing = timeline_member(
+        let stopped = timeline_member(
             CANNON_TIMELINE_COMPONENT,
-            &TimelineState::start(u64::from(node.timeline_version)),
+            &TimelineState::end(
+                u64::from(world.nodes.nodes[0].timeline_version),
+                cannon_timeline_end_s(),
+            ),
         )
         .expect("timeline");
         let mut expected: Vec<String> = RETAIL_CARD_STATES
             .iter()
             .map(|hex| (*hex).to_owned())
             .collect();
-        expected.push(hex::encode(playing.encode().expect("encodes")));
+        expected.push(hex::encode(stopped.encode().expect("encodes")));
         let mut bytes = member_bytes(&card);
         assert!(
             matches!(card.members[0].state, MemberState::GdeMetadata(_)),
@@ -5381,28 +5658,55 @@ pub(crate) mod tests {
         expected.sort_unstable();
         assert_eq!(
             bytes, expected,
-            "retail's slots and bodies, the timeline playing"
+            "retail's slots and bodies, the timeline stopped at its end"
         );
+        // The timeline starts to play 68 ms after the depletion, as a group of its own (retail
+        // 129.444 s), and the fuse burns from that playing start.
+        let playing_at = end_ms + CANNON_PLAY_DELAY_MS;
+        world.gathers_due(playing_at);
         let kept = Slot { new: false, ..new };
-        world.gathers_due(end_ms + CANNON_TIMELINE_MS - 1);
+        let playing = timeline_member(
+            CANNON_TIMELINE_COMPONENT,
+            &TimelineState::start(u64::from(world.nodes.nodes[0].timeline_version)),
+        )
+        .expect("timeline");
+        let started = world
+            .nodes
+            .group(number, kept, &mut sent)
+            .expect("the playing state");
+        assert_eq!(
+            started.members,
+            vec![playing],
+            "the playing state alone, as retail sent it"
+        );
+        assert_eq!(
+            world.nodes.nodes[0].fuse_at_ms,
+            Some(playing_at + CANNON_FUSE_MS),
+            "the fuse burns from the playing start"
+        );
+        // While the timeline plays there is no further update.
+        world.gathers_due(playing_at + CANNON_TIMELINE_MS - 1);
         assert_eq!(
             world.nodes.group(number, kept, &mut sent),
             None,
             "still firing"
         );
-        world.gathers_due(end_ms + CANNON_TIMELINE_MS);
-        let stopped = world
+        // 30 s after the playing started the timeline stops at its end.
+        world.gathers_due(playing_at + CANNON_TIMELINE_MS);
+        let stopped_end = timeline_member(
+            CANNON_TIMELINE_COMPONENT,
+            &TimelineState::end(
+                u64::from(world.nodes.nodes[0].timeline_version),
+                cannon_timeline_end_s(),
+            ),
+        )
+        .expect("timeline");
+        let ended = world
             .nodes
             .group(number, kept, &mut sent)
             .expect("timeline end");
-        let node = &world.nodes.nodes[0];
-        let ended = timeline_member(
-            CANNON_TIMELINE_COMPONENT,
-            &TimelineState::end(u64::from(node.timeline_version), cannon_timeline_end_s()),
-        )
-        .expect("timeline");
-        assert!(stopped.members.contains(&ended), "stopped at its end");
-        assert!(node.depleted(), "not grown back yet");
+        assert!(ended.members.contains(&stopped_end), "stopped at its end");
+        assert!(world.nodes.nodes[0].depleted(), "not grown back yet");
         world.gathers_due(end_ms + CANNON_RESPAWN_MS);
         let grown = world
             .nodes
@@ -5416,6 +5720,113 @@ pub(crate) mod tests {
             );
         }
         assert!(in_cannon_slots(&grown), "nothing in the plant slots");
+    }
+
+    /// A Fire Cannon's fuse burns from its timeline's start: when it runs out the cannon fires
+    /// its projectile at the wall, and the shot meets the wall when its flight time comes.
+    #[test]
+    fn a_fire_cannon_fuses_its_shot_and_meets_the_wall() {
+        const CANNON: &str = "Gimmick_BreakingWallsCannon_Vignette";
+        const CANNON_EVENT: &str = "IO_Gimmick_BreakingWallsCannon_interact";
+        /// `BaseGatherTime` 2 and `MinRespawnRate` 31 (build 25810808).
+        const CANNON_GATHER_MS: u64 = 2_000;
+        const CANNON_RESPAWN_MS: u64 = 31_000;
+        let (mut world, entity) = admitted();
+        let mut content = (*world.content).clone();
+        content.gatherables = Gatherables::build([Gatherable {
+            gather_ms: CANNON_GATHER_MS,
+            respawn_ms: (CANNON_RESPAWN_MS, CANNON_RESPAWN_MS),
+            tradeskill: Some("None".to_owned()),
+            game_event: Some(CANNON_EVENT.to_owned()),
+            ..gatherable(CANNON, true)
+        }]);
+        world.content = Arc::new(content);
+        place_nodes(&mut world, NUMBER, &[CANNON]);
+        world.gather_open_world(entity, NUMBER, request(1, 0x3c, CANNON), &[], NOW);
+        let end_ms = world
+            .open_gathers
+            .first()
+            .expect("the cannon is used")
+            .end_ms;
+        world.gathers_due(end_ms);
+        // No fuse burns at the depletion: retail lights it when the timeline starts to play
+        // 68 ms later (capture `canonfire_marked` 2026-12-17: the playing at 129.444 s, the
+        // shot's 2900 at 131.430 s).
+        assert_eq!(
+            world.nodes.nodes[0].timeline_start_at_ms,
+            Some(end_ms + CANNON_PLAY_DELAY_MS),
+            "the timeline's start is pending 68 ms out"
+        );
+        assert_eq!(
+            world.nodes.nodes[0].fuse_at_ms, None,
+            "no fuse burns while the timeline has not started"
+        );
+        // Before the pending start there is no playing and no fuse.
+        world.gathers_due(end_ms + CANNON_PLAY_DELAY_MS - 1);
+        assert_eq!(
+            world.nodes.nodes[0].fuse_at_ms, None,
+            "no fuse before the timeline starts"
+        );
+        // The pending start plays the timeline and lights the fuse.
+        let playing_at = end_ms + CANNON_PLAY_DELAY_MS;
+        world.gathers_due(playing_at);
+        assert_eq!(
+            world.nodes.nodes[0].fuse_at_ms,
+            Some(playing_at + CANNON_FUSE_MS),
+            "the fuse is lit at the timeline's start"
+        );
+        assert!(
+            world.nodes.nodes[0].shot.is_none(),
+            "no shot while the fuse burns"
+        );
+        // Before the fuse runs out there is no shot.
+        world.gathers_due(playing_at + CANNON_FUSE_MS - 1);
+        assert!(
+            world.nodes.nodes[0].shot.is_none(),
+            "no shot before the fuse runs out"
+        );
+        // When the fuse runs out the cannon fires: the shot is in the air.
+        world.gathers_due(playing_at + CANNON_FUSE_MS);
+        assert!(
+            world.nodes.nodes[0].shot.is_some(),
+            "the shot leaves for the wall when the fuse runs out"
+        );
+        // Before the flight time the shot is still in the air.
+        let land_ms = playing_at + CANNON_FUSE_MS + CANNON_FLIGHT_MS;
+        world.gathers_due(land_ms - 1);
+        assert!(
+            world.nodes.nodes[0].shot.is_some(),
+            "the shot is still in the air before its flight time"
+        );
+        // When the flight time comes the shot meets the wall.
+        world.gathers_due(land_ms);
+        assert!(
+            world.nodes.nodes[0].shot.is_none(),
+            "the shot met the wall at its flight time"
+        );
+    }
+
+    /// The +Y forward turned by a placement's rotation is the direction a Fire Cannon's shot leaves
+    /// along: retail's cannon at (7813.305, 3606.887) with this rotation sends its shot to
+    /// (7816.0, 3602.2), 5.58 m along the turned forward.
+    #[test]
+    fn a_cannon_forward_is_plus_y_turned_by_its_placement_rotation() {
+        let forward = rotated_forward([-0.012233056, 0.03817279, 0.96555895, -0.25707796]);
+        let expected = [0.4955_f32, -0.8650, 0.0800];
+        for axis in 0..3 {
+            assert!(
+                (forward[axis] - expected[axis]).abs() < 0.001,
+                "the turned forward {forward:?} is not {expected:?}"
+            );
+        }
+        let identity = rotated_forward([0.0, 0.0, 0.0, 1.0]);
+        let up = [0.0_f32, 1.0, 0.0];
+        for axis in 0..3 {
+            assert!(
+                (identity[axis] - up[axis]).abs() < 1e-6,
+                "the identity rotation leaves the forward +Y, got {identity:?}"
+            );
+        }
     }
 
     /// A saved depletion of a node on an instanced capital is not held again (the shared

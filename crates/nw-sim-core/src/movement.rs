@@ -85,6 +85,18 @@ pub trait Ground {
         None
     }
 
+    /// The Fire Cannon's wall at a shot's impact: tombstone the wall-cylinder body whose footprint
+    /// (x, y) contains `_point` so the cave mouth opens for players, and return its body index for
+    /// [`Self::restore_wall`]. The body stays in the level's structures; every movement query skips
+    /// it until restored. `None` where no cylinder stands there, or the ground knows no structures.
+    fn remove_wall_at(&self, _point: Position) -> Option<usize> {
+        None
+    }
+
+    /// Restore a wall body tombstoned by [`Self::remove_wall_at`] — the Fire Cannon's wall goes
+    /// back after its respawn time.
+    fn restore_wall(&self, _index: usize) {}
+
     /// The solids within `_reach_m` of the capsule of radius `_radius_m` around the middle line
     /// `_line` (its lower and upper end), each face's nearest point to the line, added to
     /// `_contacts` ([`nw_world::collision_index::CollisionIndex::capsule_contacts`]). None

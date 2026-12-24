@@ -20,8 +20,8 @@ use nw_content::fishing::FishingRules;
 use nw_content::game_mode_rewards::ModeRewards;
 use nw_content::gameplay_config::GameplayConfig;
 use nw_content::gathering::{
-    CrateLoot, CrateVariant, CyclicGatherables, DetectionSpheres, GatherRules, Gatherables,
-    InstancedGathers, ToolEfficiencies,
+    CrateLoot, CrateVariant, CyclicGatherables, DetectionSpheres, GatherRules, Gatherable,
+    Gatherables, InstancedGathers, ToolEfficiencies,
 };
 use nw_content::instances::InstanceCatalog;
 use nw_content::interact_tags::{InteractTags, gatherable_tags, variant_tags};
@@ -1108,6 +1108,10 @@ pub struct PlayerContent {
     pub gatherables: Gatherables,
     /// The gatherable points of the sim's level, by gatherable: a gather needs one in reach.
     pub gather_points: PlacedPoints,
+    /// The rotation of each level Fire Cannon by its gatherable point's position: its shot leaves
+    /// along the cannon's +Y forward turned by this rotation, so the wall's impact lands on the
+    /// wall ([`Self::cannon_rotation`]).
+    pub cannon_rotations: Vec<(Position, [f32; 4])>,
     /// The lore points of the sim's level, by lore id: a lore read needs one in reach.
     pub lore_points: PlacedPoints,
     /// The time of day of the sim level's spawns, gatherable points and encounter slices.
@@ -1741,6 +1745,49 @@ fn on_point_cell(position: [f32; 3]) -> [i64; 3] {
     )]
     position.map(|axis| (axis / CAPITAL_ON_POINT_M).floor() as i64)
 }
+
+/// The reach (m) within which a Fire Cannon's gather point is the cannon at `at` for
+/// [`PlayerContent::cannon_rotation`]: the shot's muzzle is the gather point's own position, so
+/// the match is exact and this only absorbs float noise.
+const CANNON_ROTATION_REACH_M: f32 = 0.5;
+
+/// The rotation of each level Fire Cannon by its gatherable point's position: a breaking walls
+/// cannon's capital stands on the cannon's gather point (within [`CAPITAL_ON_POINT_M`]), and the
+/// shot leaves along the cannon's +Y forward turned by the capital's rotation, so the wall's
+/// impact lands on the wall ([`PlayerContent::cannon_rotation`]).
+fn breaking_walls_cannon_rotations(
+    points: &[GatherablePoint],
+    gatherables: &Gatherables,
+    capitals: &[Capital],
+) -> Vec<(Position, [f32; 4])> {
+    points
+        .iter()
+        .filter(|point| {
+            gatherables
+                .get(point.gatherable_id)
+                .is_some_and(Gatherable::breaking_walls_cannon)
+        })
+        .filter_map(|point| {
+            // The cannon's capital stands on its gather point, but it is a `CoatGen\`
+            // dynamicslice, which `CapitalsOnPoints` leaves out — that index drops `CoatGen\`
+            // capitals because the spawn masters among them crash the client when carded by id.
+            // The cannon is no spawn master, so match its capital by position here; through
+            // `CapitalsOnPoints` its rotation would be lost and the shot would leave +Y, past
+            // the wall.
+            capitals
+                .iter()
+                .find(|capital| {
+                    capital
+                        .position
+                        .iter()
+                        .zip(point.position)
+                        .all(|(a, b)| (a - b).abs() <= CAPITAL_ON_POINT_M)
+                })
+                .map(|capital| (Position::of_point(point.position), capital.rotation))
+        })
+        .collect()
+}
+
 /// The part of a capital's slice name that marks an object broken by weapon hits (lower case:
 /// the 162 `Master_Quest_Damageable_Instanced` capitals of the open world and the other
 /// `*_Damageable_*` quest slices).
@@ -1973,6 +2020,20 @@ impl PlayerContent {
         self.quest_volumes = volumes;
     }
 
+    /// The rotation of the Fire Cannon whose gather point stands at `at`: the rotation of the
+    /// nearest cannon within [`CANNON_ROTATION_REACH_M`], else `None`. A Fire Cannon's shot leaves
+    /// along its +Y forward turned by this rotation, so the wall's impact lands on the wall.
+    pub fn cannon_rotation(&self, at: Position) -> Option<[f32; 4]> {
+        self.cannon_rotations
+            .iter()
+            .filter(|(point, _)| point.horizontal_distance(at) <= CANNON_ROTATION_REACH_M)
+            .min_by(|(a, _), (b, _)| {
+                a.horizontal_distance(at)
+                    .total_cmp(&b.horizontal_distance(at))
+            })
+            .map(|(_, rotation)| *rotation)
+    }
+
     /// The player content of `tables` (with the datasheet overrides of `gameplay` applied)
     /// with the mob looks `mob_looks`, the creature animations `creature_animations`, the
     /// tutorial level's entities `tutorial_level`, the gatherable points and capitals of the
@@ -2004,6 +2065,8 @@ impl PlayerContent {
         let kits = StarterKits::from_tables(tables);
         let travel = TravelRules::of(tables, level, &gameplay, &kits);
         let charting = ChartRules::of(tables, level);
+        let cannon_rotations =
+            breaking_walls_cannon_rotations(level_gatherables, &gatherables, &level.capitals);
         Self {
             kits,
             achievements: AchievementIndexes::from_tables(tables),
@@ -2043,6 +2106,7 @@ impl PlayerContent {
                     .iter()
                     .map(|point| (point.gatherable_id, Position::of_point(point.position))),
             ),
+            cannon_rotations,
             time_of_day: TimedPlaces::of(level),
             lore_points: PlacedPoints::of(
                 level
@@ -2692,6 +2756,48 @@ mod tests {
             .collect();
         assert_eq!(ids, ["near-across-a-cell", "on-it"]);
         assert!(on.on([100.0, 0.0, 0.0]).is_empty());
+    }
+
+    #[test]
+    fn a_breaking_walls_cannon_finds_the_rotation_of_its_coatgen_capital() {
+        const CANNON: &str = "Gimmick_BreakingWallsCannon_Vignette";
+        const ROTATION: [f32; 4] = [-0.012233, 0.038173, 0.965559, -0.257078];
+        let position = [7813.305, 3606.887, 187.552];
+        let gatherables = Gatherables::build([nw_content::gathering::Gatherable {
+            id: CANNON.to_owned(),
+            gather_ms: 0,
+            respawn_ms: (0, 0),
+            loot_table: None,
+            loot_container: false,
+            tradeskill: None,
+            tool_required: false,
+            by_hand: true,
+            game_event: None,
+            action: None,
+            fragment: None,
+        }]);
+        let point = GatherablePoint {
+            gatherable_id: lowercase_crc32(CANNON),
+            position,
+            ..GatherablePoint::default()
+        };
+        // The cannon's capital is a `CoatGen\` dynamicslice — the folder `CapitalsOnPoints`
+        // leaves out for the spawn masters among them — so its rotation is matched by position
+        // here, not through that index. Retail's cannon rotation, so the shot meets the wall.
+        let capital = Capital {
+            id: "cannon-capital".to_owned(),
+            slice_name: "CoatGen\\3a2303a4\\Gimmick_BreakingWallsCannon_Interact_2100759420"
+                .to_owned(),
+            position,
+            rotation: ROTATION,
+            ..Capital::default()
+        };
+        let rotations = breaking_walls_cannon_rotations(&[point], &gatherables, &[capital]);
+        assert_eq!(
+            rotations,
+            vec![(Position::of_point(position), ROTATION)],
+            "the cannon's CoatGen capital must give its rotation, or the shot flies +Y past the wall"
+        );
     }
 
     #[test]

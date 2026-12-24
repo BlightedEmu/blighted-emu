@@ -277,6 +277,21 @@ impl<T: Ground> Ground for LevelGround<T> {
         self.collision.contains([at.x, at.y, at.z]) || self.terrain.inside_solid(at)
     }
 
+    /// The Fire Cannon's wall at the shot's impact ([`Ground::remove_wall_at`]): tombstone the
+    /// wall-cylinder body whose footprint (x, y) contains the point and return its index, so the
+    /// cave mouth opens for players until [`Self::restore_wall`] puts it back.
+    fn remove_wall_at(&self, point: Position) -> Option<usize> {
+        let index = self.collision.wall_body_at([point.x, point.y, point.z])?;
+        self.collision.remove_body(index);
+        Some(index)
+    }
+
+    /// Restore a wall body tombstoned by [`Self::remove_wall_at`] — the Fire Cannon's wall going
+    /// back after its respawn time.
+    fn restore_wall(&self, index: usize) {
+        self.collision.restore_body(index);
+    }
+
     /// A mob's ground only ([`Self::with_marks`]): the knee (a step above the feet) inside a
     /// solid, a mark under the feet, or the feet deeper under the water map's surface than a
     /// swimming body's.

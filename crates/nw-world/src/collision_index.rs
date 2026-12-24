@@ -14,6 +14,7 @@
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use nw_formats::rigid::{Vec3, add, cross, dot, length, scale, sub};
 
@@ -394,6 +395,11 @@ pub struct CollisionIndex {
     shapes: Arc<Shapes>,
     bodies: Vec<PlacedBody>,
     grid: BoxGrid,
+    /// Tombstones of removed bodies, parallel to `bodies`. The Fire Cannon's wall: removed when
+    /// its shot lands (the cave mouth opens for players), restored when it respawns. A removed
+    /// body stays in `bodies` and the grid, but every movement query skips it. Atomics let the
+    /// shared index (`Arc<CollisionIndex>`) be mutated through `&self` from any thread.
+    removed: Arc<Vec<AtomicBool>>,
 }
 
 impl CollisionIndex {
@@ -428,6 +434,9 @@ impl CollisionIndex {
             return false;
         };
         self.grid.bodies_in(column, row).iter().any(|&index| {
+            if self.is_removed(index as usize) {
+                return false;
+            }
             let placed = &self.bodies[index as usize];
             let bounds = &placed.bounds;
             (0..AXES).all(|axis| (bounds.min[axis]..=bounds.max[axis]).contains(&point[axis]))
@@ -500,16 +509,66 @@ impl CollisionIndex {
             })
             .collect();
         let grid = BoxGrid::of(&bodies, |placed| &placed.bounds);
+        let removed: Arc<Vec<AtomicBool>> =
+            Arc::new((0..bodies.len()).map(|_| AtomicBool::new(false)).collect());
         Self {
             shapes,
             bodies,
             grid,
+            removed,
         }
     }
 
     /// The number of placed bodies.
     pub fn body_count(&self) -> usize {
         self.bodies.len()
+    }
+
+    /// Tombstone the body at `index`: it stays in `bodies` and the grid, but every movement query
+    /// skips it until [`Self::restore_body`]. The Fire Cannon's wall, removed when its shot lands.
+    /// Out-of-range indices are ignored.
+    pub fn remove_body(&self, index: usize) {
+        if let Some(flag) = self.removed.get(index) {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Restore a body tombstoned by [`Self::remove_body`] — the Fire Cannon's wall going back.
+    /// Out-of-range indices are ignored.
+    pub fn restore_body(&self, index: usize) {
+        if let Some(flag) = self.removed.get(index) {
+            flag.store(false, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether the body at `index` is tombstoned (skipped by every movement query).
+    fn is_removed(&self, index: usize) -> bool {
+        self.removed
+            .get(index)
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+    }
+
+    /// The index of the wall cylinder at `point`: the `Cylinder` body whose footprint (x, y)
+    /// contains the point — the Fire Cannon's wall, at the shot's impact. `None` where no cylinder
+    /// stands there. The index is stable: a tombstone never removes a body from `bodies`.
+    pub fn wall_body_at(&self, point: Vec3) -> Option<usize> {
+        let (column, row) = self.grid.cell_of(point[0], point[1])?;
+        self.grid
+            .bodies_in(column, row)
+            .iter()
+            .map(|&index| index as usize)
+            .find(|&index| {
+                let placed = &self.bodies[index];
+                let is_cylinder = matches!(
+                    self.shapes.geometries.get(placed.body.geometry as usize),
+                    Some(Geometry::Cylinder { .. }),
+                );
+                is_cylinder
+                    && placed.bounds.min[0] <= point[0]
+                    && point[0] <= placed.bounds.max[0]
+                    && placed.bounds.min[1] <= point[1]
+                    && point[1] <= placed.bounds.max[1]
+            })
     }
 
     /// The number of shapes.
@@ -577,6 +636,9 @@ impl CollisionIndex {
         for row in first_row..=last_row {
             for column in first_column..=last_column {
                 for &index in self.grid.bodies_in(column, row) {
+                    if self.is_removed(index as usize) {
+                        continue;
+                    }
                     let placed = &self.bodies[index as usize];
                     let meets = (0..2).all(|axis| {
                         placed.bounds.min[axis] <= max[axis] && placed.bounds.max[axis] >= min[axis]
@@ -638,6 +700,9 @@ impl CollisionIndex {
         let min_up = MAX_WALKABLE_SLOPE_DEG.to_radians().cos();
         let mut best: Option<(f32, u32)> = None;
         for &index in self.grid.bodies_in(column, row) {
+            if self.is_removed(index as usize) {
+                continue;
+            }
             let placed = &self.bodies[index as usize];
             let bounds = &placed.bounds;
             if x < bounds.min[0]
@@ -729,6 +794,9 @@ impl CollisionIndex {
         candidates.dedup();
         let mut best: Option<f32> = None;
         for index in candidates {
+            if self.is_removed(index as usize) {
+                continue;
+            }
             let placed = &self.bodies[index as usize];
             let bounds = &placed.bounds;
             if x + radius < bounds.min[0]
@@ -869,6 +937,9 @@ impl CollisionIndex {
         for row in first_row..=last_row {
             for column in first_column..=last_column {
                 for &index in self.grid.bodies_in(column, row) {
+                    if self.is_removed(index as usize) {
+                        continue;
+                    }
                     let placed = &self.bodies[index as usize];
                     if !placed.bounds.meets(&around) {
                         continue;
@@ -979,6 +1050,9 @@ impl CollisionIndex {
         for row in first_row..=last_row {
             for column in first_column..=last_column {
                 for &index in self.grid.bodies_in(column, row) {
+                    if self.is_removed(index as usize) {
+                        continue;
+                    }
                     let placed = &self.bodies[index as usize];
                     let reach = best.map_or(length, |(t, _, _)| t);
                     if placed.bounds.clip(from, unit, reach).is_none() {
@@ -2354,6 +2428,36 @@ mod tests {
     fn a_round_bottom_rests_on_a_level_floor_at_its_top() {
         let rest = deck_and_step().round_floor_at(-2.0, 0.0, 0.5, ROUND_RADIUS_M, ANY_TOPS);
         assert!(rest.is_some_and(|rest| rest.abs() < TOLERANCE), "{rest:?}");
+    }
+
+    #[test]
+    fn a_tombstoned_wall_body_is_skipped_by_movement_queries_and_goes_back() {
+        // The Fire Cannon's wall is a vertical cylinder; a cylinder whose top is a floor stands in
+        // its place here, so `floor_body_at` — a movement query — proves the tombstone.
+        let index = index(
+            vec![Geometry::Cylinder {
+                from: [0.0, 0.0, -2.0],
+                to: [0.0, 0.0, 2.0],
+                radius: 5.0,
+            }],
+            vec![Body {
+                geometry: 0,
+                place: moved(0.0, 0.0, 0.0),
+            }],
+        );
+        // The wall finder locates the cylinder at a point inside its footprint.
+        let wall = index
+            .wall_body_at([0.0, 0.0, 0.0])
+            .expect("the wall cylinder");
+        assert_eq!(wall, 0);
+        // The cylinder's top is a floor.
+        assert!(index.floor_body_at(0.0, 0.0, 2.5).is_some());
+        // Tombstone it: every movement query skips it.
+        index.remove_body(wall);
+        assert_eq!(index.floor_body_at(0.0, 0.0, 2.5), None);
+        // Restore it: the floor query finds it again.
+        index.restore_body(wall);
+        assert!(index.floor_body_at(0.0, 0.0, 2.5).is_some());
     }
 
     #[test]

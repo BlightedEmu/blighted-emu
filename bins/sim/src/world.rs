@@ -1618,6 +1618,9 @@ pub struct SimWorld {
     look_targets: HashMap<u64, u64>,
     /// The open world's gather nodes that left their default state.
     nodes: Nodes,
+    /// The Fire Cannon walls removed at runtime, waiting to respawn: each wall body's index in
+    /// the level collision and the ms it goes back (`SimWorld::land_cannon_shots`).
+    pending_wall_respawns: Vec<(usize, u64)>,
     /// The level's crafting stations.
     stations: crafting::Stations,
     /// The trade skill runs of the players ([`trade_plan`]).
@@ -1910,6 +1913,7 @@ impl SimWorld {
             mob_effects_shown: HashMap::new(),
             look_targets: HashMap::new(),
             nodes: Nodes::default(),
+            pending_wall_respawns: Vec::new(),
             stations,
             trade_runs: trade_plan::TradeRuns::default(),
             claim_entities,
