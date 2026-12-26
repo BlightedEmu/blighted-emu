@@ -249,11 +249,13 @@ A sim needs only the bundle, the world file and the collision file of its level.
 
 `content-tool` (`cargo run --release -p content-tool -- <command>`) writes each file at its path in the build folder and records it in the manifest; `just content` runs the commands of the table in this order. The tools that take a bundle read the merged bundle, so run `just design` first. `cargo run -p content-tool -- --help` lists every subcommand.
 
+### Table checks and diagnostics
+
 These commands make no table that a server reads. They check the tables or help with work on the code:
 
 | Command | What it does |
 |---|---|
-| `content-tool check-tables` | Checks every JSON table of the content folder: that it loads, that its ids are unique, and that its links, positions and sizes are right. It writes nothing. It still reports each `slice_areas` place of a `quest-guide.json` as `outside the map`: those places are offsets in a slice and are not wrong. Any other `ERROR` line needs a look |
+| `content-tool check-tables` | Checks every JSON table of the content folder: that it loads, that its ids are unique, and that its links, positions and sizes are right. It writes nothing. In `quest-guide.json` it checks `slice_areas` as local offsets and `areas` as world positions. Each `ERROR` line needs a look |
 | `content-tool catacomb-check` | Makes the layouts of 100 catacombs runs (`--runs`) and checks their tiles against the game files |
 | `content-tool player-script-run <file>` | Runs the player script table through and writes what it asks of the server |
 | `content-tool player-script-listing <file>` | Writes the player script table as JSON |
