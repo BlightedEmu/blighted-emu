@@ -249,6 +249,8 @@ A sim needs only the bundle, the world file and the collision file of its level.
 
 `content-tool` (`cargo run --release -p content-tool -- <command>`) writes each file at its path in the build folder and records it in the manifest; `just content` runs the commands of the table in this order. The tools that take a bundle read the merged bundle, so run `just design` first. `cargo run -p content-tool -- --help` lists every subcommand.
 
+### Table checks and diagnostics
+
 These commands make no table that a server reads. They check the tables or help with work on the code:
 
 | Command | What it does |
