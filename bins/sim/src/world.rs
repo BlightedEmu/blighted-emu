@@ -935,6 +935,16 @@ struct StateSnapshot {
     stance_accuracy: f32,
 }
 
+/// The inputs to the last plain, numbered own ALC. The next full tick can
+/// still refer to that record even after its half-tick copy has gone out.
+/// Keep the original position baseline so a repeat encodes the same offset.
+#[derive(Clone, Copy)]
+struct OwnRepeat {
+    tick: OwnTick,
+    places_before: OwnPlaces,
+    extras: PlayerExtras,
+}
+
 impl Player {
     /// The body's place frozen at its last [`SimWorld::step_state`], if any.
     pub(super) const fn state_place(&self) -> Option<Position> {
@@ -949,6 +959,17 @@ impl Player {
     /// ([`slayer::SlayerTrack::jump_holds_floor`]) or in a fall, and not swimming.
     fn stands_on_floor(&self) -> bool {
         self.slayer.jump_holds_floor() || (!self.tracked.is_lifted() && !self.tracked.is_swimming())
+    }
+
+    /// Server displacements and refused moves have their own placement rules.
+    fn repeatable_own_step(&self) -> bool {
+        self.state_number.is_some()
+            && self.own_card_sent
+            && !self.frozen
+            && !self.moved
+            && self.teleport_step.is_none()
+            && self.push.is_none()
+            && self.refused_since_ms.is_none()
     }
 
     /// Where its body faces, as its own client and every other player sees it: the yaw the
@@ -1169,6 +1190,7 @@ struct Player {
     ffa: faction::FfaWatch,
     /// The own places its client has ([`own_group`]).
     own_places: OwnPlaces,
+    own_repeat: Option<OwnRepeat>,
     /// The own state of the tick at this sim time (ms), which the half tick sends again
     /// unchanged ([`SimWorld::states_now`]).
     own_copy: Option<(u64, BundleGroup)>,
@@ -6162,6 +6184,21 @@ impl SimWorld {
             ));
         }
         let clock = Self::alc_clock(player, server_time);
+        // Only retail numbering ties the state to the input the client replays from.
+        // A repeat must leave Slayer echoes for the next distinct state. The server
+        // can still move the body or change a field before another input arrives.
+        if lead == OWN_STATE_LEAD_RETAIL
+            && player
+                .own_repeat
+                .is_some_and(|last| last.tick.clock == clock)
+            && player.repeatable_own_step()
+            && player.footing == player.footing_sent
+            && player.view == player.view_sent
+            && player.state_snapshot.as_ref() == Some(&player.snapshot_state(place))
+        {
+            return;
+        }
+        player.own_repeat = None;
         player
             .slayer
             .advance(clock.stamp().id, clock.since_spawn_ms);
@@ -6318,6 +6355,7 @@ impl SimWorld {
             now_ms,
             server_time,
             input_throttled,
+            retail_numbering: lead == OWN_STATE_LEAD_RETAIL,
         };
         // A body whose client left is seen, but sees nothing: no bundle goes to it.
         let mut query = self.world.query::<(&mut Player, &Body, &Vitals)>();
@@ -6501,6 +6539,7 @@ impl SimWorld {
                     ),
                     ffa: faction::FfaWatch::default(),
                     own_places: OwnPlaces::default(),
+                    own_repeat: None,
                     own_copy: None,
                     footing: Footing::SPAWN,
                     footing_sent: Footing::SPAWN,
@@ -7050,6 +7089,8 @@ struct Neighbourhood<'a> {
     server_time: u64,
     /// The sim's input throttle window is open this tick ([`input_throttle::ThrottleWindow`]).
     input_throttled: bool,
+    /// Only a state numbered with the actual input record can repeat unchanged.
+    retail_numbering: bool,
 }
 
 impl Neighbourhood<'_> {
@@ -7636,7 +7677,9 @@ impl Neighbourhood<'_> {
                 // (`scripts/patch-client.py`, own-movement correction): every correction pulled the
                 // client and moved the camera the estimate follows (run 21).
                 let plain_tick = !own_card.carded() && teleport.is_none();
-                let slayer = player.slayer.take_due();
+                let repeat = player.own_repeat.take().filter(|_| plain_tick);
+                let slayer =
+                    repeat.map_or_else(|| player.slayer.take_due(), |last| last.tick.slayer);
                 if slayer.state.is_some() || slayer.slots.is_some() {
                     tracing::debug!(
                         player = player.number,
@@ -7652,37 +7695,53 @@ impl Neighbourhood<'_> {
                         .data_bits(plain_tick, self.input_throttled, self.now_ms);
                 let on_floor = player.stands_on_floor();
                 // The own client's teleport number goes with its own teleport states.
-                let extras = if plain_tick {
-                    let now = PlayerExtras {
-                        teleport_id: None,
-                        ..player.extras(vitals.grit.breaks(), player.slayer.stance_accuracy())
-                    };
-                    let (had, sent) = player.own_extras.send(now);
-                    player.own_extras = had;
-                    sent
-                } else {
-                    PlayerExtras::NONE
+                let extras = PlayerExtras {
+                    teleport_id: None,
+                    ..player.extras(vitals.grit.breaks(), player.slayer.stance_accuracy())
                 };
-                let tick = OwnTick {
-                    clock,
-                    with_position: player.refused_since_ms.is_none() || player.push.is_some(),
-                    data_bits: player
-                        .own_floor
-                        .data_bits(plain_tick, throttle_bits, on_floor),
-                    slayer,
-                    // Retail sent `rotation` and `lookDir` in most own states; the lock holds
-                    // only while the client has a current look (lock-on note, section 15.2).
-                    turn: player.turn_change(self.now_ms),
-                    // Retail's server moves carry no slot 1: a change waits for a plain state.
-                    footing: if plain_tick {
-                        player.footing.change_since(player.footing_sent)
-                    } else {
-                        (None, None)
-                    },
-                    extras,
+                let sent_extras = match repeat {
+                    Some(last) if extras == last.extras => last.tick.extras,
+                    _ if plain_tick => {
+                        let (had, sent) = player.own_extras.send(extras);
+                        player.own_extras = had;
+                        sent
+                    }
+                    _ => PlayerExtras::NONE,
+                };
+                let turn = player.turn_change(self.now_ms);
+                let tick = if let Some(last) = repeat {
+                    // Throttling and the inventory camera use the server clock.
+                    // Keep the rest of a numbered state intact across full ticks.
+                    let mut tick = last.tick;
+                    if throttle_bits.is_some() {
+                        tick.data_bits = player.own_floor.data_bits(true, throttle_bits, on_floor);
+                    }
+                    if player.camera_held(self.now_ms) || turn.facing.is_some() {
+                        tick.turn.facing = turn.facing;
+                    }
+                    tick.extras = sent_extras;
+                    tick
+                } else {
+                    OwnTick {
+                        clock,
+                        with_position: player.refused_since_ms.is_none() || player.push.is_some(),
+                        data_bits: player
+                            .own_floor
+                            .data_bits(plain_tick, throttle_bits, on_floor),
+                        slayer,
+                        turn,
+                        // Retail's server moves carry no slot 1. A change waits for a plain state.
+                        footing: if plain_tick {
+                            player.footing.change_since(player.footing_sent)
+                        } else {
+                            (None, None)
+                        },
+                        extras: sent_extras,
+                    }
                 };
                 player.turn_sent(tick.turn);
-                let plain_step = own_card == OwnCard::Without && teleport.is_none();
+                let places_before = repeat.map_or(player.own_places, |last| last.places_before);
+                let mut places = places_before;
                 if let Some(mut group) = own_group(
                     own,
                     states,
@@ -7690,12 +7749,20 @@ impl Neighbourhood<'_> {
                     own_card,
                     teleport,
                     tick,
-                    &mut player.own_places,
+                    &mut places,
                 )? {
+                    player.own_places = places;
                     if plain_tick {
                         player.footing_sent = player.footing;
+                        if self.retail_numbering && player.repeatable_own_step() {
+                            player.own_repeat = Some(OwnRepeat {
+                                tick,
+                                places_before,
+                                extras,
+                            });
+                        }
                     }
-                    player.own_copy = group.members.last().filter(|_| plain_step).map(|alc| {
+                    player.own_copy = group.members.last().filter(|_| plain_tick).map(|alc| {
                         let copy = BundleGroup {
                             interest: group.interest,
                             members: vec![alc.clone()],
@@ -13721,6 +13788,161 @@ pub(crate) mod tests {
             .position();
         let record = camera_record(counter, at, VIEW, [0.0; 2], &standing(), &standing());
         let _ = world.move_from_input(&a, &[record], input_at);
+    }
+
+    fn first_players_own_alc(messages: &[Outgoing]) -> nw_messages::AlcState {
+        own_member_states(messages, &connection(1))
+            .into_iter()
+            .find_map(|state| match state {
+                MemberState::Alc(alc) => Some(alc),
+                _ => None,
+            })
+            .expect("own ALC")
+    }
+
+    #[test]
+    fn a_numbered_own_step_repeats_across_full_and_half_ticks() {
+        let mut world = world();
+        world.settings.own_state_lead = OWN_STATE_LEAD_RETAIL;
+        let a = connection(1);
+        join(&mut world, 1, 0.);
+        let card = NOW + OWN_CARD_DELAY_MS;
+        tick(&mut world, card);
+        input_between_ticks(&mut world, 528, card + 33);
+        // Beyond the range of an offset. The next *different* position
+        // must still carry the anchor with its first offset.
+        let now = card + 1_000;
+        world.move_to(&a, at(3.), now).expect("move");
+        let first = first_players_own_alc(&tick(&mut world, now).messages);
+        assert!(first.pos10.is_some());
+        let first_fields = first.slot0_fields().expect("fields");
+        assert!(first_fields.sent.contains(&12), "lookDir on the first step");
+        let entity = world.by_connection[&a];
+        let places = world
+            .world
+            .get::<Player>(entity)
+            .expect("player")
+            .own_places;
+        let half = world.states_now(now + 16).expect("copy");
+        assert_eq!(first_players_own_alc(&half), first);
+        for dt in [33, 66] {
+            let repeated = first_players_own_alc(&tick(&mut world, now + dt).messages);
+            assert_eq!(repeated, first, "same id and time, same ALC bytes");
+            assert_eq!(
+                world
+                    .world
+                    .get::<Player>(entity)
+                    .expect("player")
+                    .own_places,
+                places
+            );
+            let half = world.states_now(now + dt + 16).expect("copy");
+            assert_eq!(first_players_own_alc(&half), first);
+        }
+        // Server movement may change the place before the next input.
+        world.move_to(&a, at(3.25), now + 100).expect("move");
+        let shifted = first_players_own_alc(&tick(&mut world, now + 100).messages);
+        let shifted_at = shifted
+            .place(None)
+            .expect("an independently decodable update");
+        assert!((shifted_at.x - 3.25).abs() < 0.008);
+        assert_ne!(
+            (shifted.pos10, shifted.offset()),
+            (first.pos10, first.offset())
+        );
+        assert_eq!(
+            shifted.slot0_fields().expect("fields").number_low,
+            first_fields.number_low
+        );
+        input_between_ticks(&mut world, 529, now + 120);
+        let next = first_players_own_alc(&tick(&mut world, now + 133).messages);
+        let next_fields = next.slot0_fields().expect("fields");
+        assert_ne!(next_fields.number_low, first_fields.number_low);
+        assert!(!next_fields.sent.contains(&12), "unchanged lookDir");
+    }
+
+    #[test]
+    fn a_numbered_own_step_saves_the_slayer_echo_for_the_next_input() {
+        let mut world = runner_world();
+        world.settings.own_state_lead = OWN_STATE_LEAD_RETAIL;
+        join(&mut world, 1, 0.);
+        let card = NOW + OWN_CARD_DELAY_MS;
+        tick(&mut world, card);
+        // The runner starts its stand after the card. One more distinct
+        // state carries that start, even if the first went out more than once.
+        input_between_ticks(&mut world, 526, card + 33);
+        let first = first_players_own_alc(&tick(&mut world, card + 33).messages);
+        let stand = first.slot0_fields().expect("fields").layers[0];
+        assert!(stand.is_some_and(|layer| layer.started.is_some()));
+        for dt in [66, 99] {
+            let copy = first_players_own_alc(&tick(&mut world, card + dt).messages);
+            assert_eq!(copy, first);
+        }
+        for (counter, dt, expected) in [(527, 132, stand), (528, 165, None)] {
+            input_between_ticks(&mut world, counter, card + dt);
+            let next = first_players_own_alc(&tick(&mut world, card + dt).messages);
+            assert_eq!(next.slot0_fields().expect("fields").layers[0], expected);
+        }
+    }
+
+    #[test]
+    fn a_numbered_own_step_keeps_changes_and_server_moves_visible() {
+        check_own_changes_and_moves(OWN_STATE_LEAD_RETAIL);
+    }
+
+    #[test]
+    fn a_free_own_step_sends_the_changed_view_once_and_keeps_server_moves_visible() {
+        check_own_changes_and_moves(OWN_STATE_LEAD_FREE);
+    }
+
+    fn check_own_changes_and_moves(lead: u16) {
+        let mut world = world();
+        world.settings.own_state_lead = lead;
+        join(&mut world, 1, 0.);
+        let entity = world.by_connection[&connection(1)];
+        let card = NOW + OWN_CARD_DELAY_MS;
+        tick(&mut world, card);
+        input_between_ticks(&mut world, 42, card + 33);
+        let step = |world: &mut SimWorld, n: u64| {
+            first_players_own_alc(&tick(world, card + n * 33).messages)
+        };
+        let first = step(&mut world, 1);
+        world.note_late_ticks(1, card + 66);
+        let throttled = step(&mut world, 2);
+        let flags = |alc: &nw_messages::AlcState| {
+            alc.slot0_children()
+                .expect("children")
+                .into_iter()
+                .find(|(child, _)| *child == 41)
+                .expect("dataBits")
+                .1[0]
+        };
+        assert_ne!(flags(&first) & 0x20, flags(&throttled) & 0x20);
+        let mut player = world.world.get_mut::<Player>(entity).expect("player");
+        player.footing.ground_distance = 7;
+        player.view = Some(LookDir { yaw: 1., pitch: 0. });
+        let changed = step(&mut world, 3);
+        let fields = changed.slot0_fields().expect("fields");
+        assert_eq!(fields.slot_select & 2, 2);
+        assert!(fields.sent.contains(&12), "new lookDir");
+        let repeated = step(&mut world, 4);
+        if lead == OWN_STATE_LEAD_RETAIL {
+            assert_eq!(repeated, changed);
+        } else {
+            assert!(!repeated.slot0_fields().expect("fields").sent.contains(&12));
+        }
+        world.world.get_mut::<Player>(entity).expect("player").moved = true;
+        let moves = [5, 6, 7, 8].map(|n| {
+            let state = step(&mut world, n);
+            (
+                state.pos10.is_some(),
+                state.slot0_fields().expect("fields").teleport.is_some(),
+            )
+        });
+        assert_eq!(
+            moves,
+            [(true, false), (true, true), (false, true), (false, false)]
+        );
     }
 
     /// The low byte of the state numbers of player 1 that `who` got among `outgoing`.
