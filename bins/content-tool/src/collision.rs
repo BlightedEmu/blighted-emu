@@ -1698,12 +1698,13 @@ fn capsule(height: f32, radius: f32, axis: [f32; AXES]) -> Geometry {
     }
 }
 
-/// The filters that block the filter `mover` (`default.collisionfilters`: `Player` or `AI`): a
-/// filter blocks it when the categories it is in meet the categories the mover collides with,
-/// each with its base filters' (Inferred from the file's content: per filter its name, its
-/// description, its base filters, the categories it is in and the categories it collides with;
-/// `Structure` is in `Static` by its base and `Player` collides with `Static` by its base
-/// `Character`).
+/// The filters that block `mover` (`Player` or `AI`). Either filter can request collision
+/// with a category of the other. Both inherit categories and collision targets from their bases.
+///
+/// Inferred from `default.collisionfilters`. A `Player` collides with `Static` through its
+/// `Character` base, which covers `Structure` even when the structure requests no collision.
+/// In the other direction, `PlayerOnly` has no categories but requests `Player`, and
+/// `CharacterAndCameraOnly` requests the inherited `Character` category.
 ///
 /// # Errors
 ///
@@ -1762,9 +1763,13 @@ fn blocking_filters(root: &Element, mover: &str) -> Result<HashSet<String>, Coll
         return Err(CollisionError::NoFilter(mover.to_owned()));
     }
     let collides = resolved(mover, |filter| &filter.collides);
+    let categories = resolved(mover, |filter| &filter.categories);
     Ok(filters
         .keys()
-        .filter(|name| !resolved(name, |filter| &filter.categories).is_disjoint(&collides))
+        .filter(|name| {
+            !resolved(name, |filter| &filter.categories).is_disjoint(&collides)
+                || !resolved(name, |filter| &filter.collides).is_disjoint(&categories)
+        })
         .cloned()
         .collect())
 }
@@ -5137,7 +5142,7 @@ mod tests {
     }
 
     #[test]
-    fn the_player_is_blocked_by_filters_in_the_categories_it_collides_with() {
+    fn either_filter_can_request_collision_through_its_bases() {
         let filter = |name: &str, bases: &[&str], categories: &[&str], collides: &[&str]| {
             let strings = |crc: u32, items: &[&str]| Element {
                 name_crc: Some(crc),
@@ -5160,6 +5165,16 @@ mod tests {
                 children: vec![
                     filter("Character", &[], &["Character"], &["Static", "Terrain"]),
                     filter("Player", &["Character"], &["Player"], &["BossShield"]),
+                    filter("AI", &["Character"], &["AI"], &[]),
+                    filter("PlayerOnly", &[], &[], &["Player"]),
+                    filter("PlayerBarrier", &["PlayerOnly"], &[], &[]),
+                    filter(
+                        "CharacterAndCameraOnly",
+                        &[],
+                        &["CameraBlocker"],
+                        &["Character"],
+                    ),
+                    filter("CameraBlocker", &[], &["CameraBlocker"], &[]),
                     filter("Static", &[], &["Static"], &[]),
                     filter("Structure", &["Static"], &["Structure"], &[]),
                     filter("Empty", &[], &[], &[]),
@@ -5169,10 +5184,28 @@ mod tests {
             }],
             ..Element::default()
         };
-        let blocking = blocking_filters(&root, "Player").expect("a player filter");
-        let mut names: Vec<&str> = blocking.iter().map(String::as_str).collect();
-        names.sort_unstable();
-        assert_eq!(names, ["Static", "Structure"]);
+        let blocking = |mover| {
+            let mut names: Vec<_> = blocking_filters(&root, mover)
+                .unwrap()
+                .into_iter()
+                .collect();
+            names.sort_unstable();
+            names
+        };
+        assert_eq!(
+            blocking("Player"),
+            [
+                "CharacterAndCameraOnly",
+                "PlayerBarrier",
+                "PlayerOnly",
+                "Static",
+                "Structure"
+            ]
+        );
+        assert_eq!(
+            blocking("AI"),
+            ["CharacterAndCameraOnly", "Static", "Structure"]
+        );
     }
 
     #[test]
