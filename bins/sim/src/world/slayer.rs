@@ -138,6 +138,8 @@ struct ScriptDrive {
     /// Seconds into the first slot's sequence, the start record's frame included; `None` before
     /// the runner played one.
     body_s: Option<f32>,
+    /// Input seconds since each upper fragment started, including the first record.
+    upper_s: [f32; UPPER_SLOTS],
     /// The frame time of the record that started the first slot's fragment, s.
     body_start_s: f32,
     /// The player's settings mask (message 2515).
@@ -160,6 +162,7 @@ impl Default for ScriptDrive {
             cleared: [false; SCRIPT_LAYERS],
             rest_restarted: [false; SCRIPT_LAYERS],
             body_s: None,
+            upper_s: [0.0; UPPER_SLOTS],
             body_start_s: 0.0,
             settings: UNCHANGED_CLIENT_SETTINGS,
             auto_traverse: false,
@@ -390,6 +393,7 @@ impl SlayerTrack {
             plays: self.script.plays.clone(),
             started: self.script.started.to_vec(),
             body_s: self.script.body_s,
+            upper_s: self.script.upper_s,
             body_start_s: self.script.body_start_s,
             newest_frame_s: self.newest_frame_s,
             accuracy: self.script.accuracy,
@@ -415,6 +419,7 @@ impl SlayerTrack {
             cleared: [false; SCRIPT_LAYERS],
             rest_restarted: [false; SCRIPT_LAYERS],
             body_s: motion.body_s,
+            upper_s: motion.upper_s,
             body_start_s: motion.body_start_s,
             settings: motion.settings,
             auto_traverse: motion.auto_traverse,
@@ -462,7 +467,7 @@ impl SlayerTrack {
         let mut body_restarts_rest = false;
         for layer in 0..SCRIPT_LAYERS {
             let now = layer_play(plays, layer);
-            let fresh = now.is_some_and(|now| {
+            let mut fresh = now.is_some_and(|now| {
                 layer_play(&self.script.plays, layer).is_none_or(|before| now.starts_after(before))
             });
             if fresh {
@@ -480,6 +485,7 @@ impl SlayerTrack {
             {
                 self.script.started[layer] = counter;
                 self.script.rest_restarted[layer] = true;
+                fresh = true;
             }
             if layer == BODY_LAYER {
                 self.script.body_s = match (now, self.script.body_s) {
@@ -491,6 +497,10 @@ impl SlayerTrack {
                     (None, seconds) => seconds,
                 };
                 body_started = fresh;
+            } else {
+                // A fragment can start between two own states. Count every input frame.
+                let seconds = &mut self.script.upper_s[layer - 1];
+                *seconds = if fresh { frame_s } else { *seconds + frame_s };
             }
         }
         self.upper_seconds.advance(frame_s);
@@ -711,13 +721,7 @@ impl SlayerTrack {
     /// take-over, and each take-over played the shot and its sound again.
     fn own_upper_seconds(&self) -> [Option<f32>; UPPER_SLOTS] {
         std::array::from_fn(|slot| {
-            self.upper_seconds.seconds[slot].map(|_| {
-                let records = self
-                    .newest_counter
-                    .wrapping_sub(self.script.started[slot + 1])
-                    .saturating_add(1);
-                f32::from(records) * self.newest_frame_s
-            })
+            self.upper_seconds.seconds[slot].map(|_| self.script.upper_s[slot])
         })
     }
 
@@ -1040,6 +1044,38 @@ mod tests {
         assert_eq!(state, Some(u64::from(RUN) + CLIENT_STATE_OFFSET));
         assert!((seconds - 3.0 * FRAME_S).abs() < f32::EPSILON, "{seconds}");
         assert_eq!(track.remote_sequence(), Some(seconds));
+    }
+
+    #[test]
+    fn the_own_upper_slots_sum_variable_frames_across_a_handoff() {
+        let mut giver = spawned();
+        let mut plays = [
+            play(0, STAND, Some(STAND_SEQUENCE), 0),
+            play(1, DRAW, Some(DRAW_SEQUENCE), 0),
+            play(2, AIM, Some(AIM_SEQUENCE), 1),
+        ];
+        giver.took(&plays[..2], ScriptTags::default(), (FIRST, 0.05));
+        giver.took(&plays, ScriptTags::default(), (FIRST + 1, 0.02));
+        giver.advance(FIRST + 1, NOW_MS);
+        let [draw, aim, _] = giver.own_upper_seconds();
+        assert!((draw.expect("the draw plays") - 0.07).abs() < f32::EPSILON);
+        assert_eq!(aim, Some(0.02));
+
+        let mut taker = SlayerTrack::default();
+        taker.go_on_from(giver.carried(), Some(FIRST + 1));
+        taker.migrated();
+        taker.took(&plays, ScriptTags::default(), (FIRST + 2, 0.03));
+        taker.advance(FIRST + 2, NOW_MS + 30);
+        let [draw, aim, _] = taker.own_upper_seconds();
+        assert!((draw.expect("the draw goes on") - 0.10).abs() < f32::EPSILON);
+        assert!((aim.expect("the aim goes on") - 0.05).abs() < f32::EPSILON);
+
+        plays[1] = play(1, DRAW, Some(DRAW_SEQUENCE), 3);
+        taker.took(&plays, ScriptTags::default(), (FIRST + 3, 0.04));
+        taker.advance(FIRST + 3, NOW_MS + 70);
+        let [draw, aim, _] = taker.own_upper_seconds();
+        assert_eq!(draw, Some(0.04), "only the draw starts again");
+        assert!((aim.expect("the aim goes on") - 0.09).abs() < f32::EPSILON);
     }
 
     #[test]
