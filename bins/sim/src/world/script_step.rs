@@ -236,6 +236,18 @@ impl ScriptTags {
                 .any(|(tag, bit)| named(tag) && self.wire >> bit & 1 != 0)
     }
 
+    /// Named, independently observed tags for the offline replay readers.
+    /// These cover the bits the server understands, not every internal bit.
+    #[cfg(test)]
+    pub(super) fn trace_tags(self) -> Vec<&'static str> {
+        TESTED_TAGS
+            .iter()
+            .map(|&(tag, _)| tag)
+            .chain(["Stand", "Crouch", "Prone", "Reaction", "Reload"])
+            .filter(|tag| self.holds(tag))
+            .collect()
+    }
+
     /// How the body holds itself, for the players who see it.
     pub(super) const fn posture(self) -> AlcPosture {
         if self.mount {

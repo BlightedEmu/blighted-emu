@@ -7931,6 +7931,8 @@ pub(crate) mod tests {
     use super::*;
     use nw_messages::InputRecord;
 
+    mod movement_replay;
+
     /// The cost of the players' input records on the real open world: `PLAYERS` players in the
     /// town of Monarch's Bluffs walk by records (each message holds the new record and the last,
     /// as the client sends), and the measure prints the time of one record and the records a
