@@ -20,6 +20,14 @@ pub mod map_cut;
 mod mount_ride;
 pub mod movement;
 pub mod new_player;
+#[cfg(test)]
+mod reference_controller;
+#[cfg(test)]
+mod reference_projection;
+#[cfg(test)]
+mod reference_ray;
+#[cfg(test)]
+mod reference_support;
 mod round_bottom;
 pub mod slayer_script;
 pub mod steering;

@@ -20,6 +20,11 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[cfg(feature = "capsule-controller")]
+mod reference;
+#[cfg(feature = "capsule-controller")]
+pub use reference::ReferenceTriangle;
+
 use nw_formats::rigid::{Vec3, add, cross, dot, length, scale, sub};
 
 use crate::collision::{
@@ -1941,7 +1946,11 @@ fn round_contact(
 /// radius `radius` around `line`; `None` for a triangle with no area. Where the middle line
 /// passes through the triangle, the push is the face's normal toward the side that holds more
 /// of the line.
-fn triangle_contact(corners: [Vec3; 3], line: [Vec3; 2], radius: f32) -> Option<CapsuleContact> {
+pub(crate) fn triangle_contact(
+    corners: [Vec3; 3],
+    line: [Vec3; 2],
+    radius: f32,
+) -> Option<CapsuleContact> {
     let plane = cross(sub(corners[1], corners[0]), sub(corners[2], corners[0]));
     let area = length(plane);
     if area <= f32::EPSILON {

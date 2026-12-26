@@ -7,6 +7,7 @@ use std::cmp::Ordering;
 
 use noise::{NoiseGrid, truncate};
 
+use crate::collision_index::{CapsuleContact, MAX_WALKABLE_SLOPE_DEG, triangle_contact};
 use crate::records::{HeightGrid, Position, WorldFile};
 
 /// Raw heightmap units per metre where `mountainHeight` is [`TERRAIN_MOUNTAIN_HEIGHT`].
@@ -312,6 +313,80 @@ impl HeightGrid {
 }
 
 impl WorldFile {
+    /// Side contacts of a capsule against steep heightfield cells.
+    /// Walkable terrain still uses the interpolated floor. Split each cell on
+    /// the SW-NE diagonal for contact tests, keeping the height grid's Y flip.
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss
+    )]
+    pub fn terrain_contacts(
+        &self,
+        line: [[f32; 3]; 2],
+        radius: f32,
+        reach: f32,
+        out: &mut Vec<CapsuleContact>,
+    ) {
+        if !self.level.has_terrain || self.level.region_size == 0 {
+            return;
+        }
+        let x = f32::midpoint(line[0][0], line[1][0]);
+        let y = f32::midpoint(line[0][1], line[1][1]);
+        let extent = radius + reach + (line[0][0] - x).abs().max((line[0][1] - y).abs());
+        let size = self.level.region_size as f32;
+        let grade = MAX_WALKABLE_SLOPE_DEG.to_radians().tan();
+        for region in &self.regions {
+            let ox = region.x as f32 * size;
+            let oy = region.y as f32 * size;
+            if x + extent < ox
+                || x - extent >= ox + size
+                || y + extent < oy
+                || y - extent >= oy + size
+            {
+                continue;
+            }
+            let Some(grid) = &region.heights else {
+                continue;
+            };
+            let Some(n) = grid.edge() else { continue };
+            let step = size / n as f32;
+            let range = |offset: f32| {
+                ((offset - extent) / step) as usize
+                    ..=(((offset + extent) / step) as usize).min(n - 1)
+            };
+            let vertex = |i: usize, j: usize| {
+                let raw = grid.samples[(n - 1 - j.min(n - 1)) * n + i.min(n - 1)];
+                [
+                    ox + i as f32 * step,
+                    oy + j as f32 * step,
+                    f32::from(raw) / HEIGHT_UNITS_PER_METRE as f32,
+                ]
+            };
+            for j in range(y - oy) {
+                for i in range(x - ox) {
+                    let (sw, se, nw, ne) = (
+                        vertex(i, j),
+                        vertex(i + 1, j),
+                        vertex(i, j + 1),
+                        vertex(i + 1, j + 1),
+                    );
+                    for [a, b, c] in [[sw, se, ne], [ne, nw, sw]] {
+                        if (a[2] - b[2]).powi(2) + (c[2] - b[2]).powi(2) <= (step * grade).powi(2) {
+                            continue;
+                        }
+                        if let Some(hit) = triangle_contact([a, b, c], line, radius)
+                            && hit.gap_m <= reach
+                            && hit.face[2] >= 0.0
+                        {
+                            out.push(hit);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Ground height in metres at world position (`x`, `y`). With `n` samples a side over the
     /// region's metres, column = local x x n / size, row = n - 1 - local y x n / size; bilinear
     /// blend of the 4 samples around the point, clamped inside the region. `None` when the level
@@ -399,6 +474,29 @@ mod tests {
 
     fn metres(raw: f64) -> f32 {
         (raw / HEIGHT_UNITS_PER_METRE) as f32
+    }
+
+    #[test]
+    fn steep_bank_contacts_face_the_swimmer_only_on_the_low_side() {
+        let mut map = world(
+            Some(HeightGrid {
+                samples: vec![192, 192, 0, 0],
+            }),
+            true,
+        );
+        map.level.region_size = 2;
+        let contacts = |y| {
+            let mut hits = Vec::new();
+            map.terrain_contacts([[2.5, y, 3.0], [2.5, y, 4.0]], 0.41, 0.1, &mut hits);
+            hits
+        };
+        assert!(
+            contacts(0.02)
+                .iter()
+                .any(|h| h.normal[1] < -0.9 && h.gap_m > 0.0)
+        );
+        assert!(contacts(0.9).is_empty());
+        assert!(contacts(-0.5).is_empty());
     }
 
     #[test]
