@@ -783,6 +783,8 @@ pub struct RunnerMotion {
     pub started: Vec<u16>,
     /// Seconds into the first slot's sequence; `None` before the runner played one.
     pub body_s: Option<f32>,
+    /// Input seconds since each upper fragment started, including the first record.
+    pub upper_s: [f32; nw_messages::UPPER_SLOTS],
     /// The frame time of the record that started the first slot's fragment, s.
     pub body_start_s: f32,
     /// The frame time of the newest record, s.
@@ -3001,6 +3003,7 @@ mod tests {
                     plays: Vec::new(),
                     started: vec![25_950, 25_940],
                     body_s: Some(0.4),
+                    upper_s: [0.21, 0.0, 0.08],
                     body_start_s: 0.033,
                     newest_frame_s: 0.034,
                     accuracy: AccuracyBonus {
