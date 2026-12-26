@@ -31,6 +31,20 @@ impl<'a, G: Ground + ?Sized> RoundBottom<'a, G> {
 }
 
 impl<G: Ground + ?Sized> Ground for RoundBottom<'_, G> {
+    #[cfg(feature = "capsule-controller")]
+    fn has_terrain_mesh(&self) -> bool {
+        self.ground.has_terrain_mesh()
+    }
+
+    #[cfg(feature = "capsule-controller")]
+    fn append_reference_triangles(
+        &self,
+        bounds: [[f32; 3]; 2],
+        out: &mut Vec<nw_world::collision_index::ReferenceTriangle>,
+    ) -> u32 {
+        self.ground.append_reference_triangles(bounds, out)
+    }
+
     fn height_at(&self, x: f32, y: f32) -> Option<f32> {
         self.ground.round_height_at(x, y, self.radius_m)
     }

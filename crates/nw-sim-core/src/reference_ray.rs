@@ -63,6 +63,60 @@ fn intersect(
     Some((inverse * t, n.map(|x| x * scale)))
 }
 
+#[cfg(feature = "capsule-controller")]
+fn vertical(
+    ground: &(impl crate::movement::Ground + ?Sized),
+    at: crate::movement::Position,
+    length: f32,
+) -> Option<(f32, Vec3)> {
+    let start = [at.x, at.y, at.z + 1.7];
+    let end = [start[0], start[1], start[2] - length];
+    let mut result = None;
+    let mut best = 1.;
+    for face in ground.reference_triangles([end, start]) {
+        let hit = intersect([start, end], face.vertices, |d, squared| {
+            #[cfg(target_arch = "x86_64")]
+            {
+                (
+                    safe_arch::reciprocal_m128([d; 4].into()).to_array()[0],
+                    safe_arch::reciprocal_sqrt_m128([squared; 4].into()).to_array()[0],
+                )
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                (d.recip(), squared.sqrt().recip())
+            }
+        });
+        // Only replace a strictly farther hit (0x14110e68f).
+        if let Some((fraction, _)) = hit
+            && fraction < best
+        {
+            best = fraction;
+            result = hit;
+        }
+    }
+    result
+}
+
+/// 0x141714b40. Only a miss retries with the longer segment. A steep
+/// first hit occludes the floor below it.
+#[cfg(feature = "capsule-controller")]
+pub(crate) fn surface(
+    ground: &(impl crate::movement::Ground + ?Sized),
+    at: crate::movement::Position,
+) -> Option<(f32, Vec3)> {
+    let min_z = crate::reference_support::PLAYER_MIN_NORMAL_Z;
+    let (length, hit) = vertical(ground, at, 2.)
+        .map(|hit| (2., hit))
+        .or_else(|| vertical(ground, at, 10.).map(|hit| (10., hit)))?;
+    (hit.1[2] > min_z).then(|| {
+        (
+            crate::reference_support::probe_height(Some(hit), length, min_z),
+            hit.1,
+        )
+    })
+}
+
 #[test]
 fn intersection_accepts_edge_and_reverses_normal_but_rejects_parallel_segments() {
     let face = [[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]];

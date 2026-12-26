@@ -25,7 +25,7 @@ nw-login.workspace = true
 nw-messages.workspace = true
 nw-protocol.workspace = true
 nw-reflect.workspace = true
-nw-sim-core.workspace = true
+nw-sim-core = { workspace = true, features = ["capsule-controller"] }
 nw-social.workspace = true
 nw-world.workspace = true
 rayon.workspace = true

@@ -123,7 +123,7 @@ const SWIM_ENTRY_DEPTH_M: f32 = 1.40;
 /// 0.894 to 0.945 m and back at 0.835 to 0.897 m in about 50 changes in six lakes of an
 /// open-world capture, two of them both at 0.897 m; in the newchar swim to shore it went to very
 /// shallow between 0.874 and 0.842 m, and the sprint started there. No hysteresis).
-pub const WADE_DEPTH_M: f32 = 0.895;
+pub const WADE_DEPTH_M: f32 = crate::footing::SHALLOW_DEPTH_M;
 /// The share of road under the body from which it is on a road (`playeractions_global.actionlist`
 /// `Traversal_Road_Sprint_Speed_Boost`: `IfOnRoad` `GreaterThanOrEqual` 0.1). `IfOnRoad` reads
 /// the share at the place as it is (`FUN_142c41000`), not the `RoadStateComponent`'s state with
@@ -592,6 +592,18 @@ enum Vertical {
     Falling(f32),
 }
 
+#[cfg(feature = "capsule-controller")]
+mod script_capsule;
+
+#[cfg(feature = "capsule-controller")]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct InputSurface {
+    pub at: Position,
+    pub gap: f32,
+    pub normal: [f32; 3],
+    pub supported: bool,
+}
+
 /// A player's character as the server moves it.
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Character {
@@ -609,6 +621,17 @@ pub struct Character {
     /// a climb took it through the level, and it was not free of the level's solids since: they
     /// push it out ([`PushOut`])
     in_level_by_climb: bool,
+    // Local queries are invalid across maps. The handoff retains the gravity accumulator.
+    #[cfg(feature = "capsule-controller")]
+    #[serde(skip)]
+    pub(crate) capsule_contact: Option<bool>,
+    /// Last request before the contact solve, for Slayer's +0x480 read.
+    #[cfg(feature = "capsule-controller")]
+    #[serde(skip)]
+    pub(crate) scripted_output: Option<[f32; 3]>,
+    #[cfg(feature = "capsule-controller")]
+    #[serde(skip)]
+    pub(crate) input_surface: Option<InputSurface>,
     /// It swims: it ended the record before at the swim depth.
     swimming: bool,
     posture: Posture,
@@ -1735,6 +1758,12 @@ impl Character {
             script_fall_mps: 0.0,
             script_hovered: 0,
             in_level_by_climb: false,
+            #[cfg(feature = "capsule-controller")]
+            capsule_contact: None,
+            #[cfg(feature = "capsule-controller")]
+            scripted_output: None,
+            #[cfg(feature = "capsule-controller")]
+            input_surface: None,
             swimming: false,
             posture: Posture::Stand,
             equip_load: EquipLoad::Normal,
@@ -1869,14 +1898,26 @@ impl Character {
         self.equip_load
     }
 
+    /// Local contacts belong to one placement and one level.
+    #[cfg(feature = "capsule-controller")]
+    const fn clear_contacts(&mut self) {
+        self.capsule_contact = None;
+        self.scripted_output = None;
+        self.input_surface = None;
+    }
+
     /// Puts it at `at` with all its motion kept: the place a handoff's giver gave for the body
     /// it carried ([`crate::TrackedBody::go_on_as`]).
     pub const fn go_on_at(&mut self, at: Position) {
+        #[cfg(feature = "capsule-controller")]
+        self.clear_contacts();
         self.position = at;
     }
 
     /// Puts it at `at` standing on its floor (a server move: a spawn, a teleport, a push).
     pub const fn stand_at(&mut self, at: Position) {
+        #[cfg(feature = "capsule-controller")]
+        self.clear_contacts();
         self.position = at;
         self.speed_mps = 0.0;
         self.vertical = Vertical::Grounded;
@@ -1895,6 +1936,11 @@ impl Character {
     /// drops the player: retail's move into the tutorial sea placed it 7.6 m above the water, and
     /// it fell).
     pub const fn drop_at(&mut self, at: Position) {
+        #[cfg(feature = "capsule-controller")]
+        self.clear_contacts();
+        self.script_fall_mps = 0.;
+        self.script_hovered = 0;
+        self.swimming = false;
         self.position = at;
         self.speed_mps = 0.0;
         self.vertical = Vertical::Falling(0.0);
@@ -1916,8 +1962,15 @@ impl Character {
         ground: &(impl Ground + ?Sized),
         sea_level_m: f32,
     ) -> [f32; 2] {
-        let ground = &RoundBottom::new(ground, PLAYER_RADIUS_M, STEP_UP_M);
+        #[cfg(feature = "capsule-controller")]
+        {
+            self.scripted_output = None;
+        }
         let CharacterInput { intent, dt_s, .. } = input;
+        if !dt_s.is_finite() || dt_s <= 0.0 {
+            return [0.; 2];
+        }
+        let ground = &RoundBottom::new(ground, PLAYER_RADIUS_M, STEP_UP_M);
         let intent = if self.mount.is_some() {
             intent.mounted()
         } else {
@@ -1928,6 +1981,33 @@ impl Character {
         let wading = self.is_wading(surface);
         self.update_mount_pace(ground, surface, dt_s);
         self.change_posture(intent, wading);
+        // Resume ordinary contacts on the first free frame after a climb.
+        // Until then, only the slide path can push the body out of the level.
+        let shape = self.capsule_shape();
+        if self.in_level_by_climb && capsule_fits(ground, self.position, shape) {
+            self.in_level_by_climb = false;
+        }
+        #[cfg(feature = "capsule-controller")]
+        if self.mount.is_none()
+            && self.halt_arc.is_none()
+            // A dry ground stride follows one floor tangent all the way to
+            // a ledge. Changing the projection on approach to the first
+            // obstacle changes the height at which the foot meets its face.
+            && !self.in_level_by_climb
+            && (self.swimming
+                || wading
+                || self.is_lifted()
+                || intent.jump
+                || step.gravity <= 0.
+                || step.move_m == [0.; 2])
+            && let Some(delta) = self.capsule_step(ground, step, intent.jump, dt_s, sea_level_m)
+        {
+            return delta;
+        }
+        #[cfg(feature = "capsule-controller")]
+        {
+            self.capsule_contact = None;
+        }
         let distance = self.driven_step(step.move_m, dt_s);
         // in the air the script moves a mount as it moves any body
         let height_step = (self.mount.is_none() || intent.jump || self.is_lifted()).then_some(step);
@@ -1942,8 +2022,6 @@ impl Character {
         let climbs = rides && intent.moves();
         let step_up = climbs.then_some(self.heading);
         let plain_step_m = rides.then_some(STEP_UP_M);
-        let shape = self.capsule_shape();
-        self.in_level_by_climb &= !capsule_fits(ground, start, shape);
         let out = self.mount.is_none().then_some(PushOut {
             time_s: dt_s,
             of_level: self.in_level_by_climb,
@@ -1998,6 +2076,14 @@ impl Character {
             self.script_hovered = 0;
         }
         self.position = next;
+        #[cfg(feature = "capsule-controller")]
+        if self.mount.is_none() && ground.has_terrain_mesh() {
+            // Keep the endpoint sample across transitions between the terrain
+            // sweep and the scripted solver for structures. Neither the swim
+            // plane nor the grace records over a drop are physical support.
+            self.capsule_contact =
+                Some(self.is_grounded() && !self.swimming && self.rests_on_floor(ground));
+        }
         [next.x - start.x, next.y - start.y]
     }
 
