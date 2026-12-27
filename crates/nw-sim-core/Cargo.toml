@@ -23,6 +23,8 @@ thiserror.workspace = true
 tracing.workspace = true
 
 [features]
+# Static capsule contacts and sweeps for scripted player movement.
+capsule-controller = ["nw-world/capsule-controller"]
 # `test_support`: grounds for other crates' tests.
 test-util = ["nw-content/test-util"]
 # Tests that read the installed content tables of local-data/content.

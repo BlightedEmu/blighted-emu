@@ -57,6 +57,33 @@ pub struct FloorPlane {
 
 /// Ground height of a level.
 pub trait Ground {
+    /// World-space face candidates for a closed `[min, max]` box.
+    #[cfg(feature = "capsule-controller")]
+    fn reference_triangles(
+        &self,
+        bounds: [[f32; 3]; 2],
+    ) -> Vec<nw_world::collision_index::ReferenceTriangle> {
+        let mut out = Vec::new();
+        self.append_reference_triangles(bounds, &mut out);
+        out
+    }
+
+    /// The triangle layer includes terrain as well as structures.
+    #[cfg(feature = "capsule-controller")]
+    fn has_terrain_mesh(&self) -> bool {
+        false
+    }
+
+    /// Forward through ground adapters, returning the next available body ID.
+    #[cfg(feature = "capsule-controller")]
+    fn append_reference_triangles(
+        &self,
+        _bounds: [[f32; 3]; 2],
+        _out: &mut Vec<nw_world::collision_index::ReferenceTriangle>,
+    ) -> u32 {
+        0
+    }
+
     /// Ground height at (`x`, `y`), or `None` where the level has no height data.
     fn height_at(&self, x: f32, y: f32) -> Option<f32>;
 
@@ -209,6 +236,20 @@ pub trait Ground {
 
 /// The ground a reference names.
 impl<T: Ground + ?Sized> Ground for &T {
+    #[cfg(feature = "capsule-controller")]
+    fn has_terrain_mesh(&self) -> bool {
+        (**self).has_terrain_mesh()
+    }
+
+    #[cfg(feature = "capsule-controller")]
+    fn append_reference_triangles(
+        &self,
+        bounds: [[f32; 3]; 2],
+        out: &mut Vec<nw_world::collision_index::ReferenceTriangle>,
+    ) -> u32 {
+        (**self).append_reference_triangles(bounds, out)
+    }
+
     fn height_at(&self, x: f32, y: f32) -> Option<f32> {
         (**self).height_at(x, y)
     }
@@ -294,6 +335,20 @@ impl<T: Ground + ?Sized> Ground for &T {
 
 /// The ground a shared value holds.
 impl<T: Ground + ?Sized> Ground for std::sync::Arc<T> {
+    #[cfg(feature = "capsule-controller")]
+    fn has_terrain_mesh(&self) -> bool {
+        (**self).has_terrain_mesh()
+    }
+
+    #[cfg(feature = "capsule-controller")]
+    fn append_reference_triangles(
+        &self,
+        bounds: [[f32; 3]; 2],
+        out: &mut Vec<nw_world::collision_index::ReferenceTriangle>,
+    ) -> u32 {
+        (**self).append_reference_triangles(bounds, out)
+    }
+
     fn height_at(&self, x: f32, y: f32) -> Option<f32> {
         (**self).height_at(x, y)
     }
@@ -378,6 +433,31 @@ impl<T: Ground + ?Sized> Ground for std::sync::Arc<T> {
 }
 
 impl Ground for WorldFile {
+    #[cfg(feature = "capsule-controller")]
+    fn has_terrain_mesh(&self) -> bool {
+        true
+    }
+
+    #[cfg(feature = "capsule-controller")]
+    fn append_reference_triangles(
+        &self,
+        bounds: [[f32; 3]; 2],
+        out: &mut Vec<nw_world::collision_index::ReferenceTriangle>,
+    ) -> u32 {
+        self.reference_terrain(bounds, out);
+        0
+    }
+
+    fn capsule_contacts(
+        &self,
+        line: [Position; 2],
+        radius_m: f32,
+        reach_m: f32,
+        contacts: &mut Vec<CapsuleContact>,
+    ) {
+        self.terrain_contacts(line.map(|p| [p.x, p.y, p.z]), radius_m, reach_m, contacts);
+    }
+
     fn height_at(&self, x: f32, y: f32) -> Option<f32> {
         Self::height_at(self, x, y)
     }

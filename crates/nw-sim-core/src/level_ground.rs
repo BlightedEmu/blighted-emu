@@ -164,6 +164,21 @@ impl<T: Ground + Clone + Send + Sync + 'static> StatedGround for LevelGround<T> 
 }
 
 impl<T: Ground> Ground for LevelGround<T> {
+    #[cfg(feature = "capsule-controller")]
+    fn has_terrain_mesh(&self) -> bool {
+        self.terrain.has_terrain_mesh()
+    }
+
+    #[cfg(feature = "capsule-controller")]
+    fn append_reference_triangles(
+        &self,
+        bounds: [[f32; 3]; 2],
+        out: &mut Vec<nw_world::collision_index::ReferenceTriangle>,
+    ) -> u32 {
+        let base = self.terrain.append_reference_triangles(bounds, out);
+        self.collision.reference_structures(bounds, base, out)
+    }
+
     fn height_at(&self, x: f32, y: f32) -> Option<f32> {
         self.terrain.height_at(x, y)
     }
@@ -369,6 +384,30 @@ mod tests {
     const DECK_Z: f32 = 89.38;
     const TOLERANCE: f32 = 1e-4;
 
+    #[cfg(feature = "capsule-controller")]
+    #[test]
+    fn reference_triangles_preserve_layers_through_player_adapters() {
+        use crate::round_bottom::RoundBottom;
+
+        let level: Arc<dyn Ground> = Arc::new(ship());
+        let extra = LevelGround::new(&*level, ship().collision);
+        let ground = crate::AmongCharacters {
+            ground: &extra as &dyn Ground,
+            characters: &[],
+            player_height_m: 1.8,
+        };
+        let round = RoundBottom::new(&ground, 0.4, STEP_UP_M);
+        let bounds = [[-0.1, -0.1, DECK_Z - 0.1], [0.1, 0.1, DECK_Z + 0.1]];
+        let faces = round.reference_triangles(bounds);
+        assert_eq!(faces.len(), 4);
+        assert_eq!(faces[0..2], level.reference_triangles(bounds));
+        for i in 0..2 {
+            assert_eq!(faces[i].body, Some(0));
+            assert_eq!(faces[i + 2].body, Some(1));
+            assert_eq!(faces[i].vertices, faces[i + 2].vertices);
+        }
+    }
+
     /// A box deck 10 m square with its top at [`DECK_Z`], over flat terrain.
     fn ship() -> LevelGround<FlatGround> {
         let mut place = IDENTITY_AFFINE;
@@ -471,6 +510,10 @@ mod tests {
             "beside the tall step: its edge is its side's top"
         );
         let on_top = TERRAIN_Z + TALL_STEP_M;
+        assert!(
+            (rest(&tall, x, on_top) - (on_top + edge_rise)).abs() < TOLERANCE,
+            "walking off the top still rests on its edge"
+        );
         assert!(
             (rest(&tall, 0.0, on_top) - on_top).abs() < TOLERANCE,
             "on its top: the floor under the centre"
@@ -659,6 +702,27 @@ mod tests {
             crate::Footing::of(&shown, boundary, SEA_M).water,
             crate::footing::WaterDepth::Shallow
         );
+        let mut body = crate::Character::new(Position {
+            z: DECK_Z,
+            ..boundary
+        });
+        body.step_scripted(
+            crate::CharacterInput {
+                intent: Default::default(),
+                yaw: 0.,
+                dt_s: 1. / 30.,
+            },
+            crate::character::ScriptedStep {
+                move_m: [0.; 2],
+                yaw: 0.,
+                lift_m: 0.,
+                gravity: 1.,
+            },
+            &shown,
+            SEA_M,
+        );
+        assert!(!body.is_swimming());
+        assert!((body.position().z - DECK_Z).abs() < TOLERANCE);
     }
 
     // retail spiders and rats live at 180 m under a column from 215.9 to 216.9 m

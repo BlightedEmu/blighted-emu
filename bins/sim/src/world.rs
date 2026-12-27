@@ -2805,7 +2805,13 @@ impl SimWorld {
     /// ground with the solids shown to it ([`Footing`]): what its next own state tells its
     /// client when it changed.
     fn footing_of(&self, entity: Entity) -> Option<Footing> {
+        let player = self.world.get::<Player>(entity)?;
         self.over_player_ground(entity, |ground, at, sea_level_m| {
+            if player.tracked.position() == at
+                && let Some((gap, _)) = player.tracked.ground_sample()
+            {
+                return Footing::from_clearance(ground, at, sea_level_m, gap);
+            }
             Footing::of(ground, at, sea_level_m)
         })
     }
@@ -7244,7 +7250,10 @@ impl Neighbourhood<'_> {
                     player
                         .throttle
                         .data_bits(plain_tick, self.input_throttled, self.now_ms);
-                let on_floor = player.stands_on_floor();
+                let on_floor = player
+                    .tracked
+                    .flight_support()
+                    .unwrap_or_else(|| player.stands_on_floor());
                 // The own client's teleport number goes with its own teleport states.
                 let extras = if plain_tick {
                     let now = PlayerExtras {
@@ -7930,6 +7939,8 @@ pub(crate) mod tests {
 
     use super::*;
     use nw_messages::InputRecord;
+
+    mod movement_replay;
 
     /// The cost of the players' input records on the real open world: `PLAYERS` players in the
     /// town of Monarch's Bluffs walk by records (each message holds the new record and the last,
@@ -12693,7 +12704,7 @@ pub(crate) mod tests {
         /// The records of each toggle: the crouch, then the stand-up after the crouch's 0.433 s
         /// hold (`Crouch+FromStand`).
         const TOGGLES: [(u16, u8); 2] = [(4, CROUCH_BYTE), (24, STAND_BYTE)];
-        const LAST_RECORD: u16 = 30;
+        const LAST_RECORD: u16 = 40;
         const VIEW: LookDir = LookDir {
             yaw: 1.0,
             pitch: 0.3,
@@ -12724,6 +12735,21 @@ pub(crate) mod tests {
                 before = controls;
                 let _ = world.move_from_input(&a, &[record], input_at);
                 let outgoing = tick(&mut world, input_at);
+                // Half a second after each toggle the stance marker has
+                // resized the physical body as well as the remote posture.
+                if counter == 20 || counter == LAST_RECORD {
+                    let player = world.world.get::<Player>(entity).expect("player");
+                    let expected = if counter == 20 {
+                        nw_sim_core::CapsuleShape::Crouch
+                    } else {
+                        nw_sim_core::CapsuleShape::Default
+                    };
+                    assert_eq!(
+                        player.tracked.capsule_shape(),
+                        expected,
+                        "{device} at {counter}"
+                    );
+                }
                 let alc = alc_children(&states_of(&world, &outgoing.messages, &b, 1));
                 let child = |index| alc.iter().find(|(c, _)| *c == index).map(|(_, v)| v);
                 if let Some(posture) = child(POSTURE) {
@@ -18697,7 +18723,25 @@ pub(crate) mod tests {
         }
         let goes_through = |world: &SimWorld, number: u64| {
             let entity = world.by_connection[&connection(number)];
-            (world.push_reach(entity, start, to).x - to.x).abs() < 1e-3
+            let open = (world.push_reach(entity, start, to).x - to.x).abs() < 1e-3;
+            let mut faces = Vec::new();
+            world
+                .over_player_ground(entity, |ground, _, _| {
+                    ground.append_reference_triangles(
+                        [
+                            [start.x, start.y - 0.5, start.z],
+                            [to.x, start.y + 0.5, start.z + 1.8],
+                        ],
+                        &mut faces,
+                    );
+                })
+                .expect("player ground");
+            assert_eq!(
+                open,
+                faces.iter().all(|face| face.body.is_none()),
+                "the capsule and the push must see the same door for player {number}"
+            );
+            open
         };
         let pass = |world: &mut SimWorld, at_ms: u64| {
             let message = ClientFacetMsg::TriggerAreaPassthrough {

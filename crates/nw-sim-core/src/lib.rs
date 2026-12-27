@@ -20,6 +20,16 @@ pub mod map_cut;
 mod mount_ride;
 pub mod movement;
 pub mod new_player;
+#[cfg(any(test, feature = "capsule-controller"))]
+mod reference_controller;
+#[cfg(any(test, feature = "capsule-controller"))]
+mod reference_projection;
+#[cfg(any(test, feature = "capsule-controller"))]
+mod reference_ray;
+#[cfg(any(test, feature = "capsule-controller"))]
+mod reference_support;
+#[cfg(feature = "capsule-controller")]
+mod reference_world;
 mod round_bottom;
 pub mod slayer_script;
 pub mod steering;

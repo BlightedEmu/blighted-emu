@@ -23,6 +23,8 @@ nw-content = { workspace = true, features = ["test-util"] }
 tempfile.workspace = true
 
 [features]
+# World-space terrain and structure queries for the player capsule.
+capsule-controller = []
 # Tests that read the real levels and tables of local-data/content (NW_CONTENT_DIR).
 local-data = []
 

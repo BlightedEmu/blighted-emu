@@ -11,7 +11,7 @@ use nw_content::player_items::PlayerItems;
 use nw_content::status_effects::{Control, StatusEffectRules};
 use nw_formats::objectstream::lowercase_crc32;
 use nw_messages::paperdoll::slot;
-use nw_messages::{DATA_BITS_ACTIVE, FishingState, MAX_MAPPED_SLOTS, with_floor_bit};
+use nw_messages::{AlcPosture, DATA_BITS_ACTIVE, FishingState, MAX_MAPPED_SLOTS, with_floor_bit};
 use nw_sim_core::character::{PLAYER_RADIUS_M, floor_steepness};
 use nw_sim_core::footing::GROUND_DISTANCE_MAX_M;
 use nw_sim_core::movement::Ground;
@@ -29,7 +29,7 @@ use nw_sim_core::slayer_script::{
 };
 use nw_sim_core::steering::yaw_gap;
 use nw_sim_core::traversal::TraversalFacts;
-use nw_sim_core::{EquipLoad, Footing, Position, TrackedBody};
+use nw_sim_core::{CapsuleShape, EquipLoad, Footing, Position, TrackedBody, WaterDepth};
 
 use super::Player;
 use super::abilities::{HeldAbility, MAX_CHARGE};
@@ -371,7 +371,8 @@ pub(super) fn mapped_abilities(
 /// The body's last two steps, for the velocities the script reads.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(super) struct LastStep {
-    /// The velocity the last step moved the body by, m/s ([`output_velocity`]).
+    /// The projected request before collision (+0x480), or [`output_velocity`]
+    /// on a mount or on ground without a terrain mesh.
     pub(super) output_mps: [f32; 3],
     /// How far the body went in it, over its time, m/s.
     pub(super) went_mps: [f32; 3],
@@ -428,6 +429,18 @@ pub(super) fn ground_normal(ground: &dyn Ground, feet: Position, mounted: bool) 
     [-slope[0] / length, -slope[1] / length, 1.0 / length]
 }
 
+/// Project script motion on the same plane as its capsule contact. Keep the
+/// mount's wider floor sample and the initial fallback before the first step.
+pub(super) fn body_ground_normal(tracked: &TrackedBody, ground: &dyn Ground) -> [f32; 3] {
+    if !tracked.is_mounted()
+        && let Some(normal) = tracked.ground_normal()
+        && normal[2] > 0.0
+    {
+        return normal;
+    }
+    ground_normal(ground, tracked.position(), tracked.is_mounted())
+}
+
 /// The velocity (`x`, `y`) turned along a floor of the unit normal `normal`: as fast, the same way
 /// (`FUN_142a2ac20`).
 fn along_ground([x, y]: [f32; 2], normal: [f32; 3]) -> [f32; 3] {
@@ -452,30 +465,40 @@ pub(super) fn script_body(
     let feet = tracked.position();
     // Before its first input it faces yaw 0.
     let yaw = tracked.body_yaw().unwrap_or_default();
+    let water_height_m = ground.water_at_feet(feet, sea_level_m);
+    // The support bit and the ray gap are independent in the ALC. In particular
+    // the bottom sphere may be standing on the edge of a rock.
+    let (gap, supported) = tracked.ground_sample().unwrap_or_else(|| {
+        if tracked.is_grounded() {
+            (0.0, true)
+        } else {
+            (Footing::airborne_clearance(ground, feet), false)
+        }
+    });
     PlayerBody {
         state_number: clock.number,
         time_anchor_us: clock.time_us,
         time_offset_ms: 0,
         place: [feet.x, feet.y, feet.z],
-        data_bits: with_floor_bit(DATA_BITS_ACTIVE, tracked.is_grounded()),
+        data_bits: with_floor_bit(DATA_BITS_ACTIVE, supported),
         more_data_bits: 0,
-        extra_network_data: 0,
-        water_depth: Footing::of(ground, feet, sea_level_m).water.wire(),
-        ground_distance_m: if tracked.is_grounded() {
-            0.0
-        } else {
-            ground
-                .floor_at(feet.x, feet.y, feet.z)
-                .map_or(GROUND_DISTANCE_MAX_M, |floor| {
-                    (feet.z - floor).clamp(0.0, GROUND_DISTANCE_MAX_M)
-                })
-        },
-        ground_normal: ground_normal(ground, feet, tracked.is_mounted()),
+        // The stance marker sets these bits on resize (FUN_144848e20).
+        // Feeding zero on the next record would clear the script's own state.
+        extra_network_data: match tracked.capsule_shape() {
+            CapsuleShape::Default => AlcPosture::Stand,
+            CapsuleShape::Crouch => AlcPosture::Crouch,
+            CapsuleShape::Prone => AlcPosture::Prone,
+            CapsuleShape::Mount => AlcPosture::Riding,
+        }
+        .byte(),
+        water_depth: water_height_m.map_or(0, |surface| WaterDepth::of(surface - feet.z).wire()),
+        ground_distance_m: gap.clamp(0.0, GROUND_DISTANCE_MAX_M),
+        ground_normal: body_ground_normal(tracked, ground),
         on_character: false,
         velocity: last.own_mps,
         output_velocity: last.output_mps,
         moved_velocity: last.went_mps,
-        water_height_m: ground.water_at_feet(feet, sea_level_m),
+        water_height_m,
         yaw,
         rotation: last
             .facing
@@ -743,6 +766,34 @@ mod tests {
                 .iter()
                 .all(|part| part.abs() < CLOSE_MPS)
         );
+    }
+
+    #[test]
+    fn a_water_volume_above_the_feet_is_dry_to_the_script() {
+        struct Pool;
+        impl Ground for Pool {
+            fn height_at(&self, _: f32, _: f32) -> Option<f32> {
+                Some(0.0)
+            }
+            fn water_at_feet(&self, at: Position, sea_level_m: f32) -> Option<f32> {
+                (at.z >= 5.0).then_some(sea_level_m)
+            }
+        }
+        let sample = |z| {
+            script_body(
+                &TrackedBody::new(Position { x: 0., y: 0., z }),
+                (&Pool, 10.0),
+                BodyClock {
+                    number: 1,
+                    time_us: 0,
+                },
+                LastStep::default(),
+            )
+        };
+        let below = sample(4.0);
+        assert_eq!((below.water_height_m, below.water_depth), (None, 0));
+        let within = sample(9.0);
+        assert_eq!((within.water_height_m, within.water_depth), (Some(10.0), 2));
     }
 
     /// A slope up to the north: its normal leans south and has length 1.

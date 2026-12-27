@@ -17,7 +17,7 @@ use nw_messages::client_input::{ClientInputMsg, InteractionRequest};
 use nw_sim_core::among::AmongCharacters;
 use nw_sim_core::movement::{Ground, Position};
 use nw_sim_core::slayer_script::homing::Target;
-use nw_sim_core::{CharacterBody, GroundCheck, LevelGround};
+use nw_sim_core::{CharacterBody, GroundCheck, LevelGround, WaterDepth};
 use nw_world::collision_index::CollisionIndex;
 
 use super::attack::{FoePlace, Vitals};
@@ -105,6 +105,8 @@ struct AfterMove {
     came_to_rest: Option<Position>,
     /// The newest record past the server's time: its counter and frame time.
     clock_ahead: Option<(u16, f32)>,
+    /// The water class seen by Slayer before the newest accepted record.
+    sampled_water: Option<WaterDepth>,
     /// How often it swapped one drawn weapon for another.
     swaps: usize,
     reaction_count: ReactionCount,
@@ -468,6 +470,7 @@ impl SimWorld {
             walked,
             came_to_rest,
             clock_ahead,
+            sampled_water,
             swaps,
             reaction_count,
             batches,
@@ -521,6 +524,11 @@ impl SimWorld {
             && let Some(mut player) = self.world.get_mut::<Player>(entity)
         {
             player.footing = footing;
+            if result.is_ok()
+                && let Some(water) = sampled_water
+            {
+                player.footing.water = water;
+            }
         }
         input_part(InputPart::MovePlace, place_started);
         Some((result, next))
@@ -554,12 +562,6 @@ fn run_move(
     let level: &dyn Ground = match &with_objects {
         Some(ground) => ground,
         None => level,
-    };
-    // The mobs' capsules stop the body as the client's ([`SimWorld::character_bodies_near`]).
-    let ground = AmongCharacters {
-        ground: level,
-        characters: &before.characters,
-        player_height_m: player.tracked.capsule_shape().height_m(),
     };
     let held = player.camera_held(now_ms);
     // The weapon in the hand and whether it is out ([`HandWeapon`]): the runner's tags and
@@ -598,6 +600,7 @@ fn run_move(
     let first_input = player.input_time.at_ms.is_none();
     // The newest record past the server's time: its counter and frame time.
     let mut clock_ahead = None;
+    let mut water_at = None;
     for (record, seen) in before
         .records
         .iter()
@@ -665,6 +668,13 @@ fn run_move(
         let clock_ms = player.input_clock_ms.unwrap_or(now_ms);
         let record_server_ms = server_time_of(clock_ms, shared.server_clock_ms);
         player.record_server_ms = Some(record_server_ms);
+        water_at = Some(player.tracked.position());
+        // The mobs' capsules stop the body as the client's ([`SimWorld::character_bodies_near`]).
+        let ground = AmongCharacters {
+            ground: level,
+            characters: &before.characters,
+            player_height_m: player.tracked.capsule_shape().height_m(),
+        };
         let BodyRun {
             tracked,
             hand_move,
@@ -799,6 +809,7 @@ fn run_move(
         }
         next = Some(tracked.position);
     }
+    let sampled_water = water_at.map(|at| WaterDepth::at(level, at, shared.settings.ocean_level_m));
     AfterMove {
         held,
         read_any,
@@ -806,6 +817,7 @@ fn run_move(
         walked,
         came_to_rest,
         clock_ahead,
+        sampled_water,
         swaps,
         reaction_count: vitals.reaction_count,
         batches,

@@ -16,10 +16,8 @@ use crate::movement::{Ground, Position};
 /// in 13 open-world captures, 163 changes: 0.20 m splits them with 8 on the wrong side, each a
 /// state whose place lagged the change).
 pub const VERY_SHALLOW_DEPTH_M: f32 = 0.20;
-/// The feet are at least this deep for shallow water, m. Retail's way out of the tutorial beach
-/// sent `waterDepth` 2 at 0.874 m and 1 at 0.842 m (newchar 2026-09-18). The wade used by
-/// movement is deeper than this byte.
-pub const SHALLOW_DEPTH_M: f32 = 0.874;
+/// 25810808, 0x146a0f0f2. Both Wade and the replicated depth use this boundary.
+pub const SHALLOW_DEPTH_M: f32 = 0.9;
 /// The farthest ground distance the state holds, m (`FUN_142a2bc70` reads `distGround` as a
 /// byte over 0 to 10 m: range maximum `0x147f41134` 10.0, step `0x147f41088` 1/255).
 pub const GROUND_DISTANCE_MAX_M: f32 = 10.0;
@@ -52,6 +50,13 @@ impl WaterDepth {
         }
     }
 
+    /// The water class at a body's feet, sampled before each input's actions.
+    pub fn at(ground: &(impl Ground + ?Sized), at: Position, sea_level_m: f32) -> Self {
+        ground
+            .water_at_feet(at, sea_level_m)
+            .map_or(Self::None, |surface| Self::of(surface - at.z))
+    }
+
     /// The `waterDepth` byte.
     pub const fn wire(self) -> u8 {
         match self {
@@ -73,6 +78,40 @@ pub struct Footing {
 }
 
 impl Footing {
+    /// The support used by the player controller, including a rim beside the feet.
+    fn support(ground: &(impl Ground + ?Sized), at: Position) -> Option<f32> {
+        use crate::character::{PLAYER_RADIUS_M, STEP_UP_M};
+        ground.round_floor_at(at.x, at.y, at.z, PLAYER_RADIUS_M, STEP_UP_M)
+    }
+
+    /// Distance for distGround and airborne HeightToGround. A nearby rim can support
+    /// the sphere without lying below the ray at the centre of the feet.
+    pub fn airborne_clearance(ground: &(impl Ground + ?Sized), at: Position) -> f32 {
+        #[cfg(feature = "capsule-controller")]
+        if ground.has_terrain_mesh() {
+            return crate::reference_ray::surface(ground, at)
+                .map_or(GROUND_DISTANCE_MAX_M, |(gap, _)| gap);
+        }
+        Self::landing_support(ground, at).map_or(f32::INFINITY, |floor| (at.z - floor).max(0.0))
+    }
+
+    /// The reachable floor for the legacy controller. An overhead deck
+    /// must not signal a landing.
+    fn landing_support(ground: &(impl Ground + ?Sized), at: Position) -> Option<f32> {
+        use crate::character::STEP_UP_M;
+        use nw_world::collision_index::FLOOR_SEARCH_ABOVE_M;
+
+        let ceiling = at.z + STEP_UP_M;
+        // Lowering the first probe would also lower the rim cutoff by
+        // 924 mm. Search lower only if an overhead surface hid the floor.
+        match Self::support(ground, at) {
+            Some(top) if top > ceiling => ground
+                .floor_at(at.x, at.y, ceiling - FLOOR_SEARCH_ABOVE_M)
+                .filter(|z| *z <= ceiling),
+            other => other,
+        }
+    }
+
     /// What the spawn state carries: both children 0 (retail's most common first own state).
     pub const SPAWN: Self = Self {
         ground_distance: 0,
@@ -83,20 +122,30 @@ impl Footing {
     /// the floor under it is the ground's, not the water (retail: 193 swimming 7.57 m over the
     /// seabed), and the water is the local water's ([`Ground::water_at_feet`]).
     pub fn of(ground: &(impl Ground + ?Sized), at: Position, sea_level_m: f32) -> Self {
-        let ground_distance = ground.floor_at(at.x, at.y, at.z).map_or(u8::MAX, |floor| {
-            let metres = (at.z - floor).clamp(0.0, GROUND_DISTANCE_MAX_M);
-            let steps = (metres / GROUND_DISTANCE_MAX_M * GROUND_DISTANCE_STEPS).round();
-            #[allow(
-                clippy::cast_possible_truncation,
-                clippy::cast_sign_loss,
-                reason = "clamped to 0 to 255 steps"
-            )]
-            let byte = steps as u8;
-            byte
-        });
-        let water = ground
-            .water_at_feet(at, sea_level_m)
-            .map_or(WaterDepth::None, |surface| WaterDepth::of(surface - at.z));
+        Self::from_clearance(
+            ground,
+            at,
+            sea_level_m,
+            Self::airborne_clearance(ground, at),
+        )
+    }
+
+    /// Encode a resolved ground distance only at the network boundary.
+    pub fn from_clearance(
+        ground: &(impl Ground + ?Sized),
+        at: Position,
+        sea_level_m: f32,
+        clearance: f32,
+    ) -> Self {
+        let metres = clearance.clamp(0.0, GROUND_DISTANCE_MAX_M);
+        let steps = (metres / GROUND_DISTANCE_MAX_M * GROUND_DISTANCE_STEPS).round();
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "clamped to 0 to 255 steps"
+        )]
+        let ground_distance = steps as u8;
+        let water = WaterDepth::at(ground, at, sea_level_m);
         Self {
             ground_distance,
             water,
@@ -171,10 +220,10 @@ mod tests {
     }
 
     #[test]
-    fn the_retail_way_out_at_the_beach_steps_down_the_depths() {
-        // The same capture on the way out: 2 at a feet depth of 0.874 m, 1 at 0.842 m, 0 out of
-        // the water.
-        assert_eq!(WaterDepth::of(0.874), WaterDepth::Shallow);
+    fn depth_uses_client_thresholds_at_the_beach() {
+        assert_eq!(WaterDepth::of(0.874), WaterDepth::VeryShallow);
+        assert_eq!(WaterDepth::of(0.9_f32.next_down()), WaterDepth::VeryShallow);
+        assert_eq!(WaterDepth::of(0.9), WaterDepth::Shallow);
         assert_eq!(WaterDepth::of(0.842), WaterDepth::VeryShallow);
         assert_eq!(WaterDepth::of(0.126), WaterDepth::None);
         assert_eq!(WaterDepth::of(-1.0), WaterDepth::None);
@@ -187,6 +236,33 @@ mod tests {
             .map(WaterDepth::wire),
             [0, 1, 2]
         );
+    }
+
+    #[test]
+    fn an_overhead_deck_does_not_report_contact_with_the_floor_below() {
+        use nw_world::collision_index::FLOOR_SEARCH_ABOVE_M;
+        struct Deck(f32);
+        impl Ground for Deck {
+            fn height_at(&self, _: f32, _: f32) -> Option<f32> {
+                Some(20.0)
+            }
+            fn floor_at(&self, x: f32, y: f32, z: f32) -> Option<f32> {
+                if self.0 <= z + FLOOR_SEARCH_ABOVE_M {
+                    Some(self.0)
+                } else {
+                    self.height_at(x, y)
+                }
+            }
+        }
+        let at = feet(21.0);
+        assert_eq!(Footing::support(&Deck(22.0), at), Some(22.0));
+        assert_eq!(Footing::landing_support(&Deck(22.0), at), Some(20.0));
+        let below = Footing::of(&Seabed(20.0), at, TUTORIAL_SEA_M);
+        assert!(below.ground_distance > 0);
+        assert_eq!(Footing::of(&Deck(22.0), at, TUTORIAL_SEA_M), below);
+        let step = at.z + crate::character::STEP_UP_M;
+        assert_eq!(Footing::landing_support(&Deck(step), at), Some(step));
+        assert_eq!(Footing::landing_support(&Seabed(22.0), at), None);
     }
 
     #[test]

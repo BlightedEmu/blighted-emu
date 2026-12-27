@@ -15,7 +15,7 @@ use nw_formats::objectstream::lowercase_crc32;
 use nw_messages::paperdoll::{SlotBits, slot};
 use nw_messages::{AlcPosture, BUILDER_IDLE, InputRecord, Shields};
 use nw_sim_core::among::AmongCharacters;
-use nw_sim_core::character::{ScriptedStep, yaw_axes};
+use nw_sim_core::character::{ScriptedStep, capsule_fits, yaw_axes};
 use nw_sim_core::movement::{Ground, Position};
 use nw_sim_core::slayer_script::MachineError;
 use nw_sim_core::slayer_script::buses::{Interaction, PlayerBuses, PlayerGameModes, Warfare};
@@ -31,7 +31,7 @@ use nw_sim_core::slayer_script::steps::{StepAction, StepEvent};
 use nw_sim_core::slayer_script::{CollisionIgnores, HandMaps, HeldStatusEffect};
 use nw_sim_core::tracking::Tracked;
 use nw_sim_core::traversal::TraversalFacts;
-use nw_sim_core::{CharacterInput, Posture};
+use nw_sim_core::{CapsuleShape, CharacterInput, Posture};
 
 use crate::player_content::PlayerContent;
 use crate::player_scripts::PlayerScripts;
@@ -48,9 +48,9 @@ use super::ice_pylons::PYLON_INSTANCE_TYPE;
 use super::music::ScriptPerformance;
 use super::script_events::{ScriptBatch, ScriptHitsMade, event_layers};
 use super::script_facts::{
-    BodyClock, LastStep, Surroundings, UseFacts, control_byte, ground_normal, held_status_effects,
-    mapped_abilities, output_velocity, road_under, script_abilities, script_body, script_gear,
-    script_state,
+    BodyClock, LastStep, Surroundings, UseFacts, body_ground_normal, control_byte,
+    held_status_effects, mapped_abilities, output_velocity, road_under, script_abilities,
+    script_body, script_gear, script_state,
 };
 use super::script_travel::Making;
 use super::spell_place::ToldSpellPlace;
@@ -234,6 +234,18 @@ impl ScriptTags {
             || TESTED_TAGS
                 .iter()
                 .any(|(tag, bit)| named(tag) && self.wire >> bit & 1 != 0)
+    }
+
+    /// Named, independently observed tags for the offline replay readers.
+    /// These cover the bits the server understands, not every internal bit.
+    #[cfg(test)]
+    pub(super) fn trace_tags(self) -> Vec<&'static str> {
+        TESTED_TAGS
+            .iter()
+            .map(|&(tag, _)| tag)
+            .chain(["Stand", "Crouch", "Prone", "Reaction", "Reload"])
+            .filter(|tag| self.holds(tag))
+            .collect()
     }
 
     /// How the body holds itself, for the players who see it.
@@ -678,6 +690,8 @@ pub(super) struct RecordRun {
     pub(super) hand_move: HandMove,
     /// What the body does not collide with.
     pub(super) ignores: CollisionIgnores,
+    /// The last character resize performed by the script's stance markers.
+    shape: CapsuleShape,
 }
 
 /// The main-hand option and whether it is drawn that the script's maps `now` leave, where the
@@ -1061,7 +1075,7 @@ pub(super) fn run_record(
         ignores,
         clip_step,
         body_s,
-        shape: _,
+        shape,
     } = step;
     player.gather_impacts.note(gather_impact, now_ms);
     player.abilities.set_markers(markers);
@@ -1117,6 +1131,7 @@ pub(super) fn run_record(
         events,
         hand_move,
         ignores,
+        shape,
     })
 }
 
@@ -1219,6 +1234,28 @@ fn layer_went_s(before: Option<Layer>, now: Option<Layer>, frame_s: f32) -> f32 
         .map_or(frame_s, |(before, now)| now.time_s - before.time_s)
 }
 
+/// 0x14483868c..6bd copies the previous support bit and gap from
+/// the input before running the action list. The network value is a
+/// u16 (0x14087af90), distinct from the u8 in the outgoing state.
+///
+/// Limit its use to moving landings and near-ground projection.
+/// Allow at most 40 cm of disagreement with the server sample.
+/// This bound is server policy. Contact, the normal, jump admission,
+/// ground for other actions and the outgoing state stay server-owned.
+fn input_ground(record: &InputRecord, server: Option<(f32, bool)>) -> Option<(f32, bool)> {
+    const MAX_GAP_DIFFERENCE_M: f32 = 0.4;
+    let (gap, server_supported) = server?;
+    let reported = f32::from(record.bit_4?) * (1. / 65535.) * 10.;
+    let supported = record.bit_0? & (1 << 25) != 0;
+    if !(0.0..10.).contains(&gap)
+        || reported >= 10.
+        || (reported - gap).abs() > MAX_GAP_DIFFERENCE_M
+    {
+        return None;
+    }
+    Some((reported, server_supported && supported))
+}
+
 /// Runs one input record of `player` on its script and moves its body by it, among the homing
 /// targets `targets`. A script that stops leaves the body and its layers as they are for the
 /// record; a new runner takes its place at the next one ([`RUNNER_GAP_MS`]).
@@ -1229,6 +1266,13 @@ pub(super) fn run_body(
     facts: RecordFacts<'_>,
     (mut input, targets): (CharacterInput, &[Target]),
 ) -> BodyRun {
+    let sample =
+        if player.tracked.is_swimming() || matches!(player.script.level_pass, LevelPass::Open(_)) {
+            None
+        } else {
+            input_ground(facts.record, player.tracked.ground_sample())
+        };
+    player.tracked.prepare_input_surface(sample);
     let cooldowns = player.abilities.running_cooldowns();
     let ran = if player.script.may_run(facts.at_ms.0) {
         scripts
@@ -1291,8 +1335,32 @@ pub(super) fn run_body(
         && DODGE_FRAGMENTS
             .iter()
             .any(|dodge| fragment.eq_ignore_ascii_case(dodge));
+    let through_level = player
+        .script
+        .level_pass
+        .opens(run.ignores.terrain > 0, from);
+    // A desired tag can precede the sequence's actual resize. Keep the
+    // previous capsule until that marker and only grow it with headroom.
+    // The mount component owns the mount's shape independently of posture.
+    let current = player.tracked.capsule_shape();
+    let shape = if current == CapsuleShape::Mount
+        || run.shape == CapsuleShape::Mount
+        || (run.shape.height_m() > current.height_m()
+            && !through_level
+            && !capsule_fits(ground.ground, from, run.shape))
+    {
+        current
+    } else {
+        run.shape
+    };
+    let posture = match shape {
+        CapsuleShape::Default => Posture::Stand,
+        CapsuleShape::Crouch => Posture::Crouch,
+        CapsuleShape::Prone => Posture::Prone,
+        CapsuleShape::Mount => run.tags.desired_posture(),
+    };
     let intent = &mut input.intent;
-    *intent = intent.toward_posture(player.tracked.posture(), run.tags.desired_posture());
+    *intent = intent.toward_posture(player.tracked.posture(), posture);
     intent.jump = JUMP_FRAGMENTS
         .iter()
         .any(|jump| fragment.eq_ignore_ascii_case(jump));
@@ -1328,20 +1396,15 @@ pub(super) fn run_body(
         None => asked,
     };
     // A script that ignores the other characters walks through them.
-    let alone = AmongCharacters {
-        characters: &[],
-        ..*ground
+    let ground = &AmongCharacters {
+        ground: ground.ground,
+        characters: if run.ignores.actor_to_actor > 0 {
+            &[]
+        } else {
+            ground.characters
+        },
+        player_height_m: shape.height_m(),
     };
-    let ground = if run.ignores.actor_to_actor > 0 {
-        &alone
-    } else {
-        ground
-    };
-    // one that ignores the terrain, as in a climb, goes through the level
-    let through_level = player
-        .script
-        .level_pass
-        .opens(run.ignores.terrain > 0, from);
     let (normal, gravity, tracked) = if through_level {
         let tracked = player.tracked.record_through_level(step, input.dt_s);
         player.script.level_pass = LevelPass::Open(tracked.position);
@@ -1350,7 +1413,7 @@ pub(super) fn run_body(
         let normal = player
             .tracked
             .follows_floor(ground.ground)
-            .then(|| ground_normal(ground.ground, from, player.tracked.is_mounted()));
+            .then(|| body_ground_normal(&player.tracked, ground.ground));
         let tracked = player
             .tracked
             .record_scripted(input, step, ground, facts.sea_level_m);
@@ -1368,7 +1431,12 @@ pub(super) fn run_body(
         (tracked.position.z - from.z) * per_s,
     ];
     player.script.last = LastStep {
-        output_mps: output_velocity(asked_mps, (normal, gravity), went_mps[2]),
+        // The script reads the controller's projected request at +0x480.
+        // Preserve it at a wall as well, where the travelled step can be zero.
+        output_mps: player
+            .tracked
+            .scripted_output_mps()
+            .unwrap_or_else(|| output_velocity(asked_mps, (normal, gravity), went_mps[2])),
         went_mps,
         own_mps,
         facing: Some((asked.yaw, rotation)),
@@ -1469,6 +1537,23 @@ mod tests {
     use super::super::gear::tests::gear_with_staff;
     use super::super::tests::{connection, join, runner_world};
     use super::*;
+
+    #[test]
+    fn the_reported_gap_needs_a_nearby_server_sample_and_cannot_add_support() {
+        let mut input = InputRecord {
+            bit_0: Some(1 << 25),
+            bit_4: Some(0),
+            ..InputRecord::default()
+        };
+        assert_eq!(input_ground(&input, None), None);
+        assert_eq!(input_ground(&input, Some((0.1, true))), Some((0.0, true)));
+        assert_eq!(input_ground(&input, Some((0.1, false))), Some((0.0, false)));
+        assert_eq!(input_ground(&input, Some((0.5, true))), None);
+        input.bit_4 = Some(u16::MAX);
+        assert_eq!(input_ground(&input, Some((9.9, false))), None);
+        input.bit_4 = None;
+        assert_eq!(input_ground(&input, Some((0.1, true))), None);
+    }
 
     /// A player in the open world with nothing open is in no mode and interacts with nothing;
     /// one whose interaction is open interacts with an entity.

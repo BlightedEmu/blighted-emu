@@ -415,6 +415,35 @@ fn mantle_ahead(ground: &(impl Ground + ?Sized), feet: Position, way: [f32; 2]) 
         radius_m: PLAYER_RADIUS_M,
         way,
     };
+    #[cfg(feature = "capsule-controller")]
+    {
+        // The final mantle check sweeps the whole standing body, including its top.
+        let from = [body.from.x, body.from.y, body.from.z - body.radius_m];
+        let to = [body.to.x, body.to.y, body.to.z - body.radius_m];
+        let bounds = [
+            [
+                from[0].min(to[0]) - body.radius_m,
+                from[1].min(to[1]) - body.radius_m,
+                from[2].min(to[2]),
+            ],
+            [
+                from[0].max(to[0]) + body.radius_m,
+                from[1].max(to[1]) + body.radius_m,
+                from[2].max(to[2]) + body.line_m + 2. * body.radius_m,
+            ],
+        ];
+        let faces = ground.reference_triangles(bounds);
+        if !crate::reference_controller::capsule_clear(
+            from,
+            to,
+            body.radius_m,
+            body.line_m,
+            faces.into_iter().map(|face| face.vertices),
+        ) {
+            return None;
+        }
+    }
+    // The triangle query omits curved solids such as cylinders and spheres.
     body.meets(ground).is_none().then_some(met)
 }
 

@@ -21,10 +21,21 @@ pub struct Tracked {
     pub on_floor: bool,
 }
 
+#[cfg(feature = "capsule-controller")]
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct GroundSample {
+    at: Position,
+    metres: f32,
+    supported: bool,
+    normal: Option<[f32; 3]>,
+}
+
 /// A player's body.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TrackedBody {
     character: Character,
+    #[cfg(feature = "capsule-controller")]
+    ground_sample: Option<GroundSample>,
 }
 
 impl TrackedBody {
@@ -32,6 +43,8 @@ impl TrackedBody {
     pub const fn new(at: Position) -> Self {
         Self {
             character: Character::new(at),
+            #[cfg(feature = "capsule-controller")]
+            ground_sample: None,
         }
     }
 
@@ -135,6 +148,10 @@ impl TrackedBody {
     /// The server puts it at `at` (a spawn, a teleport, a push): it stands there.
     pub const fn stand_at(&mut self, at: Position) {
         self.character.stand_at(at);
+        #[cfg(feature = "capsule-controller")]
+        {
+            self.ground_sample = None;
+        }
     }
 
     /// The body as a handoff carries it to the next sim: its motion, facing, jump and
@@ -149,12 +166,20 @@ impl TrackedBody {
     pub fn go_on_as(&mut self, mut character: Character, at: Position) {
         character.go_on_at(at);
         self.character = character;
+        #[cfg(feature = "capsule-controller")]
+        {
+            self.ground_sample = None;
+        }
     }
 
     /// The server puts it at `at` in the air (a teleport, a respawn): it falls from there to the
     /// floor it finds.
     pub const fn drop_at(&mut self, at: Position) {
         self.character.drop_at(at);
+        #[cfg(feature = "capsule-controller")]
+        {
+            self.ground_sample = None;
+        }
     }
 
     /// Moves it by one input record of a player whose script ran it
@@ -168,6 +193,23 @@ impl TrackedBody {
     ) -> Tracked {
         self.character
             .step_scripted(input, step, ground, sea_level_m);
+        #[cfg(feature = "capsule-controller")]
+        {
+            self.character.input_surface = None;
+            self.ground_sample = self.flight_support().map(|supported| {
+                let at = self.position();
+                let (metres, normal) = crate::reference_ray::surface(ground, at)
+                    .map_or((crate::footing::GROUND_DISTANCE_MAX_M, None), |(gap, n)| {
+                        (gap, Some(n))
+                    });
+                GroundSample {
+                    at,
+                    metres,
+                    normal,
+                    supported,
+                }
+            });
+        }
         self.tracked()
     }
 
@@ -175,6 +217,16 @@ impl TrackedBody {
     /// ([`Character::step_through_level`]).
     pub fn record_through_level(&mut self, step: ScriptedStep, dt_s: f32) -> Tracked {
         self.character.step_through_level(step, dt_s);
+        #[cfg(feature = "capsule-controller")]
+        {
+            // A climbing body is supported at zero clearance until the level pass closes.
+            self.ground_sample = Some(GroundSample {
+                at: self.position(),
+                metres: 0.,
+                supported: true,
+                normal: None,
+            });
+        }
         self.tracked()
     }
 
@@ -183,6 +235,51 @@ impl TrackedBody {
             position: self.character.position(),
             on_floor: self.character.is_grounded(),
         }
+    }
+}
+
+#[cfg(feature = "capsule-controller")]
+impl TrackedBody {
+    /// The restore at 0x14483868c changes the reported gap and support,
+    /// never the normal at +600. Only the server can supply the plane or
+    /// establish physical support. Consume the sample for this record only.
+    pub fn prepare_input_surface(&mut self, sample: Option<(f32, bool)>) {
+        self.character.input_surface = sample
+            .filter(|(gap, _)| gap.is_finite() && (0.0..=10.0).contains(gap))
+            .and_then(|(gap, supported)| {
+                let previous = self.ground_sample.filter(|s| s.at == self.position())?;
+                Some(crate::character::InputSurface {
+                    at: previous.at,
+                    gap,
+                    normal: previous.normal?,
+                    supported: previous.supported && supported,
+                })
+            });
+    }
+
+    /// The ray distance and the independent physical support bit at this
+    /// position. Consumers must not decode the network byte to test height.
+    pub fn ground_sample(&self) -> Option<(f32, bool)> {
+        self.ground_sample
+            .filter(|s| s.at == self.position())
+            .map(|s| (s.metres, s.supported))
+    }
+
+    /// Normal of the same cast that supplied the action height.
+    pub fn ground_normal(&self) -> Option<[f32; 3]> {
+        self.ground_sample
+            .filter(|s| s.at == self.position())
+            .and_then(|s| s.normal)
+    }
+
+    /// Velocity that Slayer submitted after projecting the root and applying gravity.
+    pub const fn scripted_output_mps(&self) -> Option<[f32; 3]> {
+        self.character.scripted_output
+    }
+
+    /// Contact result of the last step resolved against world geometry.
+    pub fn flight_support(&self) -> Option<bool> {
+        self.character.capsule_contact
     }
 }
 
