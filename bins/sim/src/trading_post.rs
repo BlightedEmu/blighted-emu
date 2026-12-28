@@ -313,7 +313,8 @@ const SLICE_PATH_SEPARATORS: [char; 2] = ['/', '\\'];
 /// the 5 trading post and storage captures: 13 `Structures/Settlements/V2_Settlements/*_Complete`,
 /// 7 `POI/Outpost/Outpost_*`, 2 generated `Outpost_FirstLight_*`).
 pub fn is_settlement_slice(slice: &str) -> bool {
-    let path = slice.to_ascii_lowercase();
+    let path = slice.to_ascii_lowercase().replace('\\', "/");
+    let path = path.strip_suffix(".dynamicslice").unwrap_or(&path);
     let file = path
         .rsplit(SLICE_PATH_SEPARATORS)
         .next()
@@ -370,6 +371,7 @@ pub struct Settlement {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Settlements {
     all: Vec<Settlement>,
+    recovered_reach: HashMap<u64, u32>,
 }
 
 impl Settlements {
@@ -387,13 +389,34 @@ impl Settlements {
                     })
                 })
                 .collect(),
+            recovered_reach: HashMap::new(),
         }
     }
 
     /// The settlements of `all`.
     #[cfg(test)]
     pub fn of(all: Vec<Settlement>) -> Self {
-        Self { all }
+        Self { all, recovered_reach: HashMap::new() }
+    }
+
+    /// Merge the recovered original capital identities and their measured service extents.
+    pub fn include_recovered_towns(&mut self, table: &nw_content::town_stations::TownStations) {
+        for area in table.areas() {
+            if area.wire_id == 0 || !(100..=400).contains(&area.reach_m) { continue; }
+            let x = area.x_cm as f32 / 100.0;
+            let y = area.y_cm as f32 / 100.0;
+            if !table.slots().iter().any(|slot| slot.territory == area.territory) { continue; }
+            if let Some(existing) = self.all.iter().find(|s| s.id == area.wire_id) {
+                if (existing.x-x).hypot(existing.y-y)>1.0 {
+                    tracing::warn!(id=area.wire_id,"Azoth RC4.1 recovered capital differs from loaded level");
+                    continue;
+                }
+            } else {
+                self.all.push(Settlement { id: area.wire_id, x, y });
+            }
+            self.recovered_reach.insert(area.wire_id, area.reach_m);
+        }
+        tracing::info!(recovered=self.recovered_reach.len(), total=self.all.len(), "Azoth RC4.1 settlement service areas");
     }
 
     /// Whether the level has no settlement (an instance).
@@ -422,7 +445,10 @@ impl Settlements {
         let distance = |s: &Settlement| (s.x - x).hypot(s.y - y);
         self.all
             .iter()
-            .filter(|settlement| distance(settlement) <= reach_m)
+            .filter(|settlement| {
+                let reach = self.recovered_reach.get(&settlement.id).map_or(reach_m, |r| reach_m.max(*r as f32));
+                distance(settlement) <= reach
+            })
             .min_by(|a, b| distance(a).total_cmp(&distance(b)))
             .map(|settlement| settlement.id)
     }

@@ -498,6 +498,8 @@ struct EncounterRun {
     took_part: std::collections::BTreeSet<u64>,
     /// Since when every player is dead.
     wiped_since_ms: Option<u64>,
+    /// RC5.6.4: live encounter entities explicitly engaged after intro.
+    azoth_engaged_mobs: std::collections::BTreeSet<u64>,
     /// Its end went out as an outcome.
     reported: bool,
     /// Open world: since when no player is near.
@@ -557,6 +559,8 @@ pub(crate) struct DungeonRun {
     /// The players who were at the end of each encounter that ended, by encounter index
     /// ([`DungeonRun::note_win`]); kept through its resets.
     wins: std::collections::BTreeSet<(usize, u64)>,
+    // Last grounded place within a recovered checkpoint volume, per participant.
+    azoth_checkpoints: std::collections::BTreeMap<u64, Position>,
     /// For each encounter of a script with a wave order ([`wave_order`]), the encounter that
     /// must be done before it starts; empty for a script without one.
     held_by: Vec<Option<usize>>,
@@ -844,9 +848,14 @@ impl DungeonRun {
             group_of,
             daily: false,
             wins: std::collections::BTreeSet::new(),
+            azoth_checkpoints: std::collections::BTreeMap::new(),
             held_by,
             dormant,
         }
+    }
+
+    pub(super) fn azoth_checkpoint(&self, number: u64) -> Option<Position> {
+        self.azoth_checkpoints.get(&number).copied()
     }
 
     /// Whether encounter `index` does not run now: it waits for the encounter before it in its
@@ -1651,6 +1660,31 @@ pub(super) const fn mixed(seed: u64) -> u64 {
     mixed ^ (mixed >> 31)
 }
 
+/// RC5.6.4: abandonment grace for explicitly recovered boss arenas.
+const AZOTH_ARENA_ABANDON_MS: u64 = 5_000;
+fn azoth_arena_boss(encounter: &Encounter) -> bool {
+    !encounter.auto_activate && matches!((encounter.slice.as_str(), encounter.name.as_str()),
+        ("slices/dungeon_eventmanager/encounters/dg_enc_cutlasskeys_00_dryadsiren.dynamicslice", "EncounterSirenBoss") |
+        ("slices/dungeon_eventmanager/encounters/dg_enc_edengrove_00_nagaangryearth.dynamicslice", "EncounterNaga") |
+        ("slices/dungeon_eventmanager/encounters/dg_enc_firstlight_01_gorilla_boss.dynamicslice", "Encounter_FirstBoss") |
+        ("slices/encounters/dg_enc_firstlight_01_mammoth_boss.dynamicslice", "Encounter_SecondBoss") |
+        ("slices/dungeon_eventmanager/encounters/dg_enc_greatcleave_01_evil_knight_fire_champion.dynamicslice", "FireChampionEncounter") |
+        ("slices/dungeon_eventmanager/encounters/dg_enc_greatcleave_01_nagafire.dynamicslice", "FireNagaEncounter") |
+        ("slices/dungeon_eventmanager/encounters/dg_enc_reekwater_00_naga.dynamicslice", "EncounterBossNaga") |
+        ("slices/dungeon_eventmanager/encounters/dg_enc_reekwater_00_torso_boss.dynamicslice", "EncounterBossTorso") |
+        ("slices/dungeon_eventmanager/encounters/dg_enc_shattermtn_00_nagacorrupted.dynamicslice", "EncounterNaga") |
+        ("slices/dungeon_eventmanager/encounters/dg_enc_everfall_00_ancientheavyboss.dynamicslice", "EncounterBoss") |
+        ("slices/dungeon_eventmanager/encounters/dg_enc_everfall_00_obelisk_miniboss.dynamicslice", "EncounterObeliskMiniboss"))
+}
+
+/// A boss's introduction is finished only when all intro stages have ended.
+/// This does not invent an animation or advance a mechanical boss phase.
+fn azoth_intro_ready(encounter: &Encounter, run: &EncounterRun) -> bool {
+    encounter.stages.iter().zip(&run.stages)
+        .filter(|(stage, _)| stage.name.to_lowercase().contains(INTRO_STAGE_MARK))
+        .all(|(_, state)| state.status == StageStatus::Done)
+}
+
 fn tick_encounter(
     encounter: &Encounter,
     run: &mut EncounterRun,
@@ -1710,6 +1744,20 @@ fn tick_encounter(
     if run.status != EncounterStatus::Running {
         return;
     }
+    // Arena policy is opt-in and never applies to overworld encounters or trash waves.
+    let arena_policy = !run.open_world && azoth_arena_boss(encounter);
+    if arena_policy {
+        if run.engaged {
+            run.left_since_ms = None;
+        } else {
+            let since = *run.left_since_ms.get_or_insert(now_ms);
+            if now_ms.saturating_sub(since) >= AZOTH_ARENA_ABANDON_MS {
+                tracing::info!(encounter=%encounter.name, "Azoth RC5.6.4 arena abandoned; resetting encounter");
+                reset(run, host, now_ms);
+                return;
+            }
+        }
+    }
     let wiped = view.present && view.living.is_empty();
     run.wiped_since_ms = wiped.then(|| run.wiped_since_ms.unwrap_or(now_ms));
     let grace_ms = u64::from(encounter.grace_period_s).saturating_mul(MS_PER_S);
@@ -1721,6 +1769,30 @@ fn tick_encounter(
         return;
     }
     run_tops(encounter, run, host, now_ms);
+    // Hand off combat initiation to the existing AI, once per boss entity, after
+    // the intro really ends. Only target living players inside the recovered arena.
+    if arena_policy && run.status == EncounterStatus::Running && run.engaged
+        && azoth_intro_ready(encounter, run)
+    {
+        let targets: Vec<usize> = encounter.top_stages.iter()
+            .filter_map(|&i| encounter.stages.get(i))
+            .flat_map(|stage| stage.objectives.iter())
+            .filter_map(|objective| match &objective.kind {
+                ObjectiveSpec::SliceDestroyed { target: Some(target), .. } => Some(*target),
+                _ => None,
+            }).collect();
+        let entities: Vec<u64> = run.mobs.iter().filter(|mob| !mob.gone && !mob.of_object
+            && targets.iter().any(|&target| is_of(encounter, mob, target))
+            && host.health(mob.entity).is_some_and(|hp| hp > 0))
+            .map(|mob| mob.entity).collect();
+        for entity in entities {
+            if run.azoth_engaged_mobs.insert(entity) {
+                host.engage(entity, &|at| detects(encounter, at, radius));
+                tracing::info!(encounter=%encounter.name, entity, phase=?host.boss_phase(entity),
+                    health=?host.health(entity), "Azoth RC5.6.4 boss engagement requested after intro");
+            }
+        }
+    }
 }
 
 /// Spawns the mobs of the slice spawns' delayed events that are due ([`TimedDue`]), and removes
@@ -3328,6 +3400,7 @@ impl ScriptHost for SimHost<'_> {
                 if self.mutated {
                     self.world.mutate_mob(entity);
                 }
+                tracing::info!(vitals=%mob.vitals_id, entity, ?at, "Azoth RC5.4 encounter creature spawned");
                 Some(entity)
             }
             Err(reason) => {
@@ -3535,8 +3608,12 @@ impl SimWorld {
         let current = self
             .dungeon_run
             .as_ref()
-            .map(|run| (run.instance, run.daily));
-        if current != running.as_ref().map(|(instance, _)| (*instance, daily)) {
+            .map(|run| (run.instance, run.daily))
+            .or(self.dungeon_script_identity);
+        let requested = running.as_ref().map(|(instance, _)| (*instance, daily));
+        if current != requested {
+            // An instance without a script still has an initialized gate set.
+            self.dungeon_script_identity = requested;
             if let Some(old) = self.dungeon_run.take() {
                 let mobs: Vec<u64> = old.mobs().collect();
                 self.remove_gm(&mobs);
@@ -3585,6 +3662,26 @@ impl SimWorld {
             ..ScriptView::default()
         };
         self.see_players(&mut view);
+        // This state belongs to the run, not the worker; new runs start with no checkpoints.
+        if self.instance_kind() == Some(nw_content::instances::InstanceKind::Expedition) {
+            let mut query = self.world.query::<(&Player, &Body, &Vitals)>();
+            for (player, body, vitals) in query.iter(&self.world) {
+                if vitals.health.is_dead() { continue; }
+                let at = body.motion.position();
+                if let Some(grounded) = player.last_grounded {
+                    if at.distance(grounded) > 2.0 { continue; }
+                    let inside = run.script.trigger_areas.iter().any(|area| {
+                        area.name.to_ascii_lowercase().contains("checkpoint")
+                            && area.volume.contains([at.x, at.y, at.z])
+                            && area.volume.contains([grounded.x, grounded.y, grounded.z])
+                    });
+                    if inside && !run.azoth_checkpoints.contains_key(&player.number) {
+                        run.azoth_checkpoints.insert(player.number, grounded);
+                        tracing::info!(player=player.number, ?grounded, "Azoth RC5.4 checkpoint recorded");
+                    }
+                }
+            }
+        }
         // A catacombs run holds its extractions until they open ([`super::catacombs`]).
         let owned = self
             .catacomb_run()
@@ -3633,6 +3730,7 @@ impl SimWorld {
                 }
             }
         }
+        self.azoth_completed_portal_exit(&run);
         self.dungeon_run = Some(run);
     }
 
@@ -5584,6 +5682,35 @@ mod tests {
             StageStatus::Done,
             "phase 3 ends the fight"
         );
+    }
+
+    #[test]
+    fn azoth_rc564_arena_abandonment_resets_but_a_living_party_member_prevents_reset() {
+        let encounter = Encounter {
+            name: "EncounterBossNaga".to_owned(),
+            slice: "slices/dungeon_eventmanager/encounters/dg_enc_reekwater_00_naga.dynamicslice".to_owned(),
+            auto_activate: false,
+            ..boss_encounter()
+        };
+        let mut run = DungeonRun::new(Uuid::nil(), script(vec![encounter]));
+        let mut host = Host::default();
+        run.tick(&mut host, &view(&[PLACE]), &[], T0);
+        run.tick(&mut host, &view(&[PLACE]), &[], T0 + 1);
+        assert_eq!(host.spawned.len(), 1);
+        let outside = [PLACE[0] + RADIUS_M + 100.0, PLACE[1], PLACE[2]];
+        run.tick(&mut host, &view(&[outside, PLACE]), &[], T0 + 2);
+        run.tick(&mut host, &view(&[outside, PLACE]), &[], T0 + 2 + AZOTH_ARENA_ABANDON_MS);
+        assert!(host.removed.is_empty());
+        let left = T0 + 3 + AZOTH_ARENA_ABANDON_MS;
+        run.tick(&mut host, &view(&[outside]), &[], left);
+        run.tick(&mut host, &view(&[outside]), &[], left + AZOTH_ARENA_ABANDON_MS - 1);
+        assert!(host.removed.is_empty());
+        run.tick(&mut host, &view(&[outside]), &[], left + AZOTH_ARENA_ABANDON_MS);
+        assert_eq!(host.removed, [1]);
+        assert_eq!(run.encounters[0].status, EncounterStatus::Idle);
+        run.tick(&mut host, &view(&[PLACE]), &[], left + AZOTH_ARENA_ABANDON_MS + 1);
+        run.tick(&mut host, &view(&[PLACE]), &[], left + AZOTH_ARENA_ABANDON_MS + 2);
+        assert_eq!(host.spawned.len(), 2);
     }
 
     #[test]

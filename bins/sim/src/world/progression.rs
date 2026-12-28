@@ -955,6 +955,37 @@ impl SimWorld {
         id: Option<&str>,
         rank: u16,
     ) -> AdminReply {
+        if let Some(group) = id.filter(|s| s.starts_with("__azoth_")) {
+            use nw_content::progression::MasteryKind;
+            let Some(target) = self.player_by_number(entity) else { return AdminReply::NotMine; };
+            let faction = self.world.get::<Player>(target).and_then(|p| nw_content::factions::faction_name(p.faction.faction));
+            if matches!(group, "__azoth_reputation" | "__azoth_tokens") && faction.is_none() {
+                return AdminReply::Failed { reason: "Join a faction first.".to_owned() };
+            }
+            let progression = &self.content.progression;
+            let token = faction.map(|n| format!("{n}Tokens"));
+            let masteries: Vec<Mastery> = progression.categoricals().filter(|m| {
+                let skill = m.kind == MasteryKind::Tradeskill || m.id.eq_ignore_ascii_case(CAMPING_PROGRESSION);
+                let standing = territory_pool_of_standing(progression, m.crc).is_some();
+                let reputation = faction.is_some_and(|n| m.id.eq_ignore_ascii_case(n));
+                let tokens = token.as_ref().is_some_and(|n| m.id.eq_ignore_ascii_case(n));
+                match group {
+                    "__azoth_skills" => skill,
+                    "__azoth_standing" => standing,
+                    "__azoth_reputation" => reputation,
+                    "__azoth_tokens" => tokens,
+                    "__azoth_maxall" => skill || standing || reputation || tokens || m.kind == MasteryKind::Weapon,
+                    _ => false,
+                }
+            }).cloned().collect();
+            if masteries.is_empty() { return AdminReply::Failed { reason: "No matching progression definitions.".to_owned() }; }
+            let top = if group == "__azoth_maxall" { progression.experience_for_level(progression.max_level()) } else { None };
+            return self.with_player(entity, |player| {
+                if let Some(experience) = top { player.experience = experience; player.experience_changed = true; }
+                for mastery in &masteries { player.masteries.set(mastery, mastery.max_experience()); }
+                AdminReply::Done
+            });
+        }
         let masteries: Vec<Mastery> = match id {
             Some(id) => match self.content.progression.categorical(id) {
                 Some(mastery) => vec![mastery.clone()],
@@ -971,7 +1002,7 @@ impl SimWorld {
             for mastery in &masteries {
                 player
                     .masteries
-                    .set(mastery, mastery.experience_for_rank(rank));
+                    .set(mastery, if rank == u16::MAX { mastery.max_experience() } else { mastery.experience_for_rank(rank) });
             }
             AdminReply::Done
         })

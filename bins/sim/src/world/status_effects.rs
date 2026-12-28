@@ -1597,6 +1597,7 @@ impl SimWorld {
     /// food heal at 1015.028 s); damage as an over-time 3601 (retail flags `08 00`), or as a hit
     /// when it kills, which runs the death.
     fn player_vitals_tick(&mut self, entity: Entity, number: u64, tick: VitalsTick, now_ms: u64) {
+        if tick.health < 0.0 && self.is_god(entity) { return; }
         let source_at = self.mobs.get(tick.source).map_or([0.0; 3], |mob| {
             [mob.position.x, mob.position.y, mob.position.z]
         });

@@ -33,8 +33,10 @@ use nw_content::combat::{
 };
 use nw_content::passive_abilities::Trigger;
 use nw_content::player_attacks::{
-    AttackHit, AttackKind, AttackMotion, BasicAttack, GritWindow, Homing, MeleeShape, Stance,
+    AttackHit, AttackKind, BasicAttack, GritWindow, Homing, MeleeShape, Stance,
 };
+#[cfg(test)]
+use nw_content::player_attacks::AttackMotion;
 use nw_content::player_sequences::StanceSequences;
 use nw_content::respawn_points::{nearest_respawn_point, respawn_point};
 use nw_content::status_effects::{Control, RowKey};
@@ -60,7 +62,7 @@ use super::encounter_roots::EncounterObjects;
 use super::gear::{Gear, ItemReason, unix_ns};
 use super::hit_reaction::{Grit, PlayerReaction, ReactionCount};
 use super::hit_shape::{
-    MOB_SWING_HALF_ARC_RAD, PLAYER_CAPSULE, SweptShape, Wedge, bodies_overlap, body_frame,
+    MOB_SWING_HALF_ARC_RAD, PLAYER_CAPSULE, SweptShape, Wedge, body_frame, azoth_sweep_segments, azoth_root_at,
     homing_score, turn,
 };
 use super::members::OWN_STATE_LEAD;
@@ -199,6 +201,7 @@ impl PlayingAttack {
 #[derive(Component, Debug, Clone, Copy)]
 pub(super) struct Vitals {
     pub(super) health: Health,
+    pub(super) gm_invulnerable: bool,
     pub(super) dead_since_ms: Option<u64>,
     /// Spawn protection: `false` until the player's client is in the world. A fresh login starts
     /// `false`; the first movement the client sends ([`SimWorld::move_to`]) sets it `true`. While
@@ -271,6 +274,7 @@ impl Vitals {
     pub(super) const fn new(health: Health, spawned: bool) -> Self {
         Self {
             health,
+            gm_invulnerable: false,
             dead_since_ms: None,
             spawned,
             last_attack_ms: None,
@@ -778,33 +782,6 @@ pub(super) const fn amount_of(amount: u32) -> f32 {
 /// 1.5 m, inside every creature's reach).
 const LUNGE_GAP_M: f32 = 0.4;
 
-/// Where the motion `motion` of an attack carries a player's body that started it at `start`,
-/// `since_ms` after its start, facing `facing`: its offset (right and forward) turned to that
-/// facing, the forward travel stopped where the body would touch the homing target's (`target`,
-/// its place and body), as the client's capsule stops at a mob's.
-fn lunge_place(
-    motion: &AttackMotion,
-    start: Position,
-    facing: f32,
-    since_ms: u64,
-    target: Option<(Position, Capsule)>,
-) -> Position {
-    // An attack of a few seconds.
-    #[allow(clippy::cast_precision_loss, reason = "an attack of a few seconds")]
-    let [right, forward] = motion.offset_at(since_ms as f32);
-    let forward = target.map_or(forward, |(at, body)| {
-        let stop_m = PLAYER_CAPSULE.radius_m + body.radius_m;
-        forward.min((start.horizontal_distance(at) - stop_m).max(0.0))
-    });
-    // Yaw 0 faces +y; yaw grows toward -x (see `yaw_toward`).
-    let (sin, cos) = facing.sin_cos();
-    Position {
-        x: start.x - sin * forward + cos * right,
-        y: start.y + cos * forward + sin * right,
-        z: start.z,
-    }
-}
-
 /// The fewest input records between two spread shots of the shot attack `attack`: its next
 /// attack's start ([`BasicAttack::next_attack_from_ms`]: the blunderbuss hip fire's
 /// `CanTransition` marker at 0.76666665 s, 23 records; the aimed fire's
@@ -1001,10 +978,11 @@ pub(super) struct PlayerSwing {
     not_before_ms: u64,
     /// The targets its shapes hit.
     hits: Vec<u64>,
-    /// When its shapes were last swept.
+    /// Time of its previous root sample or completed shape sweep.
     swept_ms: Option<u64>,
-    /// Where the attacker's body stood when it started: the attack's own motion carries the
-    /// swing from there ([`lunge_place`]); `None` when the body was not known.
+    /// Last authoritative root and yaw used for this melee sweep.
+    swept_root: Option<(Position, f32)>,
+    /// Where the attacker stood at the start, before tracked attack motion.
     start: Option<Position>,
 }
 
@@ -2297,6 +2275,22 @@ impl SimWorld {
             Some(spot) => Some(spot),
             None => self.war_respawn(entity, now_ms)?,
         };
+        let expedition_place = if self.instance_kind() == Some(nw_content::instances::InstanceKind::Expedition) {
+            let checkpoint = self.world.get::<Player>(entity)
+                .and_then(|player| self.dungeon_run.as_ref().and_then(|run| run.azoth_checkpoint(player.number)));
+            if let Some(at) = checkpoint {
+                tracing::info!(?at, "Azoth RC5.4 using visited expedition checkpoint");
+                Some(at)
+            } else {
+                let teleport = self.instance_run.as_ref()
+                    .and_then(|run| self.content.instances.by_id(run.game_mode()))
+                    .and_then(|mode| mode.map_of(self.settings.level.folder))
+                    .and_then(|map| map.teleports.first())
+                    .ok_or(RespawnRefusal::NoExpeditionSpawn)?;
+                let [x, y, z] = teleport.position;
+                Some(self.settings.limits.onto_ground(&*self.ground, Position { x, y, z }, self.settings.ocean_level_m))
+            }
+        } else { None };
         let Some(mut vitals) = self.world.get_mut::<Vitals>(entity) else {
             return Err(RespawnRefusal::NotInWorld);
         };
@@ -2313,6 +2307,10 @@ impl SimWorld {
             .map(|body| body.motion.position())
             .ok_or(RespawnRefusal::NotInWorld)?;
         let to = if let Some(at) = war_place {
+            at
+        } else if let Some(at) = expedition_place {
+            tracing::info!(?at, "Azoth RC5.4 expedition respawn");
+            self.walked_floor.walked(at);
             at
         } else if self.is_tutorial() {
             self.tutorials
@@ -2698,6 +2696,7 @@ impl SimWorld {
             },
             hits: Vec::new(),
             swept_ms: None,
+            swept_root: None,
             start,
         });
         attacks[1..]
@@ -2787,6 +2786,18 @@ impl SimWorld {
         let mut later = Vec::new();
         for mut swing in std::mem::take(&mut self.player_swings) {
             if now_ms < swing.due_ms() {
+                // Track the authoritative body immediately before the active damage window.
+                // Do not advance past an open window delayed by spread-shot hand selection.
+                if let AttackHit::Melee { window_ms, .. } = &swing.attack.hit
+                    && now_ms >= swing.started_ms
+                    && now_ms < swing.started_ms.saturating_add(window_ms[0])
+                    && let Some(yaw) = swing.aim.facing
+                    && let Some(entity) = self.by_connection.get(&swing.attacker).copied()
+                    && let Some(body) = self.world.get::<Body>(entity)
+                {
+                    swing.swept_ms = Some(now_ms);
+                    swing.swept_root = Some((body.motion.position(), yaw));
+                }
                 later.push(swing);
                 continue;
             }
@@ -2850,6 +2861,7 @@ impl SimWorld {
             not_before_ms: now_ms,
             hits: Vec::new(),
             swept_ms: None,
+            swept_root: None,
             start,
         };
         tracing::debug!(
@@ -3285,19 +3297,9 @@ impl SimWorld {
             .map(|facing| (facing, target))
     }
 
-    /// Sweeps the shapes of `swing` (a melee attack of homing `homing`) at `now_ms`: each shape
-    /// whose window meets the time since the last sweep goes from its pose then to its pose now,
-    /// facing [`SimWorld::melee_facing`], on the body at `position` and at the place the attack's
-    /// own motion carried the body to from its start ([`lunge_place`]), and hits every target of
-    /// `places` it touches that it has not hit yet; while a window is open, a target whose body
-    /// overlaps the attacker's at either place is touched whatever the facing. The first hit of a
-    /// swing keeps the attack interval; the others of the same swing do not.
-    ///
-    /// Observed (retail melee hits of 1,195 ledgers, 2026-11-17): sword light hits landed a
-    /// median 1.14 m from the mob, after the lunge moved the body 1.5 to 2.9 m in from up to
-    /// 4.6 m; 38 of 539 sword light hits within 1 m had the mob more than 90° off the server's
-    /// facing. The server's body here does not play the attack's root motion: a swing on it
-    /// alone missed mobs 2.2 to 3.7 m straight ahead (live 2026-11-17).
+    /// Azoth RC6: cast the original sampled damage shapes along one authoritative root path.
+    /// Subdivide the animation interval; touching body capsules alone is never a melee hit.
+    /// Existing target lookback, damage rows, hit pacing and defenses are retained.
     fn sweep(
         &mut self,
         swing: &mut PlayerSwing,
@@ -3308,73 +3310,79 @@ impl SimWorld {
         now_ms: u64,
     ) -> Vec<Result<AttackOutcome, AttackRefusal>> {
         let to_ms = now_ms.saturating_sub(swing.started_ms);
-        let from_ms = swing
-            .swept_ms
-            .map_or(0, |swept| swept.saturating_sub(swing.started_ms));
-        swing.swept_ms = Some(now_ms);
-        let Some((facing, target)) = Self::melee_facing(homing, position, swing.aim, places) else {
-            tracing::debug!(
-                attacker = ?swing.attacker,
-                action = swing.attack.action,
-                lock = ?swing.aim.lock_target,
-                "player swing without a facing: no homing target and no view yaw"
-            );
+        let from_ms = swing.swept_ms.map_or(0, |ms| ms.saturating_sub(swing.started_ms));
+        if from_ms > to_ms { return Vec::new(); }
+        let Some((facing, _)) = Self::melee_facing(homing, position, swing.aim, places) else {
             return Vec::new();
         };
-        let lunged = swing
-            .start
-            .zip(swing.attack.motion.as_ref())
-            .map(|(start, motion)| lunge_place(motion, start, facing, to_ms, target));
-        let bodies: Vec<Position> = std::iter::once(position).chain(lunged).collect();
-        // Each mob touched, with the damage row of the first shape that touched it: a clip's own
-        // row, else the attack's.
+        let previous = swing.swept_root.or_else(|| swing.start.map(|p| (p, facing)))
+            .unwrap_or((position, facing));
+        swing.swept_ms = Some(now_ms);
+        swing.swept_root = Some((position, facing));
+        // The existing server movement path has already applied root motion and collision.
+        // Never award a hit on a second, speculative lunge path.
+        let from_root = if azoth_root_at(previous, (position, facing), 0.0).0 == previous.0 {
+            previous
+        } else { (position, facing) };
+        // Look up original character collider radii for this swing's candidate targets. This
+        // deliberately does not alter ranged target_places or movement collision.
+        let candidates: Vec<_> = places.iter().filter(|(mob, _, _)| !swing.hits.contains(mob)).copied().collect();
+        let wanted: std::collections::HashSet<u64> = candidates.iter().map(|(id, _, _)| *id).collect();
+        let measured: std::collections::HashMap<u64, Capsule> = self.mob_states()
+            .filter(|(id, _, _)| wanted.contains(id))
+            .filter_map(|(id, _, state)| {
+                let look = self.content.mob_looks.look(state.vitals_id, self.mobs.asset(id))?;
+                let radius = self.content.creature_animations.get(&look.asset.id)?.collider_radius_m()?;
+                if !radius.is_finite() || radius <= 0.0 || radius > 50.0 { return None; }
+                let original = self.mobs.capsule(id);
+                Some((id, Capsule { radius_m: radius, height_m: original.height_m.max(2.0 * radius) }))
+            }).collect();
         let mut touched: Vec<(u64, &str)> = Vec::new();
+        let mut casts = 0usize;
+        // All shapes are clamped to their own original active damage window. Evaluate each
+        // subinterval's real animation poses, including intermediate sample boundaries.
         for shape in shapes {
             let [open_ms, close_ms] = shape.window_ms;
-            if to_ms < open_ms || from_ms > close_ms {
-                continue;
-            }
-            let (Some(from), Some(to)) = (
-                shape.pose_at(from_ms.max(open_ms)),
-                shape.pose_at(to_ms.min(close_ms)),
-            ) else {
-                continue;
-            };
-            let row = shape
-                .damage_row
-                .as_deref()
-                .unwrap_or(&swing.attack.damage_row);
-            for own in &bodies {
-                let frame = body_frame(*own, facing);
-                let swept = SweptShape {
-                    shape: shape.shape,
-                    from: frame.then_local(&from),
-                    to: frame.then_local(&to),
+            if to_ms < open_ms || from_ms > close_ms { continue; }
+            let row = shape.damage_row.as_deref().unwrap_or(&swing.attack.damage_row);
+            for (a, b) in azoth_sweep_segments(shape, from_ms.max(open_ms), to_ms.min(close_ms)) {
+                let (Some(pa), Some(pb)) = (shape.pose_at(a), shape.pose_at(b)) else { continue; };
+                let share = |ms: u64| if to_ms == from_ms { 1.0 } else {
+                    (ms.saturating_sub(from_ms) as f32 / (to_ms - from_ms) as f32).clamp(0.0, 1.0)
                 };
-                for (mob, at, body) in places {
-                    if !swing.hits.contains(mob)
-                        && !touched.iter().any(|(hit, _)| hit == mob)
-                        && (bodies_overlap(*own, PLAYER_CAPSULE, *at, *body)
-                            || swept.touches(*at, *body))
-                    {
+                let (ra, ya) = azoth_root_at(from_root, (position, facing), share(a));
+                let (rb, yb) = azoth_root_at(from_root, (position, facing), share(b));
+                let swept = SweptShape { shape: shape.shape,
+                    from: body_frame(ra, ya).then_local(&pa), to: body_frame(rb, yb).then_local(&pb) };
+                casts += 1;
+                for (mob, at, fallback) in &candidates {
+                    if touched.iter().any(|(id, _)| id == mob) { continue; }
+                    let body = measured.get(mob).copied().unwrap_or(*fallback);
+                    if swept.touches(*at, body) {
                         touched.push((*mob, row));
                     }
                 }
             }
         }
-        tracing::debug!(
-            attacker = ?swing.attacker,
-            x = position.x,
-            y = position.y,
-            z = position.z,
-            lunged = ?lunged.map(|at| (at.x, at.y)),
-            facing,
-            kind = ?swing.kind,
-            action = swing.attack.action,
-            ?touched,
-            targets = places.len(),
-            "player swing"
-        );
+        let hitdebug = std::env::var_os("NW_MELEE_HIT_DEBUG").is_some();
+        if hitdebug {
+            tracing::info!(attacker = ?swing.attacker, action = swing.attack.action,
+                from_ms, to_ms, casts, targets = candidates.len(), measured = measured.len(),
+                from_x = from_root.0.x, from_y = from_root.0.y, x = position.x, y = position.y,
+                facing, ?touched, "Azoth RC6 melee contact");
+            if now_ms >= swing.closes_ms() || !touched.is_empty() {
+                let mut logged = std::collections::HashSet::new();
+                for (id, at, fallback) in &candidates {
+                    let body = measured.get(id).copied().unwrap_or(*fallback);
+                    if position.horizontal_distance(*at) <= 10.0 + body.radius_m && logged.insert(*id) {
+                        tracing::info!(target = *id, x = at.x, y = at.y, z = at.z,
+                            radius = body.radius_m, height = body.height_m,
+                            original_radius = measured.contains_key(id),
+                            contact = touched.iter().any(|(hit,_)| hit == id), "Azoth RC6 melee candidate");
+                    }
+                }
+            }
+        }
         let touched: Vec<(u64, String)> = touched
             .into_iter()
             .map(|(mob, row)| (mob, row.to_owned()))
@@ -3386,14 +3394,18 @@ impl SimWorld {
                 // ability's hit passed the ability engine's tests when its action started.
                 let paced = swing.hits.is_empty() && swing.kind.is_some();
                 swing.hits.push(target);
-                self.hit_paced(
+                let result = self.hit_paced(
                     &swing.attacker,
                     target,
                     &damage_id,
                     None,
                     Pace::of(paced),
                     now_ms,
-                )
+                );
+                if hitdebug {
+                    tracing::info!(target, damage_id = %damage_id, ?result, "Azoth RC6 melee resolution");
+                }
+                result
             })
             .collect()
     }
@@ -5036,6 +5048,7 @@ mod tests {
             not_before_ms: now,
             hits: Vec::new(),
             swept_ms: None,
+            swept_root: None,
             start: None,
         });
         let [open, close] = window(kind);
@@ -5919,7 +5932,7 @@ mod tests {
     /// Live 2026-11-17: light swings missed mobs 2.2 to 3.7 m straight ahead; retail's lunge
     /// moved the body 1.5 to 2.9 m in and the hits landed a median 1.14 m from the mob.
     #[test]
-    fn a_swing_lunges_by_its_attack_motion_from_where_it_started() {
+    fn azoth_rc6_unapplied_attack_motion_does_not_create_a_second_root() {
         const START_M: f32 = 3.0;
         const LUNGE_M: f32 = 2.0;
         const LUNGE_STEP_MS: f32 = 100.0;
@@ -5943,6 +5956,7 @@ mod tests {
                 not_before_ms: NOW,
                 hits: Vec::new(),
                 swept_ms: None,
+            swept_root: None,
                 start,
             });
             light_through(&mut world, NOW)
@@ -5962,24 +5976,9 @@ mod tests {
         assert!(
             matches!(
                 swing_with(Some(lunge)).as_slice(),
-                [Ok(AttackOutcome::Hit { .. })]
+                [Ok(AttackOutcome::Missed)]
             ),
-            "the lunge carries the swing in"
-        );
-    }
-
-    /// Retail: 38 of 539 sword light hits within 1 m had the mob more than 90° off the server's
-    /// facing (live 2026-11-17: swings at mobs 0.4 to 0.8 m away missed with the mob behind).
-    #[test]
-    fn a_mob_overlapping_the_player_is_hit_whatever_the_facing() {
-        const OVERLAP_M: f32 = 0.3;
-        let mut world = fight_at(MOB_X + OVERLAP_M);
-        tick(&mut world, NOW);
-        let away = swing(&mut world, 1, facing(-FACING_WEST), AttackKind::Light, NOW);
-        assert!(
-            away.iter()
-                .any(|result| matches!(result, Ok(AttackOutcome::Hit { .. }))),
-            "{away:?}"
+            "unapplied motion is not a second physical body"
         );
     }
 
@@ -6025,6 +6024,7 @@ mod tests {
             not_before_ms: NOW,
             hits: Vec::new(),
             swept_ms: None,
+            swept_root: None,
             start: None,
         });
         assert_eq!(

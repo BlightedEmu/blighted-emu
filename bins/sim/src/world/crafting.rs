@@ -58,7 +58,8 @@ use super::slots::Slot;
 use super::statics::interactor_target;
 use super::tradeskill::EventScale;
 use super::wallet::CoinReason;
-use super::{Player, SimWorld, gather_answer, send_now};
+use super::{Body, Player, SimWorld, gather_answer, send_now};
+use crate::trading_post::settlement_storage;
 use crate::objectives::Event;
 
 /// First slot key of a crafting station: its index is added. Keys are never sent; they stay
@@ -459,6 +460,7 @@ pub(super) struct PendingCraft {
     number: u64,
     /// The stacks it takes at its end.
     taken: Vec<Taken>,
+    storage: Option<[u8; RAW_ID_LEN]>,
     /// The coins it takes at its end.
     fee: u32,
     recipe: String,
@@ -534,23 +536,30 @@ impl SimWorld {
         request: InteractionRequest,
     ) {
         let station = self.stations.named(&request.target);
+        let storage = station.and_then(|s| {
+            let at = self.world.get::<Body>(entity)?.motion.position();
+            if (at.x-s.position.x).hypot(at.y-s.position.y) > 15.0 || (at.z-s.position.z).abs()>10.0 { return None; }
+            let town = self.content.settlements.nearest(s.position.x,s.position.y)?;
+            (self.content.settlements.nearest(at.x,at.y)==Some(town)).then(|| settlement_storage(town))
+        });
         let Some(mut player) = self.world.get_mut::<Player>(entity) else {
             return;
         };
         let Some(station) = station else {
-            tracing::debug!(
+            tracing::info!(
                 player = number,
                 ?request,
-                "use of an unknown crafting station"
+                "Azoth RC2 use of an unknown crafting station"
             );
             let refusal = gather_answer(number, request, STATION_REFUSED, &[]);
             send_now(&mut self.combat_messages, &player.connection, &[refusal]);
             return;
         };
-        tracing::debug!(
+        tracing::info!(
             player = number,
             station = %station.station_type,
-            "crafting station opened"
+            ?storage,
+            "Azoth RC4.1 crafting station opened"
         );
         let answer = gather_answer(number, request, STATION_ACCEPTED, &station.name);
         send_now(&mut self.combat_messages, &player.connection, &[answer]);
@@ -558,6 +567,8 @@ impl SimWorld {
             .extra_members
             .push(interactor_target(request.target_entity));
         player.station = Some(station.station_type.clone());
+        player.station_storage = storage;
+        player.station_storage_position = storage.map(|_| station.position);
         player.station_interaction = Some(request.interaction);
         // The station's use plays its kind's sequence for the others
         // ([`PlayerSequences::station`]).
@@ -632,19 +643,20 @@ impl SimWorld {
             );
         }
         let perk_items = self.perk_items_of(entity, &recipe.item, choice, details.max_perk_items);
+        let storage = self.local_craft_storage(entity);
         let taken = if !open {
             Err(CraftRefusal::Locked)
         } else if !cooled {
             Err(CraftRefusal::Cooldown)
         } else if level_reached {
-            self.ingredients_of(entity, &recipe, crafts, picked, &perk_items, charged)
+            self.ingredients_of(entity, &recipe, crafts, picked, &perk_items, charged, storage.as_ref())
         } else {
             Err(CraftRefusal::RecipeLevel)
         };
         let taken = match taken {
             Ok(taken) => taken,
             Err(refusal) => {
-                tracing::debug!(player = number, recipe = %recipe.id, ?refusal, "craft refused");
+                tracing::info!(player = number, recipe = %recipe.id, ?refusal, ?storage, "Azoth RC4.1 craft refused");
                 self.send_idle(entity, header);
                 return;
             }
@@ -660,6 +672,7 @@ impl SimWorld {
             header,
             number,
             taken,
+            storage,
             fee: charged,
             recipe: recipe.id.clone(),
             item: recipe.item,
@@ -837,6 +850,7 @@ impl SimWorld {
     /// the player picked that fits it, else the first carried one that fits. Refused away from
     /// a station of the recipe, without the coins, or without an ingredient or perk item.
     /// Nothing is taken here ([`SimWorld::take_stacks`]).
+    #[allow(clippy::too_many_arguments)]
     fn ingredients_of(
         &self,
         entity: Entity,
@@ -845,6 +859,7 @@ impl SimWorld {
         picked: &[CraftIngredient],
         perk_items: &[String],
         fee: u32,
+        storage: Option<&[u8; RAW_ID_LEN]>,
     ) -> Result<Vec<Taken>, CraftRefusal> {
         let recipes = &self.content.recipes;
         let Some(player) = self.world.get::<Player>(entity) else {
@@ -864,7 +879,7 @@ impl SimWorld {
             return Err(CraftRefusal::Ingredient);
         };
         let mut takes =
-            bag_stacks(gear, recipes, recipe, crafts, picked).ok_or(CraftRefusal::Ingredient)?;
+            local_craft_stacks(gear, recipes, recipe, crafts, picked, storage).ok_or(CraftRefusal::Ingredient)?;
         for perk_item in perk_items {
             let needed = takes
                 .iter()
@@ -872,7 +887,7 @@ impl SimWorld {
                 .map(|(_, quantity, _)| quantity)
                 .sum::<u32>()
                 .saturating_add(crafts);
-            if gear.bag_count(perk_item) < needed {
+            if gear.bag_count(perk_item) < crafts || available(gear, perk_item, storage) < needed {
                 return Err(CraftRefusal::Ingredient);
             }
             takes.push((perk_item.clone(), crafts, false));
@@ -884,11 +899,22 @@ impl SimWorld {
     /// wallet; refused (nothing taken) when the bag or the wallet no longer holds them. The
     /// stacks taken count for no item change: retail sends one 7048 per item a craft makes
     /// ([`super::storage_search`]).
+    fn local_craft_storage(&self, entity: Entity) -> Option<[u8; RAW_ID_LEN]> {
+        let player = self.world.get::<Player>(entity)?;
+        let storage = player.station_storage?;
+        let station = player.station_storage_position?;
+        let at = self.world.get::<Body>(entity)?.motion.position();
+        if (at.x-station.x).hypot(at.y-station.y)>15.0 || (at.z-station.z).abs()>10.0 { return None; }
+        let here = self.content.settlements.nearest(at.x,at.y).map(settlement_storage);
+        (here == Some(storage)).then_some(storage)
+    }
+
     fn take_stacks(
         &mut self,
         entity: Entity,
         taken: &[Taken],
         fee: u32,
+        storage: Option<&[u8; RAW_ID_LEN]>,
     ) -> Result<(), CraftRefusal> {
         let Some(mut player) = self.world.get_mut::<Player>(entity) else {
             return Err(CraftRefusal::Ingredient);
@@ -901,19 +927,27 @@ impl SimWorld {
         };
         let mut needed: Vec<(&str, u32)> = Vec::new();
         for (item, quantity, _) in taken {
-            match needed.iter_mut().find(|(known, _)| *known == item.as_str()) {
+            match needed.iter_mut().find(|(known, _)| known.eq_ignore_ascii_case(item)) {
                 Some((_, sum)) => *sum = sum.saturating_add(*quantity),
                 None => needed.push((item.as_str(), *quantity)),
             }
         }
         if needed
             .iter()
-            .any(|(item, quantity)| gear.bag_count(item) < *quantity)
+            .any(|(item, quantity)| available(gear,item,storage) < *quantity)
         {
             return Err(CraftRefusal::Ingredient);
         }
-        for (item, quantity, _) in taken {
-            gear.take_as(item, (*quantity, SYNC_CRAFT_USED), ItemReason::Craft);
+        // Validate the aggregate before mutating anything; commit to the same authoritative gear.
+        // Storage is used only for the shortfall, never from a different settlement.
+        for (item, quantity) in &needed {
+            let bag = gear.bag_count(item).min(*quantity);
+            if bag > 0 { let ok = gear.take_as(item,(bag,SYNC_CRAFT_USED),ItemReason::Craft); debug_assert!(ok); }
+            let rest = *quantity - bag;
+            if rest > 0 {
+                let ok = storage.is_some_and(|id| gear.take_craft_storage(id,item,rest));
+                debug_assert!(ok, "prevalidated local storage");
+            }
         }
         let (carried, stored) = (gear.carried(), gear.stored_stacks());
         let used: Vec<&str> = needed.iter().map(|(item, _)| *item).collect();
@@ -953,8 +987,9 @@ impl SimWorld {
             let Some(entity) = self.player_by_number(craft.number) else {
                 continue;
             };
-            if let Err(refusal) = self.take_stacks(entity, &craft.taken, craft.fee) {
-                tracing::debug!(player = craft.number, recipe = %craft.recipe, ?refusal, "craft failed at its end");
+            let storage = craft.storage.filter(|id| self.local_craft_storage(entity)==Some(*id));
+            if let Err(refusal) = self.take_stacks(entity, &craft.taken, craft.fee, storage.as_ref()) {
+                tracing::info!(player = craft.number, recipe = %craft.recipe, ?refusal, "Azoth RC4.1 craft failed at its end");
                 self.send_idle(entity, craft.header);
                 continue;
             }
@@ -1088,6 +1123,8 @@ impl SimWorld {
             && player.station_interaction == Some(interaction)
         {
             player.station = None;
+            player.station_storage = None;
+            player.station_storage_position = None;
             player.station_interaction = None;
         }
     }
@@ -1133,6 +1170,31 @@ pub(super) fn bag_stacks(
             (gear.bag_count(chosen) >= needed).then(|| (chosen.clone(), needed, category))
         })
         .collect()
+}
+
+fn available(gear: &Gear, item: &str, storage: Option<&[u8; RAW_ID_LEN]>) -> u32 {
+    gear.bag_count(item).saturating_add(storage.map_or(0, |id| gear.craft_storage_count(id,item)))
+}
+
+/// Allocate each ingredient against a single local storage plus the bag, accounting for repeated
+/// requirements. Never consume a remote settlement's stacks or a locked stored stack.
+fn local_craft_stacks(gear: &Gear, recipes: &Recipes, recipe: &Recipe, crafts: u32, picked: &[CraftIngredient], storage: Option<&[u8; RAW_ID_LEN]>) -> Option<Vec<Taken>> {
+    if storage.is_none() { return bag_stacks(gear,recipes,recipe,crafts,picked); }
+    let mut candidates: Vec<String> = gear.carried().into_iter().map(|i| i.item_id).collect();
+    for (item,id,_,_) in gear.stored_stacks() {
+        if storage==Some(&id) && !candidates.iter().any(|i| i.eq_ignore_ascii_case(&item)) { candidates.push(item); }
+    }
+    let mut takes: Vec<Taken> = Vec::new();
+    for ingredient in &recipe.ingredients {
+        let needed = ingredient.quantity.checked_mul(crafts)?;
+        let fits = |item: &&String| {
+            let reserved = takes.iter().filter(|(i,_,_)| i.eq_ignore_ascii_case(item)).fold(0u32, |n,(_,q,_)| n.saturating_add(*q));
+            recipes.fits(ingredient,item) && available(gear,item,storage).saturating_sub(reserved)>=needed
+        };
+        let chosen = candidates.iter().filter(fits).find(|i| picked.iter().any(|p| p.item==lowercase_crc32(i))).or_else(|| candidates.iter().find(fits))?;
+        takes.push((chosen.clone(),needed,matches!(ingredient.kind,IngredientKind::Category(_))));
+    }
+    Some(takes)
 }
 
 fn send_recipe_cooldowns(player: &mut Player, sent: LimitsSent) {
@@ -1422,6 +1484,41 @@ mod tests {
             .get::<Player>(entity)
             .and_then(|player| player.gear.as_ref())
             .map_or(0, |gear| gear.bag_count(item))
+    }
+
+    #[test]
+    fn azoth_rc41_local_storage_craft_and_remote_exclusion() {
+        let (mut world, entity) = at_the_smelter(2, COINS);
+        let local = crate::trading_post::settlement_storage(77);
+        let remote = crate::trading_post::settlement_storage(88);
+        let at = world.world.get::<Body>(entity).expect("body").motion.position();
+        let mut content = (*world.content).clone();
+        content.settlements = crate::trading_post::Settlements::of(vec![crate::trading_post::Settlement {id:77,x:at.x,y:at.y}]);
+        let ore = content.kits.item(ORE).expect("ore").clone();
+        world.content = Arc::new(content);
+        {
+            let mut player = world.world.get_mut::<Player>(entity).expect("player");
+            player.station_storage=Some(local);
+            player.station_storage_position=Some(at);
+            let gear=player.gear.as_mut().expect("gear");
+            assert!(gear.store_new(remote,&ore,100,(SYNC_CRAFT_USED,ItemReason::GmGive)));
+        }
+        let crc=lowercase_crc32(INGOT);
+        world.craft(entity,NUMBER,crc,1,1,&[],&CraftChoice::default(),NOW);
+        assert!(world.crafts.is_empty(),"remote storage is not used");
+        {
+            let mut player=world.world.get_mut::<Player>(entity).expect("player");
+            assert!(player.gear.as_mut().expect("gear").store_new(local,&ore,ORE_PER_CRAFT-2,(SYNC_CRAFT_USED,ItemReason::GmGive)));
+        }
+        world.craft(entity,NUMBER,crc,1,1,&[],&CraftChoice::default(),NOW);
+        assert_eq!(world.crafts.len(),1);
+        world.crafts_due(NOW+CRAFT_MS);
+        let player=world.world.get::<Player>(entity).expect("player");
+        let gear=player.gear.as_ref().expect("gear");
+        assert_eq!(gear.bag_count(ORE),0);
+        assert_eq!(gear.craft_storage_count(&local,ORE),0);
+        assert_eq!(gear.craft_storage_count(&remote,ORE),100);
+        assert_eq!(gear.bag_count(INGOT),1);
     }
 
     #[test]

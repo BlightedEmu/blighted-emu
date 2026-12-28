@@ -526,6 +526,9 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
             nw_content::town_stations::TownStations::default()
         }
     };
+    if config.level.eq_ignore_ascii_case("newworld_vitaeeterna") {
+        content.settlements.include_recovered_towns(&content.town_stations);
+    }
     content.encounter_roots =
         match nw_content::town_props::TownProps::load(&layout, nw_content::layout::ENCOUNTER_ROOTS)
         {

@@ -100,6 +100,7 @@ impl SimWorld {
     /// `now_ms`: the fall 3601, a rider's dismount, the fall 2071; a fall that takes the last
     /// health is a hit that runs the death.
     fn fall_hurts(&mut self, entity: Entity, number: u64, share: f64, now_ms: u64) {
+        if self.is_god(entity) { return; }
         let Some(connection) = self
             .world
             .get::<Player>(entity)

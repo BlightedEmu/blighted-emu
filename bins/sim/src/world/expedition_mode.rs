@@ -1229,6 +1229,9 @@ impl SimWorld {
     /// A player's gather of object `object` (a start object of an encounter or a gate of the
     /// level) ended: it ends the event tasks of its slice (module text).
     pub(super) fn expedition_object_used(&mut self, object: u64) {
+        if self.dungeon_gates.as_ref().is_some_and(|gates| gates.pressure_plate_pending(object)) {
+            return;
+        }
         let content = std::sync::Arc::clone(&self.content);
         let slice = if EncounterObjects::is_object(object) {
             self.encounter_objects.slice_of(object).map(str::to_owned)

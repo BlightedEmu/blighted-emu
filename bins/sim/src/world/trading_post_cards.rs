@@ -291,17 +291,17 @@ pub(super) fn stations() -> Vec<Station> {
                 y: post.y,
                 z: at.z(),
             };
-            let station = |gde_ref, members| Station {
+            let station = |gde_ref, members, name| Station {
                 gde_ref,
                 position,
                 station_type: String::new(),
-                name: Vec::new(),
+                name,
                 members,
             };
             let (post_ref, building_ref) = (gde_ref(index), gde_ref(TRADING_POSTS.len() + index));
             [
-                station(post_ref, members(post_ref, at, post)),
-                station(building_ref, building_members(building_ref, post.building)),
+                station(post_ref, members(post_ref, at, post), b"@TradingPostT5_MasterName".to_vec()),
+                station(building_ref, building_members(building_ref, post.building), Vec::new()),
             ]
         })
         .collect()
@@ -334,7 +334,7 @@ fn members(gde_ref: [u8; RAW_ID_LEN], at: WorldPosition, post: &Place) -> Vec<Bu
         member(
             component,
             MemberState::Interact(InteractState {
-                enabled: None,
+                enabled: Some(true),
                 has_interactors: Some(NO_INTERACTORS),
             }),
         )
@@ -439,8 +439,13 @@ mod tests {
         );
         assert_eq!(hex[4], "048f3b01030000000000000000");
         assert_eq!(hex[5], "058b22010101");
-        assert_eq!(hex[6], "06b22d010200000000");
-        assert_eq!(hex[7], "07b22d010200000000");
+        for (index, component) in [(6,6),(7,7)] {
+            let bytes=hex::decode(&hex[index]).expect("interact hex");
+            let (member,used)=BundleMember::read_from(&bytes).expect("interact state");
+            assert_eq!(used,bytes.len());
+            assert_eq!(member.component,component);
+            assert!(matches!(member.state, MemberState::Interact(InteractState { enabled: Some(true), has_interactors: Some(0) })));
+        }
     }
 
     #[test]

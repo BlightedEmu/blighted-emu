@@ -16,7 +16,7 @@
 use std::sync::Arc;
 
 use nw_content::town_stations::{TownStationSlot, TownStations, station_tier};
-use nw_messages::DYNAMIC_SLICE_SUB_ID;
+use nw_messages::{BundleMember, MemberState, DYNAMIC_SLICE_SUB_ID};
 use nw_world::collision::Body;
 use nw_world::collision_index::CollisionIndex;
 
@@ -36,6 +36,8 @@ const IDS_PER_SLOT: usize = 8;
 #[derive(Debug, Clone, Default)]
 pub(super) struct TownStationsShown {
     shown: Vec<Option<(u64, u8)>>,
+    /// Visual building companions, removed and replaced with their station.
+    buildings: Vec<Option<u64>>,
     /// The solids of each slot's shown slice.
     bodies: Vec<Vec<Body>>,
     /// The solids of all shown slices, as the players' ground has them.
@@ -45,7 +47,7 @@ pub(super) struct TownStationsShown {
 /// Two are equal when they show the same slices: the index only places their solids.
 impl PartialEq for TownStationsShown {
     fn eq(&self, other: &Self) -> bool {
-        self.shown == other.shown && self.bodies == other.bodies
+        self.shown == other.shown && self.buildings == other.buildings && self.bodies == other.bodies
     }
 }
 
@@ -62,6 +64,7 @@ impl TownStationsShown {
     ) {
         let slots = table.slots();
         self.shown.resize(slots.len(), None);
+        self.buildings.resize(slots.len(), None);
         self.bodies.resize(slots.len(), Vec::new());
         let mut changed = false;
         for (index, slot) in slots.iter().enumerate() {
@@ -74,6 +77,9 @@ impl TownStationsShown {
             if let Some((number, _)) = shown {
                 stations.remove_camp(number);
             }
+            if let Some(number) = self.buildings[index].take() {
+                stations.remove_camp(number);
+            }
             let station = town_station(table, index, slot, tier);
             self.bodies[index] = station
                 .as_ref()
@@ -83,12 +89,20 @@ impl TownStationsShown {
                     solids.bodies_of(slice.asset, DYNAMIC_SLICE_SUB_ID, [at.x, at.y, at.z])
                 })
                 .unwrap_or_default();
+            if station.is_some() {
+                if let Some((building, asset)) = town_building(table, index, slot, tier) {
+                    let at = building.position;
+                    self.bodies[index].extend(solids.bodies_of(asset, DYNAMIC_SLICE_SUB_ID, [at.x, at.y, at.z]));
+                    self.buildings[index] = Some(stations.place_camp(|_| building));
+                }
+            }
             self.shown[index] =
                 station.map(|station| (stations.place_camp(|_| station), station_type));
             changed = true;
         }
         if changed {
             self.solids = solids.index(self.bodies.concat());
+            tracing::info!(stations=self.shown.iter().flatten().count(), buildings=self.buildings.iter().flatten().count(), "Azoth RC4.1 town stations instantiated");
         }
     }
 }
@@ -140,6 +154,19 @@ fn town_station(
     )
 }
 
+/// The building is a separate position-only spawn group, as the retail town-props fixture.
+fn town_building(table: &TownStations, index: usize, slot: &TownStationSlot, tier: u8) -> Option<(Station, [u8; 16])> {
+    let slice = table.slice_of(slot, tier)?;
+    let model = slice.building.as_ref()?;
+    let asset = model.asset_id()?;
+    let (place, used) = BundleMember::read_from(&slot.place).ok()?;
+    if used != slot.place.len() || !matches!(&place.state, MemberState::Position(_)) || model.position_component == 0 { return None; }
+    let place = BundleMember { component: model.position_component, state: place.state }.encode().ok()?;
+    let id = index * IDS_PER_SLOT + usize::from(slice.tier);
+    let building = spawned_station(dynamic_ref(0x617a_6f74_6876_6973, id), asset, std::iter::once(place.as_slice()), String::new(), Vec::new())?;
+    Some((building, asset))
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -169,6 +196,21 @@ mod tests {
             ..PlayerContent::default()
         });
         world
+    }
+
+    #[test]
+    fn azoth_rc41_building_companion_replaced_with_tier() {
+        let text = TABLE.replace("\"members\":", "\"building\":{\"asset\":\"007cf140474555d9aa1af9a817fc5443\",\"position_component\":1},\"members\":");
+        let mut world = world();
+        world.content = Arc::new(PlayerContent { town_stations: TownStations::parse(&text).expect("table"), ..PlayerContent::default() });
+        world.tick_town_stations();
+        let old = world.town_stations.buildings[0].expect("visual");
+        assert_eq!(world.stations.members(old).expect("building members").len(), 2);
+        let table = Arc::clone(&world.content);
+        world.town_stations.sync(&table.town_stations, &mut world.stations, &table.slice_solids, |_,_| 1);
+        let new = world.town_stations.buildings[0].expect("new visual");
+        assert_ne!(old,new);
+        assert!(world.stations.members(old).is_none());
     }
 
     #[test]

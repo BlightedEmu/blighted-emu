@@ -90,7 +90,7 @@ mod dungeon_entrances;
 mod dungeon_script;
 pub mod economy;
 mod effect_areas;
-mod encounter;
+pub(crate) mod encounter;
 mod encounter_roots;
 mod events;
 mod expedition_mode;
@@ -986,6 +986,7 @@ struct Player {
     level_sent: Option<u32>,
     /// Whether its account has the game master rank: the sim takes its client's GM messages.
     game_master: bool,
+    azoth_god_session: bool,
     /// Whether its account is in probation: its client blocks global and trade chat.
     account_in_probation: bool,
     /// Its account.
@@ -999,6 +1000,8 @@ struct Player {
     /// The crafting station it uses and the interaction it opened it with, until that
     /// interaction ends.
     station: Option<String>,
+    station_storage: Option<[u8; nw_messages::wire::RAW_ID_LEN]>,
+    station_storage_position: Option<Position>,
     /// The interaction that opened [`Player::station`].
     station_interaction: Option<u64>,
     /// Its recipe cooldown counts ([`nw_content::recipe_cooldowns`]).
@@ -1305,6 +1308,8 @@ pub struct SimWorld {
     social_inputs: Vec<nw_bus::SocialInput>,
     /// The encounters of the running instance's level script.
     dungeon_run: Option<dungeon_script::DungeonRun>,
+    // Azoth RC5.3: remember initialization even if the level has no encounter script.
+    dungeon_script_identity: Option<(Uuid, bool)>,
     /// The gates of the running instance ([`gates`]).
     dungeon_gates: Option<gates::LevelGates>,
     /// The encounters of the open world, on the sim of its level.
@@ -1573,6 +1578,27 @@ struct Arrival {
     holds: nw_bus::StaffHolds,
 }
 
+/// Stable spawn ID tied to the original level plot ID, never to iteration order.
+fn azoth_house_ref(id: u64) -> [u8; nw_messages::wire::RAW_ID_LEN] {
+    crafting::dynamic_ref(0x617a_6f74_6868_6f75, id as usize)
+}
+
+#[derive(serde::Deserialize)]
+struct AzothHouseCard {
+    id: u64,
+    asset: String,
+    members: Vec<String>,
+}
+
+fn azoth_house_cards() -> std::collections::HashMap<u64, AzothHouseCard> {
+    let path = std::env::var_os("NW_HOUSING_CARDS").map(std::path::PathBuf::from).unwrap_or_else(|| std::path::PathBuf::from("local-data/housing-cards.json"));
+    let rows = std::fs::read(&path).ok().and_then(|bytes| serde_json::from_slice::<Vec<AzothHouseCard>>(&bytes).ok());
+    match rows {
+        Some(rows) => rows.into_iter().map(|r| (r.id, r)).collect(),
+        None => { tracing::warn!(?path, "housing cards unavailable"); std::collections::HashMap::new() }
+    }
+}
+
 impl SimWorld {
     /// An empty world of the sim `me` on the ground of `ground`, with the mobs of `combat`.
     pub fn new(
@@ -1593,6 +1619,27 @@ impl SimWorld {
             &content.claim_plots,
             &content.structure_costs,
         );
+        // Housing plots are dynamic assets; a level-only GDE card cannot spawn them.
+        if settings.level.folder == "newworld_vitaeeterna" {
+            let cards = azoth_house_cards();
+            let mut added = 0;
+            for plot in content.travel.plots() {
+                let Some(row) = cards.get(&plot.id) else { continue; };
+                let Ok(asset) = hex::decode(&row.asset) else { continue; };
+                let Ok(asset) = <[u8;16]>::try_from(asset.as_slice()) else { continue; };
+                let Ok(members) = row.members.iter().map(hex::decode).collect::<Result<Vec<_>, _>>() else { continue; };
+                let raw = azoth_house_ref(plot.id);
+                if stations.number_of(&raw).is_some() { continue; }
+                let Some(mut station) = town_props::spawned_station(raw, asset, members.iter().map(Vec::as_slice), String::new(), Vec::new()) else { continue; };
+                let [x,y,z] = plot.position;
+                if (station.position.x-x).hypot(station.position.y-y) > 0.1 || (station.position.z-z).abs() > 0.1 { continue; }
+                station.members.push(nw_messages::BundleMember { component: nw_messages::housing_plot_state::HOUSING_PLOT_COMPONENT,
+                    state: nw_messages::MemberState::HousingPlot(nw_messages::housing_plot_state::HousingPlotState { houses: Some(Vec::new()) }) });
+                stations.add_level_entity(station);
+                added += 1;
+            }
+            tracing::info!(added, plots=content.travel.plots().len(), "Azoth RC4.3 dynamic housing plot cards");
+        }
         stations.add_level(dungeon_entrances::stations(&content.entrance_entities));
         level_doors::add_to(&mut stations, &content.level_doors);
         level_boards::add_to(&mut stations, &content.war_boards, &content.town_boards);
@@ -1689,6 +1736,7 @@ impl SimWorld {
             raids: raids::SimRaids::default(),
             social_inputs: Vec::new(),
             dungeon_run: None,
+            dungeon_script_identity: None,
             dungeon_gates: None,
             world_events: None,
             schedule_openings: std::collections::HashMap::new(),
@@ -2073,6 +2121,18 @@ impl SimWorld {
             offer.handoffs,
             retry_at,
         );
+        // Only a staff-authorized sender can carry the explicit session flag.
+        if offer.game_master && offer.gm_invulnerable
+            && let Some(entity) = self.player_by_number(offer.entity)
+        {
+            if let Some(mut player) = self.world.get_mut::<Player>(entity) {
+                player.azoth_god_session = true;
+            }
+            if let Some(mut vitals) = self.world.get_mut::<Vitals>(entity) {
+                vitals.gm_invulnerable = true;
+            }
+            tracing::info!(player = offer.entity, "Azoth RC5.4 GM invulnerability restored after handoff");
+        }
         self.arena_arrived(offer.entity);
         self.transmog_arrived(offer.entity, false);
         if enters {
@@ -4393,6 +4453,7 @@ impl SimWorld {
             if repeat {
                 return;
             }
+            tracing::info!(player=number, kind=request.kind, target=?request.target, facet=request.target_entity, interaction=request.interaction, name=%String::from_utf8_lossy(name), "Azoth RC4.3 interaction dispatch");
             let tags = self
                 .content
                 .interact_tags
@@ -4441,7 +4502,7 @@ impl SimWorld {
                         && !self.capture_the_flag_interaction(entity, number, request, name)
                         && !self.open_mount_screen(entity, number, request, name)
                     {
-                        tracing::debug!(player = number, kind, "interaction of an unknown kind");
+                        tracing::info!(player = number, kind, "Azoth RC4.3 unhandled interaction kind");
                     }
                 }
             }
@@ -5658,12 +5719,15 @@ impl SimWorld {
                     afk: afk::AfkWatch::default(),
                     level_sent: None,
                     game_master: arrival.game_master,
+                    azoth_god_session: false,
                     account_in_probation: arrival.account_in_probation,
                     account: arrival.account,
                     entitlements: arrival.entitlements.clone(),
                     balances: arrival.balances.clone(),
                     entitlements_changed: false,
                     station: None,
+                    station_storage: None,
+                    station_storage_position: None,
                     station_interaction: None,
                     faction: arrival.progression.faction,
                     course: quick_course::PlayerCourse::default(),
@@ -7070,6 +7134,7 @@ fn handoff_offer(
         attribute_version: player.attributes.version(),
         fishing_sequence: player.fishing.next_sequence(),
         game_master: player.game_master,
+        gm_invulnerable: player.game_master && (player.azoth_god_session || vitals.gm_invulnerable),
         account_in_probation: player.account_in_probation,
         account: player.account,
         entitlements: player.entitlements.iter().cloned().collect(),

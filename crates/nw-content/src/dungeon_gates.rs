@@ -356,6 +356,30 @@ pub enum Trigger {
         /// The switch's name.
         switch: String,
     },
+    /// All named encounters have succeeded in this instance.
+    AllEncountersSucceeded {
+        /// Encounter names, each required.
+        encounters: Vec<String>,
+    },
+    /// The named pressure plates are occupied by distinct living players, after the prerequisites.
+    PressurePlates {
+        /// Names of the plates in the level's gate catalog.
+        plates: Vec<String>,
+        /// Encounters that must be completed first.
+        #[serde(default)]
+        after_encounters: Vec<String>,
+        /// Horizontal activation radius, in centimetres.
+        radius_cm: u32,
+        /// Vertical activation tolerance, in centimetres.
+        vertical_cm: u32,
+        /// A single authorized GM member may visit the plates one at a time.
+        #[serde(default)]
+        allow_solo_gm: bool,
+    },
+    /// An eligible pressure plate became occupied.
+    PlatePressed { plate: String },
+    /// An unsolved pressure plate ceased to be occupied.
+    PlateReleased { plate: String },
 }
 
 /// What a rule does to its gate.

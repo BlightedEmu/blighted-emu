@@ -4806,6 +4806,7 @@ mod tests {
                 attribute_version: 0,
                 fishing_sequence: 0,
                 game_master: false,
+                gm_invulnerable: false,
                 account_in_probation: false,
                 entitlements: Vec::new(),
                 balances: nw_bus::AccountBalances::default(),

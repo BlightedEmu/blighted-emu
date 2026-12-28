@@ -420,6 +420,8 @@ pub struct Mobs {
     gm: BTreeMap<u32, VitalsSpawn>,
     /// The design overrides of the GM mobs that have any, by spawn index.
     gm_ai: BTreeMap<u32, SpawnAi>,
+    /// Measured fallback combat profiles for explicitly supported GM spawns.
+    gm_paces: BTreeMap<u32, Personal>,
     /// The slice assets of the GM mobs shown with their own slice (an invasion's cow launcher
     /// grunt), by spawn index; the others show their vitals id's most seen look.
     gm_assets: BTreeMap<u32, [u8; ASSET_ID_LEN]>,
@@ -764,6 +766,7 @@ impl Mobs {
             personal: FxHashMap::default(),
             gm: BTreeMap::new(),
             gm_ai: BTreeMap::new(),
+            gm_paces: BTreeMap::new(),
             gm_assets: BTreeMap::new(),
             summoned: FxHashMap::default(),
             overrides: Arc::from([]),
@@ -927,7 +930,7 @@ impl Mobs {
                 }
                 Mind::Tree(Box::new(mind))
             });
-        Some(Mob {
+        let mut mob = Mob {
             position: at,
             health: Health::full(mob_max_health(
                 level.base_max_health,
@@ -949,7 +952,21 @@ impl Mobs {
             near_ms: 0,
             grounded: false,
             buried: false,
-        })
+        };
+        if let Some(pace) = self.gm_paces.get(&index).and_then(|entry| entry.pace) {
+            Self::apply_gm_pace(&mut mob, pace, at);
+        }
+        Some(mob)
+    }
+
+    /// Only called for a measured GM fallback, never for a functioning tree.
+    fn apply_gm_pace(mob: &mut Mob, pace: Pace, at: Position) {
+        mob.attack.factor = pace.attack_factor;
+        mob.mind = Mind::Chase(Box::new(ChaseBrain::new(at, pace.sight_m)));
+    }
+
+    fn paced(&self, index: u32) -> Option<&Personal> {
+        self.personal.get(&index).or_else(|| self.gm_paces.get(&index))
     }
 
     /// Spawns a personal mob of `spawn` for player `owner` at `now_ms`, held idle when `held`,
@@ -1016,11 +1033,29 @@ impl Mobs {
         if let Some(ai) = ai {
             self.gm_ai.insert(index, ai);
         }
-        let Some(mob) = self.make(index, &spawn, asset) else {
+        let Some(mut mob) = self.make(index, &spawn, asset) else {
             self.gm_ai.remove(&index);
             return None;
         };
         self.next_personal = index.checked_add(1)?;
+        // Start with a verified combat profile, not guessed capabilities.
+        if matches!(mob.mind, Mind::Still)
+            && !self.gm_ai.contains_key(&index)
+            && asset.is_none()
+            && spawn.vitals_id == 0x8869_82c9
+        {
+            let pace = crate::world::encounter::SAILOR_PACE;
+            let leash_m = self.leash_of(&spawn, asset);
+            Self::apply_gm_pace(&mut mob, pace, position_of(&spawn));
+            self.gm_paces.insert(index, Personal {
+                spawn: spawn.clone(), owner: 0, held: false, pace: Some(pace),
+                swing_gap_ms: pace.swing_gap_ms.0, frozen_until_ms: 0,
+                absorb_until_ms: 0, in_phase_two: false, asset, leash_m,
+            });
+            tracing::info!(mob = mob_entity(index), vitals = spawn.vitals_id, "azoth: measured GM chase fallback");
+        } else {
+            tracing::info!(mob = mob_entity(index), vitals = spawn.vitals_id, mind = if matches!(mob.mind, Mind::Tree(_)) { "tree" } else { "still" }, "azoth: GM spawn mind");
+        }
         if let Some(asset) = asset {
             self.gm_assets.insert(index, asset);
         }
@@ -1038,6 +1073,7 @@ impl Mobs {
         };
         self.gm_ai.remove(&index);
         self.gm_assets.remove(&index);
+        self.gm_paces.remove(&index);
         self.invulnerable.remove(&index);
         self.live.remove(&index);
         self.awake.remove(&index);
@@ -1168,9 +1204,10 @@ impl Mobs {
 
     /// Personal mob `entity` stands still and does nothing until `until_ms`.
     pub fn freeze(&mut self, entity: u64, until_ms: u64) {
-        if let Some(personal) = spawn_index(entity).and_then(|index| self.personal.get_mut(&index))
-        {
-            personal.frozen_until_ms = until_ms;
+        if let Some(index) = spawn_index(entity) {
+            if let Some(paced) = self.personal.get_mut(&index).or_else(|| self.gm_paces.get_mut(&index)) {
+                paced.frozen_until_ms = until_ms;
+            }
         }
     }
 
@@ -1178,14 +1215,14 @@ impl Mobs {
     /// damage window hits when it comes).
     pub fn hit_delay_ms(&self, entity: u64) -> u64 {
         spawn_index(entity)
-            .and_then(|index| self.personal.get(&index)?.pace)
+            .and_then(|index| self.paced(index)?.pace)
             .map_or(0, |pace| pace.hit_delay_ms)
     }
 
     /// The attack of mob `entity`, when it has a pace.
     pub fn attack(&self, entity: u64) -> Option<PaceAttack> {
         spawn_index(entity)
-            .and_then(|index| self.personal.get(&index)?.pace)
+            .and_then(|index| self.paced(index)?.pace)
             .map(|pace| pace.attack)
     }
 
@@ -1206,14 +1243,14 @@ impl Mobs {
     /// The body of mob `entity`: its pace's, else [`DEFAULT_MOB_CAPSULE`].
     pub fn capsule(&self, entity: u64) -> Capsule {
         spawn_index(entity)
-            .and_then(|index| self.personal.get(&index)?.pace)
+            .and_then(|index| self.paced(index)?.pace)
             .map_or(DEFAULT_MOB_CAPSULE, |pace| pace.capsule)
     }
 
     /// How the swing of mob `entity` reaches, when its pace says.
     pub fn reach(&self, entity: u64) -> Option<MobReach> {
         spawn_index(entity)
-            .and_then(|index| self.personal.get(&index)?.pace)
+            .and_then(|index| self.paced(index)?.pace)
             .and_then(|pace| pace.reach)
     }
 
@@ -1317,14 +1354,14 @@ impl Mobs {
     /// How far from paced mob `entity` its swing lands on a player: where its gait starts a
     /// swing, plus [`SWING_HIT_MARGIN_M`]; `None` for a mob without a pace.
     pub fn hit_reach_m(&self, entity: u64) -> Option<f32> {
-        let pace = self.personal.get(&spawn_index(entity)?)?.pace?;
+        let pace = self.paced(spawn_index(entity)?)?.pace?;
         Some(pace.gait.swing_start_m + SWING_HIT_MARGIN_M)
     }
 
     /// The item scale of the hits of mob `entity`: its pace's, else `default_scale`.
     pub fn hit_scale(&self, entity: u64, default_scale: f32) -> f32 {
         spawn_index(entity)
-            .and_then(|index| self.personal.get(&index)?.pace)
+            .and_then(|index| self.paced(index)?.pace)
             .map_or(default_scale, |pace| pace.hit_scale)
     }
 
@@ -1563,6 +1600,7 @@ impl Mobs {
                     || self
                         .personal
                         .get(index)
+                        .or_else(|| self.gm_paces.get(index))
                         .is_some_and(|personal| now_ms < personal.frozen_until_ms)
                 {
                     if let Mind::Chase(brain) = &mut mob.mind {
@@ -1664,6 +1702,11 @@ impl Mobs {
         self.share_aggro(&acquired, now_ms);
         for index in chasers {
             intents.extend(self.chase(index, &player_grid, wake_m, now_ms, ground));
+            if self.gm_paces.contains_key(&index)
+                && self.live.get(&index).is_some_and(|mob| mob.target().is_none() && mob.near_ms != now_ms)
+            {
+                self.sleep_if_alone(index, now_ms);
+            }
         }
         intents
     }
@@ -1758,6 +1801,10 @@ impl Mobs {
             };
             if let Some(mut mob) = self.make(index, &spawn, None) {
                 mob.awake = self.awake.contains(&index);
+                if let Some(paced) = self.gm_paces.get_mut(&index) {
+                    paced.swing_gap_ms = paced.pace.map_or(0, |pace| pace.swing_gap_ms.0);
+                    paced.frozen_until_ms = 0;
+                }
                 self.live.insert(index, mob);
                 self.respawned.push(mob_entity(index));
             }
@@ -1858,6 +1905,10 @@ impl Mobs {
                 mob = mob_entity(index),
                 "stranded mob made anew at its spawn"
             );
+            if let Some(paced) = self.gm_paces.get_mut(&index) {
+                paced.swing_gap_ms = paced.pace.map_or(0, |pace| pace.swing_gap_ms.0);
+                paced.frozen_until_ms = 0;
+            }
             self.live.insert(index, mob);
             self.awake.remove(&index);
             self.respawned.push(mob_entity(index));
@@ -1947,7 +1998,8 @@ impl Mobs {
         now_ms: u64,
         ground: &dyn Ground,
     ) -> Option<MobAttackIntent> {
-        let personal = self.personal.get(&index)?;
+        let gm = self.gm_paces.contains_key(&index);
+        let personal = self.personal.get(&index).or_else(|| self.gm_paces.get(&index))?;
         let pace = personal.pace?;
         let settings = ChaseSettings {
             leash_radius_m: personal.leash_m,
@@ -1961,12 +2013,15 @@ impl Mobs {
         let seen: Vec<Seen> = players
             .near(at)
             .filter(|(_, position)| position.horizontal_distance(at) <= wake_m)
-            .filter(|(entity, _)| !personal.held && personal.owner == *entity)
+            .filter(|(entity, _)| !personal.held && (gm || personal.owner == *entity))
             .map(|(entity, position)| Seen { entity, position })
             .collect();
         let Mind::Chase(brain) = &mut mob.mind else {
             return None;
         };
+        if gm && (!seen.is_empty() || brain.target().is_some()) {
+            mob.near_ms = now_ms;
+        }
         match brain.step(at, &seen, now_ms, &settings) {
             // A paced mob's feet follow the level's floor, as a tree mob's: the tutorial's decks
             // and ruins are in the level collision. Kept at its spawn floor's height, the second
@@ -1974,10 +2029,17 @@ impl Mobs {
             // arena's floor (live 2026-11-17; the deck under the player measured 89.39 here and
             // 89.39 in its own place).
             BrainAction::MoveTo(to) => {
-                mob.position = Position {
-                    z: height_after_move(ground, Position { z: at.z, ..to }),
-                    ..to
-                };
+                if gm {
+                    // Unlike the scripted arena, mainland terrain may obstruct a straight chase.
+                    if let Some(on_floor) = floor_line(ground, at, to, None) {
+                        mob.position = on_floor;
+                    }
+                } else {
+                    mob.position = Position {
+                        z: height_after_move(ground, Position { z: at.z, ..to }),
+                        ..to
+                    };
+                }
             }
             BrainAction::Home => {
                 mob.position = position_of(&personal.spawn);
@@ -2000,7 +2062,7 @@ impl Mobs {
                 let length_ms = mob_move.map_or(0, |picked: MobMove| picked.length_ms);
                 let gap =
                     length_ms + shortest + u64::from(self.dice.below(spread.saturating_add(1)));
-                if let Some(personal) = self.personal.get_mut(&index) {
+                if let Some(personal) = self.personal.get_mut(&index).or_else(|| self.gm_paces.get_mut(&index)) {
                     personal.swing_gap_ms = gap;
                 }
                 return Some(MobAttackIntent {
@@ -3423,6 +3485,25 @@ mod tests {
         assert!(!mobs.remove_gm(entity));
         assert_eq!(mobs.health(entity), None);
         assert!(mobs.gm_mobs().is_empty());
+    }
+
+    #[test]
+    fn azoth_gm_mariner_fallback_attacks_without_personal_ownership() {
+        const MARINER: &str = "Corrupted_Sailor_1H_Club_FTUE";
+        let mut combat = test_combat();
+        let mut source = crate::combat::test_support::test_source();
+        source.base_types.push((MARINER.to_owned(), nw_content::combat::MobType::PLAIN));
+        combat.data = Arc::new(CombatData::build(source, &nw_content::combat::CombatRows::default()).expect("rows"));
+        let mut mobs = Mobs::new(Vec::new().into(), &combat);
+        let entity = mobs.spawn_gm(spawn_at(SPAWN_X, MARINER, TEST_LEVEL), None, None).expect("spawn");
+        assert_eq!(mobs.owner(entity), None);
+        assert_eq!(mobs.hit_delay_ms(entity), 456);
+        assert!(mobs.attack(entity).is_some());
+        assert!(mobs.gm_paces.contains_key(&spawn_index(entity).unwrap()));
+        let hits = run(&mut mobs, &[player_at(SPAWN_X + 1.0)], 0, 12_000);
+        assert!(hits.iter().any(|(_, hit)| hit.mob == entity && hit.target == PLAYER), "GM Mariner attacks");
+        assert!(mobs.remove_gm(entity));
+        assert!(mobs.gm_paces.is_empty());
     }
 
     #[test]

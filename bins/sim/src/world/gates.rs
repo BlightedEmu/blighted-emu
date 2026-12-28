@@ -34,7 +34,7 @@
 //! ([`crate::asset_solids`]; level-collision note section 5.2): the bridges the players cross,
 //! the blockers and doors that stop them.
 
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 
 use nw_content::dungeon_gates::{
     Entry, Gate, GateAction, GateLevel, GateRule, LevelRules, TimelineRole, Trigger,
@@ -52,7 +52,8 @@ use super::dungeon_script::DungeonRun;
 use super::encounter_roots::{
     STATUS_IN_PROGRESS, STATUS_NOT_STARTED, STATUS_SUCCEEDED, card, place_member,
 };
-use super::{Player, SimWorld};
+use super::{Body as PlayerBody, Player, SimWorld};
+use super::attack::Vitals;
 use crate::asset_solids::{ShownSolids, SliceSolids};
 
 /// The namespace of the `GdeRef`s of gate entities ("gatesdor").
@@ -92,6 +93,11 @@ pub(super) enum ScriptEvent {
     SwitchUsed(String),
     /// A player began to use the switch of that gate name.
     SwitchStarted(String),
+    /// A pressure plate became active or inactive.
+    PlatePressed(String),
+    PlateReleased(String),
+    /// All plates of a configured puzzle were occupied.
+    PressurePlatesSatisfied(Vec<String>),
 }
 
 /// A change of the gate entities for the sim to send.
@@ -347,6 +353,9 @@ fn fires(trigger: &Trigger, event: &ScriptEvent) -> bool {
         ) => encounter == name && stage == stage_name,
         (Trigger::SwitchUsed { switch }, ScriptEvent::SwitchUsed(name))
         | (Trigger::SwitchStarted { switch }, ScriptEvent::SwitchStarted(name)) => switch == name,
+        (Trigger::PlatePressed { plate }, ScriptEvent::PlatePressed(name))
+        | (Trigger::PlateReleased { plate }, ScriptEvent::PlateReleased(name)) => plate == name,
+        (Trigger::PressurePlates { plates, .. }, ScriptEvent::PressurePlatesSatisfied(names)) => plates == names,
         _ => false,
     }
 }
@@ -371,6 +380,8 @@ pub(super) struct LevelGates {
     switches_used: Vec<String>,
     /// Switches whose use began since the last step.
     switches_started: Vec<String>,
+    /// Azoth RC5.3: instance-local progression, independent of entity replication.
+    progress: GateProgress,
     /// The encounter statuses of the last step.
     watch: EncounterWatch,
     /// The solids of the standing gates.
@@ -419,6 +430,7 @@ impl LevelGates {
             rules: all_rules,
             switches_used: Vec::new(),
             switches_started: Vec::new(),
+            progress: GateProgress::default(),
             watch: EncounterWatch::default(),
             solids: ShownSolids::default(),
         };
@@ -519,8 +531,15 @@ impl LevelGates {
         );
         let mut changes = Vec::new();
         for event in &events {
+            self.progress.observe(event);
             if let Some((switch, state)) = interact_change(event) {
                 for (index, live) in self.gates.iter_mut().enumerate() {
+                    let state = if matches!(event, ScriptEvent::SwitchUsed(_))
+                        && ((live.def.name == "TeleportPadExit" && live.def.slice.ends_with("/interactobject_dungeon_reekwater_teleporter.dynamicslice"))
+                            || (live.def.name == "TeleportPadTorsoBoss" && live.def.slice.ends_with("/reekwaterteleporter.dynamicslice")))
+                    {
+                        InteractState { enabled: Some(true), has_interactors: Some(0) }
+                    } else { state };
                     if live.def.name == switch
                         && let Some(members) = live.interact(state)
                     {
@@ -545,7 +564,7 @@ impl LevelGates {
                 }
             }
             for (index, rule) in &self.rules {
-                if !fires(&rule.when, event) {
+                if !self.progress.fires(&rule.when, event) {
                     continue;
                 }
                 let Some(live) = self.gates.get_mut(*index) else {
@@ -556,6 +575,7 @@ impl LevelGates {
                         if let Some(members) =
                             live.set(*state, Play::Named(timeline.as_deref()), now_ms)
                         {
+                            tracing::info!(gate = %live.def.name, state = *state, ?event, "Azoth RC5.3 gate transition");
                             live.closed_by = (*state == HEALTHY_GATHERABLE)
                                 .then(|| closing_encounter(&rule.when).map(str::to_owned))
                                 .flatten();
@@ -603,6 +623,127 @@ impl LevelGates {
             }
         }
         changes
+    }
+}
+
+/// Persistent puzzle state is scoped to the lifetime of one LevelGates, not the world.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct GateProgress {
+    succeeded: BTreeSet<String>,
+    solo_visited: BTreeSet<String>,
+    pressed: BTreeSet<String>,
+    solved: BTreeSet<Vec<String>>,
+}
+
+impl GateProgress {
+    fn observe(&mut self, event: &ScriptEvent) {
+        match event {
+            ScriptEvent::EncounterSucceeded(name) => { self.succeeded.insert(name.clone()); }
+            ScriptEvent::EncounterReset(name) => { self.succeeded.remove(name); }
+            _ => {}
+        }
+    }
+
+    fn ready(&self, encounters: &[String]) -> bool {
+        encounters.iter().all(|name| self.succeeded.contains(name))
+    }
+
+    fn fires(&self, trigger: &Trigger, event: &ScriptEvent) -> bool {
+        if let Trigger::AllEncountersSucceeded { encounters } = trigger {
+            return !encounters.is_empty() && self.ready(encounters)
+                && matches!(event, ScriptEvent::EncounterSucceeded(name) if encounters.contains(name));
+        }
+        fires(trigger, event)
+    }
+}
+
+/// Distinct-player matching prevents one overlapping body from solving several plates.
+fn distinct_occupants(choices: &[Vec<u64>], used: &mut BTreeSet<u64>) -> bool {
+    let Some((first, rest)) = choices.split_first() else { return true; };
+    for player in first {
+        if used.insert(*player) {
+            if distinct_occupants(rest, used) { return true; }
+            used.remove(player);
+        }
+    }
+    false
+}
+
+impl LevelGates {
+    /// Poll configured pressure plates using authoritative living player positions.
+    /// Once solved, the puzzle remains solved until the instance ends, including during a wipe.
+    fn pressure_events(&mut self, events: &[ScriptEvent], players: &[(u64, Position)], solo_gm: bool) -> Vec<ScriptEvent> {
+        for event in events { self.progress.observe(event); }
+        let mut active = BTreeSet::new();
+        let mut output = Vec::new();
+        for (_, rule) in &self.rules {
+            let Trigger::PressurePlates { plates, after_encounters, radius_cm, vertical_cm, allow_solo_gm } = &rule.when else { continue; };
+            if plates.is_empty() || plates.len() > 16 || *radius_cm == 0 || *vertical_cm == 0 { continue; }
+            if self.progress.solved.contains(plates) {
+                active.extend(plates.iter().cloned());
+                continue;
+            }
+            if !self.progress.ready(after_encounters) { continue; }
+            let mut choices = Vec::with_capacity(plates.len());
+            for name in plates {
+                let Some(gate) = self.gates.iter().find(|gate| gate.present && gate.def.name == *name) else {
+                    choices.push(Vec::new()); continue;
+                };
+                let at = gate.position();
+                let radius = *radius_cm as f32 / 100.0;
+                let vertical = *vertical_cm as f32 / 100.0;
+                let nearby: Vec<u64> = players.iter().filter(|(_, pos)| {
+                    at.horizontal_distance(*pos) <= radius && (at.z - pos.z).abs() <= vertical
+                }).map(|(id, _)| *id).collect();
+                if !nearby.is_empty() {
+                    active.insert(name.clone());
+                    if solo_gm && *allow_solo_gm { self.progress.solo_visited.insert(name.clone()); }
+                }
+                choices.push(nearby);
+            }
+            let sequential = solo_gm && *allow_solo_gm;
+            if sequential {
+                active.extend(plates.iter().filter(|name| self.progress.solo_visited.contains(*name)).cloned());
+            }
+            // Fast fail for insufficient players before attempting the distinct assignment.
+            let solved = if sequential {
+                plates.iter().all(|name| self.progress.solo_visited.contains(name))
+            } else {
+                players.len() >= plates.len() && choices.iter().all(|row| !row.is_empty())
+                    && distinct_occupants(&choices, &mut BTreeSet::new())
+            };
+            if solved {
+                self.progress.solved.insert(plates.clone());
+                active.extend(plates.iter().cloned());
+                tracing::info!(?plates, solo_gm = sequential, "Azoth RC5.3 pressure puzzle solved");
+                output.push(ScriptEvent::PressurePlatesSatisfied(plates.clone()));
+            }
+        }
+        // Report individual presses/releases only on a change, never every tick.
+        for name in active.difference(&self.progress.pressed) {
+            output.push(ScriptEvent::PlatePressed(name.clone()));
+        }
+        for name in self.progress.pressed.difference(&active) {
+            output.push(ScriptEvent::PlateReleased(name.clone()));
+        }
+        self.progress.pressed = active;
+        output
+    }
+
+    /// Raw gather events on an unsolved pressure plate must not prematurely finish its task.
+    pub(super) fn pressure_plate_pending(&self, number: u64) -> bool {
+        let Some(gate) = self.gates.iter().find(|gate| gate.number == Some(number)) else { return false; };
+        self.rules.iter().any(|(_, rule)| {
+            matches!(&rule.when, Trigger::PressurePlates { plates, .. }
+                if plates.contains(&gate.def.name) && !self.progress.solved.contains(plates))
+        })
+    }
+
+    fn puzzle_task_objects(&self, events: &[ScriptEvent]) -> Vec<u64> {
+        events.iter().filter_map(|event| {
+            let ScriptEvent::PressurePlatesSatisfied(plates) = event else { return None; };
+            self.gates.iter().find(|gate| plates.contains(&gate.def.name)).and_then(|gate| gate.number)
+        }).collect()
     }
 }
 
@@ -748,11 +889,86 @@ impl SimWorld {
         let Some(mut gates) = self.dungeon_gates.take() else {
             return;
         };
-        let events = gates.watch.events(run);
+        let mut events = gates.watch.events(run);
+        // Only levels which declare pressure puzzles incur the player query.
+        if gates.rules.iter().any(|(_, rule)| matches!(&rule.when, Trigger::PressurePlates { .. })) {
+            let mut query = self.world.query::<(&Player, &PlayerBody, &Vitals)>();
+            let players: Vec<_> = query.iter(&self.world)
+                .filter(|(_, _, vitals)| vitals.spawned && !vitals.health.is_dead())
+                .map(|(player, body, _)| (player.number, body.motion.position(), player.game_master))
+                .collect();
+            let solo = self.instance_run.as_ref().is_some_and(|run| run.single_member())
+                && players.len() == 1 && players[0].2;
+            let positions: Vec<_> = players.into_iter().map(|(number, at, _)| (number, at)).collect();
+            let pressure = gates.pressure_events(&events, &positions, solo);
+            events.extend(pressure);
+        }
+        let task_objects = gates.puzzle_task_objects(&events);
         let changes = gates.step(&events, now_ms);
         self.dungeon_gates = Some(gates);
         self.apply_gate_changes(changes);
         self.sync_gate_solids();
+        for object in task_objects { self.expedition_object_used(object); }
+    }
+
+    /// Author-approved completed-run exit portals. No departure before the real boss is defeated.
+    pub(super) fn azoth_completed_portal_exit(&mut self, run: &DungeonRun) {
+        if !run.completed() || !self.instance_sim { return; }
+        let Some(mode) = self.instance_run.as_ref().map(|r|r.game_mode()) else { return; };
+        let Some(gates) = self.dungeon_gates.as_ref() else { return; };
+        let positions: Vec<Position> = gates.gates.iter().filter(|live| {
+            if !live.present || live.state != Some(8) || live.end.is_some() { return false; }
+            let boss = match (mode, live.def.name.as_str()) {
+        ("DungeonAmrine", "PortalStoneArt") => Some("EncounterBoss"),
+        ("DungeonBrimstoneSands00", "GoliathsExitPortalStone") => Some("GoliathsEncounter"),
+        ("DungeonCutlassKeys00", "PortalStoneArt") => Some("EncounterSirenBoss"),
+        ("DungeonEdengrove00", "PortalStone_End") => Some("EncounterNaga"),
+        ("DungeonGreatCleave00", "DungeonExitArt") => Some("LothBoss"),
+        ("DungeonGreatCleave01", "DungeonExitArt") => Some("FireChampionEncounter"),
+        ("DungeonReekwater00", "PortalStone") => Some("EncounterBossTorso"),
+        ("DungeonRestlessShores01", "InteractPortalArt_00") => Some("EncounterBoss_00"),
+        ("DungeonShatterMtn00", "PortalStoneArt") => Some("EncounterThroneIsabella"),
+        ("DungeonShatteredObelisk", "PortalStoneArt") => Some("EncounterBoss"),
+        ("DungeonShatteredObelisk", "PortalStoneSimon") => Some("MutEncounterSimon"),
+                _ => None,
+            };
+            boss.and_then(|name|run.script().encounters.iter().position(|e|e.name == name)).is_some_and(|i|run.encounter_done(i))
+        }).map(|live|live.position()).collect();
+        if positions.is_empty() { return; }
+        let players: Vec<_> = {
+            let mut query = self.world.query::<(&Player, &PlayerBody, &Vitals)>();
+            query.iter(&self.world).filter(|(_,body,v)| v.spawned && !v.health.is_dead() && positions.iter().any(|at|body.motion.position().distance(*at) <= 2.5)).map(|(p,_,_)|p.number).collect()
+        };
+        for number in players {
+            if let Some(entity) = self.player_by_number(number) { self.exit_instance(entity); }
+        }
+    }
+
+    /// An explicitly authored dungeon teleporter, invoked only after a successful gather/interaction.
+    /// The interaction's own actor is moved; no automatic proximity loop or group-wide teleport.
+    pub(super) fn azoth_gate_travel(&mut self, number: u64, object: u64, now_ms: u64) {
+        if !self.instance_sim { return; }
+        let Some(mode)=self.instance_run.as_ref().map(|r|r.game_mode()) else { return; };
+        let Some(gates)=self.dungeon_gates.as_ref() else { return; };
+        let Some(source)=gates.gates.iter().find(|g|g.present && g.number==Some(object)) else { return; };
+        let target=match (mode,source.def.name.as_str()) {
+        ("DungeonReekwater00", "TeleportPadTorsoBoss") => Some("TeleportPadExit"),
+        ("DungeonReekwater00", "TeleportPadExit") => Some("TeleportPadTorsoBoss"),
+            _ => None,
+        };
+        let Some(target)=target else { return; };
+        let Some(dest)=gates.gates.iter().find(|g|g.present && g.def.name==target) else { return; };
+        let from=source.position();
+        let to=dest.position();
+        let Some(player)=self.player_by_number(number) else { return; };
+        let close=self.world.get::<PlayerBody>(player).is_some_and(|b| b.motion.position().distance(from) <= 6.0);
+        if !close || !self.world.get::<Vitals>(player).is_some_and(|v|v.spawned && !v.health.is_dead()) { return; }
+        let Some(floor)=self.ground.floor_at(to.x,to.y,to.z+1.0).filter(|z|z.is_finite() && *z <= to.z+1.0 && *z >= to.z-2.5) else {
+            tracing::warn!(player=number, target, "Azoth RC5.6.3 pad destination has no nearby floor");
+            return;
+        };
+        tracing::info!(player=number, target, "Azoth RC5.6.3 pad travel");
+        self.place_player(player,Position { z:floor, ..to },None,super::Placement::Stand,now_ms);
     }
 
     /// The slot key of the switch with `GdeRef` `gde_ref` within `reach_m` of `position`.
@@ -964,6 +1180,59 @@ mod tests {
             GateChange::Change { gate, members } if *gate == wanted => Some(members.as_slice()),
             _ => None,
         })
+    }
+
+    #[test]
+    fn azoth_rc53_requires_distinct_occupants() {
+        assert!(!distinct_occupants(&[vec![1], vec![1]], &mut BTreeSet::new()));
+        assert!(distinct_occupants(&[vec![1, 2], vec![1], vec![3]], &mut BTreeSet::new()));
+    }
+
+    #[test]
+    fn azoth_rc53_all_encounters_require_every_success() {
+        let mut p = GateProgress::default();
+        let trigger = Trigger::AllEncountersSucceeded { encounters: vec!["a".into(), "b".into()] };
+        let a = ScriptEvent::EncounterSucceeded("a".into());
+        let b = ScriptEvent::EncounterSucceeded("b".into());
+        p.observe(&a);
+        assert!(!p.fires(&trigger, &a));
+        p.observe(&b);
+        assert!(p.fires(&trigger, &b));
+        p.observe(&ScriptEvent::EncounterReset("a".into()));
+        assert!(!p.fires(&trigger, &b));
+    }
+
+    #[test]
+    fn azoth_rc53_pressure_puzzle_requires_prerequisite_and_all_plates() {
+        let mut level = level();
+        level.gates.extend([gate("PlateA", [10.0, 10.0, 20.0]), gate("PlateB", [20.0, 10.0, 20.0]), gate("PlateC", [30.0, 10.0, 20.0])]);
+        let plates = vec!["PlateA".to_owned(), "PlateB".to_owned(), "PlateC".to_owned()];
+        let rule = GateRule { when: Trigger::PressurePlates {
+            plates: plates.clone(), after_encounters: vec!["vestibule".into()], radius_cm: 200, vertical_cm: 150, allow_solo_gm: true,
+        }, then: set(DEPLETED_GATHERABLE, "Timeline_Open") };
+        let mut rules = rules();
+        rules.gates[0].rules = vec![rule];
+        let (mut gates, _) = LevelGates::new(&level, Some(&rules), NAMESPACE);
+        let p = |id, x, z| (id, Position { x, y: 10.0, z });
+        let a = p(1, 10.0, 20.0);
+        let b = p(2, 20.0, 20.0);
+        let c = p(3, 30.0, 20.0);
+        let solved = |events: &[ScriptEvent]| events.iter().any(|e| matches!(e, ScriptEvent::PressurePlatesSatisfied(_)));
+        assert!(!solved(&gates.pressure_events(&[], &[a,b,c], false)));
+        let success = ScriptEvent::EncounterSucceeded("vestibule".into());
+        assert!(!solved(&gates.pressure_events(&[success.clone()], &[a,b], false)));
+        assert!(!solved(&gates.pressure_events(&[], &[a,b,p(3,30.0,24.0)], false)));
+        let events = gates.pressure_events(&[], &[a,b,c], false);
+        assert!(solved(&events));
+        let changes = gates.step(&events, NOW);
+        assert_eq!(gatherable_of(change_of(&changes, 0).expect("opened")), Some(DEPLETED_GATHERABLE));
+        assert!(!solved(&gates.pressure_events(&[], &[], false)));
+        assert_eq!(gates.progress.pressed.len(), 3);
+        // A fresh instance starts unsolved; a solo GM can visit in any order.
+        let (mut solo, _) = LevelGates::new(&level, Some(&rules), NAMESPACE);
+        assert!(!solved(&solo.pressure_events(&[success], &[a], true)));
+        assert!(!solved(&solo.pressure_events(&[], &[p(1,20.0,20.0)], true)));
+        assert!(solved(&solo.pressure_events(&[], &[p(1,30.0,20.0)], true)));
     }
 
     #[test]

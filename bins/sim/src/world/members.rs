@@ -648,6 +648,27 @@ pub(super) fn mob_group(
     // change in the three groups after its card).
     if !carded && card.alc.is_some_and(|frame| frame.drawing) {
         group.members.extend(look.drawn.iter().cloned());
+    } else if carded && !dead && card.alc.is_some_and(|frame| frame.drawing) {
+        for draw in &look.drawn {
+            if let MemberState::Paperdoll(delta) = &draw.state {
+                if let Some(delta) = &delta.public {
+                    for member in &mut group.members {
+                        if member.component != draw.component { continue; }
+                        if let MemberState::Paperdoll(first) = &mut member.state {
+                            if first.owner.is_none() {
+                                if let Some(public) = &mut first.public {
+                                    if public.visible_slots.is_some() && public.visuals.is_some() {
+                                        if delta.sheathed.is_some() { public.sheathed = delta.sheathed.clone(); }
+                                        if delta.attached.is_some() { public.attached = delta.attached.clone(); }
+                                        if delta.active.is_some() { public.active = delta.active.clone(); }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
     // The position stays the last member.
     group.members.extend(position);

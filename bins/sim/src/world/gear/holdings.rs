@@ -909,6 +909,34 @@ impl Gear {
             .collect()
     }
 
+    /// Available unlocked ingredients in this settlement only.
+    pub(in crate::world) fn craft_storage_count(&self, storage: &[u8; RAW_ID_LEN], item: &str) -> u32 {
+        self.holdings.storages.get(storage).into_iter().flatten().flatten()
+            .filter(|s| !s.item.locked && s.item_id.eq_ignore_ascii_case(item))
+            .fold(0u32, |n, s| n.saturating_add(s.item.quantity))
+    }
+
+    /// Consume a prevalidated ingredient from local storage and record its persistent ledger change.
+    pub(in crate::world) fn take_craft_storage(&mut self, storage: &[u8; RAW_ID_LEN], item: &str, quantity: u32) -> bool {
+        if quantity == 0 { return true; }
+        if self.craft_storage_count(storage,item) < quantity { return false; }
+        let Some(slots) = self.holdings.storages.get_mut(storage) else { return false; };
+        let mut left = quantity;
+        for entry in slots.iter_mut() {
+            if left == 0 { break; }
+            let Some(stack) = entry.as_mut().filter(|s| !s.item.locked && s.item_id.eq_ignore_ascii_case(item)) else { continue; };
+            let used = left.min(stack.item.quantity);
+            stack.item.quantity -= used;
+            stack.reason = nw_messages::items::SYNC_CRAFT_USED;
+            left -= used;
+            if stack.item.quantity == 0 { *entry = None; }
+        }
+        debug_assert_eq!(left,0);
+        self.touched();
+        self.note_items(ItemReason::Craft,item,-i64::from(quantity));
+        true
+    }
+
     /// The total quantity of each item over every storage chest of the player, by item id.
     pub(in crate::world) fn stored_totals(&self) -> BTreeMap<String, u32> {
         let mut totals = BTreeMap::new();

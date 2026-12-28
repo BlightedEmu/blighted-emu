@@ -94,6 +94,8 @@ pub enum TownStationsError {
 struct TableFile {
     slots: Vec<SlotRow>,
     slices: Vec<SliceRow>,
+    #[serde(default)]
+    areas: Vec<TownArea>,
 }
 
 #[derive(Deserialize)]
@@ -112,6 +114,39 @@ struct SliceRow {
     alt: bool,
     asset: String,
     members: Vec<String>,
+    #[serde(default)]
+    building: Option<StationBuilding>,
+}
+
+/// Recovered building companion (client asset and position component).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct StationBuilding {
+    /// Asset id, as hex in network byte order.
+    pub asset: String,
+    /// Position component, verified from the building slice.
+    pub position_component: u64,
+}
+
+impl StationBuilding {
+    /// Decode the catalog asset id, rejecting invalid lengths and non-hex bytes.
+    pub fn asset_id(&self) -> Option<[u8; 16]> {
+        hex::decode(&self.asset).ok()?.try_into().ok()
+    }
+}
+
+/// Recovered settlement service area in integer centimetres.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct TownArea {
+    /// Territory of the recovered station slots.
+    pub territory: u16,
+    /// Settlement capital wire id.
+    pub wire_id: u64,
+    /// Capital east coordinate in centimetres.
+    pub x_cm: i32,
+    /// Capital north coordinate in centimetres.
+    pub y_cm: i32,
+    /// Service reach estimated from the recovered station layout.
+    pub reach_m: u32,
 }
 
 /// One station place of a settlement.
@@ -144,6 +179,8 @@ pub struct TownStationSlice {
     pub asset: [u8; ASSET_ID_LEN],
     /// The states of its components, each as the bytes of one bundle member.
     pub members: Vec<Vec<u8>>,
+    /// Separate visual building, absent in legacy tables.
+    pub building: Option<StationBuilding>,
 }
 
 /// The settlements' station slots and slices.
@@ -151,6 +188,7 @@ pub struct TownStationSlice {
 pub struct TownStations {
     slots: Vec<TownStationSlot>,
     slices: Vec<TownStationSlice>,
+    areas: Vec<TownArea>,
 }
 
 impl TownStations {
@@ -196,8 +234,11 @@ impl TownStations {
             .enumerate()
             .map(|(index, row)| slice(index, row))
             .collect::<Result<_, TownStationsError>>()?;
-        Ok(Self { slots, slices })
+        Ok(Self { slots, slices, areas: file.areas })
     }
+
+    /// The recovered service areas (empty in legacy tables).
+    pub fn areas(&self) -> &[TownArea] { &self.areas }
 
     /// The slots.
     pub fn slots(&self) -> &[TownStationSlot] {
@@ -253,6 +294,7 @@ fn slice(index: usize, row: &SliceRow) -> Result<TownStationSlice, TownStationsE
         name: row.name.clone(),
         alt: row.alt,
         asset,
+        building: row.building.clone(),
         members: row
             .members
             .iter()

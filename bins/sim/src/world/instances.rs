@@ -109,6 +109,8 @@ pub(super) struct ArenaPlayer {
     difficulty: Option<u8>,
     /// A request waits for the director.
     waiting: bool,
+    /// Explicit GM-only solo test reservation. Not persisted or inherited.
+    azoth_solo: bool,
     /// The instance it may enter.
     reservation: Option<Reservation>,
     /// The move into or out of an instance that waits for its handoff.
@@ -362,6 +364,11 @@ impl InstanceRun {
     /// Its game mode id.
     pub(super) fn game_mode(&self) -> &str {
         &self.game_mode
+    }
+
+    /// Solo GM puzzles are permitted only for a one-member instance roster.
+    pub(super) fn single_member(&self) -> bool {
+        self.members.len() == 1
     }
 
     /// The instance's id.
@@ -628,6 +635,35 @@ impl SimWorld {
         send_now(&mut self.combat_messages, &connection, &[answer]);
     }
 
+    /// Direct GM expedition test: no matchmaking or client entrance dependency.
+    pub(super) fn azoth_expedition(&mut self, entity: Entity, id: &str) -> Vec<String> {
+        if !self.world.get::<Player>(entity).is_some_and(|p| p.game_master) {
+            return vec!["GM only.".to_owned()];
+        }
+        if self.instance_sim || self.is_tutorial() {
+            return vec!["Return to the mainland first.".to_owned()];
+        }
+        if id.eq_ignore_ascii_case("list") {
+            let mut modes: Vec<_> = self.content.instances.modes().filter(|m| m.kind == InstanceKind::Expedition).map(|m| format!("{} ({})", m.id, m.map.map_name)).collect();
+            modes.sort();
+            return modes;
+        }
+        let Some(mode) = self.content.instances.by_id(id) else { return vec!["Unknown mode. Use !expedition list.".to_owned()]; };
+        if mode.kind != InstanceKind::Expedition { return vec!["Only normal expeditions supported by this test command.".to_owned()]; }
+        let crc = mode.crc;
+        if !self.may_activate(entity, mode, false) { return vec!["Entry level, achievement or item requirement not met.".to_owned()]; }
+        let Some(mut player) = self.world.get_mut::<Player>(entity) else { return Vec::new(); };
+        if player.social.group().is_some() || player.social.raid_id().is_some() || player.arena.waiting || player.arena.reservation.is_some() || player.arena.transfer.is_some() || player.frozen {
+            return vec!["Leave your group/raid and finish any active transfer first.".to_owned()];
+        }
+        player.arena.selected = Some(crc);
+        player.arena.difficulty = None;
+        player.arena.entrance = None;
+        player.arena.azoth_solo = true;
+        self.activate(entity, false);
+        vec![format!("Requested solo expedition {id}; director allocation and handoff must succeed.")]
+    }
+
     /// Asks the director for the instance of the selected game mode (5037 or interaction 72).
     fn activate(&mut self, entity: Entity, remote: bool) {
         let content = std::sync::Arc::clone(&self.content);
@@ -664,9 +700,11 @@ impl SimWorld {
             self.answer_activation(entity, number, refusal);
             return;
         }
+        let solo_test = player.arena.azoth_solo && player.game_master && mode.kind == InstanceKind::Expedition;
         if let Some(mut player) = self.world.get_mut::<Player>(entity) {
             player.arena.waiting = true;
         }
+        tracing::info!(player=number, mode=%mode.id, solo_test, min_group=if solo_test {1} else {mode.min_group}, "Azoth RC4.3 instance request");
         self.instance_requests.push((
             connection,
             InstanceRequest {
@@ -674,7 +712,7 @@ impl SimWorld {
                 level: mode.map.folder.clone(),
                 requester: character,
                 capacity: mode.capacity,
-                min_group: mode.min_group,
+                min_group: if solo_test { 1 } else { mode.min_group },
                 timeout_seconds: mode.timeout_seconds,
             },
         ));
@@ -708,6 +746,7 @@ impl SimWorld {
             return;
         };
         player.arena.waiting = false;
+        let solo_test = std::mem::take(&mut player.arena.azoth_solo);
         let number = player.number;
         let response = match reply {
             Ok(InstanceReply::Granted {
@@ -737,14 +776,19 @@ impl SimWorld {
                 }
                 ActivateResponse::Success
             }
-            Ok(InstanceReply::Refused { reason }) => response_of(reason),
+            Ok(InstanceReply::Refused { reason }) => { tracing::info!(player=number, ?reason, "Azoth RC4.3 instance refused"); response_of(reason) },
             Err(error) => {
                 tracing::warn!(player = number, %error, "no instance answer");
                 ActivateResponse::EntranceActivationFailure
             }
         };
+        let granted = matches!(&response, ActivateResponse::Success);
         self.answer_activation(entity, number, response);
         self.push_arena_change(entity);
+        if solo_test {
+            tracing::info!(player=number, granted, "Azoth RC4.3 solo expedition director response");
+            if granted { self.teleport_in(entity, self.last_now_ms); }
+        }
     }
 
     /// The match the director opened for player `entity`: it goes there at once (its client

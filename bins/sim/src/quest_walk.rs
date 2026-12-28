@@ -329,6 +329,34 @@ pub fn quest_guide(world_file: &WorldFile, tables: &Tables, content: &PlayerCont
                 .or_insert_with(|| format!("a step of quest {id}"));
         }
     }
+    // Retain every known state, including unsupported gates, to prevent inference bypass.
+    let blank = |v: &Option<String>| v.as_deref().is_none_or(|s| s.trim().is_empty() || s.trim().eq_ignore_ascii_case("None"));
+    let clean = |v: &Option<String>| v.clone().filter(|_| !blank(v));
+    let mut conversation_aliases: HashMap<String, Vec<(String, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<i64>, bool)>> = HashMap::new();
+    let mut state_rows = BTreeMap::<String, Vec<_>>::new();
+    for row in tables.conversation_state_data.iter().flat_map(|t| &t.rows) {
+        if let Some(id) = &row.conversation_state_id { state_rows.entry(id.to_lowercase()).or_default().push(row); }
+    }
+    for (state, rows) in &state_rows {
+        let mut names = Vec::new();
+        if let Some((stem, suffix)) = state.rsplit_once('_') {
+            if !stem.is_empty() && !suffix.is_empty() && suffix.bytes().all(|c| c.is_ascii_digit()) { names.push(stem.to_owned()); }
+        }
+        for npc in tables.npc_data.iter().flat_map(|t| &t.rows) {
+            if npc.conversation_state_id.values().any(|s| s.eq_ignore_ascii_case(state)) { names.push(npc.npc_id.to_lowercase()); }
+        }
+        // Keep unassociated known rows too, so a fallback cannot bypass them.
+        if names.is_empty() { names.push(String::new()); }
+        names.sort(); names.dedup();
+        for name in names {
+            let aliases = conversation_aliases.entry(name).or_default();
+            for row in rows {
+                let blocked = !blank(&row.required_faction_cooldown) || !blank(&row.required_progression);
+                let entry = (state.clone(), clean(&row.required_active_objective_id), clean(&row.required_active_task_id), clean(&row.required_achievement), clean(&row.required_completed_objective), clean(&row.required_faction), row.required_level, blocked);
+                if !aliases.contains(&entry) { aliases.push(entry); }
+            }
+        }
+    }
     let start = world_file
         .npcs
         .first()
@@ -338,6 +366,7 @@ pub fn quest_guide(world_file: &WorldFile, tables: &Tables, content: &PlayerCont
         territory_spots,
         givers,
         topic_npcs,
+        conversation_aliases,
         achievement_sources,
         success_events,
         all_spawns: world_file.vitals.clone(),

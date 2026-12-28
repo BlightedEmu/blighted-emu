@@ -614,14 +614,14 @@ impl SimWorld {
                 self.enter_plot(entity, number);
             }
             TravelClientMsg::ExitPlot { plot, .. } => self.exit_plot(entity, number, &plot),
-            TravelClientMsg::BuyHome { .. } => self.buy_home(entity, number),
+            TravelClientMsg::BuyHome { .. } => { tracing::info!(player=number, "Azoth RC4.3 BuyHome received"); self.buy_home(entity, number); },
             TravelClientMsg::AbandonHome { .. } => self.abandon_home(entity, number),
             TravelClientMsg::ResetCooldown { plot, .. } => {
                 self.reset_cooldown(entity, number, &plot)
             }
             TravelClientMsg::PayTaxes { plot, .. } => self.pay_taxes(entity, number, &plot),
             TravelClientMsg::TaxesDue { plot, .. } => self.taxes_due(entity, number, &plot),
-            TravelClientMsg::PlotInfo { .. } => self.plot_info(entity, number),
+            TravelClientMsg::PlotInfo { .. } => { tracing::info!(player=number, "Azoth RC4.3 PlotInfo received"); self.plot_info(entity, number); },
             TravelClientMsg::ResidentData { .. } => self.resident_data(entity, number),
             TravelClientMsg::PlaceItem {
                 item, placement, ..
@@ -1439,21 +1439,26 @@ impl SimWorld {
             }
             kind::OPEN_INN => self.send_travel(entity, &[accepted]),
             APPLY_ALL_RESOURCES_KIND => self.ask_camp_build(entity, number, request, now_ms),
-            kind::SET_SPAWN_POINT if !self.capital_in_reach(entity, request.target_entity) => {
-                tracing::info!(
-                    player = number,
-                    inn = request.target_entity,
-                    "inn check in from out of reach refused"
-                );
-                let refused = gather_answer(number, request, INTERACTION_REFUSED, name);
-                self.send_travel(entity, &[refused]);
-            }
             kind::SET_SPAWN_POINT => {
-                if let Some(mut player) = self.world.get_mut::<Player>(entity) {
-                    player.travel.saved.inn = Some(request.target_entity);
-                    player.travel.due.homes = true;
+                let inn = if self.capital_in_reach(entity, request.target_entity) {
+                    Some(request.target_entity)
+                } else {
+                    self.world.get::<Body>(entity).and_then(|body| {
+                        let p = body.motion.position();
+                        self.content.travel.nearby_known_inn([p.x,p.y,p.z], CAPITAL_USE_REACH_M)
+                    })
+                };
+                tracing::info!(player=number, requested=request.target_entity, resolved=?inn, "Azoth RC3 inn registration");
+                if let Some(inn) = inn {
+                    if let Some(mut player) = self.world.get_mut::<Player>(entity) {
+                        player.travel.saved.inn = Some(inn);
+                        player.travel.due.homes = true;
+                    }
+                    self.send_travel(entity, &[accepted]);
+                } else {
+                    let refused = gather_answer(number, request, INTERACTION_REFUSED, name);
+                    self.send_travel(entity, &[refused]);
                 }
-                self.send_travel(entity, &[accepted]);
             }
             kind::TELEPORTER => {
                 match self
@@ -1490,9 +1495,26 @@ impl SimWorld {
             // 5 to 10 ms after accepting each of 4 purchase screens (`house_purchase`,
             // `buy_house_in_corinth` twice, `Hive house plot`) and before the client's 3700.
             kind::HOUSING_PURCHASE => {
-                self.note_plot(entity, request.target);
-                self.send_travel(entity, &[accepted]);
-                self.plot_info(entity, number);
+                let valid = self.world.get::<Body>(entity).is_some_and(|body| {
+                    let at = body.motion.position();
+                    self.content.travel.plots().iter().any(|plot| {
+                        (super::azoth_house_ref(plot.id) == request.target || super::crafting::gde_ref_of(plot.id) == request.target)
+                        && (plot.position[0]-at.x).hypot(plot.position[1]-at.y) <= 30.0
+                        && (plot.position[2]-at.z).abs() <= 20.0
+                    })
+                });
+                tracing::info!(player=number, target=?request.target, valid, "Azoth RC4.3 housing purchase interaction");
+                if valid {
+                    self.note_plot(entity, request.target);
+                    if let Some(mut player) = self.world.get_mut::<Player>(entity) {
+                        player.extra_members.push(super::statics::interactor_target(request.target_entity));
+                    }
+                    self.send_travel(entity, &[accepted]);
+                    self.plot_info(entity, number);
+                } else {
+                    let refused = gather_answer(number, request, INTERACTION_REFUSED, name);
+                    self.send_travel(entity, &[refused]);
+                }
             }
             kind::HOUSING_ENTER => {
                 self.note_plot(entity, request.target);
@@ -1581,7 +1603,9 @@ impl SimWorld {
             tracing::info!(player = number, "home bought without a plot interaction");
             return false;
         };
-        let Some(plot) = rules.plot(id_of_raw(&plot_raw), [at.x, at.y, at.z]) else {
+        let Some(plot) = rules.plots().iter().find(|plot| (super::azoth_house_ref(plot.id) == plot_raw || super::crafting::gde_ref_of(plot.id) == plot_raw)
+            && (plot.position[0]-at.x).hypot(plot.position[1]-at.y) <= 30.0
+            && (plot.position[2]-at.z).abs() <= 20.0) else {
             tracing::info!(
                 player = number,
                 "home bought on a plot the level does not have"
@@ -1597,6 +1621,13 @@ impl SimWorld {
             .copied()
             .find(|territory| rules.is_territory(u32::from(*territory)))
             .unwrap_or_default();
+        let territory = self.content.settlements.nearest(plot.position[0], plot.position[1])
+                .and_then(|id| self.content.town_stations.areas().iter().find(|a| a.wire_id == id))
+                .map_or(territory, |a| a.territory);
+        if territory == 0 {
+            tracing::info!(player=number, plot=plot.id, "Azoth RC4.2 home refused: no plot territory");
+            return false;
+        }
         let owned = player.travel.saved.homes.len();
         let cost = rules.housing.cost(house_type, owned);
         let level = progression.level_of(player.experience);
@@ -1769,7 +1800,7 @@ impl SimWorld {
             let raw = player.travel.plot?;
             Some(match player.travel.home(&raw) {
                 Some(home) => (home_ref(home), decoration_points(&home.items, rules)),
-                None => (entity_ref(id_of_raw(&raw)), 0.0),
+                None => (PlotRef { id: raw, facet: id_of_raw(&raw), extra: 0 }, 0.0),
             })
         }) else {
             return;

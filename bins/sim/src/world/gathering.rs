@@ -1460,6 +1460,11 @@ impl SimWorld {
                 items,
             },
         );
+        if gather.mob.is_none() && !gather.water {
+            if let Some(object) = gather.object {
+                self.azoth_gate_travel(gather.number, object, now_ms);
+            }
+        }
     }
 
     /// The cyclic gatherables (variant id) and their states that player `entity` gathers with a

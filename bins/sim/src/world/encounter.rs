@@ -264,7 +264,7 @@ const ISLAND_HIT_SCALE: f32 = 0.5612;
 ///
 /// Gait (ship-mobs note, section 2.1): swings started at 0.89-1.81 m; runs only closed gaps of
 /// 4-12 m; nearer it walked (`WalkToTarget` max 1.25 m/s).
-const SAILOR_PACE: Pace = Pace {
+pub(crate) const SAILOR_PACE: Pace = Pace {
     attack_factor: 0.2968,
     swing_gap_ms: (2_500, 4_000),
     speed_mps: 5.5,

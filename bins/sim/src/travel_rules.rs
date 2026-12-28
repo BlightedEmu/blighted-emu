@@ -508,6 +508,21 @@ impl TravelRules {
         .with_teleporters(&level.teleporters);
         rules.camp_territories = camp_territories;
         rules.capital_rotations = by_capital_id(&level.capitals, |capital| capital.rotation);
+        if level.level.name == "newworld_vitaeeterna" {
+            // Recover only retail inn points independently present as level InnInteract landmarks.
+            // A synthetic stable ID is needed when the inn is not a capital in the client export.
+            let mut recovered = 0;
+            for inn in &crate::retail_home_points::INN_POINTS {
+                if rules.capitals.values().any(|p| distance(*p, inn.position) <= 0.01) { continue; }
+                if !level.landmarks.iter().any(|l| l.landmark_type == 21 && distance(l.position, inn.position) <= 0.1) { continue; }
+                let id = 0x415a_4900_0000_0003_u64 | (u64::from(lowercase_crc32(inn.name)) << 3);
+                if let std::collections::hash_map::Entry::Vacant(e) = rules.capitals.entry(id) {
+                    e.insert(inn.position);
+                    recovered += 1;
+                }
+            }
+            tracing::info!(recovered, "Azoth RC4.2 recovered inn landmarks");
+        }
         rules.territories = territories;
         rules.shrine_points = shrine_points(tables, &level.landmarks, &rules.capitals);
         rules = rules.with_towns();
@@ -586,6 +601,9 @@ impl TravelRules {
                 .map(|(plot, _)| plot)
         })
     }
+
+    /// Original level plots, whose IDs and house types were decoded from the level slices.
+    pub fn plots(&self) -> &[Plot] { &self.plots }
 
     /// The house type of index `index`.
     pub fn house_type(&self, index: usize) -> Option<&HouseType> {
@@ -771,10 +789,22 @@ impl TravelRules {
         self.capitals.get(&id).copied()
     }
 
+    /// A unique existing capital at a recorded retail inn position, within reach.
+    pub fn nearby_known_inn(&self, at: [f32; 3], reach: f32) -> Option<u64> {
+        let mut matches = self.capitals.iter().filter(|(_, p)| {
+            crate::retail_home_points::inn_name(**p).is_some() && distance(**p, at) <= reach
+        }).map(|(id, _)| *id);
+        let first = matches.next()?;
+        matches.next().is_none().then_some(first)
+    }
+
     /// Where an inn recall to the inn of capital `id` (its innkeeper) lands: in front of it
     /// ([`OBSERVED_INN_LANDING_FORWARD_M`]).
     pub fn inn_landing(&self, id: u64) -> Option<[f32; 3]> {
         let [x, y, z] = self.spawn_point(id)?;
+        if !self.capital_rotations.contains_key(&id) && crate::retail_home_points::inn_name([x,y,z]).is_some() {
+            return Some([x,y,z]);
+        }
         let rotation = self
             .capital_rotations
             .get(&id)

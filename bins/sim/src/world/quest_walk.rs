@@ -186,6 +186,8 @@ pub struct QuestGuide {
     pub givers: HashMap<String, Vec<String>>,
     /// The NPCs that hold each conversation topic, by the CRC-32 of the lowercase topic id.
     pub topic_npcs: HashMap<u32, Vec<String>>,
+    /// NPC to conversation-state aliases with optional exact objective and task requirements.
+    pub conversation_aliases: HashMap<String, Vec<(String, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<i64>, bool)>>,
     /// What gives each achievement (a quest's completion or a step's unlock), by lowercase id.
     pub achievement_sources: HashMap<String, String>,
     /// The success game events of the quests, lowercase: a quest's end fires its event.
@@ -207,6 +209,7 @@ impl Default for QuestGuide {
             territory_spots: HashMap::new(),
             givers: HashMap::new(),
             topic_npcs: HashMap::new(),
+            conversation_aliases: HashMap::new(),
             achievement_sources: HashMap::new(),
             success_events: std::collections::HashSet::new(),
             all_spawns: Vec::new(),
@@ -4426,6 +4429,7 @@ mod tests {
             territory_spots: HashMap::from([(CAMP_TERRITORY, at(CELL_M / 2.0 + 60.0))]),
             givers: HashMap::from([(GOOD.to_owned(), vec![NPC.to_owned()])]),
             topic_npcs: HashMap::new(),
+            conversation_aliases: HashMap::new(),
             achievement_sources: HashMap::new(),
             success_events: std::collections::HashSet::new(),
             all_spawns: Vec::new(),

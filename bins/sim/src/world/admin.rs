@@ -7,7 +7,6 @@ use crate::mob_ai::SpawnAi;
 use std::sync::Arc;
 
 use crate::mobs::ring;
-use bevy_ecs::component::Component;
 use nw_bus::{AdminAction, AdminCommand, AdminReply, ConnectionRef, Point};
 use nw_formats::objectstream::lowercase_crc32;
 use nw_world::records::VitalsSpawn;
@@ -30,10 +29,6 @@ const TELEPORT_FLOOR_BELOW_M: f32 = 2.0;
 
 /// The answer for a player whose character has no bag (no starter kit row for it).
 pub const NO_BAG: &str = "the player has no bag (its character has no starter kit)";
-
-/// A player that takes no damage (GM god mode).
-#[derive(Component, Debug, Clone, Copy)]
-pub(super) struct GodMode;
 
 impl SimWorld {
     /// Carries out `command` at `now_ms`. A target this sim does not own gives
@@ -156,7 +151,8 @@ impl SimWorld {
 
     /// True when the player with entity number `entity` takes no damage.
     pub(super) fn is_god(&self, entity: bevy_ecs::entity::Entity) -> bool {
-        self.world.get::<GodMode>(entity).is_some()
+        self.world.get::<Player>(entity).is_some_and(|player| player.azoth_god_session)
+            || self.world.get::<Vitals>(entity).is_some_and(|vitals| vitals.gm_invulnerable)
     }
 
     /// Moves the player with entity number `entity` to `to`. The next own state of the player
@@ -248,7 +244,12 @@ impl SimWorld {
             };
         };
         if self.is_god(target) {
-            self.world.entity_mut(target).remove::<GodMode>();
+            if let Some(mut player) = self.world.get_mut::<Player>(target) {
+                player.azoth_god_session = false;
+            }
+            if let Some(mut vitals) = self.world.get_mut::<Vitals>(target) {
+                vitals.gm_invulnerable = false;
+            }
             tracing::info!(player = entity, "GM kill: god mode is off");
         }
         match self.apply_hit(entity, entity, health, 0, now_ms) {
@@ -263,12 +264,14 @@ impl SimWorld {
         let Some(target) = self.player_by_number(entity) else {
             return AdminReply::NotMine;
         };
-        let mut player = self.world.entity_mut(target);
-        if on {
-            player.insert(GodMode);
-        } else {
-            player.remove::<GodMode>();
+        let Some(mut vitals) = self.world.get_mut::<Vitals>(target) else {
+            return AdminReply::Failed { reason: "the player has no vitals".to_owned() };
+        };
+        vitals.gm_invulnerable = on;
+        if let Some(mut player) = self.world.get_mut::<Player>(target) {
+            player.azoth_god_session = on;
         }
+        tracing::info!(player=entity, on, "Azoth RC5.4 GM invulnerability changed");
         AdminReply::Done
     }
 

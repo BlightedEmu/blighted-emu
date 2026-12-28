@@ -507,6 +507,9 @@ pub struct HandoffOffer {
     /// The account's staff holds, as in [`Admit::holds`].
     #[serde(default)]
     pub holds: StaffHolds,
+    /// Session-only GM invulnerability; old senders omit it and logins never grant it.
+    #[serde(default)]
+    pub gm_invulnerable: bool,
 }
 
 /// The auto-pin setting of a login: on until the client turns it off.
@@ -1965,6 +1968,7 @@ mod tests {
             attribute_version: 9,
             fishing_sequence: 4,
             game_master: true,
+            gm_invulnerable: true,
             account_in_probation: true,
             entitlements: vec!["Ent_Mount_MTX_1_wolf".to_owned()],
             balances: AccountBalances {

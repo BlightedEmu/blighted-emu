@@ -836,6 +836,7 @@ impl SimWorld {
 
     fn contract_call(&mut self, entity: Entity, call: ContractCall) {
         let now_ms = unix_ms();
+        tracing::info!(kind=?std::mem::discriminant(&call), "Azoth RC4.3 contract call received");
         match call {
             ContractCall::Search {
                 header,
@@ -970,18 +971,23 @@ impl SimWorld {
         let connection = player.connection.clone();
         let Some(outpost) = outpost else {
             self.economy.posts.remove(&number);
-            tracing::debug!(player = number, "trading post far from every settlement");
+            tracing::info!(player = number, "Azoth: trading post refused; no nearby settlement");
             let refusal = gather_answer(number, request, INTERACTION_REFUSED, &[]);
             send_now(&mut self.combat_messages, &connection, &[refusal]);
             return;
         };
         self.economy.posts.insert(number, outpost);
-        let mut answer = gather_answer(number, request, INTERACTION_ACCEPTED, name);
+        // Mirror the already-working station interaction's interactor target update.
+        if let Some(mut player) = self.world.get_mut::<Player>(entity) {
+            player.extra_members.push(super::statics::interactor_target(request.target_entity));
+        }
+        let reply_name = if name.is_empty() { b"@TradingPostT5_MasterName".as_slice() } else { name };
+        let mut answer = gather_answer(number, request, INTERACTION_ACCEPTED, reply_name);
         if let ServerMessage::InteractionValidated(validated) = &mut answer {
             validated.extra = TRADING_POST_ANSWER_EXTRA;
         }
         send_now(&mut self.combat_messages, &connection, &[answer]);
-        tracing::debug!(player = number, outpost, "trading post opened");
+        tracing::info!(player = number, outpost, "Azoth: trading post opened");
         let play = self.interaction_play(request.kind);
         self.play_interaction(entity, play);
     }

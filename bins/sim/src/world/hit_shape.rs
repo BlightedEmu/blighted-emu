@@ -19,7 +19,7 @@
 
 use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI, TAU};
 
-use nw_content::player_attacks::{Homing, ShapeKind};
+use nw_content::player_attacks::{Homing, MeleeShape, ShapeKind};
 use nw_formats::rigid::{
     Rigid, Vec3, ZERO, add, cross, dot, quat_about_z, quat_conjugate, rotate, scale, sub,
 };
@@ -154,17 +154,69 @@ impl SweptShape {
             at.y,
             at.z + (body.height_m - body.radius_m).max(body.radius_m),
         ];
-        let segment = |direction: Vec3| {
-            if dot(sub(high, low), direction) > 0.0 {
-                high
-            } else {
-                low
-            }
+        // Cheap conservative swept AABB bound, before support mapping. Covers both poses
+        // and their convex hull, including rotation and round radii.
+        let reach = match self.shape {
+            ShapeKind::Sphere { radius_m } => radius_m,
+            ShapeKind::Capsule { radius_m, half_height_m } => radius_m + half_height_m,
+            ShapeKind::Box { half_extents_m } => dot(half_extents_m, half_extents_m).sqrt(),
+            ShapeKind::Cylinder { radius_m, half_height_m } => radius_m.hypot(half_height_m),
         };
-        let distance =
-            gjk_distance(|direction| sub(self.support(direction), segment(scale(direction, -1.0))));
+        let margin = reach + body.radius_m;
+        if (0..3).any(|axis| {
+            let lo = self.from.translation[axis].min(self.to.translation[axis]);
+            let hi = self.from.translation[axis].max(self.to.translation[axis]);
+            lo > high[axis].max(low[axis]) + margin || hi < low[axis].min(high[axis]) - margin
+        }) { return false; }
+        let mut local = *self;
+        local.from.translation = sub(local.from.translation, low);
+        local.to.translation = sub(local.to.translation, low);
+        let high = sub(high, low);
+        let segment = |direction: Vec3| if dot(high, direction) > 0.0 { high } else { ZERO };
+        let distance = gjk_distance(|direction| sub(local.support(direction), segment(scale(direction, -1.0))));
         distance <= round_radius(self.shape) + body.radius_m
+
     }
+}
+
+/// Maximum duration of one convex sweep, in ms. Re-evaluate intermediate animation poses
+/// rather than connecting distant endpoints of an arc with a single straight hull.
+const AZOTH_SWEEP_STEP_MS: u64 = 5;
+
+/// Bounded damage-window subdivisions. Native animation keys are also sampled on either side
+/// of their fractional-ms time, so an intermediate turning point cannot be skipped wholesale.
+pub(super) fn azoth_sweep_segments(shape: &MeleeShape, from: u64, to: u64) -> Vec<(u64, u64)> {
+    if from > to { return Vec::new(); }
+    // A stale simulation must not replay minutes of attack time. Original strike windows
+    // are seconds long; if malformed content gives a larger span, retain the newest 10 s.
+    let from = from.max(to.saturating_sub(10_000));
+    if from == to { return vec![(from, to)]; }
+    let mut points: Vec<u64> = (from..to).step_by(AZOTH_SWEEP_STEP_MS as usize).collect();
+    points.push(to);
+    if shape.step_ms.is_finite() && shape.step_ms > 0.0 {
+        for k in 0..shape.poses.len() {
+            let key = k as f32 * shape.step_ms;
+            for t in [key.floor() as u64, key.ceil() as u64] {
+                let t = shape.window_ms[0].saturating_add(t);
+                if t > from && t < to { points.push(t); }
+            }
+        }
+    }
+    points.sort_unstable(); points.dedup();
+    points.windows(2).map(|w| (w[0], w[1])).collect()
+}
+
+/// Interpolate one authoritative root path. Reject large discontinuities (e.g. GM teleport)
+/// instead of turning them into a weapon sweep across the dungeon.
+pub(super) fn azoth_root_at(from: (Position, f32), to: (Position, f32), share: f32) -> (Position, f32) {
+    let (a, yaw_a) = from;
+    let (b, yaw_b) = to;
+    let dx = b.x-a.x; let dy = b.y-a.y; let dz = b.z-a.z;
+    if !dx.is_finite() || !dy.is_finite() || !dz.is_finite() || dx*dx+dy*dy+dz*dz > 64.0 {
+        return to;
+    }
+    let share = share.clamp(0.0, 1.0);
+    (Position { x: a.x+dx*share, y: a.y+dy*share, z: a.z+dz*share }, yaw_a+turn(yaw_a,yaw_b)*share)
 }
 
 /// Iterations of the distance search: far more than the few a hull of a few points needs.
@@ -319,14 +371,6 @@ fn heights_overlap(a: Position, a_body: Capsule, b: Position, b_body: Capsule) -
     b.z < a.z + a_body.height_m + STEP_SLACK_M && a.z < b.z + b_body.height_m + STEP_SLACK_M
 }
 
-/// Whether the capsule `a_body` standing at `a` and the capsule `b_body` standing at `b` overlap:
-/// within their radii on the ground plane, and in height. So near, a swing touches whatever the
-/// facing: the yaw toward the other body says nothing.
-pub(super) fn bodies_overlap(a: Position, a_body: Capsule, b: Position, b_body: Capsule) -> bool {
-    a.horizontal_distance(b) <= a_body.radius_m + b_body.radius_m
-        && heights_overlap(a, a_body, b, b_body)
-}
-
 impl Wedge {
     /// Whether a body of capsule `body` at `at` reaches into it: the body's edge is within the
     /// reach, the arc widens by the angle the body's radius takes at its distance, and the two
@@ -445,6 +489,31 @@ mod tests {
             from: pose,
             to: pose,
         }
+    }
+
+    #[test]
+    fn azoth_rc6_curved_sweep_samples_intermediate_contact() {
+        let shape = MeleeShape { window_ms: [0, 100], shape: ShapeKind::Sphere { radius_m: 0.1 },
+            step_ms: 50.0, poses: vec![Rigid::translation([-2.0, 0.0, 1.0]),
+                Rigid::translation([0.0, 2.0, 1.0]), Rigid::translation([2.0, 0.0, 1.0])],
+            damage_row: None, condition: None };
+        let frame = body_frame(ORIGIN, NORTH);
+        let sweep = |a, b| SweptShape { shape: shape.shape,
+            from: frame.then_local(&shape.pose_at(a).unwrap()), to: frame.then_local(&shape.pose_at(b).unwrap()) };
+        assert!(!sweep(0,100).touches(at(0.0,2.0), BODY));
+        assert!(azoth_sweep_segments(&shape,0,100).into_iter().any(|(a,b)| sweep(a,b).touches(at(0.0,2.0),BODY)));
+        assert!(!azoth_sweep_segments(&shape,0,100).into_iter().any(|(a,b)| sweep(a,b).touches(ORIGIN,BODY)),
+            "overlapping attacker body is not weapon contact");
+        assert_eq!(azoth_sweep_segments(&shape,50,50),vec![(50,50)]);
+        assert!(azoth_sweep_segments(&shape,70,60).is_empty());
+    }
+
+    #[test]
+    fn azoth_rc6_root_path_uses_actual_movement_and_rejects_teleport() {
+        let a = (ORIGIN, NORTH); let b = (at(2.0,0.0), NORTH);
+        assert_eq!(azoth_root_at(a,b,0.5).0,at(1.0,0.0));
+        let teleported = (at(100.0,0.0), NORTH);
+        assert_eq!(azoth_root_at(a,teleported,0.0),teleported);
     }
 
     #[test]

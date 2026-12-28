@@ -83,6 +83,9 @@ pub enum RespawnRefusal {
     /// no retail arena death respawned).
     #[error("the arena match stands the player up")]
     InArenaMatch,
+    /// The expedition has no usable entry position in the instance catalog.
+    #[error("no expedition respawn position")]
+    NoExpeditionSpawn,
 }
 
 impl RespawnRefusal {
@@ -93,6 +96,7 @@ impl RespawnRefusal {
             Self::NotDead => "not_dead",
             Self::TooSoon => "too_soon",
             Self::InArenaMatch => "in_arena_match",
+            Self::NoExpeditionSpawn => "no_expedition_spawn",
         }
     }
 }

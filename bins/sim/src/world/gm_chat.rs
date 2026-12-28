@@ -23,6 +23,343 @@ use super::anti_cheat::{ACCEPTED, NOT_READ, Suspect};
 use super::land_claims::{NO_SUCH_CLAIM, OwnerChange};
 use super::{Body, Player, SimWorld};
 
+
+// Azoth RC5.6.3: preserve script keys; expose useful names to GMs.
+fn azoth_encounter_label<'a>(mode: &str, raw: &'a str) -> &'a str {
+    match (mode, raw) {
+        ("DungeonAmrine", "EncounterEntrance") => "Entrance",
+        ("DungeonAmrine", "EncounterBridge") => "Grand Traverse",
+        ("DungeonAmrine", "EncounterVestibule") => "Vestibule",
+        ("DungeonAmrine", "EncounterChamber") => "Foreman Nakashima",
+        ("DungeonAmrine", "EncounterBoss") => "Simon Grey",
+        ("DungeonAmrine", "EncounterGrunt") => "Grunt",
+        ("DungeonBrimstoneSands00", "ScarabBossEncounter") => "Scarab Boss",
+        ("DungeonBrimstoneSands00", "ScarabGateEncounter") => "Scarab Gate",
+        ("DungeonBrimstoneSands00", "CrassusEncounter") => "General Crassus",
+        ("DungeonBrimstoneSands00", "CrassusGateEncounter") => "Crassus Gate",
+        ("DungeonBrimstoneSands00", "GoliathsEncounter") => "Anpu and Heru",
+        ("DungeonBrimstoneSands00", "GoliathsGateEncounter") => "Goliaths Gate",
+        ("DungeonBrimstoneSands00", "PlazaShaiEncounter") => "Plaza Shai",
+        ("DungeonCutlassKeys00", "EncounterSirenBoss") => "Nereid",
+        ("DungeonCutlassKeys00", "EncounterAdmiralBrute") => "Admiral Blackpowder",
+        ("DungeonCutlassKeys00", "EncounterDocksEntry") => "Docks Entry",
+        ("DungeonCutlassKeys00", "EncounterFuseTraps") => "Fuse Traps",
+        ("DungeonCutlassKeys00", "EncounterDocksExit") => "Docks Exit",
+        ("DungeonCutlassKeys00", "EncounterEntry") => "Entry",
+        ("DungeonCutlassKeys00", "EncounterTreasureGhost") => "Treasure Ghost",
+        ("DungeonCutlassKeys00", "EncounterBerserker") => "Berserker",
+        ("DungeonCutlassKeys00", "EncounterAlligators") => "Alligators",
+        ("DungeonCutlassKeys00", "EncounterShip") => "Ship",
+        ("DungeonCutlassKeys00", "EncounterPirateCove") => "Pirate Cove",
+        ("DungeonCutlassKeys00", "EncounterBigAlligator") => "Big Alligator",
+        ("DungeonCutlassKeys00", "EncounterGauntletEntry") => "Gauntlet Entry",
+        ("DungeonCutlassKeys00", "EncounterFireAgent") => "Fire Agent",
+        ("DungeonCutlassKeys00", "EncounterGauntletExit") => "Gauntlet Exit",
+        ("DungeonCutlassKeys00", "EncounterExplosivesRunner") => "Explosives Runner",
+        ("DungeonCutlassKeys00", "EncounterSpectators") => "Spectators",
+        ("DungeonEbonscale00", "EncounterCave") => "Cave",
+        ("DungeonEbonscale00", "EncounterBeach") => "Beach",
+        ("DungeonEbonscale00", "EncounterEmpress") => "Empress Zhou",
+        ("DungeonEbonscale00", "EncounterBarracks") => "Barracks",
+        ("DungeonEbonscale00", "EncounterCourtyard") => "Courtyard",
+        ("DungeonEbonscale00", "EncounterDock1") => "Dock 1",
+        ("DungeonEbonscale00", "EncounterDock2") => "Dock 2",
+        ("DungeonEbonscale00", "EncounterIsabella") => "Isabella",
+        ("DungeonEdengrove00", "EncounterBeast") => "Beast",
+        ("DungeonEdengrove00", "EncounterBogMonster") => "Bog Monster",
+        ("DungeonEdengrove00", "EncounterNaga") => "Blighted Greenskeeper",
+        ("DungeonEdengrove00", "Encounter_Arboretum2") => "Arboretum 2",
+        ("DungeonEdengrove00", "Encounter_Arboretum1") => "Arboretum 1",
+        ("DungeonEdengrove00", "Encounter_BlightedHallow") => "Blighted Hallow",
+        ("DungeonEdengrove00", "Encounter_BlightedHallow2") => "Blighted Hallow 2",
+        ("DungeonEdengrove00", "Encounter_Arboretum3") => "Arboretum 3",
+        ("DungeonEdengrove00", "Encounter_Greenhouse") => "Greenhouse",
+        ("DungeonEdengrove00", "Encounter_Fulgda") => "Fulgda",
+        ("DungeonFirstLight01", "Encounter_FirstBoss") => "Kurok",
+        ("DungeonFirstLight01", "EncounterChasm") => "Chasm",
+        ("DungeonFirstLight01", "EncounterChamber") => "Chamber",
+        ("DungeonFirstLight01", "EncounterApeAttack") => "Ape Attack",
+        ("DungeonFirstLight01", "Encounter_Hub2Return_Named") => "Hub 2Return Named",
+        ("DungeonFirstLight01", "Encounter_SecondBoss") => "Mahantaram",
+        ("DungeonFirstLight01", "Encounter_Orb_A6a") => "Orb A 6a",
+        ("DungeonFirstLight01", "Encounter_Orb_A2b") => "Orb A 2b",
+        ("DungeonFirstLight01", "Encounter_Orb_A6b") => "Orb A 6b",
+        ("DungeonFirstLight01", "Encounter_Orb_A2a") => "Orb A 2a",
+        ("DungeonFirstLight01", "Encounter_ArmoredDragon_Named") => "Armored Dragon Named",
+        ("DungeonFirstLight01", "Encounter_PressurePlates_02") => "Pressure Glyphs 6b",
+        ("DungeonFirstLight01", "Encounter_PressurePlates_01") => "Pressure Glyphs 2b",
+        ("DungeonFirstLight01", "Encounter_Gate_A6a") => "Gate A 6a",
+        ("DungeonFirstLight01", "Encounter_Gate_A6b") => "Gate A 6b",
+        ("DungeonGreatCleave00", "BridgeEncounter") => "Bridge",
+        ("DungeonGreatCleave00", "DoorEncounter") => "Door",
+        ("DungeonGreatCleave00", "LothBoss") => "Commander Loth",
+        ("DungeonGreatCleave00", "TrollBoss") => "Ice Golem",
+        ("DungeonGreatCleave00", "AmalgamEncounter") => "Amalgam",
+        ("DungeonGreatCleave00", "RothEncounter") => "Roth",
+        ("DungeonGreatCleave00", "MiloshEncounter") => "Milosh",
+        ("DungeonGreatCleave00", "PistonsEncounter") => "Pistons",
+        ("DungeonGreatCleave00", "IceWallEncounter") => "Ice Wall",
+        ("DungeonGreatCleave01", "HeelEncounter") => "Heel",
+        ("DungeonGreatCleave01", "FireChampionEncounter") => "Commander Marius",
+        ("DungeonGreatCleave01", "FireNagaEncounter") => "Ifrit",
+        ("DungeonGreatCleave01", "HeelEncounterFinal") => "Heel Encounter Final",
+        ("DungeonGreatCleave01", "SkarinEncounter") => "Skarin",
+        ("DungeonGreatCleave01", "GhostRushEncounter") => "Ghost Rush",
+        ("DungeonGreatCleave01", "GhostRushEncounter03") => "Ghost Rush Encounter 03",
+        ("DungeonGreatCleave01", "GhostRushEncounter02") => "Ghost Rush Encounter 02",
+        ("DungeonGreatCleave01", "GhostRushEncounter04") => "Ghost Rush Encounter 04",
+        ("DungeonGreatCleave01", "BishopEncounter") => "Bishop",
+        ("DungeonGreatCleave01", "MageEncounter") => "Mage",
+        ("DungeonReekwater00", "EncounterOstium01") => "Ostium 01",
+        ("DungeonReekwater00", "EncounterBossNaga") => "Cilla",
+        ("DungeonReekwater00", "EncounterBathHouse") => "Bathhouse",
+        ("DungeonReekwater00", "EncounterBossTorso") => "Chardis",
+        ("DungeonReekwater00", "EncounterBathHouse02") => "Bathhouse Wave 2",
+        ("DungeonReekwater00", "EncounterLastWalk01A") => "Last Walk 01A",
+        ("DungeonReekwater00", "EncounterTributarium03") => "Tributarium 03",
+        ("DungeonReekwater00", "EncounterTributarium02") => "Tributarium 02",
+        ("DungeonReekwater00", "EncounterOstium02") => "Ostium 02",
+        ("DungeonReekwater00", "EncounterLastWalk02A") => "Last Walk 02A",
+        ("DungeonReekwater00", "EncounterMiniBossMage") => "Ancient Mage Miniboss",
+        ("DungeonReekwater00", "EncounterWellDoor") => "Well Door",
+        ("DungeonReekwater00", "EncounterControlRoom02") => "Control Room 02",
+        ("DungeonReekwater00", "EncounterLastWalk02B") => "Last Walk 02B",
+        ("DungeonReekwater00", "EncounterLastWalk03B") => "Last Walk 03B",
+        ("DungeonReekwater00", "EncounterBathHouse03") => "Bathhouse Wave 3",
+        ("DungeonRestlessShores01", "EncounterPylon_00") => "Pylon 00",
+        ("DungeonRestlessShores01", "EncounterMiniboss_00") => "Archdeacon Azamela",
+        ("DungeonRestlessShores01", "EncounterCorruptedCore_00") => "Corrupted Core 00",
+        ("DungeonRestlessShores01", "EncounterDoor_02") => "Door 02",
+        ("DungeonRestlessShores01", "EncounterBoss_00") => "Commander Thorpe",
+        ("DungeonRestlessShores01", "EncounterDoor_03") => "Door 03",
+        ("DungeonRestlessShores01", "EncounterDoor_04b") => "Door 04b",
+        ("DungeonRestlessShores01", "EncounterDoor_04a") => "Door 04a",
+        ("DungeonRestlessShores01", "EncounterTendril_00") => "Tendril 00",
+        ("DungeonRestlessShores01", "EncounterOptionalNamed_00") => "Optional Named 00",
+        ("DungeonRestlessShores01", "EncounterObelisk_00") => "Obelisk 00",
+        ("DungeonRestlessShores01", "EncounterBear_00") => "Bear 00",
+        ("DungeonRestlessShores01", "EncounterCoreImpaler_01") => "Core Impaler 01",
+        ("DungeonRestlessShores01", "EncounterCoreSwarmers_01") => "Core Swarmers 01",
+        ("DungeonRestlessShores01", "EncounterCoreSwordsman_02") => "Core Swordsman 02",
+        ("DungeonRestlessShores01", "EncounterCoreHeavy_03") => "Core Heavy 03",
+        ("DungeonRestlessShores01", "EncounterCoreAcolyte_01") => "Core Acolyte 01",
+        ("DungeonRestlessShores01", "EncounterCoreBowman_01") => "Core Bowman 01",
+        ("DungeonRestlessShores01", "EncounterCoreHeavy_00") => "Core Heavy 00",
+        ("DungeonRestlessShores01", "EncounterCoreSwordsman_00") => "Core Swordsman 00",
+        ("DungeonRestlessShores01", "EncounterCoreHeavy_01") => "Core Heavy 01",
+        ("DungeonRestlessShores01", "EncounterCoreSwarmers_00") => "Core Swarmers 00",
+        ("DungeonRestlessShores01", "EncounterCoreAcolyte_00") => "Core Acolyte 00",
+        ("DungeonRestlessShores01", "EncounterCoreAxeman_00") => "Core Axeman 00",
+        ("DungeonRestlessShores01", "EncounterCoreAcolyte_02") => "Core Acolyte 02",
+        ("DungeonRestlessShores01", "EncounterCoreBowman_02") => "Core Bowman 02",
+        ("DungeonRestlessShores01", "EncounterCoreHeavy_02") => "Core Heavy 02",
+        ("DungeonRestlessShores01", "EncounterCoreBowman_00") => "Core Bowman 00",
+        ("DungeonRestlessShores01", "EncounterCoreSwarmers_02") => "Core Swarmers 02",
+        ("DungeonRestlessShores01", "EncounterCoreAxeman_01") => "Core Axeman 01",
+        ("DungeonRestlessShores01", "EncounterCoreAxeman_02") => "Core Axeman 02",
+        ("DungeonRestlessShores01", "EncounterCoreMine_01") => "Core Mine 01",
+        ("DungeonRestlessShores01", "EncounterCoreMine_03") => "Core Mine 03",
+        ("DungeonRestlessShores01", "EncounterCoreMine_02") => "Core Mine 02",
+        ("DungeonRestlessShores01", "EncounterCoreMine_00") => "Core Mine 00",
+        ("DungeonRestlessShores01", "EncounterCoreMine_04") => "Core Mine 04",
+        ("DungeonRestlessShores01", "EncounterCoreMine_05") => "Core Mine 05",
+        ("DungeonRestlessShores01", "EncounterTorches_4Swarmers_00") => "Torches 4Swarmers 00",
+        ("DungeonRestlessShores01", "EncounterTorches_ImpalerBowman_00") => "Torches Impaler Bowman 00",
+        ("DungeonRestlessShores01", "EncounterTorches_Pickaxe_01") => "Torches Pickaxe 01",
+        ("DungeonRestlessShores01", "EncounterTorches_AxeThrower_01") => "Torches Axe Thrower 01",
+        ("DungeonRestlessShores01", "EncounterTorches_AxeThrower_00") => "Torches Axe Thrower 00",
+        ("DungeonRestlessShores01", "EncounterTorches_Bowman_01") => "Torches Bowman 01",
+        ("DungeonRestlessShores01", "EncounterTorches_Hammer_00") => "Torches Hammer 00",
+        ("DungeonRestlessShores01", "EncounterTorches_Cleaver_00") => "Torches Cleaver 00",
+        ("DungeonRestlessShores01", "EncounterTorches_AxemanAcolyte_00") => "Torches Axeman Acolyte 00",
+        ("DungeonRestlessShores01", "EncounterTorches_SkinningKnife_00") => "Torches Skinning Knife 00",
+        ("DungeonRestlessShores01", "EncounterTorches_Bowman_00") => "Torches Bowman 00",
+        ("DungeonRestlessShores01", "EncounterTorches_Hammer_01") => "Torches Hammer 01",
+        ("DungeonRestlessShores01", "EncounterTorches_Pickaxe_00") => "Torches Pickaxe 00",
+        ("DungeonShatterMtn00", "EncounterEntryAmbush") => "Entry Ambush",
+        ("DungeonShatterMtn00", "EncounterGateMadness") => "Gate Madness",
+        ("DungeonShatterMtn00", "EncounterTowerAmbush") => "Tower Ambush",
+        ("DungeonShatterMtn00", "EncounterCorruptedSpriggan") => "Corrupted Spriggan",
+        ("DungeonShatterMtn00", "EncounterNaga") => "Neishatun",
+        ("DungeonShatterMtn00", "EncounterUnderpass") => "Underpass",
+        ("DungeonShatterMtn00", "EncounterOverpass") => "Overpass",
+        ("DungeonShatterMtn00", "EncounterCity") => "City",
+        ("DungeonShatterMtn00", "EncounterBasilicaHall") => "Basilica Hall",
+        ("DungeonShatterMtn00", "EncounterThroneIsabella") => "Isabella - Throne",
+        ("DungeonShatterMtn00", "EncounterBasilicaIsabella") => "Isabella - Basilica",
+        ("DungeonShatterMtn00", "EncounterBasilicaAlter") => "Basilica Alter",
+        ("DungeonShatterMtn00", "EncounterVoidTunnel") => "Void Tunnel",
+        ("DungeonShatterMtn00", "EncounterCorruptedMine") => "Corrupted Mine",
+        ("DungeonShatterMtn00", "EncounterCellar") => "Cellar",
+        ("DungeonShatteredObelisk", "EncounterCryptDoor") => "Crypt Door",
+        ("DungeonShatteredObelisk", "EncounterObeliskPlaza") => "Obelisk Plaza",
+        ("DungeonShatteredObelisk", "EncounterAmpitheaterDoor") => "Ampitheater Door",
+        ("DungeonShatteredObelisk", "EncounterArcaneWell") => "Arcane Well",
+        ("DungeonShatteredObelisk", "EncounterBoss") => "Greundgul",
+        ("DungeonShatteredObelisk", "EncounterObeliskMiniboss") => "Alectos",
+        ("DungeonShatteredObelisk", "EncounterHallEntryBridge") => "Hall Entry Bridge",
+        ("DungeonShatteredObelisk", "EncounterAncientShrine") => "Ancient Shrine",
+        ("DungeonShatteredObelisk", "EncounterObeliskStairs") => "Obelisk Stairs",
+        ("DungeonShatteredObelisk", "EncounterBacktrack03") => "Backtrack 03",
+        ("DungeonShatteredObelisk", "EncounterBacktrack04") => "Backtrack 04",
+        ("DungeonShatteredObelisk", "EncounterBacktrack01") => "Backtrack 01",
+        ("DungeonShatteredObelisk", "EncounterBacktrack02") => "Backtrack 02",
+        ("DungeonShatteredObelisk", "MutEncounterSimon") => "Simon Grey (Mutation)",
+        ("DungeonShatteredObelisk", "MutEncounterForeman") => "Foreman Nakashima (Mutation)",
+        ("DungeonShatteredObelisk", "MutEncounterExit") => "Mut Encounter Exit",
+        ("DungeonShatteredObelisk", "MutEncounterOptional") => "Mut Encounter Optional",
+        ("QuestAdiana", "EncounterBoss") => "Boss",
+        ("QuestApophis", "EncounterBoss") => "Boss",
+        ("QuestCaerDun", "EncounterBoss") => "Boss",
+        ("QuestDracula", "DraculaEnc") => "Dracula Enc",
+        ("QuestEmpressZhou", "Enc_Quest_Empress_Zhou") => "Enc Quest Empress Zhou",
+        ("QuestGawain", "EncounterBoss") => "Boss",
+        ("QuestGawain", "EncounterBossDaily") => "Boss Daily",
+        ("QuestHeartforge", "EncounterBoss") => "Boss",
+        ("QuestHeartforge", "EncounterBossDaily") => "Boss Daily",
+        ("QuestIsabella", "Enc_Quest_Isabella") => "Enc Quest Isabella",
+        ("QuestIsabella", "Enc_Quest_Isabella_Daily") => "Enc Quest Isabella Daily",
+        ("QuestLiang", "EncounterBoss") => "Boss",
+        ("QuestLiang", "EncounterBossDaily") => "Boss Daily",
+        ("QuestMammoth", "EncounterBoss") => "Boss",
+        ("QuestMammoth", "EncounterBossDaily") => "Boss Daily",
+        ("QuestMedea", "EncounterBoss") => "Boss",
+        ("QuestMedea", "EncounterBossDaily") => "Boss Daily",
+        ("QuestMedusa", "EncounterBoss") => "Boss",
+        ("QuestMedusa", "EncounterBossDaily") => "Boss Daily",
+        ("QuestMorgaine", "EncounterBoss") => "Boss",
+        ("QuestMorgaine", "EncounterBossDaily") => "Boss Daily",
+        ("QuestMotherwell", "EncounterBoss") => "Boss",
+        ("QuestNihilo", "EncounterBoss") => "Boss",
+        ("QuestSeraphim", "EncounterSeraphim01") => "Seraphim 01",
+        ("QuestSeraphim", "EncounterSeraphim03") => "Seraphim 03",
+        ("QuestSeraphim", "EncounterSeraphim02") => "Seraphim 02",
+        ("QuestSeraphim", "EncounterSeraphim04") => "Seraphim 04",
+        ("QuestVarlaam", "EncounterVarlaam") => "Varlaam",
+        ("QuestWolf", "SorrowthornEnc") => "Sorrowthorn Enc",
+        ("QuestYonas", "EncounterLeadup") => "Leadup",
+        ("QuestYonas", "EncounterBoss") => "Boss",
+        ("QuestYonas", "EncounterIsabella") => "Isabella",
+        ("RaidCutlassKeys00", "EncounterCh01Clearing") => "Ch 01Clearing",
+        ("RaidCutlassKeys00", "EncounterCh01Cave") => "Ch 01Cave",
+        ("RaidCutlassKeys00", "EncounterCh01Ambush") => "Ch 01Ambush",
+        ("RaidCutlassKeys00", "EncounterCh01Pillars") => "Ch 01Pillars",
+        ("RaidCutlassKeys00", "EncounterCh01Boss") => "Ch 01Boss",
+        ("RaidCutlassKeys00", "EncounterCh01PrePillars") => "Ch 01Pre Pillars",
+        ("RaidCutlassKeys00", "EncounterCh01Spiders02") => "Ch 01Spiders 02",
+        ("RaidCutlassKeys00", "EncounterCh01Spiders01") => "Ch 01Spiders 01",
+        ("RaidCutlassKeys00", "EncounterCh01Spiders03") => "Ch 01Spiders 03",
+        ("RaidCutlassKeys00", "EncounterCh01Ambient01") => "Ch 01Ambient 01",
+        ("RaidCutlassKeys00", "EncounterCh01Ambient02") => "Ch 01Ambient 02",
+        ("RaidCutlassKeys00", "EncounterCh01Ambient03") => "Ch 01Ambient 03",
+        ("RaidCutlassKeys00", "EncounterCh03Entry") => "Ch 03Entry",
+        ("RaidCutlassKeys00", "EncounterCh03Infection") => "Ch 03Infection",
+        ("RaidCutlassKeys00", "EncounterCh03SplitB01") => "Ch 03Split B 01",
+        ("RaidCutlassKeys00", "EncounterCh03SplitB02") => "Ch 03Split B 02",
+        ("RaidCutlassKeys00", "EncounterCh03SplitA02") => "Ch 03Split A 02",
+        ("RaidCutlassKeys00", "EncounterCh03SplitA01") => "Ch 03Split A 01",
+        ("RaidCutlassKeys00", "EncounterCh03Boss") => "Ch 03Boss",
+        ("RaidCutlassKeys00", "EncounterCh03Ambient01") => "Ch 03Ambient 01",
+        ("RaidCutlassKeys00", "EncounterCh03Ambient02") => "Ch 03Ambient 02",
+        ("RaidCutlassKeys00", "EncounterCh03Ambient03") => "Ch 03Ambient 03",
+        ("RaidCutlassKeys00", "EncounterCh03Ambient04") => "Ch 03Ambient 04",
+        ("RaidCutlassKeys00", "EncounterCh03Ambient05") => "Ch 03Ambient 05",
+        ("RaidCutlassKeys00", "EncounterCh03Ambient06") => "Ch 03Ambient 06",
+        ("RaidCutlassKeys00", "EncounterCh03Ambient07") => "Ch 03Ambient 07",
+        ("RaidCutlassKeys00", "EncounterCh02Typhon") => "Ch 02Typhon",
+        ("RaidCutlassKeys00", "EncounterCh02BathHouse") => "Ch 02Bath House",
+        ("RaidCutlassKeys00", "EncounterCh02Bridge") => "Ch 02Bridge",
+        ("RaidCutlassKeys00", "EncounterCh02BathNamed") => "Ch 02Bath Named",
+        ("RaidCutlassKeys00", "EncounterCh02Bath02") => "Ch 02Bath 02",
+        ("RaidCutlassKeys00", "EncounterCh02Spiders04") => "Ch 02Spiders 04",
+        ("RaidCutlassKeys00", "EncounterCh02Spiders03") => "Ch 02Spiders 03",
+        ("RaidCutlassKeys00", "EncounterCh02Spiders05") => "Ch 02Spiders 05",
+        ("RaidCutlassKeys00", "EncounterCh02Spiders02") => "Ch 02Spiders 02",
+        ("RaidCutlassKeys00", "EncounterCh02Spiders01") => "Ch 02Spiders 01",
+        ("RaidCutlassKeys00", "EncounterCh02Ambient01") => "Ch 02Ambient 01",
+        ("RaidMonarchsBluffs00", "EncounterCh01E1Crossroad") => "Ch 01E 1Crossroad",
+        ("RaidMonarchsBluffs00", "EncounterCh01E2Ambush") => "Ch 01E 2Ambush",
+        ("RaidMonarchsBluffs00", "EncounterCh01E3Elite") => "Ch 01E 3Elite",
+        ("RaidMonarchsBluffs00", "EncounterCh01Boss01") => "Ch 01Boss 01",
+        ("RaidMonarchsBluffs00", "EncounterCh01E3EliteAdds") => "Ch 01E 3Elite Adds",
+        ("RaidMonarchsBluffs00", "EncounterCh01E3EliteAdds2") => "Ch 01E 3Elite Adds 2",
+        ("RaidMonarchsBluffs00", "EncounterCh01E2Ambush2") => "Ch 01E 2Ambush 2",
+        ("RaidMonarchsBluffs00", "EncounterCh02E4Bridge") => "Ch 02E 4Bridge",
+        ("RaidMonarchsBluffs00", "EncounterCh02Boss02") => "Ch 02Boss 02",
+        ("RaidMonarchsBluffs00", "EncounterCh02E5Castle") => "Ch 02E 5Castle",
+        ("RaidMonarchsBluffs00", "EncounterCh02E4Bridge2") => "Ch 02E 4Bridge 2",
+        ("RaidMonarchsBluffs00", "EncounterCh02E5Castle2") => "Ch 02E 5Castle 2",
+        ("RaidMonarchsBluffs00", "EncounterCh02E5Castle3") => "Ch 02E 5Castle 3",
+        ("RaidMonarchsBluffs00", "EncounterCh03Boss03") => "Ch 03Boss 03",
+        ("RaidMonarchsBluffs00", "EncounterCh03E7HBridgeA") => "Ch 03E 7H Bridge A",
+        ("RaidMonarchsBluffs00", "EncounterCh03E8Elite") => "Ch 03E 8Elite",
+        ("RaidMonarchsBluffs00", "EncounterCh03E7HBridgeB") => "Ch 03E 7H Bridge B",
+        ("RaidMonarchsBluffs00", "DefenceSpawn_Under03") => "Defence Spawn Under 03",
+        ("RaidMonarchsBluffs00", "DefenceSpawn_Under01") => "Defence Spawn Under 01",
+        ("RaidMonarchsBluffs00", "DefenceSpawn_Upper03") => "Defence Spawn Upper 03",
+        ("RaidMonarchsBluffs00", "DefenceSpawn_Upper02") => "Defence Spawn Upper 02",
+        ("RaidMonarchsBluffs00", "DefenceSpawn_Upper05") => "Defence Spawn Upper 05",
+        ("RaidMonarchsBluffs00", "DefenceSpawn_Upper04") => "Defence Spawn Upper 04",
+        ("RaidMonarchsBluffs00", "DefenceSpawn_Upper01") => "Defence Spawn Upper 01",
+        ("RaidMonarchsBluffs00", "AttackRelic1") => "Attack Relic 1",
+        ("RaidMonarchsBluffs00", "AttackRelic2") => "Attack Relic 2",
+        ("RaidMonarchsBluffs00", "AttackRelic4") => "Attack Relic 4",
+        ("RaidMonarchsBluffs00", "AttackRelic3") => "Attack Relic 3",
+        ("TrialBrimstoneSandworm", "Sandworm") => "Sandworm",
+        ("TrialBrimstoneSandworm", "SandwormIntro") => "Sandworm Intro",
+        ("TrialSeason01", "EncounterBoss") => "Boss",
+        ("TrialSeason01", "EncounterMiniBoss") => "Mini Boss",
+        ("TrialSeason01", "EncounterFodder01") => "Fodder 01",
+        ("TrialSeason01", "EncounterFodder02") => "Fodder 02",
+        ("TrialSeason01", "EncounterFodder03") => "Fodder 03",
+        ("TrialSeason01", "EncounterBossIntro") => "Boss Intro",
+        ("TrialSeason02Q12", "EncounterBoss") => "Boss",
+        ("TrialSeason02Q12", "EncounterBossIntro") => "Boss Intro",
+        ("TrialSeason02Q12", "EncounterFodder01") => "Fodder 01",
+        ("TrialSeason02Q12", "EncounterFodder02") => "Fodder 02",
+        ("TrialSeason02Q12", "EncounterBossDaily") => "Boss Daily",
+        ("TrialSeason02Q13", "Enc_Quest_Season_02_Malek") => "Enc Quest Season 02 Malek",
+        ("TrialSeason02Q13", "Enc_Quest_Season_02_Malek_Daily") => "Enc Quest Season 02 Malek Daily",
+        ("TrialSeason04", "EncounterBoss") => "Boss",
+        ("TrialSeason04", "EncounterFodder02") => "Fodder 02",
+        ("TrialSeason04", "EncounterMiniBoss") => "Mini Boss",
+        ("TrialSeason04", "EncounterFodder03") => "Fodder 03",
+        ("TrialSeason04", "EncounterFodder01") => "Fodder 01",
+        ("TrialSeason04Q02", "Enc_Quest_Season_04_Daichi") => "Enc Quest Season 04 Daichi",
+        ("TrialSeason04Q02", "Enc_Quest_Season_04_Daichi_Daily") => "Enc Quest Season 04 Daichi Daily",
+        ("TrialSeason04Q05", "EncounterFodder02") => "Fodder 02",
+        ("TrialSeason04Q05", "EncounterFodder03") => "Fodder 03",
+        ("TrialSeason04Q05", "EncounterBoss") => "Boss",
+        ("TrialSeason04Q05", "EncounterMiniBoss") => "Mini Boss",
+        ("TrialSeason04Q05", "EncounterFodder01") => "Fodder 01",
+        ("TrialSeason04Q05", "EncounterFodder04") => "Fodder 04",
+        ("TrialSeason04Q05", "EncounterBossDaily") => "Boss Daily",
+        ("TrialSeason04Q06", "Enc_Quest_Season_04_Mordred") => "Enc Quest Season 04 Mordred",
+        ("TrialSeason04Q06", "Enc_Quest_Season_04_Mordred_Daily") => "Enc Quest Season 04 Mordred Daily",
+        _ => raw,
+    }
+}
+fn azoth_encounter_key(s: &str) -> String {
+    s.chars().filter(|c| c.is_ascii_alphanumeric()).map(|c| c.to_ascii_lowercase()).collect()
+}
+fn azoth_encounter_destination(mode: &str, raw: &str) -> Option<[f32; 3]> {
+    match (mode, raw) {
+        ("DungeonCutlassKeys00", "EncounterSirenBoss") => Some([304.9995700_f32, 804.0000600_f32, 161.0000000_f32]),
+        ("DungeonEdengrove00", "EncounterNaga") => Some([477.4419000_f32, 1138.8672000_f32, 151.3577400_f32]),
+        ("DungeonFirstLight01", "Encounter_FirstBoss") => Some([621.1355600_f32, 839.5016500_f32, 257.6279300_f32]),
+        ("DungeonFirstLight01", "Encounter_SecondBoss") => Some([924.0580400_f32, 688.9809600_f32, 257.5214200_f32]),
+        ("DungeonGreatCleave01", "FireChampionEncounter") => Some([878.0000000_f32, 534.4689300_f32, 218.0000000_f32]),
+        ("DungeonGreatCleave01", "FireNagaEncounter") => Some([800.4053000_f32, 579.5080000_f32, 222.0000000_f32]),
+        ("DungeonReekwater00", "EncounterBossNaga") => Some([719.8409000_f32, 678.4211400_f32, 192.2222900_f32]),
+        ("DungeonReekwater00", "EncounterBossTorso") => Some([914.8265000_f32, 801.5850000_f32, 198.0353500_f32]),
+        ("DungeonReekwater00", "EncounterWellDoor") => Some([816.5027000_f32, 765.7852000_f32, 199.4285700_f32]),
+        ("DungeonShatterMtn00", "EncounterNaga") => Some([659.7565300_f32, 686.1971400_f32, 147.1808600_f32]),
+        ("DungeonShatteredObelisk", "EncounterBoss") => Some([375.0000000_f32, 575.9999000_f32, 335.0000300_f32]),
+        ("DungeonShatteredObelisk", "EncounterObeliskMiniboss") => Some([587.0535000_f32, 572.3344000_f32, 331.9326000_f32]),
+        _ => None,
+    }
+}
+
 /// The first character of a GM chat command.
 pub const GM_COMMAND_PREFIX: char = '!';
 /// A game master chat command that takes this long is logged: it ran for more than one tick.
@@ -109,7 +446,7 @@ struct Verb {
 }
 
 /// Every command, in the order of `!help`.
-const VERBS: [Verb; 34] = [
+const VERBS: [Verb; 51] = [
     Verb {
         name: "help",
         usage: "!help",
@@ -183,13 +520,49 @@ const VERBS: [Verb; 34] = [
             let (words, target) = target(words, 2)?;
             let mastery =
                 (!words[0].eq_ignore_ascii_case(EVERY_MASTERY)).then(|| words[0].to_owned());
-            let rank = number::<u16>(words[1])?.checked_sub(1)?;
+            let rank = if words[1].eq_ignore_ascii_case("max") { u16::MAX } else { number::<u16>(words[1])?.checked_sub(1)? };
             Some(Command::Change {
                 target,
                 change: Change::MasteryRank { mastery, rank },
             })
         },
     },
+    Verb { name: "maxall", usage: "!maxall [player]", read: |words| {
+        let (_words, target) = target(words, 0)?;
+        (true).then(|| Command::Change { target, change: Change::MasteryRank { mastery: Some("__azoth_maxall".to_owned()), rank: u16::MAX } })
+    } },
+    Verb { name: "skills", usage: "!skills max [player]", read: |words| {
+        let (words, target) = target(words, 1)?;
+        (words[0].eq_ignore_ascii_case("max")).then(|| Command::Change { target, change: Change::MasteryRank { mastery: Some("__azoth_skills".to_owned()), rank: u16::MAX } })
+    } },
+    Verb { name: "standing", usage: "!standing all max [player]", read: |words| {
+        let (words, target) = target(words, 2)?;
+        (words[0].eq_ignore_ascii_case("all") && words[1].eq_ignore_ascii_case("max")).then(|| Command::Change { target, change: Change::MasteryRank { mastery: Some("__azoth_standing".to_owned()), rank: u16::MAX } })
+    } },
+    Verb { name: "reputation", usage: "!reputation max [player]", read: |words| {
+        let (words, target) = target(words, 1)?;
+        (words[0].eq_ignore_ascii_case("max")).then(|| Command::Change { target, change: Change::MasteryRank { mastery: Some("__azoth_reputation".to_owned()), rank: u16::MAX } })
+    } },
+    Verb { name: "tokens", usage: "!tokens max [player]", read: |words| {
+        let (words, target) = target(words, 1)?;
+        (words[0].eq_ignore_ascii_case("max")).then(|| Command::Change { target, change: Change::MasteryRank { mastery: Some("__azoth_tokens".to_owned()), rank: u16::MAX } })
+    } },
+    Verb { name: "skill", usage: "!skill <progression id> <rank|max> [player]", read: |words| {
+        let (words, target) = target(words, 2)?;
+        let rank = if words[1].eq_ignore_ascii_case("max") { u16::MAX } else { number::<u16>(words[1])?.checked_sub(1)? };
+        Some(Command::Change { target, change: Change::MasteryRank { mastery: Some(words[0].to_owned()), rank } })
+    } },
+    Verb { name: "goto", usage: "!goto <place name>", read: |words| (!words.is_empty()).then(|| Command::AzothGoto { name: words.join(" ") }) },
+    Verb { name: "setplace", usage: "!setplace <new place name>", read: |words| (!words.is_empty()).then(|| Command::AzothSetPlace { name: words.join(" ") }) },
+    Verb { name: "killspawned", usage: "!killspawned", read: |words| words.is_empty().then_some(Command::AzothKillMobs { radius: None }) },
+    Verb { name: "killnearby", usage: "!killnearby <1-50 meters> (GM-spawned mobs only)", read: |words| match words { [r] => { let radius = number::<u32>(r)?; (1..=50).contains(&radius).then_some(Command::AzothKillMobs { radius: Some(radius) }) }, _ => None } },
+    Verb { name: "questadvance", usage: "!questadvance <objective id> <active conversation task id>", read: |words| match words { [objective, task] => Some(Command::AzothQuestAdvance { objective: (*objective).to_owned(), task: (*task).to_owned() }), _ => None } },
+    Verb { name: "questlist", usage: "!questlist", read: |words| words.is_empty().then_some(Command::AzothQuestList) },
+    Verb { name: "expedition", usage: "!expedition <list|game mode id>", read: |words| match words { [id] => Some(Command::AzothExpedition { id: (*id).to_owned() }), _ => None } },
+    Verb { name: "encounter", usage: "!encounter <list|number|name|inspect name>", read: |words| (!words.is_empty()).then(|| Command::AzothEncounter { name: words.join(" ") }) },
+    Verb { name: "expeditionexit", usage: "!expeditionexit", read: |words| words.is_empty().then_some(Command::AzothExpeditionExit) },
+    Verb { name: "towncheck", usage: "!towncheck", read: |words| words.is_empty().then_some(Command::AzothTownCheck) },
+    Verb { name: "places", usage: "!places", read: |words| words.is_empty().then_some(Command::AzothPlaces) },
     Verb {
         name: "masteryxp",
         usage: "!masteryxp <mastery id> <amount> [player]",
@@ -405,7 +778,7 @@ const VERBS: [Verb; 34] = [
         usage: "!faction <syndicate|marauder|covenant> [player]",
         read: |words| {
             let (words, target) = target(words, 1)?;
-            let faction = nw_content::factions::faction_named(words[0])?;
+            let faction = if words[0].eq_ignore_ascii_case("marauders") { nw_content::factions::MARAUDERS } else { nw_content::factions::faction_named(words[0])? };
             Some(Command::Faction { target, faction })
         },
     },
@@ -519,6 +892,16 @@ enum Target {
 #[derive(Debug, Clone, PartialEq)]
 enum Command {
     Help,
+    AzothPlaces,
+    AzothGoto { name: String },
+    AzothSetPlace { name: String },
+    AzothKillMobs { radius: Option<u32> },
+    AzothQuestAdvance { objective: String, task: String },
+    AzothQuestList,
+    AzothTownCheck,
+    AzothExpedition { id: String },
+    AzothExpeditionExit,
+    AzothEncounter { name: String },
     Where {
         target: Target,
     },
@@ -1130,9 +1513,145 @@ impl SimWorld {
                 Some(entity) => self.answer_of(&AdminAction::TeleportPlayer { entity, to }, now_ms),
                 None => vec![NOT_HERE.to_owned()],
             },
+            Command::AzothPlaces => azoth_places().keys().cloned().collect(),
+            Command::AzothGoto { name } => {
+                if self.settings.level.folder != "newworld_vitaeeterna" {
+                    vec!["Named places are only available on the mainland.".to_owned()]
+                } else if let Some([x,y,z]) = azoth_places().get(&azoth_place_key(&name)).copied() {
+                    self.answer_of(&AdminAction::TeleportPlayer { entity: number, to: Point { x,y,z } }, now_ms)
+                } else { vec![format!("Unknown place {name}; use !places or !setplace.")] }
+            },
+            Command::AzothSetPlace { name } => {
+                let key = azoth_place_key(&name);
+                let mut places: std::collections::BTreeMap<String,[f32;3]> = match std::fs::read(gm_waypoint_path()).ok().and_then(|b| serde_json::from_slice(&b).ok()) {
+                    Some(places) => places,
+                    None => return Outcome::Lines(vec!["Waypoint library missing or invalid; refusing to overwrite it.".to_owned()]),
+                };
+                if self.settings.level.folder != "newworld_vitaeeterna" || key.is_empty() || key.len() > 80 || places.contains_key(&key) {
+                    vec!["Use a new mainland place name (1-80 alphanumeric characters). Existing places are protected.".to_owned()]
+                } else if let Some(at) = here(self).filter(|at| [at.x,at.y,at.z].iter().all(|v| v.is_finite())) {
+                    places.insert(key.clone(), [at.x,at.y,at.z]);
+                    match serde_json::to_vec_pretty(&places) {
+                        Ok(bytes) => match nw_content::layout::write_atomic(&gm_waypoint_path(), &bytes) {
+                            Ok(()) => vec![format!("Saved {key}; use !goto {key}.")],
+                            Err(e) => vec![format!("Could not save place: {e}")],
+                        },
+                        Err(e) => vec![format!("Could not encode place: {e}")],
+                    }
+                } else { vec![NOT_HERE.to_owned()] }
+            },
+            Command::AzothKillMobs { radius } => {
+                let at = here(self);
+                let mut targets = self.mobs.gm_mobs();
+                targets.sort_unstable();
+                targets.retain(|id| self.mobs.get(*id).is_some_and(|mob| !mob.health.is_dead() && radius.is_none_or(|r| at.as_ref().is_some_and(|p| {
+                    let m = mob.position;
+                    (m.x-p.x).hypot(m.y-p.y).hypot(m.z-p.z) <= r as f32
+                }))));
+                let total = targets.len();
+                let mut killed = 0;
+                for id in targets.into_iter().take(100) {
+                    let health = self.mobs.health(id).unwrap_or_default();
+                    if health > 0 && matches!(self.apply_hit(id, number, health, u64::from(health), now_ms), Some(crate::combat::AttackOutcome::Killed { .. })) { killed += 1; }
+                }
+                vec![format!("Killed {killed} of {total} eligible GM mobs (max 100 attempts; normal health floors and immunity apply).")]
+            },
+            Command::AzothQuestList => {
+                let lines: Vec<_> = self.quests_of_player(number).iter().map(|q| format!("{}: {}", q.def.id, if q.run.finished() { "tasks finished" } else { "running" })).collect();
+                if lines.is_empty() { vec!["No active quests.".to_owned()] } else { lines }
+            },
+            Command::AzothQuestAdvance { objective, task } => {
+                let state = self.quests_of_player(number).iter().find(|q| q.def.id.eq_ignore_ascii_case(&objective)).and_then(|q| {
+                    q.run.waiting_steps().into_iter().find_map(|(id,kind,_)| match kind {
+                        crate::objectives::TaskKind::ConversationState(state) if id.eq_ignore_ascii_case(&task) => Some(state.clone()),
+                        _ => None,
+                    })
+                });
+                if let Some(state) = state {
+                    tracing::info!(player=number, %objective, %task, %state, "Azoth RC2 GM conversation recovery");
+                    self.quest_event_for(number, &objective, crate::objectives::Event::Talked(&state), now_ms);
+                    self.update_quest_tracker(number);
+                    self.quest_state_lines(number, &objective)
+                } else { vec!["No matching active conversation task. Use !queststate; other task types are not bypassed.".to_owned()] }
+            },
+            Command::AzothExpedition { id } => self.azoth_expedition(sender, &id),
+            Command::AzothEncounter { name } => {
+                if !self.instance_sim || !self.instance_run.as_ref().is_some_and(|run| run.single_member()) {
+                    vec!["Encounter testing is restricted to a solo instance.".to_owned()]
+                } else if let Some(run) = &self.dungeon_run {
+                    let mode = self.instance_run.as_ref().map(|r| r.game_mode()).unwrap_or("");
+                    let encs = &run.script().encounters;
+                    let describe = |i: usize| {
+                        let e = &encs[i];
+                        format!("{}: {} [{}]{}", i+1, azoth_encounter_label(mode, &e.name),
+                            if run.encounter_done(i) { "done" } else if run.engaged(i) { "engaged" } else if run.running_top(i).is_some() { "active" } else { "waiting" },
+                            if run.held(i) { " (held)" } else { "" })
+                    };
+                    if name.eq_ignore_ascii_case("list") {
+                        let lines: Vec<String> = (0..encs.len()).map(describe).collect();
+                        if lines.is_empty() { vec!["No encounters in this level.".to_owned()] } else { lines }
+                    } else {
+                        let (inspect, selector) = name.split_once(' ')
+                            .filter(|(cmd, _)| cmd.eq_ignore_ascii_case("inspect"))
+                            .map_or((false, name.as_str()), |(_, rest)| (true, rest.trim()));
+                        let key = azoth_encounter_key(selector);
+                        let by_number = selector.parse::<usize>().ok().and_then(|n| n.checked_sub(1)).filter(|i| *i < encs.len());
+                        let by_raw: Vec<usize> = encs.iter().enumerate().filter(|(_, e)| e.name.eq_ignore_ascii_case(selector)).map(|(i,_)|i).collect();
+                        let matches: Vec<usize> = if let Some(i) = by_number { vec![i] } else if !by_raw.is_empty() { by_raw } else {
+                            encs.iter().enumerate().filter(|(_, e)| !key.is_empty() && (azoth_encounter_key(azoth_encounter_label(mode, &e.name)) == key || azoth_encounter_key(&e.name) == key)).map(|(i,_)|i).collect()
+                        };
+                        match matches.as_slice() {
+                            [i] => {
+                                let enc = &encs[*i];
+                                let [x,y,z] = azoth_encounter_destination(mode, &enc.name).unwrap_or(enc.position);
+                                let floor = self.ground.floor_at(x,y,z+1.0).filter(|h| h.is_finite() && *h <= z+1.0 && *h >= z-2.5);
+                                if inspect {
+                                    vec![describe(*i),format!("Internal ID: {}",enc.name),format!("Destination: {:.2}, {:.2}, {:.2}; nearby floor: {:?}",x,y,z,floor)]
+                                } else if let Some(floor) = floor {
+                                    tracing::info!(player=number, encounter=%enc.name, x,y,z=floor, "Azoth RC5.6.3 GM encounter teleport");
+                                    self.answer_of(&AdminAction::TeleportPlayer { entity: number, to: Point { x,y,z:floor } }, now_ms)
+                                } else {
+                                    vec![format!("No nearby collision floor for {}. Teleport refused; use !encounter inspect {}.",azoth_encounter_label(mode,&enc.name),i+1)]
+                                }
+                            }
+                            [] => vec!["Unknown encounter; use !encounter list.".to_owned()],
+                            _ => std::iter::once("Ambiguous encounter; use its number:".to_owned()).chain(matches.into_iter().map(describe)).collect(),
+                        }
+                    }
+                } else { vec!["No active dungeon script.".to_owned()] }
+            },
+            Command::AzothExpeditionExit => { self.exit_instance(sender); vec!["Instance exit requested.".to_owned()] },
+            Command::AzothTownCheck => match here(self) {
+                Some(at) => {
+                    let nearest=self.content.settlements.nearest(at.x,at.y);
+                    let label=nearest.map(|id| match id {
+                        10620331310722535184_u64 => "Durevos",
+                        8867749771227688024_u64 => "Windsward Shores",
+                        10645176315644277472_u64 => "Monarch's Bluffs",
+                        12908882903341351759_u64 => "Ebonscale Reach",
+                        10606447678451960951_u64 => "Brimstone Sands",
+                        3149529799168067713_u64 => "Windsward",
+                        228734892587730306_u64 => "Everfall",
+                        1961039154820790754_u64 => "Brightwood",
+                        11219165940721201683_u64 => "Reekwater",
+                        11184991456205860836_u64 => "Weaver's Fen",
+                        16990639503447090747_u64 => "Edengrove",
+                        12335332166306989248_u64 => "East Conso (layout)",
+                        7198386079336261224_u64 => "Morrowtide (layout)",
+                        _ => "Other settlement/outpost",
+                    }).unwrap_or("None");
+                    vec![format!("Nearest settlement: {label} ({nearest:?}); level station records: {}; town station slots: {}; house plots: {}", self.content.stations.len(), self.content.town_stations.slots().len(), self.content.travel.plots().len())]
+                },
+                None => vec![NOT_HERE.to_owned()],
+            },
             Command::TeleportToPlayer { name } => match self
                 .player_named(&name)
                 .and_then(|other| self.point_of(other))
+                .or_else(|| {
+                    if self.settings.level.folder != "newworld_vitaeeterna" { return None; }
+                    let [x,y,z] = *azoth_places().get(&azoth_place_key(&name))?;
+                    Some(Point { x,y,z })
+                })
             {
                 Some(to) => {
                     self.answer_of(&AdminAction::TeleportPlayer { entity: number, to }, now_ms)
@@ -1378,6 +1897,16 @@ pub(super) mod tests {
     const SWORD: &str = "GreatSwordAbilityTable";
     /// The bytes of a facet header.
     const HEADER_LEN: usize = 16;
+
+    #[test]
+    fn azoth_rc2_commands_parse_and_bound_radius() {
+        assert_eq!(read("!goto Weaver's Fen"), Some(Ok(Command::AzothGoto { name: "Weaver's Fen".to_owned() })));
+        assert_eq!(read("!faction marauders"), Some(Ok(Command::Faction { target: Target::Sender, faction: 2 })));
+        assert_eq!(read("!killnearby 25"), Some(Ok(Command::AzothKillMobs { radius: Some(25) })));
+        assert!(matches!(read("!killnearby 51"), Some(Err(_))));
+        assert!(matches!(read("!questadvance onlyone"), Some(Err(_))));
+        assert_eq!(read("!questlist"), Some(Ok(Command::AzothQuestList)));
+    }
 
     fn world() -> SimWorld {
         let mut world = world_with_spawns(Vec::new());
@@ -1950,4 +2479,10 @@ pub(super) mod tests {
             [NO_EVENTS]
         );
     }
+}
+
+fn azoth_place_key(name: &str) -> String { name.chars().filter(|c| c.is_ascii_alphanumeric()).map(|c| c.to_ascii_lowercase()).collect() }
+fn gm_waypoint_path() -> std::path::PathBuf { std::env::var_os("NW_GM_WAYPOINTS").map(std::path::PathBuf::from).unwrap_or_else(|| std::path::PathBuf::from("local-data/waypoints.json")) }
+fn azoth_places() -> std::collections::BTreeMap<String,[f32;3]> {
+    std::fs::read(gm_waypoint_path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
 }

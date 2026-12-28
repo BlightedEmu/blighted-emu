@@ -495,7 +495,15 @@ impl Animations {
                 SideReactions::of(heavy, creature),
             )
         });
-        let death = pick(Role::Death).unwrap_or(idle);
+        let death = if retail.is_none() {
+            ["r_Death", "r_Death_F", "r_Death_R4_F", "r_Death_B", "r_Death_R4_B"]
+                .into_iter().find_map(|name| {
+                    let fragment = creature.fragment(name)?;
+                    let action = creature.action("Death").or_else(|| creature.action("Death_FB"))?;
+                    creature.fragment_ticks(name, DEFAULT_ENTRY_TAIL).filter(|ticks| *ticks > 0)?;
+                    Some(entry(fragment, action, DEFAULT_ENTRY_TAIL))
+                }).or_else(|| pick(Role::Death)).unwrap_or(idle)
+        } else { pick(Role::Death).unwrap_or(idle) };
         let fights_quietly = retail.is_some_and(|retail| retail.fights_quietly);
         let look_pose = pick(Role::LookPose)
             .zip(creature.scope_bit(LOOK_POSE))
@@ -1001,7 +1009,7 @@ impl MobTimeline {
     ) -> MobAnimation {
         // The timeline only takes fragments the creature has; the idle is the fallback.
         let entry = animations.entry(self.fragment).unwrap_or(animations.idle);
-        let look_pose = match (animations.look_pose, self.look_pose_start) {
+        let look_pose = match (animations.look_pose, if self.fragment == Fragment::Death { None } else { self.look_pose_start }) {
             (Some((scope_bit, layer)), Some((start_id, _))) => Some(LayerEntry {
                 scope_bit,
                 entry: ScopeEntry {
@@ -1249,6 +1257,9 @@ impl MobTimeline {
         if changed {
             if !reaction_started {
                 self.speed_switch = None;
+            }
+            if fragment == Fragment::Death && self.fragment != Fragment::Death {
+                if let Some(a) = animations { tracing::debug!(fragment=a.death.fragment, action=a.death.action, ticks=?a.death_ticks, "Azoth RC3 death animation"); }
             }
             self.fragment = fragment;
             self.entry_start_id = self.id;
