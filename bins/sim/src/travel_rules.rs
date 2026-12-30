@@ -551,25 +551,40 @@ impl TravelRules {
     /// These rules with the level's teleporters `teleporters` (one whose capital GUID does not
     /// read is left out).
     pub fn with_teleporters(mut self, teleporters: &[Teleporter]) -> Self {
-        let channel_ms = self.channel_ms;
-        self.teleporters = teleporters
+        let teleporters = teleporters
             .iter()
             .filter_map(|teleporter| {
-                let delay_ms = match teleporter.channel {
-                    0 => channel_ms,
-                    seconds => u64::from(seconds).saturating_mul(TELEPORTER_CHANNEL_UNIT_MS),
-                };
                 Some((
                     capital_id(&teleporter.capital)?,
-                    TeleporterRule {
-                        destination: teleporter.destination,
-                        yaw_rad: teleporter.yaw_rad,
-                        delay_ms,
-                    },
+                    self.teleporter_rule(
+                        teleporter.destination,
+                        teleporter.yaw_rad,
+                        teleporter.channel,
+                    ),
                 ))
             })
             .collect();
+        self.teleporters = teleporters;
         self
+    }
+
+    /// Where a teleporter to `destination` (facing `yaw_rad` there) of `m_channelDuration`
+    /// `channel` goes, and when.
+    pub fn teleporter_rule(
+        &self,
+        destination: [f32; 3],
+        yaw_rad: f32,
+        channel: u32,
+    ) -> TeleporterRule {
+        let delay_ms = match channel {
+            0 => self.channel_ms,
+            seconds => u64::from(seconds).saturating_mul(TELEPORTER_CHANNEL_UNIT_MS),
+        };
+        TeleporterRule {
+            destination,
+            yaw_rad,
+            delay_ms,
+        }
     }
 
     /// These rules with camps allowed in the territories `territories`.

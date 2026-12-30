@@ -719,6 +719,10 @@ pub struct Encounter {
     /// the marks that stand while it is there; empty in an older table
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub marks: Vec<StandingMark>,
+    /// The exit teleporter of its slice, placed where it stands; `None` for a slice without one,
+    /// or in an older table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit: Option<crate::travel_slices::EncounterExit>,
 }
 
 /// The name of the root task container (`ConsecutiveTaskContainer`, lower-case CRC-32

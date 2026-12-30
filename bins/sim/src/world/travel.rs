@@ -1584,6 +1584,52 @@ impl SimWorld {
         })
     }
 
+    /// The exit teleporter of the shown open world encounter root whose card's facet entity is
+    /// `facet`, when player `entity` stands within [`CAPITAL_USE_REACH_M`] of the root; `None`
+    /// for another entity or from far away. Observed (a shared retail capture of the Helvan
+    /// event, 89.1 s): the interaction 82 of the event's exit portal named the facet entity of
+    /// the encounter root's card, retail accepted it and moved the player to the portal's
+    /// destination 1 s later with 3951 ([`nw_world::travel_slices::TeleporterSlice::placed_by`]).
+    fn encounter_exit(
+        &self,
+        entity: Entity,
+        facet: u64,
+    ) -> Option<crate::travel_rules::TeleporterRule> {
+        let script = self
+            .content
+            .dungeon_scripts
+            .game_mode(nw_world::dungeon_scripts::OPEN_WORLD_LEVEL)?;
+        let at = self.world.get::<Body>(entity)?.motion.position();
+        let roots = &self.encounter_roots;
+        script
+            .encounters
+            .iter()
+            .enumerate()
+            .find_map(|(index, encounter)| {
+                let exit = encounter.exit?;
+                let (number, _, _) = roots.tree_look(index)?;
+                let card_facet = roots
+                    .members(number)?
+                    .iter()
+                    .find_map(|member| match &member.state {
+                        MemberState::GdeMetadata(card) => {
+                            card.gde_ref.as_ref().map(nw_messages::facet_of_raw_id)
+                        }
+                        _ => None,
+                    })?;
+                let (place, _) = roots.place_of(number)?;
+                (card_facet == facet && at.horizontal_distance(place) <= CAPITAL_USE_REACH_M).then(
+                    || {
+                        self.content.travel.teleporter_rule(
+                            exit.destination,
+                            exit.yaw_rad,
+                            exit.channel,
+                        )
+                    },
+                )
+            })
+    }
+
     /// Player `number` (`entity`) passes the door its accepted `request` names
     /// ([`nw_world::door_frames`]): its interactor names the door (Observed: retail
     /// `12a_msq_20_collectcrown`, the bundle 33 ms after the request), the server puts it on the
@@ -1695,6 +1741,7 @@ impl SimWorld {
                     .teleporter(request.target_entity)
                     .copied()
                     .filter(|_| self.capital_in_reach(entity, request.target_entity))
+                    .or_else(|| self.encounter_exit(entity, request.target_entity))
                 {
                     Some(teleporter) => {
                         self.send_travel(entity, &[accepted]);
@@ -4818,6 +4865,103 @@ mod tests {
             validated(&answers(&mut world, NOW + TELEPORTER_DELAY_MS + 1)),
             [(kind::TELEPORTER, INTERACTION_REFUSED)]
         );
+    }
+
+    /// A shared retail capture of the Helvan event (89.1 s to 90.1 s): the interaction 82 of the
+    /// event's exit portal named the facet entity of the encounter root's card; retail accepted
+    /// it and moved the player to the portal's destination 1 s later.
+    #[test]
+    fn an_encounter_exit_portal_moves_the_player_to_its_destination() {
+        use nw_messages::encounter_state::STATUS_NOT_STARTED;
+        use nw_world::dungeon_scripts::{LevelScript, OPEN_WORLD_LEVEL};
+        use nw_world::travel_slices::EncounterExit;
+
+        use crate::world::encounter_roots::EncounterRoots;
+        use crate::world::encounter_roots::tests as roots;
+
+        const EXIT_TO: [f32; 3] = [START_X + 40.0, 30.0, 45.0];
+        // `m_channelDuration` 1 of the retail portal: the move comes 1 s after the answer.
+        const EXIT_CHANNEL: u32 = 1;
+        const EXIT_DELAY_MS: u64 = 1_000;
+        let mut world = world();
+        let entity = entity(&mut world);
+        let fight = nw_world::dungeon_scripts::Encounter {
+            position: HERE,
+            exit: Some(EncounterExit {
+                destination: EXIT_TO,
+                yaw_rad: 0.0,
+                channel: EXIT_CHANNEL,
+            }),
+            ..roots::encounter(roots::STAGES)
+        };
+        world.encounter_roots =
+            EncounterRoots::build(&roots::table(), std::slice::from_ref(&fight));
+        Arc::make_mut(&mut world.content)
+            .dungeon_scripts
+            .game_modes
+            .insert(
+                OPEN_WORLD_LEVEL.to_owned(),
+                LevelScript {
+                    encounters: vec![fight],
+                    ..LevelScript::default()
+                },
+            );
+        let shows = |world: &mut SimWorld, shown: bool| {
+            let stages = [STATUS_NOT_STARTED; roots::STAGES];
+            world
+                .encounter_roots
+                .set(0, shown, STATUS_NOT_STARTED, &stages);
+        };
+        shows(&mut world, true);
+        let (number, _, _) = world.encounter_roots.tree_look(0).expect("a root");
+        let portal = world
+            .encounter_roots
+            .members(number)
+            .expect("shown")
+            .iter()
+            .find_map(|member| match &member.state {
+                MemberState::GdeMetadata(card) => {
+                    card.gde_ref.as_ref().map(nw_messages::facet_of_raw_id)
+                }
+                _ => None,
+            })
+            .expect("the root's card");
+        shows(&mut world, false);
+        assert!(world.travel_interaction(
+            entity,
+            PLAYER,
+            request(kind::TELEPORTER, portal),
+            b"@ui_exit",
+            NOW
+        ));
+        assert_eq!(
+            validated(&answers(&mut world, NOW + 1)),
+            [(kind::TELEPORTER, INTERACTION_REFUSED)],
+            "no exit while the root does not show"
+        );
+        shows(&mut world, true);
+        let used_ms = NOW + 2;
+        assert!(world.travel_interaction(
+            entity,
+            PLAYER,
+            request(kind::TELEPORTER, portal),
+            b"@ui_exit",
+            used_ms
+        ));
+        assert_eq!(
+            validated(&answers(&mut world, used_ms + 1)),
+            [(kind::TELEPORTER, ACCEPTED)]
+        );
+        let messages = answers(&mut world, used_ms + EXIT_DELAY_MS);
+        assert!(matches!(
+            messages.as_slice(),
+            [
+                ServerMessage::TeleportWithLoadingScreen(_),
+                ServerMessage::Travel(TravelServerMsg::FastTravelCompleted { .. })
+            ]
+        ));
+        let at = body(&mut world);
+        assert_eq!([at.x, at.y], [EXIT_TO[0], EXIT_TO[1]]);
     }
 
     #[test]

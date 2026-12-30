@@ -54,6 +54,7 @@ use nw_world::slice_data::MAX_SPAWN_DEPTH;
 use nw_world::slice_triggers::TriggerEvent;
 use nw_world::spawner_slices::SpawnerSlice;
 use nw_world::territory_areas::LevelTerritoryAreas;
+use nw_world::travel_slices::TeleporterSlice;
 
 use crate::ai_data::nw_tags;
 use crate::boss_marks::BossMark;
@@ -2164,6 +2165,10 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
             self.report.unread_detectors += 1;
         }
         let marks = self.marks(script, &placed)?;
+        let exit = slice_root
+            .as_deref()
+            .and_then(TeleporterSlice::of)
+            .map(|exit| exit.placed_by(&placed));
         Ok(Encounter {
             name: name.to_owned(),
             slice: path.to_owned(),
@@ -2193,6 +2198,7 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
             arena: None,
             given: None,
             marks,
+            exit,
         })
     }
 

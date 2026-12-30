@@ -446,6 +446,41 @@ impl TeleporterSlice {
             channel: self.channel,
         }
     }
+
+    /// The exit this slice makes when an encounter places it by `place` (the slice's world
+    /// transform). Observed (a shared retail capture of the Helvan event, 89.1 s to 90.1 s):
+    /// the exit portal of `enc_worldevent_12mb01_ancientstonetablet_waveevent` (its
+    /// interaction 82 names the encounter's root) put the player at (7596.855, 4157.714), its
+    /// `Teleport_Destination` placed by the root at (7821.752, 4209.446).
+    #[allow(clippy::cast_possible_truncation, reason = "world metres and an angle")]
+    pub fn placed_by(&self, place: &crate::level_script::Transform) -> EncounterExit {
+        let column = |at: usize| {
+            [
+                f64::from(self.destination[at]),
+                f64::from(self.destination[at + 1]),
+                f64::from(self.destination[at + 2]),
+            ]
+        };
+        let moved = crate::slice_data::apply(&place.basis, &column(TRANSLATION_AT));
+        let forward = crate::slice_data::apply(&place.basis, &column(FORWARD_AT));
+        EncounterExit {
+            destination: std::array::from_fn(|axis| (place.translation[axis] + moved[axis]) as f32),
+            yaw_rad: (-forward[0]).atan2(forward[1]) as f32,
+            channel: self.channel,
+        }
+    }
+}
+
+/// The exit teleporter of an encounter's slice, in the world: where it puts a player who uses
+/// it (the interaction 82 on the encounter's root).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct EncounterExit {
+    /// The destination, world metres.
+    pub destination: [f32; AXES],
+    /// The facing there, radians (0 looks along +y).
+    pub yaw_rad: f32,
+    /// `m_channelDuration`.
+    pub channel: u32,
 }
 
 /// A respawn point of a dynamic slice, in the slice's frame.
@@ -782,5 +817,35 @@ mod tests {
         assert_eq!(teleporter.capital, capital.id);
         let without = Element::with_children(0, vec![entity(ROOT, IDENTITY, None)]);
         assert!(TeleporterSlice::of(&without).is_none());
+    }
+
+    #[test]
+    fn an_encounter_exit_goes_to_its_destination_placed_by_the_encounter() {
+        // The retail exit portal's destination offset from the root (Helvan event slice).
+        const OFFSET: [f32; AXES] = [-224.898, -51.732, -31.438];
+        // The retail root's place (89.1 s of the capture) and where the exit put the player.
+        const ROOT: [f32; AXES] = [7_821.752_4, 4_209.446_3, 114.003_73];
+        const LANDED: [f32; 2] = [7_596.855, 4_157.714];
+        const TOLERANCE_M: f32 = 0.01;
+        let slice = TeleporterSlice {
+            channel: 1,
+            destination: moved(OFFSET),
+        };
+        let place = crate::level_script::Transform::placed(ROOT, [0.0, 0.0, 0.0, 1.0], 1.0);
+        let exit = slice.placed_by(&place);
+        for (found, wanted) in exit.destination.iter().zip(LANDED) {
+            assert!((found - wanted).abs() < TOLERANCE_M, "{found} {wanted}");
+        }
+        assert!((exit.destination[2] - (ROOT[2] + OFFSET[2])).abs() < TOLERANCE_M);
+        assert_eq!(exit.channel, 1);
+        assert!(exit.yaw_rad.abs() < EPSILON, "the slice's +y");
+        // A quarter turn of the encounter about +z: the offset's +x goes to +y.
+        let half = std::f32::consts::FRAC_1_SQRT_2;
+        let turned =
+            crate::level_script::Transform::placed([0.0; AXES], [0.0, 0.0, half, half], 1.0);
+        let exit = slice.placed_by(&turned);
+        assert!((exit.destination[0] + OFFSET[1]).abs() < TOLERANCE_M);
+        assert!((exit.destination[1] - OFFSET[0]).abs() < TOLERANCE_M);
+        assert!((exit.yaw_rad - std::f32::consts::FRAC_PI_2).abs() < EPSILON);
     }
 }
