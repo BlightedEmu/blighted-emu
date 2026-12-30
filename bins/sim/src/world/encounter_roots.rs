@@ -165,8 +165,7 @@ struct RootObjective {
     /// The component number of the root's objectives component.
     component: u64,
     tasks: EncounterTasks,
-    /// The objective id, `PoI<name>[<entity id>]` (client `FUN_143a2f6b0`; Inferred: the
-    /// encounter's name and the root's entity number, retail uses its runtime id).
+    /// The objective id ([`objective_id`]).
     objective: u32,
     /// The encounter's index, for the instance numbers.
     encounter: usize,
@@ -209,21 +208,33 @@ const OBJECTIVE_COUNT_BITS: u32 = 20;
 /// The progress of a done task that does not count, and of a done container.
 const DONE_PROGRESS: u32 = 1;
 
+/// The objective id of the root whose card names facet entity `facet`: the lower-case CRC-32
+/// of `PoI` + the root entity's name + `[<entity id>]` (client `FUN_143a2f6b0`: `"[%llu]"` of
+/// the entity id, Observed). The client names a root it got from the server with an empty name
+/// and the facet entity of its card. Observed (3 retail roots, their 3857 objective record):
+/// Helvan's event `poi[16827792533653510248]` 0x41cf42c4 (a shared retail capture, 6.376 s),
+/// the holdout `poi[13272490889916979144]` 0x5d5de770 (`99a_msq_01b_learnsoulwardens`) and the
+/// stronghold siren `poi[8276886751297730654]` 0xe9903c40 (`Playthrough_Part_18`). An id the
+/// client did not make names no objective of its own: the event panel showed no name and no
+/// task text (live 2026-12-30, Discord thread 1584192305479286834).
+fn objective_id(facet: u64) -> u32 {
+    nw_formats::objectstream::lowercase_crc32(&format!("{OBJECTIVE_ID_PREFIX}[{facet}]"))
+}
+
+/// The facet entity that the card among `members` names.
+fn card_facet(members: &[BundleMember]) -> Option<u64> {
+    members.iter().find_map(|member| match &member.state {
+        MemberState::GdeMetadata(card) => card.gde_ref.as_ref().map(nw_messages::facet_of_raw_id),
+        _ => None,
+    })
+}
+
 impl RootObjective {
-    fn new(
-        component: u64,
-        tasks: EncounterTasks,
-        name: &str,
-        number: u64,
-        encounter: usize,
-    ) -> Self {
-        let objective = nw_formats::objectstream::lowercase_crc32(&format!(
-            "{OBJECTIVE_ID_PREFIX}{name}[{number}]"
-        ));
+    fn new(component: u64, tasks: EncounterTasks, facet: u64, encounter: usize) -> Self {
         Self {
             component,
             tasks,
-            objective,
+            objective: objective_id(facet),
             encounter,
             made: 0,
             live: None,
@@ -700,13 +711,12 @@ impl EncounterRoots {
             };
             let [x, y, z] = encounter.position;
             let position = Position { x, y, z };
-            let number =
-                ENCOUNTER_ROOT_ENTITY_BASE + u64::try_from(roots.roots.len()).unwrap_or_default();
             let objective = encounter
                 .objectives_component
                 .zip(encounter.objective_tasks())
-                .map(|(component, tasks)| {
-                    RootObjective::new(component, tasks, &encounter.name, number, index)
+                .zip(card_facet(&members))
+                .map(|((component, tasks), facet)| {
+                    RootObjective::new(component, tasks, facet, index)
                 });
             roots.by_encounter.insert(index, roots.roots.len());
             roots.roots.push(Root {
@@ -821,15 +831,7 @@ impl EncounterRoots {
         self.roots
             .iter()
             .filter(|root| root.shown && root.objective.is_some())
-            .filter_map(|root| {
-                let id = root.members.iter().find_map(|member| match &member.state {
-                    MemberState::GdeMetadata(card) => {
-                        card.gde_ref.as_ref().map(nw_messages::facet_of_raw_id)
-                    }
-                    _ => None,
-                })?;
-                Some((root.encounter, id))
-            })
+            .filter_map(|root| Some((root.encounter, card_facet(&root.members)?)))
     }
 
     pub(super) fn is_tree_place(&self, number: u64) -> bool {
@@ -3201,6 +3203,26 @@ pub(in crate::world) mod tests {
         let next = &again.active.as_ref().expect("active").elements[0];
         assert_ne!(next.instance, record.instance, "a new instance");
         assert_eq!(next.objective, record.objective);
+        let (_, facet) = roots.goal_ids().next().expect("the root's goal");
+        assert_eq!(
+            record.objective,
+            objective_id(facet),
+            "the card's facet names it"
+        );
+    }
+
+    /// The retail objective ids of three roots and the facet entities of their cards (see
+    /// [`objective_id`]).
+    #[test]
+    fn a_root_objective_id_is_the_client_s_of_its_card() {
+        const RETAIL: [(u64, u32); 3] = [
+            (16_827_792_533_653_510_248, 0x41cf_42c4),
+            (13_272_490_889_916_979_144, 0x5d5d_e770),
+            (8_276_886_751_297_730_654, 0xe990_3c40),
+        ];
+        for (facet, id) in RETAIL {
+            assert_eq!(objective_id(facet), id, "{facet}");
+        }
     }
 
     /// A timed task's start goes in the start times while it runs (retail holdout key 3 at
