@@ -25,6 +25,13 @@
 //! `Collision` off at 10.308 s, which is 71.3 s after the card. No player was inside the door
 //! before that; the first came through it 71.4 s after the card in two of the plays.
 //!
+//! Observed (build 25810808): both timelines have Environment 4 (Server Strict,
+//! FUN_145cbc400). FUN_145c5ed50 copies PlayHeads to the timeline's target time.
+//! When playback leads that target by over 250 ms, FUN_145cec650 slows it down,
+//! to a quarter speed past 500 ms. Sending just start and end left the wall visible
+//! after its collision went. Retail also sends the heads between those changes.
+//! Inferred cadence: update each tick from the same clock that removes the collision.
+//!
 //! The powder keg of the two Reekwater events ([`POWDER_KEG`]) burns down by itself. Observed in
 //! its slice (build 25810808): `Fuse` starts with the slice and triggers `MicroDelay` after 8 s;
 //! that triggers `Spawner` after 0.15 s, whose rerouter turns the entity `Mesh` with its body off
@@ -42,8 +49,7 @@ use nw_messages::timeline_state::TimelineState;
 use nw_messages::{BundleMember, DelayedEventState, MemberState};
 use nw_world::cocoons::{LARGE_CONTAINER, SMALL_CONTAINER};
 
-use super::DELAY_DONE;
-use super::timeline_member;
+use super::{DELAY_DONE, merge_members, timeline_member};
 
 /// The storm priest's swarmer portal.
 const CHAPLAIN_PORTAL: &str = "slices/encounters/msq/damned_cultist_chaplain_portal.dynamicslice";
@@ -97,11 +103,6 @@ const DOOR_MOVE_S: f32 = 18.022_913;
 const DOOR_MOVE_ENDS_MS: u64 = DOOR_MOVE_PLAYS_MS + 18_023;
 /// When players can pass it: the move timeline's clip `collision` at 10.308 s.
 pub(super) const DOOR_SOLIDS_GO_MS: u64 = DOOR_MOVE_PLAYS_MS + 10_308;
-/// The timeline versions of its changes (one count for both, as a gate's).
-const DOOR_TIMER_VERSION: u64 = 3;
-const DOOR_MOVE_VERSION: u64 = 4;
-const DOOR_TIMER_END_VERSION: u64 = 5;
-const DOOR_MOVE_END_VERSION: u64 = 6;
 
 /// When the delayed events of a cocoon's loot container end, ms after its card: it comes with
 /// them running, 590 s and 600 s ([`super::cocoons`]).
@@ -180,12 +181,24 @@ struct ScriptStep {
     changes: &'static [ScriptChange],
 }
 
+/// A Server Strict sequence. Keep the original float for its last frame, even when
+/// the tick that reaches it falls a few milliseconds later.
+#[derive(Debug, PartialEq)]
+struct StrictTimeline {
+    component: u64,
+    start_ms: u64,
+    end_ms: u64,
+    length_s: f32,
+}
+
 /// The script of the start objects of one slice.
 #[derive(Debug, PartialEq)]
 pub(super) struct ObjectScript {
     slice: &'static str,
     /// Whether the object goes in the tick after its last change.
     goes_at_end: bool,
+    /// Sequences whose play heads have to follow server time throughout playback.
+    strict: &'static [StrictTimeline],
     /// In time order.
     steps: &'static [ScriptStep],
 }
@@ -196,6 +209,9 @@ impl ObjectScript {
     /// its start as already playing.
     pub(super) fn at_card(&self, members: &mut [BundleMember]) {
         let played = |component| {
+            if self.strict.iter().any(|track| track.component == component) {
+                return true;
+            }
             self.steps.iter().flat_map(|step| step.changes).any(|change| {
                 matches!(change, ScriptChange::TimelinePlays { component: of, .. } if *of == component)
             })
@@ -215,6 +231,7 @@ impl ObjectScript {
 const OBJECT_SCRIPTS: [ObjectScript; 5] = [
     ObjectScript {
         slice: CHAPLAIN_PORTAL,
+        strict: &[],
         goes_at_end: true,
         steps: &[
             ScriptStep {
@@ -284,45 +301,28 @@ const OBJECT_SCRIPTS: [ObjectScript; 5] = [
     ObjectScript {
         slice: HOLDOUT_DOOR,
         goes_at_end: false,
-        steps: &[
-            ScriptStep {
-                at_ms: DOOR_TIMER_PLAYS_MS,
-                changes: &[ScriptChange::TimelinePlays {
-                    component: DOOR_TIMER_TIMELINE,
-                    version: DOOR_TIMER_VERSION,
-                }],
+        strict: &[
+            StrictTimeline {
+                component: DOOR_TIMER_TIMELINE,
+                start_ms: DOOR_TIMER_PLAYS_MS,
+                end_ms: DOOR_TIMER_ENDS_MS,
+                length_s: DOOR_TIMER_S,
             },
-            ScriptStep {
-                at_ms: DOOR_MOVE_PLAYS_MS,
-                changes: &[ScriptChange::TimelinePlays {
-                    component: DOOR_MOVE_TIMELINE,
-                    version: DOOR_MOVE_VERSION,
-                }],
-            },
-            ScriptStep {
-                at_ms: DOOR_TIMER_ENDS_MS,
-                changes: &[ScriptChange::TimelineEnds {
-                    component: DOOR_TIMER_TIMELINE,
-                    version: DOOR_TIMER_END_VERSION,
-                    length_s: DOOR_TIMER_S,
-                }],
-            },
-            ScriptStep {
-                at_ms: DOOR_SOLIDS_GO_MS,
-                changes: &[ScriptChange::SolidsGo],
-            },
-            ScriptStep {
-                at_ms: DOOR_MOVE_ENDS_MS,
-                changes: &[ScriptChange::TimelineEnds {
-                    component: DOOR_MOVE_TIMELINE,
-                    version: DOOR_MOVE_END_VERSION,
-                    length_s: DOOR_MOVE_S,
-                }],
+            StrictTimeline {
+                component: DOOR_MOVE_TIMELINE,
+                start_ms: DOOR_MOVE_PLAYS_MS,
+                end_ms: DOOR_MOVE_ENDS_MS,
+                length_s: DOOR_MOVE_S,
             },
         ],
+        steps: &[ScriptStep {
+            at_ms: DOOR_SOLIDS_GO_MS,
+            changes: &[ScriptChange::SolidsGo],
+        }],
     },
     ObjectScript {
         slice: SMALL_CONTAINER,
+        strict: &[],
         goes_at_end: true,
         steps: &[
             ScriptStep {
@@ -340,6 +340,7 @@ const OBJECT_SCRIPTS: [ObjectScript; 5] = [
     },
     ObjectScript {
         slice: LARGE_CONTAINER,
+        strict: &[],
         goes_at_end: true,
         steps: &[
             ScriptStep {
@@ -357,6 +358,7 @@ const OBJECT_SCRIPTS: [ObjectScript; 5] = [
     },
     ObjectScript {
         slice: POWDER_KEG,
+        strict: &[],
         goes_at_end: true,
         steps: &[
             ScriptStep {
@@ -417,6 +419,9 @@ pub(super) struct ScriptRun {
     started_ms: u64,
     /// Its next step.
     next: usize,
+    /// Last tick of its strict sequences and their shared list version.
+    elapsed_ms: u64,
+    version: u64,
 }
 
 impl ScriptRun {
@@ -426,11 +431,13 @@ impl ScriptRun {
             script,
             started_ms,
             next: 0,
+            elapsed_ms: 0,
+            version: CARD_VERSION,
         }
     }
 
-    /// The members of the steps due by `now_ms`, in their order; the run moves past them.
-    pub(super) fn due(&mut self, now_ms: u64) -> Vec<BundleMember> {
+    /// Update the full card for new viewers and return the changes for existing viewers.
+    pub(super) fn due(&mut self, now_ms: u64, card: &mut Vec<BundleMember>) -> Vec<BundleMember> {
         let elapsed_ms = now_ms.saturating_sub(self.started_ms);
         let mut members = Vec::new();
         while let Some(step) = self
@@ -442,12 +449,45 @@ impl ScriptRun {
             members.extend(step.changes.iter().filter_map(|change| change.member()));
             self.next += 1;
         }
+        merge_members(card, &members);
+        if elapsed_ms <= self.elapsed_ms {
+            return members;
+        }
+        for track in self.script.strict {
+            if elapsed_ms < track.start_ms || self.elapsed_ms >= track.end_ms {
+                continue;
+            }
+            self.version += 1;
+            let stopped = elapsed_ms >= track.end_ms;
+            let mut state = if stopped {
+                TimelineState::end(self.version, track.length_s)
+            } else {
+                let head = std::time::Duration::from_millis(elapsed_ms - track.start_ms);
+                TimelineState::resumed(self.version, head.as_secs_f32())
+            };
+            if let Some(full) = timeline_member(track.component, &state) {
+                merge_members(card, std::slice::from_ref(&full));
+                if self.elapsed_ms < track.start_ms || stopped {
+                    members.push(full);
+                } else {
+                    // Only the play head changed. The viewer already has the playing state.
+                    state.play_states = None;
+                    members.extend(timeline_member(track.component, &state));
+                }
+            }
+        }
+        self.elapsed_ms = elapsed_ms;
         members
     }
 
     /// Every step of its script went out.
     fn ended(&self) -> bool {
         self.next >= self.script.steps.len()
+            && self
+                .script
+                .strict
+                .iter()
+                .all(|track| self.elapsed_ms >= track.end_ms)
     }
 
     /// Whether its object goes now: its script ended and takes the object with it.
@@ -526,13 +566,14 @@ mod tests {
         const STEP_MS: u64 = 10;
         let script = script_of(slice).expect("the object's script");
         let mut run = ScriptRun::new(script, START_MS);
+        let mut card = Vec::new();
         let mut sent = Vec::new();
         let mut solids_went = None;
         let mut now = START_MS;
         while !run.ended() {
             now += STEP_MS;
             let stood = run.solids_stand();
-            for member in run.due(now) {
+            for member in run.due(now, &mut card) {
                 sent.push((now - START_MS, member.component, member.state));
             }
             if stood == Some(true) && run.solids_stand() == Some(false) {
@@ -560,40 +601,61 @@ mod tests {
         assert_eq!(solids_went, None);
     }
 
-    /// Retail `99a_msq_01b_learnsoulwardens` (card at 245.635 s), with our versions: the
-    /// capture's count also goes up with each play head it sends.
+    /// Retail `99a_msq_01b_learnsoulwardens` (card at 245.635 s). The capture's
+    /// version advances with every play head, including while both sequences run.
     #[test]
     fn the_holdout_door_opens_at_the_retail_times() {
+        use nw_messages::Reader;
+        use nw_messages::timeline_state::{PLAYING, STOPPED};
+
         /// The first player inside the door, ms after the card (to 0.1 s), in two retail plays.
         const FIRST_PLAYER_THROUGH_MS: u64 = 71_400;
-        let timeline = |body: [u8; 15]| MemberState::Recorded {
-            class: TIMELINE_TYPE_INDEX,
-            body: body.to_vec(),
-        };
         let retail = [
-            (
-                68,
-                3,
-                timeline([1, 3, 0, 1, 3, 1, 1, 0, 1, 3, 1, 0, 0, 0, 0]),
-            ),
-            (
-                61_033,
-                2,
-                timeline([1, 3, 0, 1, 4, 1, 1, 0, 1, 4, 1, 0, 0, 0, 0]),
-            ),
-            (
-                62_268,
-                3,
-                timeline([1, 3, 0, 1, 5, 1, 0, 0, 1, 5, 1, 0x42, 0x79, 0x00, 0x02]),
-            ),
-            (
-                79_031,
-                2,
-                timeline([1, 3, 0, 1, 6, 1, 0, 0, 1, 6, 1, 0x41, 0x90, 0x2e, 0xed]),
-            ),
+            (68, 3, PLAYING, 0),
+            (61_033, 2, PLAYING, 0),
+            (62_268, 3, STOPPED, 0x4279_0002),
+            (79_031, 2, STOPPED, 0x4190_2eed),
         ];
         let (sent, solids_went) = played(HOLDOUT_DOOR);
-        assert_as_retail(&sent, &retail);
+        let mut version = CARD_VERSION;
+        let mut transitions = Vec::new();
+        let mut last = [0; 2];
+        for (ms, component, state) in sent {
+            let MemberState::Recorded { class, body } = state else {
+                panic!("timeline");
+            };
+            assert_eq!(class, TIMELINE_TYPE_INDEX);
+            let state = TimelineState::read(&mut Reader::new(&body)).expect("timeline");
+            version += 1;
+            let heads = state.play_heads.expect("heads");
+            assert_eq!(heads.version, Some(version));
+            let [head] = heads.elements[..] else {
+                panic!("one head")
+            };
+            let (index, start) = match component {
+                3 => (0, DOOR_TIMER_PLAYS_MS),
+                2 => (1, DOOR_MOVE_PLAYS_MS),
+                _ => panic!("unexpected component"),
+            };
+            if last[index] != 0 {
+                assert!(ms - last[index] <= TICKS_MS, "stale head on {component}");
+            }
+            last[index] = ms;
+            if let Some(states) = state.play_states {
+                assert_eq!(states.version, Some(version));
+                transitions.push((ms, component, states.elements[0], head.to_bits()));
+            } else {
+                let elapsed = std::time::Duration::from_secs_f32(head).as_millis();
+                assert!(elapsed.abs_diff(u128::from(ms - start)) <= 1);
+            }
+        }
+        assert_eq!(transitions.len(), retail.len());
+        for ((ms, component, state, head), (time, part, play, bits)) in
+            transitions.into_iter().zip(retail)
+        {
+            assert_eq!((component, state, head), (part, play, bits));
+            assert!(ms.abs_diff(time) <= TICKS_MS);
+        }
         let went = solids_went.expect("its solids go");
         assert!(
             (FIRST_PLAYER_THROUGH_MS - 2 * TICKS_MS..=FIRST_PLAYER_THROUGH_MS).contains(&went),

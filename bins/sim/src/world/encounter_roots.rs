@@ -1729,9 +1729,8 @@ impl StartObject {
         if run.takes_object() {
             return false;
         }
-        let changes = run.due(now_ms);
+        let changes = run.due(now_ms, &mut self.members);
         if !changes.is_empty() {
-            merge_members(&mut self.members, &changes);
             self.begin_change();
             self.changed.extend(changes);
             self.version += 1;
