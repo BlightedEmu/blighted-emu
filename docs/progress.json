@@ -932,6 +932,10 @@
             {
               "check": "The GM quest reset also repairs a quest the player neither runs nor finished, once the player meets the quest's requirement; an older reset had taken such a quest away and left its giver hidden (2026-12-30, tests, not played).",
               "proof": "tests"
+            },
+            {
+              "check": "The admin panel's Go to (you) moves the GM's own online character to the other player, and Bring to names the picked player; before, Go to moved the picked player (2026-12-30, tests, not played).",
+              "proof": "tests"
             }
           ]
         },
@@ -2702,6 +2706,10 @@
             {
               "check": "Retail check of the nearest-in-circle pick; lock after a reconnect.",
               "proof": "none"
+            },
+            {
+              "check": "A spell that checks the camera lock target's range (Divine Embrace, Sacred Ground, Ice Storm, Pillar of Fire, Fire Storm, Rain of Arrows) reads the lock target where the client puts it, and a single-target heal on a locked friend in reach heals that friend; before, the player's spell stopped (2026-12-30, tests, not played).",
+              "proof": "tests"
             }
           ]
         },
@@ -5379,6 +5387,10 @@
             {
               "check": "A tomb of Brimstone Sands that opens stands up a guard, so the ghosts of the bath salts quest are there to kill (2026-12-27, tests, not played).",
               "proof": "tests"
+            },
+            {
+              "check": "An open-world event's panel gets the objective id the client looks up, so its name and text show; its exit portal moves the player out (2026-12-30, tests, not played). Whether this also brings back the quest marks over the event's mobs is not checked.",
+              "proof": "tests"
             }
           ]
         },
@@ -6428,6 +6440,10 @@
             },
             {
               "check": "A horse rides up a stair ramp as the client's own horse (2026-12-29, tests against the client's records). Bug: at the top of town stairs the horse stopped three times and pulled the rider back.",
+              "proof": "tests"
+            },
+            {
+              "check": "Other players see the horse under a rider for the whole ride: the ride flag is bit 0 of the remote mount flags, as the client reads it; before, the horse showed only during a dash (2026-12-30, tests, not played).",
               "proof": "tests"
             }
           ]
@@ -8635,5 +8651,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-30",
-  "lastCommit": "cd331982"
+  "lastCommit": "dabf106e"
 }
