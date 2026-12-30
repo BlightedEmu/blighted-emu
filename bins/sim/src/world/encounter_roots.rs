@@ -1729,9 +1729,8 @@ impl StartObject {
         if run.takes_object() {
             return false;
         }
-        let changes = run.due(now_ms);
+        let changes = run.due(now_ms, &mut self.members);
         if !changes.is_empty() {
-            merge_members(&mut self.members, &changes);
             self.begin_change();
             self.changed.extend(changes);
             self.version += 1;
@@ -2443,9 +2442,7 @@ impl EncounterObjects {
             changed.push(member.clone());
         }
         if let Some(mut run) = script {
-            let initial = run.due(now_ms);
-            merge_members(members, &initial);
-            changed.extend(initial);
+            changed.extend(run.due(now_ms, members));
             object.script = Some(run);
             object.set_interact(GATHERED_INTERACT);
         } else if let Some(vanish) = object.vanish {

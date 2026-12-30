@@ -382,6 +382,55 @@ mod tests {
         assert!(!solid_at(2 * DOOR_SOLIDS_GO_MS));
     }
 
+    /// Observed (25810808, DoorOpenHoldout, collision clip at 10.308 s):
+    /// FUN_145cec650 checks the replicated head while the wall moves. Both an
+    /// existing viewer and a new viewer need the time of the collision change.
+    #[test]
+    fn the_holdout_door_shows_the_move_that_removes_its_body() {
+        use crate::world::slots::Slot;
+        use nw_messages::timeline_state::TimelineState;
+        use nw_messages::{BundleGroup, MemberState, Reader};
+        use std::collections::HashMap;
+
+        fn movement(group: &BundleGroup) -> TimelineState {
+            let member = group
+                .members
+                .iter()
+                .find(|m| m.component == 2)
+                .expect("move");
+            let MemberState::Recorded { body, .. } = &member.state else {
+                panic!("timeline");
+            };
+            TimelineState::read(&mut Reader::new(body)).expect("move state")
+        }
+
+        let (mut world, at) = holdout();
+        let door = object_and_body(&world, at).0.expect("door");
+        let mut sent = HashMap::new();
+        let slot = |new| Slot { interest: 1, new };
+        let objects = &mut world.encounter_objects;
+        objects.tick(DOOR_CARD_MS + 61_500, 0);
+        let first = movement(&objects.group(door, slot(true), &mut sent).expect("card"));
+        let version = first.version().expect("version");
+        assert_eq!(first, TimelineState::resumed(version, 0.5));
+
+        let now = DOOR_CARD_MS + DOOR_SOLIDS_GO_MS;
+        objects.tick(now, 0);
+        let update = movement(&objects.group(door, slot(false), &mut sent).expect("update"));
+        let current = update.version().expect("version");
+        assert!(current > version);
+        assert!(update.play_states.is_none(), "no second start");
+        let late = movement(
+            &objects
+                .group(door, slot(true), &mut HashMap::new())
+                .expect("late"),
+        );
+        assert_eq!(late, TimelineState::resumed(current, 10.308));
+        assert_eq!(update.play_heads, late.play_heads);
+        world.tick_object_solids(now);
+        assert_eq!(object_and_body(&world, at), (Some(door), false));
+    }
+
     /// The keg slice's own events: the body goes at the explosion, the keg 5 s later, which ends
     /// the stage `Wave_01a: Detonate Powderkeg` of its event.
     #[test]
