@@ -2399,6 +2399,18 @@ impl SimWorld {
         self.by_connection.len()
     }
 
+    /// Land a saved position or a level entry on the same shared floors that a moving
+    /// player stands on. A join can precede the first town update. Personal solids are
+    /// only known once the player is in the world.
+    fn arrival_on_ground(&mut self, position: Position) -> Position {
+        self.tick_town_stations();
+        over_solids(&*self.ground, self.shared_solids().iter(), |ground| {
+            self.settings
+                .limits
+                .onto_ground(ground, position, self.settings.ocean_level_m)
+        })
+    }
+
     /// Adds the player of `admit` and returns its login messages, or `None` for a resumed
     /// player, which has them already. A resume of a player that this sim already has on that
     /// connection with that entity number (it took the player in a handoff that its lost sender
@@ -2460,11 +2472,7 @@ impl SimWorld {
             number: admit.entity,
             // A saved spot can be in the air or under the ground (a save during a jump, or a
             // height from another world file); the player arrives on the ground.
-            position: self.settings.limits.onto_ground(
-                &*self.ground,
-                Position::from(admit.position),
-                self.settings.ocean_level_m,
-            ),
+            position: self.arrival_on_ground(Position::from(admit.position)),
             facing: admit.facing.filter(|yaw| yaw.is_finite()),
             // A saved player comes back with the health it had, dead too (retail: a run that
             // ended at health 0 started its next part at 0 and respawned); a new one is full.
@@ -2639,11 +2647,7 @@ impl SimWorld {
             backstory: offer.backstory.clone(),
             number: offer.entity,
             position: if enters {
-                self.settings.limits.onto_ground(
-                    &*self.ground,
-                    position,
-                    self.settings.ocean_level_m,
-                )
+                self.arrival_on_ground(position)
             } else {
                 position
             },

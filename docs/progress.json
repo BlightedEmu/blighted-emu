@@ -258,6 +258,10 @@
               "proof": "tests"
             },
             {
+              "check": "A player logged out on the Windsward trading post floor and came back on the same floor (2026-12-30, live). Before, the first position after login was on terrain 1.19 m below the floor. The open world test checks the saved height within 4 cm.",
+              "proof": "live"
+            },
+            {
               "check": "Emails and login addresses are sealed in the global database (2026-12-11, tests): each machine makes its own contact key file once (`edge-http make-contact-key`), the database keeps only sealed values and their look-up keys, and `edge-http migrate` seals the old plain emails before the plain column goes.",
               "proof": "tests"
             },
