@@ -245,9 +245,17 @@ const AZOTH_STAFF_SLOT: u32 = 38;
 /// loot table `BoarSkinning`).
 pub(super) const SKINNING_TRADESKILL: &str = "Skinning";
 
-/// The paperdoll slot of the tool of `gatherable`'s tradeskill; `None` for a tradeskill
-/// without a tool slot.
+/// The paperdoll slot of the tool of `gatherable`: [`AZOTH_STAFF_SLOT`] for an Azoth staff
+/// gather ([`AZOTH_STAFF_GATHERING`], whose `Tradeskill` AzothStaff or None has no tool slot),
+/// else the slot of its tradeskill's tool; `None` for a tradeskill without a tool slot.
+/// Observed: retail `1624_0401_thedemonscauldron` 1790614699131 (186 ms after the interaction
+/// request of the `1624_0401_DiskAtumStart` staff gather) set visible paperdoll element 7 to
+/// slot 9 with item index 140 (`Darkness_AzothStaff_T5`), the staff in the gather hand as the
+/// skinning knife and the fishing pole ([`super::gear::Gear::hold_tool`]).
 pub(super) fn tool_slot(gatherable: &Gatherable) -> Option<u32> {
+    if gatherable.gathering_type.as_deref() == Some(AZOTH_STAFF_GATHERING) {
+        return Some(AZOTH_STAFF_SLOT);
+    }
     tradeskill_tool_slot(gatherable.tradeskill.as_deref()?)
 }
 
@@ -1356,22 +1364,11 @@ impl SimWorld {
     /// answered the skinning knife's absence with the client's "No equipped Knife" prompt, live
     /// 2026-09-18). A tradeskill without a known slot needs no tool. One of the Azoth staff
     /// ([`AZOTH_STAFF_GATHERING`], also with `Tradeskill` None: `16BS_AncientGlyph_Backup`)
-    /// needs an item in [`AZOTH_STAFF_SLOT`] (Inferred as for the knife).
+    /// needs an item in [`AZOTH_STAFF_SLOT`] (Inferred as for the knife): [`tool_slot`].
     fn holds_tool(&self, entity: Entity, gatherable: &Gatherable) -> bool {
-        if !gatherable.tool_required {
-            return true;
-        }
-        if gatherable.gathering_type.as_deref() == Some(AZOTH_STAFF_GATHERING) {
-            return self
-                .world
-                .get::<Player>(entity)
-                .and_then(|player| player.gear.as_ref())
-                .is_some_and(|gear| gear.worn_item(AZOTH_STAFF_SLOT).is_some());
-        }
-        let has_slot = TOOL_SLOTS
-            .iter()
-            .any(|(tradeskill, _)| gatherable.tradeskill.as_deref() == Some(*tradeskill));
-        !has_slot || self.worn_tool(entity, gatherable).is_some()
+        !gatherable.tool_required
+            || tool_slot(gatherable).is_none()
+            || self.worn_tool(entity, gatherable).is_some()
     }
 
     /// Whether player `entity` meets the gather rule of `gatherable` (named by `crc` in the
@@ -1505,7 +1502,7 @@ impl SimWorld {
         }
     }
 
-    /// The item player `entity` wears in the tool slot of `gatherable`'s tradeskill.
+    /// The item player `entity` wears in the tool slot of `gatherable` ([`tool_slot`]).
     fn worn_tool(&self, entity: Entity, gatherable: &Gatherable) -> Option<&str> {
         let slot = tool_slot(gatherable)?;
         self.world
@@ -4291,37 +4288,96 @@ pub(crate) mod tests {
     }
 
     /// `javelindata_questgatherables` `16BS_AncientGlyph_Backup`: `GatheringType` AzothStaff,
-    /// `Tradeskill` None, ToolRequired. It is gathered only with an item in the Azoth staff's
-    /// slot (client `PaperdollSlotAlias` `AZOTHSTAFF_SLOT` 38).
-    #[test]
-    fn an_azoth_staff_gather_needs_an_item_in_the_staff_slot() {
-        const BACKUP: &str = "16BS_AncientGlyph_Backup";
+    /// `Tradeskill` None, ToolRequired.
+    const GLYPH_BACKUP: &str = "16BS_AncientGlyph_Backup";
+
+    /// An admitted player next to a [`GLYPH_BACKUP`] node, nothing in its Azoth staff slot.
+    fn world_with_a_glyph_backup() -> (SimWorld, Entity) {
         let (mut world, entity) = admitted();
         let mut content = (*world.content).clone();
         content.gatherables = Gatherables::build([Gatherable {
             tradeskill: None,
             gathering_type: Some(AZOTH_STAFF_GATHERING.to_owned()),
-            ..gatherable(BACKUP, false)
+            ..gatherable(GLYPH_BACKUP, false)
         }]);
         world.content = Arc::new(content);
-        place_nodes(&mut world, NUMBER, &[BACKUP]);
-        world.gather_open_world(entity, NUMBER, request(1, 0x11, BACKUP), &[], NOW);
+        place_nodes(&mut world, NUMBER, &[GLYPH_BACKUP]);
+        (world, entity)
+    }
+
+    /// Player `entity` wears a stand-in item (the pick) in its Azoth staff slot; its item index.
+    fn wear_a_stand_in_staff(world: &mut SimWorld, entity: Entity) -> u32 {
+        let stand_in = world.content.kits.item(PICK).cloned().expect("an item");
+        let mut player = world.world.get_mut::<Player>(entity).expect("player");
+        player.gear.as_mut().expect("gear").renew(
+            &stand_in,
+            (1, AZOTH_STAFF_SLOT),
+            0,
+            ItemReason::GmGive,
+        );
+        stand_in.item_index
+    }
+
+    /// The item index that the gather hand (slot 9) of player `entity` shows, and the drawn
+    /// slot of its hands.
+    fn shown_in_gather_hand(world: &SimWorld, entity: Entity) -> (Option<u32>, Option<u32>) {
+        use nw_messages::paperdoll::slot;
+        let player = world.world.get::<Player>(entity).expect("player");
+        let gear = player.gear.as_ref().expect("gear");
+        let shown = gear
+            .visible_items()
+            .iter()
+            .find(|worn| worn.slot == slot::GATHERABLE_HAND)
+            .and_then(|worn| worn.item)
+            .map(|item| item.item_index);
+        (shown, gear.hands().drawn)
+    }
+
+    /// [`GLYPH_BACKUP`] is gathered only with an item in the Azoth staff's slot (client
+    /// `PaperdollSlotAlias` `AZOTHSTAFF_SLOT` 38).
+    #[test]
+    fn an_azoth_staff_gather_needs_an_item_in_the_staff_slot() {
+        let (mut world, entity) = world_with_a_glyph_backup();
+        world.gather_open_world(entity, NUMBER, request(1, 0x11, GLYPH_BACKUP), &[], NOW);
         assert!(
             world.open_gathers.is_empty(),
             "no staff, the pick is no staff"
         );
-        let stand_in = world.content.kits.item(PICK).cloned().expect("an item");
-        {
-            let mut player = world.world.get_mut::<Player>(entity).expect("player");
-            player.gear.as_mut().expect("gear").renew(
-                &stand_in,
-                (1, AZOTH_STAFF_SLOT),
-                0,
-                ItemReason::GmGive,
-            );
-        }
-        world.gather_open_world(entity, NUMBER, request(1, 0x11, BACKUP), &[], NOW);
+        wear_a_stand_in_staff(&mut world, entity);
+        world.gather_open_world(entity, NUMBER, request(1, 0x11, GLYPH_BACKUP), &[], NOW);
         assert_eq!(world.open_gathers.len(), 1, "an item in the staff slot");
+    }
+
+    /// An Azoth staff gather holds the staff of slot 38 in the gather hand (slot 9) until it
+    /// ends, as retail `1624_0401_thedemonscauldron` 1790614699131 (item index 140
+    /// `Darkness_AzothStaff_T5` in visible slot 9) to 1790614706615 (back at the stop).
+    #[test]
+    fn an_azoth_staff_gather_holds_the_staff_in_the_gather_hand_until_it_ends() {
+        use nw_messages::paperdoll::slot;
+        let (mut world, entity) = world_with_a_glyph_backup();
+        let staff = wear_a_stand_in_staff(&mut world, entity);
+        assert_eq!(shown_in_gather_hand(&world, entity), (None, None));
+        world.gather_open_world(entity, NUMBER, request(1, 0x11, GLYPH_BACKUP), &[], NOW);
+        let end_ms = world.open_gathers.first().expect("a gather runs").end_ms;
+        assert_eq!(
+            shown_in_gather_hand(&world, entity),
+            (Some(staff), Some(slot::GATHERABLE_HAND)),
+            "the staff in the hand"
+        );
+        world.gathers_due(end_ms);
+        assert_eq!(
+            shown_in_gather_hand(&world, entity),
+            (None, None),
+            "back in its slot"
+        );
+        let player = world.world.get::<Player>(entity).expect("player");
+        assert_eq!(
+            player
+                .gear
+                .as_ref()
+                .and_then(|gear| gear.worn_item(AZOTH_STAFF_SLOT)),
+            Some(PICK)
+        );
     }
 
     #[test]
@@ -4360,17 +4416,7 @@ pub(crate) mod tests {
         use nw_messages::paperdoll::slot;
         let (mut world, entity) = admitted();
         let pick = world.content.kits.item(PICK).map(|item| item.item_index);
-        let in_hand = |world: &SimWorld| {
-            let player = world.world.get::<Player>(entity).expect("player");
-            let gear = player.gear.as_ref().expect("gear");
-            let shown = gear
-                .visible_items()
-                .iter()
-                .find(|worn| worn.slot == slot::GATHERABLE_HAND)
-                .and_then(|worn| worn.item)
-                .map(|item| item.item_index);
-            (shown, gear.hands().drawn)
-        };
+        let in_hand = |world: &SimWorld| shown_in_gather_hand(world, entity);
         assert_eq!(in_hand(&world), (None, None));
         world.gather_open_world(entity, NUMBER, request(1, 0x11, VEIN), &[], NOW);
         let end_ms = world.open_gathers.first().expect("a gather runs").end_ms;

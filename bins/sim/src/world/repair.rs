@@ -181,8 +181,8 @@ impl SimWorld {
         }
     }
 
-    /// Player `entity` completed a gather of `gatherable`: the tool in its tradeskill's slot
-    /// wears by the gather cost when durability loss is on.
+    /// Player `entity` completed a gather of `gatherable`: the tool in its tool slot
+    /// ([`super::gathering::tool_slot`]) wears by the gather cost when durability loss is on.
     pub(super) fn wear_tool(&mut self, entity: Entity, gatherable: &Gatherable) {
         let Some(slot_id) = super::gathering::tool_slot(gatherable) else {
             return;

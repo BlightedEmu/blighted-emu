@@ -5806,6 +5806,10 @@
             {
               "check": "A refused gather plays the gather move that the client picked, so the client keeps its own (2026-12-29, tests only; patched client trace). Before, a locked chest made the server play its plain crouch gather and the client was corrected.",
               "proof": "tests"
+            },
+            {
+              "check": "An Azoth staff gather (a glyph or a glyph chest) holds the Azoth staff in the gather hand until it ends, as a retail capture shows (2026-12-30, tests, not played). Before, the hand stayed empty.",
+              "proof": "tests"
             }
           ]
         },
