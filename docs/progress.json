@@ -920,6 +920,10 @@
             {
               "check": "The client's GM permissions call (1623) at login is read and checked against the GM rank, with a log line and an audit row (2026-12-29, tests only). Before, it was ignored. What retail does with it is unknown: no retail capture has a GM client.",
               "proof": "tests"
+            },
+            {
+              "check": "The GM quest reset sets back what the quest's lock steps cleared, so its giver shows again and the quest can be taken again (2026-12-30, tests, not played).",
+              "proof": "tests"
             }
           ]
         },
@@ -4983,6 +4987,10 @@
             {
               "check": "The quest tracker lists the events the player stands in, so their goal text shows (2026-12-27, tests, not played).",
               "proof": "tests"
+            },
+            {
+              "check": "An open world event stage that asks the player to kill its boss, with a timer and no mob of its own, ends when the boss dies, and the event objective ends with its last task, as a retail recording shows (2026-12-30, tests, not played). Before, the timer stayed up to its end.",
+              "proof": "tests"
             }
           ]
         },
@@ -8615,5 +8623,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-30",
-  "lastCommit": "efcabe70"
+  "lastCommit": "82de7b9b"
 }
