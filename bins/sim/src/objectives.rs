@@ -1758,6 +1758,14 @@ impl ObjectiveTree {
         })
     }
 
+    /// The achievements its lock tasks clear (`TaskLockAchievement`).
+    pub(crate) fn locks(&self) -> impl Iterator<Item = &str> {
+        self.tasks.iter().filter_map(|task| match &task.kind {
+            TaskKind::LockAchievement(achievement) => Some(achievement.as_str()),
+            _ => None,
+        })
+    }
+
     /// The items its gather-and-return tasks take back at the turn-in, with their counts.
     pub fn returned_items(&self) -> Vec<(String, u32)> {
         self.tasks

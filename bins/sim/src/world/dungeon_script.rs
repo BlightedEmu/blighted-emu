@@ -343,7 +343,7 @@ pub(super) struct TaskRun {
 pub(super) enum ObjectivePhase {
     /// The encounter runs: each task's run, in task order.
     Running(Vec<TaskRun>),
-    /// The encounter ended.
+    /// The encounter ended, or every task of its objective is done.
     Ended,
 }
 
@@ -1351,6 +1351,11 @@ impl DungeonRun {
     /// made when its first task's stage starts, encounter objectives note). `clock` is the sim
     /// time and the server time of one moment ([`server_time_of`]): the stage starts go out on
     /// the server clock, as the client sets a timed task's end against its server now.
+    ///
+    /// The objective ends with its last task, while stages that make no task still run.
+    /// Observed: the Helvan altar event's objective completed at 80.310 s with its last task
+    /// (`Wave_06 - Objective: Kill Helvan Boss`), and its `Wave_07 - Cleanup` (10 s, no task)
+    /// took the event's slices away at 90.843 s (`quests-helvan` ledger, 2026-12-20).
     pub(super) fn objective_phase(
         &self,
         index: usize,
@@ -1396,6 +1401,9 @@ impl DungeonRun {
                 }
             })
             .collect();
+        if !runs.is_empty() && runs.iter().all(|task| task.done) {
+            return Some(ObjectivePhase::Ended);
+        }
         runs.iter()
             .any(|task| task.started_ms.is_some())
             .then_some(ObjectivePhase::Running(runs))
@@ -3842,7 +3850,16 @@ fn is_under(encounter: &Encounter, stage: usize, ancestor: usize) -> bool {
 
 /// The mobs an objective of stage `stage` tracks: those of `target` (Inferred: when no mob
 /// of the encounter is of it, the target is a creature the stage's spawner slices pick by
-/// their own alias, so the stage's own mobs), or the stage's own mobs without a target.
+/// their own alias, so the stage's own mobs), or the stage's own mobs without a target; a
+/// timed kill task without a target and without a spawn ([`kills_any_mob`]) tracks every mob
+/// of the encounter, as a `BossPhase` without a target does.
+///
+/// Observed (`quests-helvan` ledger, 2026-12-20): the altar event's `Wave_06 - Objective: Kill
+/// Helvan Boss` has no tracked slice and no spawn (Helvan comes in `Wave_02 - Setup - Spawn
+/// Helvan`); its task started at 59.044 s, and Helvan's death (health 0 at 80.326 s, the only
+/// death of the stage) ended it, 21 s into its 180 s limit: the event's objective completed at
+/// 80.310 s. Bug before: the stage tracked no mob and ran its full 180 s, and its timer stood on
+/// the HUD after the kill (game VM 2026-12-30, Discord thread 1584192305479286834).
 fn tracked<'a>(
     encounter: &'a Encounter,
     run: &'a EncounterRun,
@@ -3863,8 +3880,40 @@ fn tracked<'a>(
                 .collect();
             if of_target.is_empty() { own } else { of_target }
         }
+        None if kills_any_mob(encounter, stage) => run.mobs.iter().collect(),
         None => own,
     }
+}
+
+/// Whether stage `stage` is a kill task of the encounter's objective that names no mob: a user
+/// wave (it makes an `EncounterObjectiveSliceDestroyed` task) with a timed `SliceDestroyed`
+/// objective without a target, and no spawn in it or under it ([`spawns_nothing`]). Only the
+/// Helvan event's `Wave_06 - Objective: Kill Helvan Boss` is one (build 25810808, 1 of the 158
+/// stages without a target and a spawn); the others keep counting their own mobs, as no capture
+/// shows them (the untimed `Wave 1 - Audio Start` of `EncounterIsabella`, the Darkness events'
+/// `Transition` stages and cleanups, which are no user waves).
+fn kills_any_mob(encounter: &Encounter, stage: usize) -> bool {
+    encounter.stages.get(stage).is_some_and(|def| {
+        def.user_wave
+            && def.objectives.iter().any(|objective| {
+                matches!(
+                    objective.kind,
+                    ObjectiveSpec::SliceDestroyed { target: None, .. }
+                ) && objective.time_limit_s > 0
+            })
+            && spawns_nothing(encounter, stage)
+    })
+}
+
+/// Whether stage `stage` and every stage under it have no spawn: no mob can be its own.
+fn spawns_nothing(encounter: &Encounter, stage: usize) -> bool {
+    encounter.stages.get(stage).is_none_or(|def| {
+        def.spawns.is_empty()
+            && def
+                .children
+                .iter()
+                .all(|child| spawns_nothing(encounter, *child))
+    })
 }
 
 /// Whether encounter mob `mob` is a spawn of `target` (by its slice's path), or of stage
@@ -5899,6 +5948,262 @@ mod tests {
             run.objective_phase(0, &tasks, SIM_CLOCK_IS_SERVER_CLOCK),
             Some(ObjectivePhase::Ended)
         );
+    }
+
+    /// The Helvan altar event (`WorldEvent_SpawnGroup_Single_Master`, `quests-helvan` ledger
+    /// 2026-12-20): Helvan comes in `Wave_02 - Setup - Spawn Helvan`; `Wave_06 - Objective: Kill
+    /// Helvan Boss` has no tracked slice and no spawn, and his death ends it long before its
+    /// 180 s limit (task start 59.044 s, death 80.326 s). The objective completes with that last
+    /// task (80.310 s) while `Wave_07 - Cleanup`, which makes no task, still runs.
+    #[test]
+    fn a_stage_without_a_target_or_a_spawn_ends_with_a_death_of_an_earlier_stage_s_mob() {
+        const HELVAN_VITALS: &str = "Undead_Navigator_Named_12MB01d";
+        const KILL_LIMIT_S: u32 = 180;
+        const CLEANUP_S: u32 = 10;
+        /// When the player kills Helvan: 21 s into the stage, as in the ledger.
+        const KILL_AFTER_MS: u64 = 21_000;
+        const SETUP: usize = 0;
+        const KILL: usize = 1;
+        const CLEANUP: usize = 2;
+        let setup = Stage {
+            name: "Wave_02 - Setup - Spawn Helvan".to_owned(),
+            spawns: vec![Spawn {
+                target: 0,
+                count: 1,
+                locations: vec![PLACE],
+                ..Spawn::default()
+            }],
+            objectives: vec![objective(
+                ObjectiveSpec::SliceSpawned {
+                    target: Some(0),
+                    required: 1,
+                },
+                0,
+                false,
+            )],
+            ..Stage::default()
+        };
+        let kill = Stage {
+            name: "Wave_06 - Objective: Kill Helvan Boss".to_owned(),
+            user_wave: true,
+            objectives: vec![objective(
+                ObjectiveSpec::SliceDestroyed {
+                    target: None,
+                    required: 1,
+                },
+                KILL_LIMIT_S,
+                true,
+            )],
+            ..Stage::default()
+        };
+        let cleanup = Stage {
+            name: "Wave_07 - Cleanup".to_owned(),
+            objectives: vec![objective(ObjectiveSpec::InvasionWave, CLEANUP_S, true)],
+            ..Stage::default()
+        };
+        let encounter = Encounter {
+            position: PLACE,
+            auto_activate: true,
+            top_stages: vec![SETUP, KILL, CLEANUP],
+            stages: vec![setup, kill, cleanup],
+            targets: vec![target(HELVAN_VITALS)],
+            ..Encounter::default()
+        };
+        let tasks = encounter.objective_tasks().expect("tasks");
+        let mut run = DungeonRun::new(Uuid::nil(), script(vec![encounter]));
+        let mut host = Host::default();
+        let mut now_ms = T0;
+        while stage_status(&run, KILL) != StageStatus::Running {
+            assert!(now_ms < T0 + 10, "the kill stage starts");
+            run.tick(&mut host, &view(&[PLACE]), &[], now_ms);
+            now_ms += 1;
+        }
+        assert_eq!(host.spawned, [(HELVAN_VITALS.to_owned(), PLACE)]);
+        assert!(matches!(
+            run.objective_phase(0, &tasks, SIM_CLOCK_IS_SERVER_CLOCK),
+            Some(ObjectivePhase::Running(_))
+        ));
+        now_ms += KILL_AFTER_MS;
+        run.tick(&mut host, &view(&[PLACE]), &[], now_ms);
+        assert_eq!(
+            stage_status(&run, KILL),
+            StageStatus::Running,
+            "Helvan lives"
+        );
+        host.kill(HELVAN_VITALS);
+        run.tick(&mut host, &view(&[PLACE]), &[], now_ms + 1);
+        run.tick(&mut host, &view(&[PLACE]), &[], now_ms + 2);
+        assert_eq!(
+            stage_status(&run, KILL),
+            StageStatus::Done,
+            "his death ends the stage"
+        );
+        assert_eq!(stage_status(&run, CLEANUP), StageStatus::Running);
+        assert_eq!(
+            run.objective_phase(0, &tasks, SIM_CLOCK_IS_SERVER_CLOCK),
+            Some(ObjectivePhase::Ended),
+            "the objective ends with its last task"
+        );
+    }
+
+    /// A stage without a target and without a spawn that makes no timed kill task keeps
+    /// counting only its own mobs, so a death does not end it: the Darkness events'
+    /// `Sub-Wave_02 - Transition` (no user wave, 5 s, 3 deaths, succeed at the limit) and
+    /// `EncounterIsabella`'s untimed `Wave 1 - Audio Start` (a user wave) are shown by no
+    /// capture.
+    #[test]
+    fn a_stage_without_a_target_or_a_timed_kill_task_is_not_ended_by_a_death() {
+        const MOB_VITALS: &str = "Undead_Navigator_Named_12MB01d";
+        const TRANSITION_S: u32 = 5;
+        const SETUP: usize = 0;
+        const QUIET: usize = 1;
+        let quiet_stages = [
+            Stage {
+                name: "Sub-Wave_02 - Transition".to_owned(),
+                objectives: vec![objective(
+                    ObjectiveSpec::SliceDestroyed {
+                        target: None,
+                        required: 1,
+                    },
+                    TRANSITION_S,
+                    true,
+                )],
+                ..Stage::default()
+            },
+            Stage {
+                name: "Wave 1 - Audio Start".to_owned(),
+                user_wave: true,
+                objectives: vec![objective(
+                    ObjectiveSpec::SliceDestroyed {
+                        target: None,
+                        required: 1,
+                    },
+                    0,
+                    false,
+                )],
+                ..Stage::default()
+            },
+        ];
+        for quiet in quiet_stages {
+            let setup = Stage {
+                name: "Wave_00 - Setup".to_owned(),
+                spawns: vec![Spawn {
+                    target: 0,
+                    count: 1,
+                    locations: vec![PLACE],
+                    ..Spawn::default()
+                }],
+                objectives: vec![objective(
+                    ObjectiveSpec::SliceSpawned {
+                        target: Some(0),
+                        required: 1,
+                    },
+                    0,
+                    false,
+                )],
+                ..Stage::default()
+            };
+            let name = quiet.name.clone();
+            let encounter = Encounter {
+                position: PLACE,
+                auto_activate: true,
+                top_stages: vec![SETUP, QUIET],
+                stages: vec![setup, quiet],
+                targets: vec![target(MOB_VITALS)],
+                ..Encounter::default()
+            };
+            let mut run = DungeonRun::new(Uuid::nil(), script(vec![encounter]));
+            let mut host = Host::default();
+            let mut now_ms = T0;
+            while stage_status(&run, QUIET) != StageStatus::Running {
+                assert!(now_ms < T0 + 10, "{name} starts");
+                run.tick(&mut host, &view(&[PLACE]), &[], now_ms);
+                now_ms += 1;
+            }
+            host.kill(MOB_VITALS);
+            run.tick(&mut host, &view(&[PLACE]), &[], now_ms);
+            run.tick(&mut host, &view(&[PLACE]), &[], now_ms + 1);
+            assert_eq!(
+                stage_status(&run, QUIET),
+                StageStatus::Running,
+                "a death does not end {name}"
+            );
+        }
+    }
+
+    /// A stage without a target that spawns its own mobs still counts only them: a death of an
+    /// earlier stage's mob does not end it (`Sub-Wave_02_02 - Objective: Kill Berserker` of the
+    /// Helvan event: the berserker of its own spawn ended it, `quests-helvan` 47.025 s).
+    #[test]
+    fn a_stage_without_a_target_that_spawns_counts_only_its_own_mobs() {
+        const HELVAN_VITALS: &str = "Undead_Navigator_Named_12MB01d";
+        const BERSERKER_VITALS: &str = "Undead_Berserker_12MB06d";
+        const SETUP: usize = 0;
+        const BERSERKER: usize = 1;
+        let setup = Stage {
+            name: "Wave_02 - Setup - Spawn Helvan".to_owned(),
+            spawns: vec![Spawn {
+                target: 0,
+                count: 1,
+                locations: vec![PLACE],
+                ..Spawn::default()
+            }],
+            objectives: vec![objective(
+                ObjectiveSpec::SliceSpawned {
+                    target: Some(0),
+                    required: 1,
+                },
+                0,
+                false,
+            )],
+            ..Stage::default()
+        };
+        let berserker = Stage {
+            name: "Sub-Wave_02_02 - Objective: Kill Berserker".to_owned(),
+            spawns: vec![Spawn {
+                target: 1,
+                count: 1,
+                locations: vec![PLACE],
+                ..Spawn::default()
+            }],
+            objectives: vec![objective(
+                ObjectiveSpec::SliceDestroyed {
+                    target: None,
+                    required: 1,
+                },
+                0,
+                false,
+            )],
+            ..Stage::default()
+        };
+        let encounter = Encounter {
+            position: PLACE,
+            auto_activate: true,
+            top_stages: vec![SETUP, BERSERKER],
+            stages: vec![setup, berserker],
+            targets: vec![target(HELVAN_VITALS), target(BERSERKER_VITALS)],
+            ..Encounter::default()
+        };
+        let mut run = DungeonRun::new(Uuid::nil(), script(vec![encounter]));
+        let mut host = Host::default();
+        let mut now_ms = T0;
+        while host.spawned.len() < 2 {
+            assert!(now_ms < T0 + 10, "both mobs come");
+            run.tick(&mut host, &view(&[PLACE]), &[], now_ms);
+            now_ms += 1;
+        }
+        host.kill(HELVAN_VITALS);
+        run.tick(&mut host, &view(&[PLACE]), &[], now_ms);
+        run.tick(&mut host, &view(&[PLACE]), &[], now_ms + 1);
+        assert_eq!(
+            stage_status(&run, BERSERKER),
+            StageStatus::Running,
+            "another stage's mob is not its own"
+        );
+        host.kill(BERSERKER_VITALS);
+        run.tick(&mut host, &view(&[PLACE]), &[], now_ms + 2);
+        run.tick(&mut host, &view(&[PLACE]), &[], now_ms + 3);
+        assert_eq!(stage_status(&run, BERSERKER), StageStatus::Done);
     }
 
     /// A timed task's start goes out on the server clock, not on the sim's own clock (which

@@ -4374,9 +4374,15 @@ impl SimWorld {
     /// running quests and the journal as at a drop, the quest leaves the done list and its
     /// cooldown ends, and the
     /// achievements of the quest and of its unlock steps are cleared, so the player can take it
-    /// again from its first step. The items and rewards it gave stay with the player, and the
-    /// achievements its lock steps cleared stay cleared (their state before the quest is not
-    /// kept). The client's journal lists a finished quest as done until its next login.
+    /// again from its first step. The achievements its lock steps cleared are set again, except
+    /// one an unlock step of the same quest sets (our choice: the state before the quest is not
+    /// kept, and a lock step clears what the player had when it ran). So the swaps of its giver
+    /// and of its first steps come back: `12A_MSQ_15_DefeatNavigator` locks
+    /// `SwapActive_12_SerPayneBennett_A` (the camp's Ser Payne who gives it) and
+    /// `SwapActive_12_MB_Grace_A` (the Grace of its first step), and a reset that left them
+    /// cleared hid both (game VM 2026-12-30, Discord thread 1584192305479286834). The items and
+    /// rewards it gave stay with the player. The client's journal lists a finished quest as done
+    /// until its next login.
     pub(crate) fn reset_quest(&mut self, number: u64, objective: &str) -> Result<(), QuestRefusal> {
         let entity = self
             .player_by_number(number)
@@ -4422,6 +4428,15 @@ impl SimWorld {
             player
                 .flow
                 .clear_achievement(&self.achievement_rules, achievement);
+        }
+        for achievement in def.tree.locks().filter(|locked| {
+            !def.tree
+                .unlocks()
+                .any(|unlocked| unlocked.eq_ignore_ascii_case(locked))
+        }) {
+            player
+                .flow
+                .set_achievement(&self.achievement_rules, achievement);
         }
         if let Some(journal) = player.quest.as_mut() {
             journal.abandon(&def.id);
@@ -17424,64 +17439,88 @@ pub(crate) mod tests {
         assert_eq!(world.start_quest(1, REPEATABLE_QUEST, NOW), Ok(()));
     }
 
-    /// A GM reset (`!questreset`) takes a done quest off the done list and clears the
-    /// achievements of the quest and of its unlock step, so the quest starts again from its
-    /// first step; a running quest leaves the running quests; a quest never taken is refused.
-    #[test]
-    fn a_reset_quest_starts_again_without_its_achievements() {
-        use crate::objectives::{TaskBook, TaskRow};
-        use crate::player_content::{ObjectiveRow, QuestBook};
-        use nw_content::achievements::AchievementIndexes;
-        const RESET_QUEST: &str = "Q_Reset";
-        const DONE_MARK: &str = "Q_Reset_Done";
-        const STEP_MARK: &str = "Q_Reset_Step";
+    /// A task row of a reset test: task `id` of type `kind`.
+    fn reset_task(id: &str, kind: &str) -> crate::objectives::TaskRow {
+        crate::objectives::TaskRow {
+            task_id: id.to_owned(),
+            kind: kind.to_owned(),
+            ..crate::objectives::TaskRow::default()
+        }
+    }
+
+    /// A step of a reset test: task `id` of type `kind` that names achievement `achievement`.
+    fn reset_mark_task(id: &str, kind: &str, achievement: &str) -> crate::objectives::TaskRow {
+        crate::objectives::TaskRow {
+            item_name: Some(achievement.to_owned()),
+            ..reset_task(id, kind)
+        }
+    }
+
+    /// A [`quest_world`] whose quest book holds only quest `quest` (its `root` the first of
+    /// `tasks`) and whose achievements are `marks`.
+    fn reset_world(
+        quest: crate::player_content::ObjectiveRow,
+        tasks: Vec<crate::objectives::TaskRow>,
+        marks: &[&str],
+    ) -> SimWorld {
         const FIRST_BIT: u32 = 100;
         let mut world = quest_world();
         let content = Arc::make_mut(&mut world.content);
-        content.achievements = AchievementIndexes::build(
+        content.achievements = nw_content::achievements::AchievementIndexes::build(
             (FIRST_BIT..)
-                .zip([DONE_MARK, STEP_MARK])
-                .map(|(bit, id)| (id.to_owned(), bit)),
+                .zip(marks)
+                .map(|(bit, id)| ((*id).to_owned(), bit)),
         );
-        let task = |id: &str, kind: &str| TaskRow {
-            task_id: id.to_owned(),
-            kind: kind.to_owned(),
-            ..TaskRow::default()
-        };
-        content.quests = QuestBook::build(
-            [ObjectiveRow {
-                id: RESET_QUEST.to_owned(),
-                root: "r_root".to_owned(),
-                achievement: Some(DONE_MARK.to_owned()),
-                ..ObjectiveRow::default()
-            }],
-            TaskBook::new(vec![
-                TaskRow {
-                    sub_tasks: vec!["r_unlock".to_owned(), "r_wait".to_owned()],
-                    ..task("r_root", "ConsecutiveTaskContainer")
-                },
-                TaskRow {
-                    item_name: Some(STEP_MARK.to_owned()),
-                    ..task("r_unlock", "TaskUnlockAchievement")
-                },
-                TaskRow {
-                    duration: Some(QUEST_SECONDS),
-                    ..task("r_wait", "TaskTimer")
-                },
-            ]),
+        content.quests = crate::player_content::QuestBook::build(
+            [quest],
+            crate::objectives::TaskBook::new(tasks),
         );
         world.achievement_rules = AchievementRules::of(
             &world.content.achievements,
             &world.content.archetype_unlocks,
         );
+        world
+    }
+
+    /// Whether player `entity` of `world` has achievement `achievement`.
+    fn player_has(world: &SimWorld, entity: Entity, achievement: &str) -> bool {
+        world.world.get::<Player>(entity).is_some_and(|player| {
+            player
+                .flow
+                .has_achievement(&world.achievement_rules, achievement)
+        })
+    }
+
+    /// A GM reset (`!questreset`) takes a done quest off the done list and clears the
+    /// achievements of the quest and of its unlock step, so the quest starts again from its
+    /// first step; a running quest leaves the running quests; a quest never taken is refused.
+    #[test]
+    fn a_reset_quest_starts_again_without_its_achievements() {
+        use crate::player_content::ObjectiveRow;
+        const RESET_QUEST: &str = "Q_Reset";
+        const DONE_MARK: &str = "Q_Reset_Done";
+        const STEP_MARK: &str = "Q_Reset_Step";
+        let mut world = reset_world(
+            ObjectiveRow {
+                id: RESET_QUEST.to_owned(),
+                root: "r_root".to_owned(),
+                achievement: Some(DONE_MARK.to_owned()),
+                ..ObjectiveRow::default()
+            },
+            vec![
+                crate::objectives::TaskRow {
+                    sub_tasks: vec!["r_unlock".to_owned(), "r_wait".to_owned()],
+                    ..reset_task("r_root", "ConsecutiveTaskContainer")
+                },
+                reset_mark_task("r_unlock", "TaskUnlockAchievement", STEP_MARK),
+                crate::objectives::TaskRow {
+                    duration: Some(QUEST_SECONDS),
+                    ..reset_task("r_wait", "TaskTimer")
+                },
+            ],
+            &[DONE_MARK, STEP_MARK],
+        );
         let entity = world.player_by_number(1).expect("player");
-        let has = |world: &SimWorld, achievement: &str| {
-            world.world.get::<Player>(entity).is_some_and(|player| {
-                player
-                    .flow
-                    .has_achievement(&world.achievement_rules, achievement)
-            })
-        };
         let done = |world: &SimWorld| {
             world
                 .world
@@ -17498,9 +17537,9 @@ pub(crate) mod tests {
             Err(QuestRefusal::NoQuest)
         );
         world.start_quest(1, RESET_QUEST, NOW).expect("start");
-        assert!(has(&world, STEP_MARK), "the unlock step ran");
+        assert!(player_has(&world, entity, STEP_MARK), "the unlock step ran");
         world.tick_quests(NOW + QUEST_TIMER_MS);
-        assert!(has(&world, DONE_MARK));
+        assert!(player_has(&world, entity, DONE_MARK));
         assert_eq!(done(&world), [RESET_QUEST]);
         assert_eq!(
             world.start_quest(1, RESET_QUEST, NOW + QUEST_TIMER_MS),
@@ -17508,7 +17547,7 @@ pub(crate) mod tests {
         );
         assert_eq!(world.reset_quest(1, RESET_QUEST), Ok(()));
         assert!(done(&world).is_empty());
-        assert!(!has(&world, DONE_MARK) && !has(&world, STEP_MARK));
+        assert!(!player_has(&world, entity, DONE_MARK) && !player_has(&world, entity, STEP_MARK));
         let saved = world.positions()[0]
             .quests
             .clone()
@@ -17519,11 +17558,77 @@ pub(crate) mod tests {
             .expect("taken again");
         assert_eq!(world.reset_quest(1, RESET_QUEST), Ok(()), "a running one");
         assert!(world.quests_of_player(1).is_empty());
-        assert!(!has(&world, STEP_MARK));
+        assert!(!player_has(&world, entity, STEP_MARK));
         assert_eq!(
             world.start_quest(1, RESET_QUEST, NOW + QUEST_TIMER_MS),
             Ok(())
         );
+    }
+
+    /// A GM reset sets again what the quest's lock steps cleared, but not what its own unlock
+    /// steps set. The task rows of `12A_MSQ_15_DefeatNavigator` (`javelindata_c12a_
+    /// objectivetasks`): `PayneSwap` unlocks `SwapActive_12_SerPayneBennett_C`, `PayneSwap01`
+    /// locks `SwapActive_12_SerPayneBennett_A` and `GraceSwap01` locks
+    /// `SwapActive_12_MB_Grace_A`. The camp's Ser Payne who gives the quest needs Payne A, and the
+    /// Grace of its first step (`SpeakGrace`) needs Grace A: a reset that left both cleared hid
+    /// them, and the quest could not be taken again (game VM 2026-12-30, Discord thread
+    /// 1584192305479286834).
+    #[test]
+    fn a_reset_quest_sets_again_what_its_lock_steps_cleared() {
+        use crate::player_content::ObjectiveRow;
+        const QUEST: &str = "12A_MSQ_15_DefeatNavigator";
+        const DONE_MARK: &str = "12A_MSQ_15";
+        const PAYNE_A: &str = "SwapActive_12_SerPayneBennett_A";
+        const PAYNE_C: &str = "SwapActive_12_SerPayneBennett_C";
+        const GRACE_A: &str = "SwapActive_12_MB_Grace_A";
+        const ROOT: &str = "12A_MSQ_15_DefeatNavigator_Container";
+        const PAYNE_SWAP: &str = "12A_MSQ_15_DefeatNavigator_PayneSwap";
+        const PAYNE_SWAP_01: &str = "12A_MSQ_15_DefeatNavigator_PayneSwap01";
+        const GRACE_SWAP_01: &str = "12A_MSQ_15_DefeatNavigator_GraceSwap01";
+        const WAIT: &str = "12A_MSQ_15_DefeatNavigator_Wait";
+        let mut world = reset_world(
+            ObjectiveRow {
+                id: QUEST.to_owned(),
+                root: ROOT.to_owned(),
+                achievement: Some(DONE_MARK.to_owned()),
+                ..ObjectiveRow::default()
+            },
+            vec![
+                crate::objectives::TaskRow {
+                    sub_tasks: [PAYNE_SWAP, PAYNE_SWAP_01, GRACE_SWAP_01, WAIT]
+                        .map(str::to_owned)
+                        .to_vec(),
+                    ..reset_task(ROOT, "ConsecutiveTaskContainer")
+                },
+                reset_mark_task(PAYNE_SWAP, "TaskUnlockAchievement", PAYNE_C),
+                reset_mark_task(PAYNE_SWAP_01, "TaskLockAchievement", PAYNE_A),
+                reset_mark_task(GRACE_SWAP_01, "TaskLockAchievement", GRACE_A),
+                crate::objectives::TaskRow {
+                    duration: Some(QUEST_SECONDS),
+                    ..reset_task(WAIT, "TaskTimer")
+                },
+            ],
+            &[DONE_MARK, PAYNE_A, PAYNE_C, GRACE_A],
+        );
+        let entity = world.player_by_number(1).expect("player");
+        if let Some(mut player) = world.world.get_mut::<Player>(entity) {
+            for swap in [PAYNE_A, GRACE_A] {
+                player.flow.set_achievement(&world.achievement_rules, swap);
+            }
+        }
+        let swaps = |world: &SimWorld| {
+            [PAYNE_A, GRACE_A, PAYNE_C].map(|swap| player_has(world, entity, swap))
+        };
+        world.start_quest(1, QUEST, NOW).expect("start");
+        assert_eq!(swaps(&world), [false, false, true], "the swap steps ran");
+        assert_eq!(world.reset_quest(1, QUEST), Ok(()), "a running one");
+        assert_eq!(swaps(&world), [true, true, false]);
+        world.start_quest(1, QUEST, NOW).expect("taken again");
+        world.tick_quests(NOW + QUEST_TIMER_MS);
+        assert!(player_has(&world, entity, DONE_MARK));
+        assert_eq!(world.reset_quest(1, QUEST), Ok(()), "a done one");
+        assert_eq!(swaps(&world), [true, true, false]);
+        assert!(!player_has(&world, entity, DONE_MARK));
     }
 
     #[test]
