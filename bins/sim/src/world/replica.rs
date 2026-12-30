@@ -40,11 +40,11 @@ use nw_messages::{
     CardPlace, DamageReceiverState, ENCUMBERED_QUANTIZATION, EffectMap, FirstTurn, Hands,
     HealthChange, InputPosition, ItemLook, KnownStamp, LookDir, MemberState, MessageError,
     NORMAL_QUANTIZATION, PaperdollPublic, PaperdollState, PlayerBlock, PlayerExtras, PlayerGear,
-    PlayerIdentity, PlayerLook, PlayerStates, ProgressionState, RemoteEffect, RemoteMoveFlags,
-    RemoteSequenceClock, RemoteStep, RemoteUpper, RemoteUpperClocks, SOCIAL_COMPONENT,
-    SPAWN_MOVEMENT, SPAWN_STANCE_ACCURACY, SPAWN_TELEPORT, STATUS_EFFECTS_COMPONENT,
-    SecondSlayerState, Shields, ShownItem, ShownSocial, SlayerState, SlotChange,
-    StatusEffectsState, StepPlace, UPPER_SLOTS, UpperSlots, VitalsData, VitalsState,
+    PlayerIdentity, PlayerLook, PlayerStates, ProgressionState, RemoteEffect, RemoteFlags,
+    RemoteMoveFlags, RemoteSequenceClock, RemoteStep, RemoteUpper, RemoteUpperClocks,
+    SOCIAL_COMPONENT, SPAWN_MOVEMENT, SPAWN_STANCE_ACCURACY, SPAWN_TELEPORT,
+    STATUS_EFFECTS_COMPONENT, SecondSlayerState, Shields, ShownItem, ShownSocial, SlayerState,
+    SlotChange, StatusEffectsState, StepPlace, UPPER_SLOTS, UpperSlots, VitalsData, VitalsState,
     put_is_in_store, put_looking_through_loadout, put_member, put_player_connected,
 };
 use nw_sim_core::Position;
@@ -439,10 +439,16 @@ impl ReplicaSource {
         }
     }
 
-    /// Whether it rides a mount.
+    /// Whether it rides a mount (the ride flag of what others see: the chosen mount is named on
+    /// foot too).
     const fn riding(&self) -> bool {
-        self.mount.mount_id != 0
+        rides(self.mount)
     }
+}
+
+/// Whether the player whose mount others see as `mount` rides it.
+const fn rides(mount: GhostMount) -> bool {
+    RemoteFlags(mount.flags).riding()
 }
 
 /// One upper slayer slot of a player for its ghost.
@@ -753,7 +759,7 @@ impl Replica {
         let gear = source.gear();
         let paperdoll_change = seen.and_then(|seen| {
             // A mount-up or a dismount changes the active map ([`riding_active_map`]).
-            let riding_changed = (seen.mount.mount_id != 0) != source.riding();
+            let riding_changed = rides(seen.mount) != source.riding();
             if seen.gear_version == source.gear_version {
                 let mut change = PaperdollPublic::hands_change(seen.hands, source.hands);
                 if riding_changed || change.active.is_some() {
@@ -2805,7 +2811,7 @@ pub(super) mod tests {
         let riding = ReplicaSource {
             mount: GhostMount {
                 mount_id: LION_BASIC,
-                flags: nw_messages::RemoteFlags::STAMINA_FULL,
+                flags: RemoteFlags::RIDING | RemoteFlags::STAMINA_FULL,
                 dye: [0; nw_bus::MOUNT_DYE_LEN],
             },
             ..source()
@@ -2822,6 +2828,62 @@ pub(super) mod tests {
         );
         let (same, _) = Replica::new(riding, AT, Some(&seen), SPAWNED_MS + 66);
         assert_eq!(same.mount_change, None, "nothing new");
+    }
+
+    /// The mount's paperdoll slots follow the ride, not the chosen mount that a card names on
+    /// foot too (live 2026-12-30, VM sim log: every card of a player on foot held them, and no
+    /// mount-up or dismount sent the viewers a new active map).
+    #[test]
+    fn the_viewers_active_map_holds_the_mount_slots_while_the_player_rides() {
+        /// `Mount_MTX_5_lion_basic`.
+        const LION_BASIC: u32 = 0x0c13_84ae;
+        let card_active = |replica: &Replica| {
+            replica
+                .gear
+                .paperdoll
+                .public
+                .as_ref()
+                .and_then(|public| public.active)
+        };
+        let on_foot = ReplicaSource {
+            mount: GhostMount {
+                mount_id: LION_BASIC,
+                flags: RemoteFlags::STAMINA_FULL,
+                dye: [0; nw_bus::MOUNT_DYE_LEN],
+            },
+            ..source()
+        };
+        let walking = riding_active_map(on_foot.hands, false);
+        let (first, seen) = Replica::new(on_foot.clone(), AT, None, SPAWNED_MS);
+        assert_eq!(card_active(&first), Some(walking), "a walker's card");
+        let riding = ReplicaSource {
+            mount: GhostMount {
+                flags: RemoteFlags::RIDING | RemoteFlags::STAMINA_FULL,
+                ..on_foot.mount
+            },
+            ..on_foot.clone()
+        };
+        let (up, seen) = Replica::new(riding.clone(), AT, Some(&seen), SPAWNED_MS + 33);
+        let up_active = up
+            .paperdoll_change
+            .as_ref()
+            .and_then(|public| public.active);
+        assert_eq!(up_active, Some(riding_active_map(riding.hands, true)));
+        assert_ne!(
+            up_active,
+            Some(walking),
+            "the mount slots come with the mount-up"
+        );
+        let (rider_card, _) = Replica::new(riding, AT, None, SPAWNED_MS + 33);
+        assert_eq!(card_active(&rider_card), up_active, "a rider's card");
+        let (down, _) = Replica::new(on_foot, AT, Some(&seen), SPAWNED_MS + 66);
+        assert_eq!(
+            down.paperdoll_change
+                .as_ref()
+                .and_then(|public| public.active),
+            Some(walking),
+            "the dismount takes them away"
+        );
     }
 
     #[test]

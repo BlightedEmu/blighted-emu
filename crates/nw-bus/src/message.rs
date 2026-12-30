@@ -2124,9 +2124,9 @@ pub struct GhostUpperSlots {
 /// 3).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GhostMount {
-    /// The mount it rides; 0 when it rides none.
+    /// The mount it rides, or the one it chose on foot; 0 for none.
     pub mount_id: u32,
-    /// `mountRemoteFlags`.
+    /// `mountRemoteFlags`: whether it rides is bit 0 (`RemoteFlags::RIDING`).
     pub flags: u8,
     /// `remoteDyeData`.
     pub dye: [u8; MOUNT_DYE_LEN],

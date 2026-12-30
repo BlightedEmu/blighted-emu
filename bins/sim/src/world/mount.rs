@@ -197,8 +197,8 @@ impl MountDash {
     }
 
     /// One tick of `dt_s` seconds of a body that `moving` and `grounded` or not: a dash drains
-    /// the stamina on the move on the ground (Observed: retail flags 0x05, a dash at full
-    /// stamina, for 8 s before the rider ran) and ends when it is 0; without a dash the stamina
+    /// the stamina on the move on the ground (Inferred: retail flags 0x05, a rider at full
+    /// stamina without a dash, for 8 s before it ran, then the dash) and ends when it is 0; without a dash the stamina
     /// regenerates after its delay. The changed own children go into `change`. Gives whether the
     /// dash ended.
     ///
@@ -439,15 +439,17 @@ impl PlayerMount {
     }
 
     /// What other players see: the chosen mount on foot too (else the one it rides, 0 for
-    /// none), the dash and stamina flags and that mount's dye (retail: every card names a mount,
-    /// expedition cards too; 37 `m_mountId` changes against 66,910 flag changes in all ledgers,
-    /// so a mount-up does not change it).
+    /// none), the ride, dash and stamina flags and that mount's dye (retail: every card names a
+    /// mount, expedition cards too; 37 `m_mountId` changes against 66,910 flag changes in all
+    /// ledgers, so a mount-up does not change it). The ride flag shows the mount under the rider
+    /// ([`RemoteFlags::RIDING`]). The dash flag is set while the mount dashes on the move (our
+    /// choice: whether retail keeps it on a rider that stands is Unknown).
     pub(super) fn remote(&self) -> GhostMount {
         let mount_id = self.selected.or(self.riding()).unwrap_or_default();
         GhostMount {
             mount_id,
             flags: RemoteFlags::of(
-                self.dash.dashing,
+                self.rides(),
                 self.dash.dashing && self.dash.moving,
                 self.dash.stamina,
                 self.dash.stamina_max,
@@ -1616,13 +1618,18 @@ mod tests {
             (up.mounted, up.regen_rate, up.drain_rate),
             (Some(true), Some(10.0), Some(20.0))
         );
+        // Retail 0x05: a rider at full stamina.
+        assert_eq!(
+            mount.remote().flags,
+            RemoteFlags::RIDING | RemoteFlags::STAMINA_FULL
+        );
         // A dash on the move: 20 per second.
         mount.script_dash(true);
         assert!(!mount.tick(TICK_S, true, true), "the dash goes on");
         assert!((mount.dash.stamina - (100.0 - 20.0 * TICK_S)).abs() < CLOSE);
         assert_eq!(
-            RemoteFlags(mount.remote().flags),
-            RemoteFlags(RemoteFlags::DASHING | RemoteFlags::DASH_VFX)
+            mount.remote().flags,
+            RemoteFlags::RIDING | RemoteFlags::DASHING
         );
         // Dashing in place drains nothing.
         let before = mount.dash.stamina;
@@ -1634,7 +1641,11 @@ mod tests {
         }
         assert!(!mount.dash.dashing);
         assert!((mount.dash.regen_delay_s - 1.0).abs() < CLOSE);
-        assert_eq!(mount.remote().flags, RemoteFlags::STAMINA_EMPTY);
+        // Retail 0x09: a rider at empty.
+        assert_eq!(
+            mount.remote().flags,
+            RemoteFlags::RIDING | RemoteFlags::STAMINA_EMPTY
+        );
         let empty = state_of(&mount.take_own_member(false).expect("change"));
         assert_eq!((empty.stamina, empty.regen_delay), (Some(0.0), Some(1.0)));
         // One second of delay, then 10 per second.
@@ -1708,6 +1719,10 @@ mod tests {
             Some(SummonAuthorization::default())
         );
         assert_eq!(mount.remote().mount_id, 0);
+        assert!(
+            !RemoteFlags(mount.remote().flags).riding(),
+            "the mount goes away"
+        );
     }
 
     #[test]
@@ -1805,27 +1820,57 @@ mod tests {
         );
     }
 
+    /// Live 2026-12-30 (VM sim log, 15:03:36 to 15:03:46 UTC): a viewer saw a rider in the ride
+    /// pose with no horse. The viewer had the rider's flags 0x04 at the mount-up, then 0x03
+    /// on the dash and 0x08 and 0x00 after it, so bit 0, which the client's `FUN_1438edeb0` gives
+    /// to its ride setter `FUN_143903b90`, was on during the dash alone.
+    #[test]
+    fn a_mount_up_shows_the_others_the_mount_until_the_dismount() {
+        const END_MS: u64 = 5_000;
+        const END_NS: u64 = 1_789_833_431_303_000_000;
+        let mut mount = PlayerMount::of(&PlayerMounts::default(), 0, 0);
+        mount.select(LION_BASIC);
+        let on_foot = mount.remote();
+        assert!(!RemoteFlags(on_foot.flags).riding());
+        mount.mount_up(LION_BASIC, riding_stamina(), 10.0);
+        let up = state_of(&remote_member(Some(on_foot), mount.remote()).expect("mount-up"));
+        assert_eq!(up.remote_flags, Some(RemoteFlags(0x05)));
+        // The dash runs the stamina out: the mount stays under the rider.
+        mount.script_dash(true);
+        while mount.dash.stamina > 0.0 {
+            mount.tick(TICK_S, true, true);
+        }
+        assert_eq!(mount.remote().flags, 0x09);
+        // The rider stands still without a dash: the mount stays too.
+        mount.tick(TICK_S, false, true);
+        assert!(RemoteFlags(mount.remote().flags).riding());
+        let riding = mount.remote();
+        mount.get_off(END_MS, END_NS);
+        let down = state_of(&remote_member(Some(riding), mount.remote()).expect("dismount"));
+        assert!(
+            !down.remote_flags.expect("flags").riding(),
+            "the mount goes away"
+        );
+    }
+
     #[test]
     fn other_players_get_slots_2_and_3_for_a_new_mount_and_slot_3_for_new_flags() {
         let riding = GhostMount {
             mount_id: LION_BASIC,
-            flags: RemoteFlags::STAMINA_FULL,
+            flags: RemoteFlags::RIDING | RemoteFlags::STAMINA_FULL,
             dye: [0; MOUNT_DYE_LEN],
         };
         let card = state_of(&remote_member(None, riding).expect("card"));
         assert_eq!(card.mount_id, Some(LION_BASIC));
-        assert_eq!(
-            card.remote_flags,
-            Some(RemoteFlags(RemoteFlags::STAMINA_FULL))
-        );
+        assert_eq!(card.remote_flags, Some(RemoteFlags(0x05)));
         assert_eq!(card.mounted, None, "the owner's slot stays the owner's");
         let dashing = GhostMount {
-            flags: RemoteFlags::DASHING | RemoteFlags::STAMINA_FULL,
+            flags: RemoteFlags::RIDING | RemoteFlags::DASHING | RemoteFlags::STAMINA_FULL,
             ..riding
         };
         let flags = state_of(&remote_member(Some(riding), dashing).expect("flags"));
         assert_eq!(flags.mount_id, None);
-        assert_eq!(flags.remote_flags, Some(RemoteFlags(0x05)));
+        assert_eq!(flags.remote_flags, Some(RemoteFlags(0x07)));
         assert!(remote_member(Some(dashing), dashing).is_none());
     }
 
