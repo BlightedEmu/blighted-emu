@@ -4013,6 +4013,10 @@
               "proof": "tests"
             },
             {
+              "check": "The holdout's second door moves on the screen with its collision (2026-12-30, tests): both door timelines play on the server clock, so the server sends the play heads while the wall moves, and a player who comes during the move gets its current place. Before, the wall still looked closed when a player could already walk through it. The head on each tick is our choice (the client's Server Strict playback, FUN_145cec650); retail's rate is not known. Not played.",
+              "proof": "tests"
+            },
+            {
               "check": "Scorpion nests are objects (2026-12-25, tests): a nest stands with 27 health and a body; a hit opens it, one scorpion of level 1 comes out, and a lone nest is whole again after 360 s, as in the retail captures. Before, a nest was a mob. Not known: why 4 or 5 of 28 retail breaks gave no scorpion.",
               "proof": "tests"
             },
@@ -8631,5 +8635,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-30",
-  "lastCommit": "1de62477"
+  "lastCommit": "cd331982"
 }
