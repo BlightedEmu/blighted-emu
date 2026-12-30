@@ -28,6 +28,7 @@ use crate::gm::{Commands, SendError};
 use crate::live::lock;
 use crate::server::AppState;
 use crate::staff::Staff;
+use crate::staff::api::failed;
 
 /// `POST`: moves a player to a point.
 pub const TELEPORT_ROUTE: &str = "/api/gm/teleport";
@@ -82,6 +83,9 @@ pub const SET_MASTERY_RANK_ROUTE: &str = "/api/gm/set-mastery-rank";
 pub const SET_COINS_ROUTE: &str = "/api/gm/set-coins";
 /// `GET`: the weapon mastery ids, the top level and the top rank, for the page.
 pub const PROGRESSION_ROUTE: &str = "/api/gm/progression";
+/// `GET`: the character names of the signed-in actor's game account ([`OwnCharactersView`]):
+/// "Go to" moves the actor's own player, never the picked one.
+pub const OWN_CHARACTERS_ROUTE: &str = "/api/gm/own-characters";
 /// `POST`: the maintenance notice to the director: a countdown with no new login, then each
 /// player is saved and its connection ends as at a stop of the servers.
 pub const MAINTENANCE_ROUTE: &str = "/api/gm/maintenance";
@@ -131,6 +135,7 @@ pub fn gm_routes() -> Router<AppState> {
         .route(SET_MASTERY_RANK_ROUTE, post(set_mastery_rank))
         .route(SET_COINS_ROUTE, post(set_coins))
         .route(PROGRESSION_ROUTE, get(progression))
+        .route(OWN_CHARACTERS_ROUTE, get(own_characters))
         .route(MAINTENANCE_ROUTE, post(maintenance))
         .route(MAINTENANCE_CANCEL_ROUTE, post(cancel_maintenance))
         .route(MOVE_BLOCK_ROUTE, post(move_block))
@@ -838,6 +843,56 @@ async fn progression(State(state): State<AppState>) -> Response {
             .map_or(0, |rank| rank.saturating_add(1)),
     })
     .into_response()
+}
+
+/// Why the actor has no own player: the local user of a local-mode site has no game account.
+const NO_ACCOUNT: &str = "The local user has no game account.";
+/// Why the actor has no own player: without the world database, its characters are not known.
+const NO_WORLD_DATABASE: &str = "The site has no link to the world database.";
+/// Why the actor has no own player: its account has no character in this world.
+const NO_CHARACTER: &str = "Your account has no character in this world.";
+
+/// The characters of the actor's game account, for the page to find the actor's own player
+/// among the online ones (character names are unique in any letter case, as
+/// [`crate::live::state::LiveState::player_named`] reads them).
+#[derive(Debug, PartialEq, Serialize)]
+struct OwnCharactersView {
+    /// The character names, oldest first.
+    names: Vec<String>,
+    /// Why there is none; `None` when `names` has one or more.
+    missing: Option<&'static str>,
+}
+
+impl OwnCharactersView {
+    fn missing(why: &'static str) -> Self {
+        Self {
+            names: Vec::new(),
+            missing: Some(why),
+        }
+    }
+}
+
+async fn own_characters(
+    State(state): State<AppState>,
+    Extension(actor): Extension<Actor>,
+) -> Response {
+    let Some(account) = actor.account else {
+        return Json(OwnCharactersView::missing(NO_ACCOUNT)).into_response();
+    };
+    let Some(staff) = &state.staff else {
+        return Json(OwnCharactersView::missing(NO_WORLD_DATABASE)).into_response();
+    };
+    match staff.character_names_of(account).await {
+        Ok(names) if names.is_empty() => {
+            Json(OwnCharactersView::missing(NO_CHARACTER)).into_response()
+        }
+        Ok(names) => Json(OwnCharactersView {
+            names,
+            missing: None,
+        })
+        .into_response(),
+        Err(error) => failed(&error),
+    }
 }
 
 async fn start_quest(
@@ -2083,6 +2138,76 @@ pub(crate) mod tests {
         assert_eq!(
             results(&fixture),
             ["countdown started", "no countdown ran", "timeout"]
+        );
+    }
+
+    /// Owner report 2026-12-30: "Go to" moved the picked player instead of the GM. The page
+    /// moves the actor's own player, which it finds by the character names of the actor's
+    /// game account.
+    #[tokio::test]
+    async fn own_characters_are_the_names_of_the_actors_account_or_why_there_are_none() {
+        const GM_ACCOUNT: Uuid = Uuid::from_u128(31);
+        const OTHER_ACCOUNT: Uuid = Uuid::from_u128(32);
+        const NO_CHARACTER_ACCOUNT: Uuid = Uuid::from_u128(33);
+        const MAX_BODY: usize = 1 << 16;
+        let saved = |character: u128, account: Uuid, name: &str| nw_db::SavedCharacter {
+            character_id: Uuid::from_u128(character),
+            account_id: account,
+            name: name.to_owned(),
+            position: None,
+        };
+        let memory = crate::staff::memory::MemoryStaff {
+            places: vec![
+                saved(1, GM_ACCOUNT, "Firstgm"),
+                saved(2, OTHER_ACCOUNT, "Someoneelse"),
+                saved(3, GM_ACCOUNT, "Secondgm"),
+            ],
+            ..crate::staff::memory::MemoryStaff::default()
+        };
+        let unstaffed = fixture().state;
+        let staffed = unstaffed.clone().with_staff(Staff::new(
+            Uuid::nil(),
+            crate::staff::StaffStore::Memory(Arc::new(Mutex::new(memory))),
+            nw_login::test_support::test_contact_keys(),
+        ));
+        let read = |state: AppState, account: Option<Uuid>| async move {
+            let actor = Actor {
+                account,
+                username: "gm".to_owned(),
+                rank: AdminRank::GameMaster,
+            };
+            let request = Request::builder()
+                .method(Method::GET)
+                .uri(OWN_CHARACTERS_ROUTE)
+                .header(header::HOST, LISTEN)
+                .header(ADMIN_HEADER, ADMIN_HEADER_VALUE)
+                .body(Body::empty())
+                .expect("request");
+            let response = gm_routes()
+                .layer(Extension(actor))
+                .with_state(state)
+                .oneshot(request)
+                .await
+                .expect("response");
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(response.into_body(), MAX_BODY)
+                .await
+                .expect("body");
+            serde_json::from_slice::<Value>(&body).expect("json")
+        };
+        assert_eq!(
+            read(staffed.clone(), Some(GM_ACCOUNT)).await,
+            serde_json::json!({ "names": ["Firstgm", "Secondgm"], "missing": null })
+        );
+        let missing = |why: &str| serde_json::json!({ "names": [], "missing": why });
+        assert_eq!(
+            read(staffed.clone(), Some(NO_CHARACTER_ACCOUNT)).await,
+            missing(NO_CHARACTER)
+        );
+        assert_eq!(read(staffed, None).await, missing(NO_ACCOUNT));
+        assert_eq!(
+            read(unstaffed, Some(GM_ACCOUNT)).await,
+            missing(NO_WORLD_DATABASE)
         );
     }
 

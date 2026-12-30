@@ -499,6 +499,25 @@ impl Staff {
         }
     }
 
+    /// The names of the world's characters of `account`, oldest first
+    /// ([`nw_db::characters_for_account`]). Character names are unique in any letter case.
+    pub async fn character_names_of(&self, account: Uuid) -> Result<Vec<String>, DbError> {
+        match &self.store {
+            StaffStore::Postgres { world, .. } => Ok(nw_db::characters_for_account(world, account)
+                .await?
+                .into_iter()
+                .map(|character| character.name)
+                .collect()),
+            #[cfg(test)]
+            StaffStore::Memory(memory) => Ok(memory::lock(memory)
+                .places
+                .iter()
+                .filter(|saved| saved.account_id == account)
+                .map(|saved| saved.name.clone())
+                .collect()),
+        }
+    }
+
     /// How many of the world's characters have a name that holds `search`, and of those, by
     /// name, `limit` at most after the first `offset`, each with its saved position
     /// ([`nw_db::saved_characters`]).

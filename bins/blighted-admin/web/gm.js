@@ -163,6 +163,38 @@ export function bringAllRequests(target, players) {
     .map((player) => ({ entity: player.entity, to_entity: target }));
 }
 
+/** Why "Go to" is off while none of the signed-in GM's characters is online. */
+export const NOT_IN_GAME = 'None of your characters is in the game.';
+/** Why "Go to" is off on the GM's own row. */
+export const THIS_IS_YOU = 'This is you.';
+
+/**
+ * The signed-in GM's own online player: the online player whose name is one of `names`, the
+ * character names of the GM's game account. Names are unique in any letter case, as the server
+ * reads them.
+ */
+export function ownPlayer(players, names) {
+  const wanted = new Set(names.map((name) => name.toLowerCase()));
+  return players.find((player) => wanted.has(player.name.toLowerCase()));
+}
+
+/**
+ * The "Go to" request for the row of `target`: it moves the GM's own player `own`, never the
+ * picked one. `missing` is why the GM has no character (from the server); else an error text.
+ */
+export function goToRequest(own, target, missing) {
+  if (missing) {
+    return { error: missing };
+  }
+  if (!own) {
+    return { error: NOT_IN_GAME };
+  }
+  if (own.entity === target.entity) {
+    return { error: THIS_IS_YOU };
+  }
+  return { request: { entity: own.entity, to_entity: target.entity } };
+}
+
 /** The give-item request for a player, an item id and a quantity text, or an error text. */
 export function itemRequest(entity, itemText, quantityText) {
   const item = String(itemText).trim();

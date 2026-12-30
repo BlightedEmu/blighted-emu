@@ -3,9 +3,10 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-  MAX_SPAWN, PLACE_KINDS, bringAllRequests, coinsRequest, eventStartRequest, eventStopRequest, experienceRequest, itemRequest, layerMoveRequest, levelRequest, maintenanceRequest, masteryName,
-  mapDistance, masteryRankRequest, masteryRequest, moveBlockRequest, placeGroups, placeKindCounts, placeTeleportRequest, questRequest,
-  DAY_TIME, NIGHT_TIME, spawnRequest, teleportRequest, timeOfDayRequest, unlockRequest,
+  MAX_SPAWN, NOT_IN_GAME, PLACE_KINDS, THIS_IS_YOU, bringAllRequests, coinsRequest, eventStartRequest, eventStopRequest, experienceRequest, goToRequest,
+  itemRequest, layerMoveRequest, levelRequest, maintenanceRequest, masteryName, mapDistance, masteryRankRequest, masteryRequest, moveBlockRequest,
+  ownPlayer, placeGroups, placeKindCounts, placeTeleportRequest, questRequest, DAY_TIME, NIGHT_TIME, spawnRequest, teleportRequest,
+  timeOfDayRequest, unlockRequest,
 } from './gm.js';
 
 const PLACES = [
@@ -50,6 +51,25 @@ test('map distance leaves the height out', () => {
 test('bring everyone moves each other player but no bot and not the target', () => {
   const players = [{ entity: 1 }, { entity: 2 }, { entity: 3, bot: true }, { entity: 4, bot: false }];
   assert.deepEqual(bringAllRequests(1, players), [{ entity: 2, to_entity: 1 }, { entity: 4, to_entity: 1 }]);
+});
+
+// Owner report 2026-12-30: "Go to" moved the picked player instead of the GM.
+test('the own player is the online player of one of the GM account names, in any letter case', () => {
+  const players = [{ entity: 1, name: 'Picked' }, { entity: 2, name: 'Gmself' }, { entity: 3, name: 'Third' }];
+  assert.equal(ownPlayer(players, ['Offline', 'GMSELF']), players[1]);
+  assert.equal(ownPlayer(players, ['Offline']), undefined);
+  assert.equal(ownPlayer(players, []), undefined);
+});
+
+test('go to moves the GM own player to the row, never the picked player', () => {
+  const own = { entity: 2, name: 'Gmself' };
+  const target = { entity: 3, name: 'Third' };
+  assert.deepEqual(goToRequest(own, target, undefined), { request: { entity: 2, to_entity: 3 } });
+  assert.deepEqual(goToRequest(own, target, null), { request: { entity: 2, to_entity: 3 } }, 'the server sends null');
+  assert.deepEqual(goToRequest(undefined, target, null), { error: NOT_IN_GAME });
+  assert.deepEqual(goToRequest(own, own, null), { error: THIS_IS_YOU });
+  const why = 'The local user has no game account.';
+  assert.deepEqual(goToRequest(own, target, why), { error: why });
 });
 
 test('an event start needs an event and a point', () => {

@@ -402,7 +402,7 @@ fn rows(limit: Option<i64>) -> i64 {
 }
 
 /// The answer of a database failure.
-fn failed(error: &nw_db::DbError) -> Response {
+pub(crate) fn failed(error: &nw_db::DbError) -> Response {
     tracing::warn!(%error, "staff rows");
     (
         StatusCode::INTERNAL_SERVER_ERROR,

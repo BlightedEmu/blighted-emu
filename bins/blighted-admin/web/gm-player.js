@@ -4,13 +4,16 @@
 // instance exit, kill, kick, items, quests, level, weapon mastery and coins.
 
 import {
-  PLACE_KINDS, bringAllRequests, coinsRequest, experienceRequest, itemRequest, layerMoveRequest, levelRequest, mapDistance, masteryName,
-  masteryRankRequest, masteryRequest, placeGroups, placeKindCounts, placeTeleportRequest, questRequest, sendGmAndSay,
+  PLACE_KINDS, bringAllRequests, coinsRequest, experienceRequest, goToRequest, itemRequest, layerMoveRequest, levelRequest, mapDistance,
+  masteryName, masteryRankRequest, masteryRequest, ownPlayer, placeGroups, placeKindCounts, placeTeleportRequest, questRequest, sendGmAndSay,
   teleportRequest, unlockRequest,
 } from './gm.js';
 
 const PROGRESSION_URL = '/api/gm/progression';
 const PLACES_URL = '/api/world/places';
+const OWN_CHARACTERS_URL = '/api/gm/own-characters';
+/** Why "Go to" is off until the server named the GM's characters. */
+const OWN_CHARACTERS_LOADING = 'Your characters are not known yet.';
 const POSITION_DECIMALS = 1;
 /** Places and the players table show whole metres. */
 const WHOLE_METRES = 0;
@@ -132,6 +135,8 @@ export function mountPlayerControls(box, { entity, players = () => [], layers = 
   const form = (name) => box.querySelector(`[data-form="${name}"]`);
   const field = (formName, name) => form(formName).elements.namedItem(name);
   const tops = { maxLevel: 0, maxRank: 0 };
+  /** The character names of the signed-in GM's game account, or why there are none. */
+  const own = { names: [], missing: OWN_CHARACTERS_LOADING };
 
   async function send(path, body) {
     await sendGmAndSay(path, body, say);
@@ -195,6 +200,11 @@ export function mountPlayerControls(box, { entity, players = () => [], layers = 
       .sort((a, b) => a.name.localeCompare(b.name));
   }
 
+  /** The "Go to" request that moves the signed-in GM's own player to `target`, or its error. */
+  function goToOwn(target) {
+    return goToRequest(ownPlayer(players(), own.names), target, own.missing);
+  }
+
   function refresh() {
     showLayers();
     const picked = entity();
@@ -215,11 +225,21 @@ export function mountPlayerControls(box, { entity, players = () => [], layers = 
       if (player.bot) name.append(element('span', 'tag', 'bot'));
       const distance = picked ? `${mapDistance(picked, player).toFixed(WHOLE_METRES)} m` : '';
       const actions = element('td', 'row-actions');
+      const goTo = button('Go to (you)', () => {
+        const { request, error } = goToOwn(player);
+        if (error) {
+          say(error);
+        } else {
+          send('teleport-to-player', request);
+        }
+      });
+      const goToError = goToOwn(player).error;
+      goTo.disabled = goToError !== undefined;
+      goTo.title = goToError ?? `Moves you to ${player.name}`;
       actions.append(
-        button('Bring here', () => sendBuilt('teleport-to-player', (target) =>
+        button(picked ? `Bring to ${picked.name}` : 'Bring here', () => sendBuilt('teleport-to-player', (target) =>
           ({ request: { entity: player.entity, to_entity: target } }))),
-        button('Go to', () => sendBuilt('teleport-to-player', (mover) =>
-          ({ request: { entity: mover, to_entity: player.entity } }))),
+        goTo,
       );
       row.append(name, element('td', '', metres(player.x, player.y, player.z)), element('td', 'num', distance), actions);
       return row;
@@ -343,6 +363,21 @@ export function mountPlayerControls(box, { entity, players = () => [], layers = 
       }));
     })
     .catch((error) => say(String(error.message ?? error)));
+
+  fetch(OWN_CHARACTERS_URL)
+    .then(async (response) => {
+      if (!response.ok) {
+        throw new Error(`Your characters: ${response.status} ${await response.text()}`);
+      }
+      const found = await response.json();
+      own.names = found.names;
+      own.missing = found.missing;
+    })
+    .catch((error) => {
+      own.missing = String(error.message ?? error);
+      say(own.missing);
+    })
+    .finally(refresh);
 
   fetch(PLACES_URL)
     .then(async (response) => {

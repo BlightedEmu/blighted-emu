@@ -86,9 +86,10 @@ The world map with every sim, player, bot and mob, live.
   player out of an instance.
 - Teleport (also in GM tools on the Live page), for the picked player:
   - Type x, y and z and press Move.
-  - Other players: each one's position and distance, with Bring here (moves that player to the
-    picked one) and Go to (moves the picked one to that player). Bring everyone here moves every
-    other player to the picked one; bots are left where they are.
+  - Other players: each one's position and distance, with Bring to <picked name> (moves that
+    player to the picked one) and Go to (you) (moves your own online character to that player,
+    whatever player is picked; off when you are not in the game, and in local mode). Bring
+    everyone here moves every other player to the picked one; bots are left where they are.
   - Places: every settlement, outpost, fort, spirit shrine, expedition, raid and trial entrance of
     the world, by region, with its name from the game data. Type a name or region, or pick a kind,
     to find one. Click a place and the player goes there at once. A fort is named after its
