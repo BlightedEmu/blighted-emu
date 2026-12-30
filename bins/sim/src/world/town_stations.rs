@@ -873,6 +873,27 @@ mod retail_tests {
     const FLOOR_TOLERANCE_M: f32 = 0.04;
 
     #[test]
+    fn a_login_keeps_the_windsward_trading_post_floor() {
+        use crate::world::tests::{SERVER_TIME, admit_at};
+
+        // Play log 2026-12-29 21:33:51 UTC. The first position on rejoin at 22:02:15
+        // had the same x/y but the terrain's 82.65625 m, under the trading post.
+        let (_level, mut world) = crate::quest_walk::tests::retail_world("trading-post-login");
+        let mut admit = admit_at(1, 9318.615, true);
+        admit.position.y = 2699.0793;
+        admit.position.z = 83.84439;
+        world.admit(&admit, NOW, SERVER_TIME).expect("login");
+        let player = world.player_by_number(1).expect("player");
+        let feet = world
+            .over_player_ground(player, |_, at, _| at)
+            .expect("body");
+        assert!(
+            (feet.z - admit.position.z).abs() < FLOOR_TOLERANCE_M,
+            "{feet:?}"
+        );
+    }
+
+    #[test]
     fn every_retail_trading_post_building_stands_in_the_players_ground() {
         let (_level, mut world) = crate::quest_walk::tests::retail_world("trading-posts");
         assert_eq!(
