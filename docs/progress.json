@@ -928,6 +928,10 @@
             {
               "check": "The GM quest reset sets back what the quest's lock steps cleared, so its giver shows again and the quest can be taken again (2026-12-30, tests, not played).",
               "proof": "tests"
+            },
+            {
+              "check": "The GM quest reset also repairs a quest the player neither runs nor finished, once the player meets the quest's requirement; an older reset had taken such a quest away and left its giver hidden (2026-12-30, tests, not played).",
+              "proof": "tests"
             }
           ]
         },
@@ -8627,5 +8631,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-30",
-  "lastCommit": "82de7b9b"
+  "lastCommit": "1de62477"
 }
