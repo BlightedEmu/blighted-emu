@@ -310,6 +310,7 @@ use crate::mobs::{MobAttackIntent, MobChanges, Mobs};
 use crate::objectives::{Effect, Event, Facts, ObjectiveRun, TaskProgress};
 use crate::player_content::{
     MobLooks, PlayerContent, QuestDef, QuestObjects, TUTORIAL_OBJECTIVE, TUTORIAL_SWORD,
+    requirement_met,
 };
 use crate::stats::StatEvent;
 use crate::tail_trace::{BundleEntity, BundlePart, EntityClock, JoinSite, PartClock, PlayGroup};
@@ -4386,7 +4387,11 @@ impl SimWorld {
     /// `SwapActive_12_MB_Grace_A` (the Grace of its first step), and a reset that left them
     /// cleared hid both (game VM 2026-12-30, Discord thread 1584192305479286834). The items and
     /// rewards it gave stay with the player. The client's journal lists a finished quest as done
-    /// until its next login.
+    /// until its next login. A quest the player neither runs nor finished is reset only when
+    /// its `RequiredAchievementID` is met (our choice): the player is at the point where its giver
+    /// offers it, so the reset repairs what an older reset left; a reset before the
+    /// `!questreset` fix of 2026-12-30 took the quest away and left its giver hidden
+    /// (Discord thread 1584192305479286834).
     pub(crate) fn reset_quest(&mut self, number: u64, objective: &str) -> Result<(), QuestRefusal> {
         let entity = self
             .player_by_number(number)
@@ -4420,7 +4425,12 @@ impl SimWorld {
             .pushed_quests
             .retain(|id| !id.eq_ignore_ascii_case(&def.id));
         let was_done = player.done_quests.len() != done_before;
-        if running.is_none() && !was_done {
+        let offered = def.requirement.as_deref().is_some_and(|requirement| {
+            requirement_met(requirement, |id| {
+                player.flow.has_achievement(&self.achievement_rules, id)
+            })
+        });
+        if running.is_none() && !was_done && !offered {
             return Err(QuestRefusal::NotTaken);
         }
         for achievement in def
@@ -17633,6 +17643,54 @@ pub(crate) mod tests {
         assert_eq!(world.reset_quest(1, QUEST), Ok(()), "a done one");
         assert_eq!(swaps(&world), [true, true, false]);
         assert!(!player_has(&world, entity, DONE_MARK));
+    }
+
+    /// A GM reset of a quest the player neither runs nor finished repairs it once the player
+    /// is where its giver offers it: a reset before the fix of 2026-12-30 took
+    /// `12A_MSQ_15_DefeatNavigator` away and left `SwapActive_12_SerPayneBennett_A` cleared, so
+    /// its giver stayed hidden and a second reset was refused (game VM 2026-12-30 15:02:40,
+    /// Discord thread 1584192305479286834). Before its `RequiredAchievementID` is met the reset
+    /// is still refused.
+    #[test]
+    fn a_reset_of_a_quest_not_taken_repairs_it_once_its_requirement_is_met() {
+        use crate::player_content::ObjectiveRow;
+        const QUEST: &str = "12A_MSQ_15_DefeatNavigator";
+        const REQUIRED: &str = "12A_MSQ_13";
+        const PAYNE_A: &str = "SwapActive_12_SerPayneBennett_A";
+        const ROOT: &str = "12A_MSQ_15_DefeatNavigator_Container";
+        const PAYNE_SWAP_01: &str = "12A_MSQ_15_DefeatNavigator_PayneSwap01";
+        const WAIT: &str = "12A_MSQ_15_DefeatNavigator_Wait";
+        let mut world = reset_world(
+            ObjectiveRow {
+                id: QUEST.to_owned(),
+                root: ROOT.to_owned(),
+                requirement: Some(REQUIRED.to_owned()),
+                ..ObjectiveRow::default()
+            },
+            vec![
+                crate::objectives::TaskRow {
+                    sub_tasks: [PAYNE_SWAP_01, WAIT].map(str::to_owned).to_vec(),
+                    ..reset_task(ROOT, "ConsecutiveTaskContainer")
+                },
+                reset_mark_task(PAYNE_SWAP_01, "TaskLockAchievement", PAYNE_A),
+                crate::objectives::TaskRow {
+                    duration: Some(QUEST_SECONDS),
+                    ..reset_task(WAIT, "TaskTimer")
+                },
+            ],
+            &[REQUIRED, PAYNE_A],
+        );
+        let entity = world.player_by_number(1).expect("player");
+        assert_eq!(world.reset_quest(1, QUEST), Err(QuestRefusal::NotTaken));
+        assert!(!player_has(&world, entity, PAYNE_A));
+        if let Some(mut player) = world.world.get_mut::<Player>(entity) {
+            player
+                .flow
+                .set_achievement(&world.achievement_rules, REQUIRED);
+        }
+        assert_eq!(world.reset_quest(1, QUEST), Ok(()));
+        assert!(player_has(&world, entity, PAYNE_A), "its giver shows again");
+        world.start_quest(1, QUEST, NOW).expect("taken again");
     }
 
     #[test]
