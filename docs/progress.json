@@ -4517,6 +4517,10 @@
             {
               "check": "Creatures can hang on the joints of a boss, and the rounds of the echidna, the attacks of the jesters and the walking torrent of the seraph are timed as on retail (2026-12-27, tests, not played).",
               "proof": "tests"
+            },
+            {
+              "check": "A mob notices a player by sight only when no level solid blocks the line from its eye to the player, for the mob kinds whose retail data asks for that check, so a wall stops a mob from seeing and hitting a player behind it (2026-12-30, tests, not played). A held target is kept as before; dropping a target when the view is blocked and ranged mobs moving for a clear view are not done.",
+              "proof": "tests"
             }
           ]
         },
@@ -8606,6 +8610,6 @@
     "Territory standing bonus caps and offers (2026-12-15, tests): the 14-point cap per bonus is gone (each bonus takes up to its `MaxLevel`, the pool up to 300), and the server refuses a bonus that the row of the next standing level does not offer."
   ],
   "clientBuild": "25810808",
-  "updated": "2026-12-29",
+  "updated": "2026-12-30",
   "lastCommit": "085f70d3"
 }

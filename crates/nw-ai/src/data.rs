@@ -27,7 +27,7 @@ pub const AI_DATA_SPEC: ContainerSpec = ContainerSpec {
     schema_hash: SCHEMA_VERSION,
 };
 /// Raised when the body layout changes.
-const SCHEMA_VERSION: u32 = 27;
+const SCHEMA_VERSION: u32 = 28;
 
 /// One `.behaviortree` file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,6 +58,36 @@ pub struct Vision {
     pub angle_deg: f32,
     /// `m_visionDistance` (metres; -1: none).
     pub distance_m: f32,
+}
+
+/// The `m_verifyLOS` default of `PerceptionComponentServerFacet` (Observed: client class table).
+pub const RETAIL_VERIFIES_SIGHT: bool = true;
+/// The `m_additionalVisionOffset` default of `PerceptionComponent`, metres (Observed: client class
+/// table).
+pub const RETAIL_EYE_OFFSET: [f32; 3] = [0.0, 0.0, 1.5];
+
+/// How the vision of a creature meets the level. Observed (Server.pak character slices that hold
+/// the facet): 1,061 of 1,128 verify the line of sight; those that do not are mostly bosses
+/// (Thorpe, Isabella, the gorilla elementals), spell things, and the catacombs ghoul variant
+/// `catacombsnolos/catacombs_lost_feral_ghoul_nolos`. 1,072 of them have the default eye offset.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SightLine {
+    /// `PerceptionComponentServerFacet.m_verifyLOS`: its vision notices a player only along a
+    /// line that no level solid blocks (Inferred from the name: the server's code is not in the
+    /// client).
+    pub verified: bool,
+    /// `PerceptionComponent.m_additionalVisionOffset`: where its eye is from its feet, metres, in
+    /// its own space (x to its right, y ahead, z up).
+    pub eye: [f32; 3],
+}
+
+impl Default for SightLine {
+    fn default() -> Self {
+        Self {
+            verified: RETAIL_VERIFIES_SIGHT,
+            eye: RETAIL_EYE_OFFSET,
+        }
+    }
 }
 
 /// How far a creature hears a player that moves: the radii (`audioRadius`) of the noise list
@@ -136,6 +166,8 @@ pub struct Archetype {
     pub ambient_vision: Option<Vision>,
     /// `m_combatVisionProfile`.
     pub combat_vision: Option<Vision>,
+    /// How its vision meets the level.
+    pub sight: SightLine,
     /// Its noise list; `None` when the slice names none.
     pub hearing: Option<Hearing>,
     /// `m_groupAggroDistance` (metres).
@@ -2178,6 +2210,7 @@ mod tests {
                 auto_evaluation_s: None,
                 ambient_vision: None,
                 combat_vision: None,
+                sight: SightLine::default(),
                 hearing: None,
                 group_aggro_distance: None,
                 group_aggro_cap: None,

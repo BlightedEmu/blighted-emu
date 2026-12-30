@@ -8551,10 +8551,18 @@ mod retail_tests {
     ) -> Vec<String> {
         /// How far the player is: out of every sense of the mob.
         const FAR_M: f32 = 40.0;
-        /// Where the player then is from the spawn: where a sleeping navigator of this server
-        /// saw a player (live 2026-11-30 19:28:09 UTC: the player at 6857.0, 2217.0, 41.84 and
-        /// the mob at 6861.80, 2208.43, 43.11).
-        const NEAR_OFFSET_M: [f32; 3] = [-4.80, 8.57, -1.27];
+        /// Where the player then is from the spawn: 2 m east of it on the floor of the sleeper's
+        /// shelter (floor z 42.82 under the sleeper at 6861.80, 2208.43, 43.11), in its
+        /// immediate vicinity with a clear line from its eye. Before the mob's sight met the
+        /// level, this was the place where a sleeping navigator of this server saw a player
+        /// (live 2026-11-30 19:28:09 UTC: a game master teleport to 6857.0, 2217.0, 41.84); a
+        /// level solid of the shelter stands on that line (ray probe on the level collision, fix
+        /// run 2026-12-29, `sight/lines*.tsv`: rays from that eye are blocked within 10 m in all
+        /// 16 directions), and the retail player stayed 18.4 m from that
+        /// sleeper, which slept on (findings `2026-11-30-playtest-growths-whispers-daynight`,
+        /// section 5). The line from the other navigator to its own place 2 m east is clear too
+        /// (`sight/lines6.tsv`).
+        const NEAR_OFFSET_M: [f32; 3] = [2.0, 0.0, -0.29];
         let (mut mobs, spawn) = mob_at_its_spawn(ground, vitals_id, slice, place, MobType::PLAIN);
         let far = Seen {
             entity: PLAYER,
@@ -11237,10 +11245,16 @@ mod retail_tests {
         );
     }
 
-    /// With the walk map on, the javelineer of the ruin platform fights a player at places all
-    /// around its platform and never stands on a place that the map closes: not on the brick
-    /// piles, not behind the door frame (live 2026-11-24 00:31:43: without the map it stood
-    /// there for 18 s with a solid on every line to the player).
+    /// With the walk map on, the javelineer of the ruin platform never stands on a place that
+    /// the map closes, for a player at places all around its platform: not on the brick piles,
+    /// not behind the door frame (live 2026-11-24 00:31:43: without the map it stood there for
+    /// 18 s with a solid on every line to the player). It fights the player at each place that
+    /// its eye at the spawn sees ([`crate::mob_ai::clear_sight`]): the ring of places is our
+    /// test design, and a level solid by the door frame stands on the line to some of them
+    /// (ray probe on the level collision, fix run 2026-12-29, `sight/lines4.tsv` and
+    /// `sight/lines6.tsv`: the line to (8132.8, 3573.5) hits it 4.6 m to 5.8 m out at body
+    /// heights 0.5 m to 1.5 m). The javelineer's slice verifies its sight (Server.pak
+    /// `m_verifyLOS` 1).
     #[test]
     fn with_the_walk_map_the_platform_javelineer_never_stands_off_the_map() {
         const JAVELINEER_ID: &str = "AncientGuardian_Javelineer_12";
@@ -11254,6 +11268,8 @@ mod retail_tests {
         const FIGHT_MS: u64 = 25_000;
         /// The longest crossing of closed places out of a pocket, ms (a walk of 2 m).
         const CROSSING_MS: u64 = 1_000;
+        /// The fewest player places on the platform in sight of the spawn.
+        const MIN_FIGHTS: usize = 6;
         // The map once, over the level's own ground (`real_ground` may hold the map already).
         let level = real_ground();
         let ground = nw_sim_core::walk_map::WalkMapGround::new(
@@ -11292,6 +11308,19 @@ mod retail_tests {
                     Some(asset(JAVELINEER)),
                 )
                 .expect("spawned");
+            let mind = mobs.tree(entity).expect("a tree");
+            let sight = mobs
+                .ai()
+                .arch(mind.archetype())
+                .expect("its archetype")
+                .sight;
+            assert!(sight.verified, "the slice verifies its sight");
+            let eye = crate::mob_ai::eye_of(
+                mobs.get(entity).expect("the mob").position,
+                mind.yaw(),
+                sight.eye,
+            );
+            let in_sight = crate::mob_ai::clear_sight(&ground, eye, player.position);
             let mut fought = false;
             // A mob in a pocket of the map crosses closed places on its way out
             // (`way_search::find_path`): it may be off the map for that long, not longer.
@@ -11310,10 +11339,15 @@ mod retail_tests {
                 }
                 fought |= mobs.target(entity) == Some(PLAYER);
             }
-            assert!(fought, "it takes the player at ({x:.1}, {y:.1})");
-            fights += 1;
+            if in_sight {
+                assert!(fought, "it takes the player at ({x:.1}, {y:.1})");
+                fights += 1;
+            }
         }
-        assert!(fights >= 6, "player places on the platform: {fights}");
+        assert!(
+            fights >= MIN_FIGHTS,
+            "player places on the platform in sight: {fights}"
+        );
     }
 
     #[test]

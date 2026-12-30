@@ -37,8 +37,8 @@ use nw_ai::data::{
     EffectActivity, EffectRemoval, EntityTrigger, FacingLength, FacingMode, FragmentCase,
     FragmentLength, FragmentVariant, Grid, Landing, NavConfig, OutOfReach, ProcWindow,
     ProjectileEntity, ProjectileImpact, ProjectileSlice, RangedAttack, RangedAttackStream,
-    SPAWN_SLICE_CLIP, SPAWN_SLICE_CONDITION, SliceTriggerRef, TagActivity, TagCase, TagEffect,
-    TreeRef, Vision,
+    SPAWN_SLICE_CLIP, SPAWN_SLICE_CONDITION, SightLine, SliceTriggerRef, TagActivity, TagCase,
+    TagEffect, TreeRef, Vision,
 };
 use nw_ai::decode::{DecodeError, ServerPakError, TreeDecoder, decode_entries, server_pak_entries};
 use nw_ai::node::{AssetRef as AiAssetRef, Node, NodeId, NodeKind};
@@ -167,6 +167,10 @@ const AUTO_EVALUATE: &str = "m_autoEvaluateBlackboardVariables";
 const AUTO_EVALUATION_FREQUENCY: &str = "m_autoEvaluationFrequency";
 const AMBIENT_VISION: &str = "m_ambientVisionProfile";
 const COMBAT_VISION: &str = "m_combatVisionProfile";
+/// `PerceptionComponentServerFacet`: whether its vision checks the line of sight.
+const VERIFY_SIGHT: &str = "m_verifyLOS";
+/// `PerceptionComponent`: where its eye is from its feet.
+const EYE_OFFSET: &str = "m_additionalVisionOffset";
 const NOISE_LIST: &str = "m_AIAudioTriggerConfiguration";
 const VISION_ANGLE: &str = "m_visionAngle";
 const VISION_DISTANCE: &str = "m_visionDistance";
@@ -441,6 +445,8 @@ struct SliceAi {
     auto_evaluation_s: Option<f32>,
     ambient_vision: Option<Vision>,
     combat_vision: Option<Vision>,
+    /// `m_verifyLOS` and `m_additionalVisionOffset`; the class defaults where it holds none.
+    sight: SightLine,
     /// The noise list it hears by (`.virtualaudiodb`).
     noise_list: Option<String>,
     group_aggro_distance: Option<f32>,
@@ -633,6 +639,15 @@ impl SliceAi {
                 };
             }
         }
+        let defaults = SightLine::default();
+        slice.sight = SightLine {
+            verified: first(root, VERIFY_SIGHT)
+                .and_then(|element| element.as_bool().ok())
+                .unwrap_or(defaults.verified),
+            eye: first(root, EYE_OFFSET)
+                .and_then(|element| element.as_vec3().ok())
+                .unwrap_or(defaults.eye),
+        };
         slice.group_aggro_distance = float(decoder, root, GROUP_AGGRO_DISTANCE)?;
         slice.group_aggro_cap = float(decoder, root, GROUP_AGGRO_CAP)?.map(|cap| cap as u32);
         slice.call_filter = first(root, CALL_FILTER).and_then(text_leaf);
@@ -2480,6 +2495,7 @@ pub fn build_ai_data(
             auto_evaluation_s: slice.auto_evaluation_s,
             ambient_vision: slice.ambient_vision,
             combat_vision: slice.combat_vision,
+            sight: slice.sight,
             hearing: slice
                 .noise_list
                 .as_ref()
@@ -4921,6 +4937,38 @@ pub(crate) mod tests {
         };
         assert!(walks_only(&[WALK]), "a rabbit");
         assert!(!walks_only(&[WALK, NAV_ABILITY_SWIM, STEEP]), "a wolf");
+    }
+
+    /// Server.pak: `catacombsnolos/catacombs_lost_feral_ghoul_nolos` holds `m_verifyLOS` 0, the
+    /// chameleon holds the eye offset (0, 3, 1.5); a slice without the fields has the class
+    /// defaults.
+    #[test]
+    fn a_slice_gives_how_its_vision_meets_the_level() {
+        const AHEAD_EYE: [f32; 3] = [0.0, 3.0, 1.5];
+        let eye_bytes: Vec<u8> = AHEAD_EYE.iter().flat_map(|m| m.to_be_bytes()).collect();
+        let root = typed(
+            "root",
+            Class::Node,
+            Vec::new(),
+            vec![
+                typed(VERIFY_SIGHT, Class::Bool, vec![0], Vec::new()),
+                typed(EYE_OFFSET, Class::Node, eye_bytes, Vec::new()),
+            ],
+        );
+        let read = |root: &Element| {
+            SliceAi::read(root, &mut TreeDecoder::default(), "a creature")
+                .expect("slice")
+                .sight
+        };
+        assert_eq!(
+            read(&root),
+            SightLine {
+                verified: false,
+                eye: AHEAD_EYE,
+            }
+        );
+        let bare = typed("root", Class::Node, Vec::new(), Vec::new());
+        assert_eq!(read(&bare), SightLine::default());
     }
 
     #[test]

@@ -2740,7 +2740,7 @@ pub(crate) mod unit_tests {
 
     use nw_ai::data::{
         AiData, Archetype, CageAction, FragmentLength, FragmentVariant, Grid, NavConfig,
-        OutOfReach, ProcWindow, TreeRef,
+        OutOfReach, ProcWindow, SightLine, TreeRef,
     };
     use nw_ai::decode::TreeDecoder;
     use nw_ai::node::{Node, NodeKind};
@@ -2768,6 +2768,7 @@ pub(crate) mod unit_tests {
             auto_evaluation_s: None,
             ambient_vision: None,
             combat_vision: None,
+            sight: SightLine::default(),
             hearing: None,
             group_aggro_distance: None,
             group_aggro_cap: None,

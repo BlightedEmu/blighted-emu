@@ -62,9 +62,9 @@ use nw_ai::data::{
     AiData, AmmoPlace, Archetype, BEAM_BONE_CLIP, BEAM_NAME, BroughtPlace, BroughtThings,
     CageAction, EffectRemoval, FragmentLength, FragmentVariant, Hearing, HitFacts, MobCage,
     NAMED_CLIP, NAMED_CLIP_NAME, NO_FACING_RAD, NavConfig, OutOfReach, ProcWindow,
-    SPAWN_SLICE_AREA, SPAWN_SLICE_BREAKS, SPAWN_SLICE_CLIP, SPAWN_SLICE_CONDITION,
-    SPAWN_SLICE_COUNT, SPAWN_SLICE_ENDS, SPAWN_SLICE_ON_CLIENTS, SPAWN_SLICE_PARAM,
-    SPAWN_SLICE_PLACE, SPAWN_SLICE_TARGET, SliceTriggerRef, markers_of,
+    RETAIL_EYE_OFFSET, SPAWN_SLICE_AREA, SPAWN_SLICE_BREAKS, SPAWN_SLICE_CLIP,
+    SPAWN_SLICE_CONDITION, SPAWN_SLICE_COUNT, SPAWN_SLICE_ENDS, SPAWN_SLICE_ON_CLIENTS,
+    SPAWN_SLICE_PARAM, SPAWN_SLICE_PLACE, SPAWN_SLICE_TARGET, SliceTriggerRef, markers_of,
 };
 use nw_ai::keys::{EngineKey, PLACE_TASK_KEY, PLAYING_TASK_STATE};
 use nw_ai::node::{
@@ -1575,6 +1575,32 @@ fn once_each(windows: &[ProcWindow]) -> impl Iterator<Item = &ProcWindow> {
         .enumerate()
         .filter(|(index, window)| !windows[..*index].contains(window))
         .map(|(_, window)| window)
+}
+
+/// How high over the feet of a player a mob's sight line ends: the height of the perception
+/// class's default eye ([`RETAIL_EYE_OFFSET`]). Our choice: the point of a target that the
+/// server's ray ends at is not in the client.
+const TARGET_SIGHT_HEIGHT_M: f32 = RETAIL_EYE_OFFSET[2];
+
+/// Whether no solid of `ground` (its terrain and the structures that block mobs: never one that
+/// blocks only players) stands on the line from `eye` to a body whose feet are at `feet`.
+pub(crate) fn clear_sight(ground: &dyn Ground, eye: Position, feet: Position) -> bool {
+    let point = Position {
+        z: feet.z + TARGET_SIGHT_HEIGHT_M,
+        ..feet
+    };
+    ground.first_solid(eye, point).is_none()
+}
+
+/// The eye of a mob whose feet are at `at` and that faces `yaw`: `offset` (to its right, ahead,
+/// up) in its own space.
+pub(crate) fn eye_of(at: Position, yaw: f32, [right_m, ahead_m, up_m]: [f32; 3]) -> Position {
+    let right = yaw - std::f32::consts::FRAC_PI_2;
+    let eye = ahead(ahead(at, yaw, ahead_m), right, right_m);
+    Position {
+        z: at.z + up_m,
+        ..eye
+    }
 }
 
 /// The point `distance` from `from` along yaw `yaw`.
@@ -3755,7 +3781,10 @@ impl MindState {
     /// home); a target is kept while the mob may see it (the sim's wake radius), and while locked
     /// (`LockTargetSelection`); else the top threat that it may see; else, for a mob that is not
     /// `passive`, the nearest player in its ambient vision cone (the slice profile: the angle from
-    /// its facing to each side, and its distance).
+    /// its facing to each side, and its distance). A slice that verifies its sight
+    /// ([`nw_ai::data::SightLine`]) notices a player by sight, also in the immediate vicinity, only
+    /// when no level solid stands between its eye and the player; hearing and a held target do
+    /// not ask the line (retail Unknown).
     ///
     /// a target who falls (down or dead) is kept while there is nobody else, or while the tree
     /// locks it, and nobody picks a fallen player anew. Observed (`fallen.py`, 651 falls of the
@@ -3830,12 +3859,18 @@ impl MindState {
                 .map(|hearing| self.hears(hearing, at, seen, around.now_ms))
                 .unwrap_or_default();
             let yaw = self.yaw;
+            let sight = ai
+                .arch(self.archetype)
+                .map(|arch| arch.sight)
+                .unwrap_or_default();
+            let eye = eye_of(at, yaw, sight.eye);
             let in_sight = |player: &Seen| {
                 let distance = player.position.horizontal_distance(at);
                 let bearing = yaw_gap(yaw, yaw_toward(at, player.position)).abs();
                 let (vicinity_m, distance_m) = self.sight_of(player.entity, distance_m);
-                distance <= vicinity_m
-                    || (distance <= distance_m && bearing.to_degrees() <= angle_deg)
+                (distance <= vicinity_m
+                    || (distance <= distance_m && bearing.to_degrees() <= angle_deg))
+                    && (!sight.verified || clear_sight(around.ground, eye, player.position))
             };
             let noticed = seen
                 .iter()
@@ -8686,9 +8721,23 @@ impl World for View<'_> {
         self.state.route.is_some()
     }
 
-    fn line_of_sight(&self, _from: [f32; 3], _to: [f32; 3]) -> bool {
-        // The server has no level geometry to block a line (Inferred: nothing blocks).
-        true
+    /// The ends are the feet of two bodies: the line goes from the height of the mob's own eye
+    /// over `from` ([`nw_ai::data::SightLine::eye`]) to that of a target over `to`. Inferred: the
+    /// node sees as the vision does; where the server's ray ends is not in the client.
+    fn line_of_sight(&self, from: [f32; 3], to: [f32; 3]) -> bool {
+        let Some(ground) = self.ground else {
+            return true;
+        };
+        let [.., eye_m] = self
+            .ai
+            .arch(self.state.archetype)
+            .map_or(RETAIL_EYE_OFFSET, |arch| arch.sight.eye);
+        let from = position_of(from);
+        let eye = Position {
+            z: from.z + eye_m,
+            ..from
+        };
+        clear_sight(ground, eye, position_of(to))
     }
 
     fn open_above(&self, from: [f32; 3], height_m: f32) -> bool {
@@ -12334,6 +12383,185 @@ mod tests {
                 .is_empty(),
             "its steps make no noise"
         );
+    }
+
+    /// The near and the far face of [`TallWall`], metres east of [`START`].
+    const TALL_WALL_FACES_M: [f32; 2] = [2.0, 3.0];
+    /// How far [`TallWall`] goes to each side of the line east of [`START`].
+    const TALL_WALL_HALF_LENGTH_M: f32 = 15.0;
+    /// How tall [`TallWall`] is over the ground.
+    const TALL_WALL_HEIGHT_M: f32 = 14.0;
+    /// The level body of [`TallWall`].
+    const TALL_WALL_BODY: u64 = 388_042;
+    /// How long a sight test runs.
+    const SIGHT_TEST_MS: u64 = 10_000;
+    /// A step of a sight test.
+    const SIGHT_STEP_MS: usize = 33;
+    /// Where a sight test's player stands behind [`TallWall`] in the vision cone, and within the
+    /// immediate vicinity.
+    const BEHIND_WALL_M: [f32; 2] = [5.0, 3.5];
+    /// Where a sight test's player stands west of the mob, in its reach, with a clear view.
+    const CLEAR_VIEW_M: f32 = -2.8;
+
+    /// Flat ground with a wall as the catacomb's level body 388042 (VM play run, 2026-12-30
+    /// 01:26:48 UTC, a feral ghoul hit the player through it): 1 m thick, 14 m tall (over the
+    /// catacomb's roof) and 30 m long, from 2 m to 3 m east of [`START`].
+    struct TallWall;
+
+    impl Ground for TallWall {
+        fn height_at(&self, _: f32, _: f32) -> Option<f32> {
+            Some(GROUND_Z)
+        }
+
+        fn blocked(&self, from: Position, to: Position) -> bool {
+            self.first_solid(from, to).is_some()
+        }
+
+        fn first_solid(&self, from: Position, to: Position) -> Option<(Position, Option<u64>)> {
+            let run_m = to.x - from.x;
+            if run_m.abs() < f32::EPSILON {
+                return None;
+            }
+            TALL_WALL_FACES_M
+                .iter()
+                .filter_map(|face_m| {
+                    let x = START.x + face_m;
+                    let share = (x - from.x) / run_m;
+                    (0.0..=1.0).contains(&share).then_some(Position {
+                        x,
+                        y: from.y + (to.y - from.y) * share,
+                        z: from.z + (to.z - from.z) * share,
+                    })
+                })
+                .filter(|hit| {
+                    (hit.y - START.y).abs() <= TALL_WALL_HALF_LENGTH_M
+                        && (GROUND_Z..=GROUND_Z + TALL_WALL_HEIGHT_M).contains(&hit.z)
+                })
+                .min_by(|a, b| {
+                    a.horizontal_distance(from)
+                        .total_cmp(&b.horizontal_distance(from))
+                })
+                .map(|hit| (hit, Some(TALL_WALL_BODY)))
+        }
+    }
+
+    /// The target of the mob at [`START`] of `ai` after [`SIGHT_TEST_MS`] beside [`TallWall`]
+    /// with the player at `player`, and its hits.
+    fn sight_test(ai: &MobAi, player: Position) -> (Option<u64>, Vec<WindowHit>) {
+        let seen = [Seen {
+            entity: PLAYER,
+            position: player,
+            facing: None,
+        }];
+        let mut mind = TreeMind::new(ai, 0, START, 0.0, 1, None).expect("a tree");
+        let mut at = START;
+        let hits = (0..SIGHT_TEST_MS)
+            .step_by(SIGHT_STEP_MS)
+            .flat_map(|now_ms| {
+                mind.step(ai, &mut at, &alone_with(now_ms, &seen, &TallWall))
+                    .hits
+            })
+            .collect();
+        (mind.target(), hits)
+    }
+
+    /// VM play run 2026-12-30 01:26:48 UTC: a feral ghoul (`lost_feral_ghoul`, whose
+    /// `PerceptionComponentServerFacet` holds `m_verifyLOS` 1 in Server.pak) took the player as its
+    /// target by sight 11.6 m away through level body 388042 and hit him with `Screech_Close`,
+    /// `Screech_Far` and `Screech_Pulse`. Behind the wall the mob does not see the player, also
+    /// within its immediate vicinity; with a clear view it sees and hits him.
+    #[test]
+    fn a_mob_does_not_see_or_hit_a_player_behind_a_full_height_wall() {
+        let ai = test_ai(&[]);
+        for metres in BEHIND_WALL_M {
+            let (target, hits) = sight_test(&ai, east(metres));
+            assert_eq!(target, None, "{metres} m behind the wall");
+            assert!(hits.is_empty(), "{metres} m behind the wall: {hits:?}");
+        }
+        let (target, hits) = sight_test(&ai, east(CLEAR_VIEW_M));
+        assert_eq!(target, Some(PLAYER), "a clear view");
+        assert!(!hits.is_empty(), "it hits with a clear view");
+    }
+
+    /// Server.pak: the slice `catacombsnolos/catacombs_lost_feral_ghoul_nolos` (and 66 others,
+    /// bosses among them) holds `m_verifyLOS` 0: its vision is not stopped by the wall.
+    #[test]
+    fn a_slice_that_does_not_verify_its_sight_sees_through_a_wall() {
+        let mut data = test_ai_data();
+        data.archetypes[0].sight.verified = false;
+        let ai = MobAi::new(data, AiRates::default(), LookAssets::new());
+        let [far_m, _] = BEHIND_WALL_M;
+        let (target, _) = sight_test(&ai, east(far_m));
+        assert_eq!(target, Some(PLAYER));
+    }
+
+    /// A ranged mob keeps shooting a player that it sees, beside the wall: the sight line takes
+    /// nothing from a clear view (the skeleton archer's ammo, retail recording 970).
+    #[test]
+    fn a_ranged_mob_keeps_shooting_with_a_clear_view() {
+        const SHOTS: usize = 2;
+        let (data, _) = with_ranged_clip(&[
+            (super::USE_AMMO_PARAM, PARAM_TRUE),
+            (super::AMMO_SLOT_PARAM, ARROW_SLOT),
+        ]);
+        let ai = MobAi::new(data, AiRates::default(), LookAssets::new());
+        let (target, hits) = sight_test(&ai, east(CLEAR_VIEW_M));
+        assert_eq!(target, Some(PLAYER));
+        let shots = hits
+            .iter()
+            .filter(|hit| hit.strike.ranged.is_some())
+            .count();
+        assert!(shots >= SHOTS, "{shots} shots: {hits:?}");
+    }
+
+    /// A `VisibilityRaycast` from the mob to its target (the pounce's `FlightPathCheck` in
+    /// Server.pak `baseai/pounce_complexenvironment`) fails through the wall and passes with a
+    /// clear view; without a level ground nothing blocks it, as before.
+    #[test]
+    fn a_visibility_ray_stops_at_a_wall() {
+        let ai = test_ai(&[]);
+        let mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
+        let point = |at: Position| [at.x, at.y, at.z];
+        let [far_m, _] = BEHIND_WALL_M;
+        let mut view = mind.state.view(&ai, START, 0, false);
+        assert!(
+            view.line_of_sight(point(START), point(east(far_m))),
+            "no ground"
+        );
+        view.ground = Some(&TallWall);
+        assert!(
+            !view.line_of_sight(point(START), point(east(far_m))),
+            "the wall"
+        );
+        assert!(view.line_of_sight(point(START), point(east(CLEAR_VIEW_M))));
+        let over_m = TALL_WALL_HEIGHT_M + 1.0;
+        let above = Position {
+            z: GROUND_Z + over_m,
+            ..START
+        };
+        assert!(
+            view.line_of_sight(
+                point(above),
+                point(Position {
+                    z: GROUND_Z + over_m,
+                    ..east(far_m)
+                })
+            ),
+            "over the wall"
+        );
+    }
+
+    /// The eye of a mob turns with it: ahead and to its right in its own space.
+    #[test]
+    fn a_mob_s_eye_turns_with_its_facing() {
+        const AHEAD_EYE: [f32; 3] = [1.0, 3.0, 1.5];
+        let north = eye_of(START, 0.0, AHEAD_EYE);
+        assert!((north.x - (START.x + 1.0)).abs() < 1e-4, "{north:?}");
+        assert!((north.y - (START.y + 3.0)).abs() < 1e-4, "{north:?}");
+        assert!((north.z - (GROUND_Z + 1.5)).abs() < 1e-4, "{north:?}");
+        let west = eye_of(START, std::f32::consts::FRAC_PI_2, AHEAD_EYE);
+        assert!((west.x - (START.x - 3.0)).abs() < 1e-4, "{west:?}");
+        assert!((west.y - (START.y + 1.0)).abs() < 1e-4, "{west:?}");
     }
 
     #[test]

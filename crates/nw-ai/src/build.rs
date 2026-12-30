@@ -4,7 +4,7 @@
 
 use crate::data::{
     AiData, Archetype, CageAction, Completion, FragmentLength, FragmentVariant, Grid, NavConfig,
-    OutOfReach, ProcWindow, TagActivity, TreeAsset, TreeRef,
+    OutOfReach, ProcWindow, SightLine, TagActivity, TreeAsset, TreeRef,
 };
 use crate::node::{
     ActionTarget, CageParams, Children, CooldownOverride, CooldownSpec, Gates, Motion, NavRayCast,
@@ -446,6 +446,7 @@ impl Build {
             auto_evaluation_s: None,
             ambient_vision: None,
             combat_vision: None,
+            sight: SightLine::default(),
             hearing: None,
             group_aggro_distance: None,
             group_aggro_cap: None,
