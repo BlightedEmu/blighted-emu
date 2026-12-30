@@ -1388,18 +1388,28 @@ impl SimWorld {
         } else if single_friend_heal {
             let aimed = aimed_point(&*self.ground, caster, reach_m, now_ms);
             const FRIEND_SNAP_M: f32 = 2.5;
-            self.friend_places(caster.entity)
-                .into_iter()
-                .map(|(_, pos, _)| pos)
-                .filter(|pos| {
-                    pos.horizontal_distance(caster.from) <= reach_m
-                        && pos.horizontal_distance(aimed) <= FRIEND_SNAP_M
-                })
-                .min_by(|a, b| {
-                    a.horizontal_distance(aimed)
-                        .total_cmp(&b.horizontal_distance(aimed))
-                })
-                .unwrap_or(caster.from)
+            let friends = self.friend_places(caster.entity);
+            let in_reach = |pos: &Position| pos.horizontal_distance(caster.from) <= reach_m;
+            // A heal on a locked friend in reach goes to it: the client's script casts the
+            // targeted heal only with the lock and its target within the spell's reach
+            // (`FUN_1418320b0`, `FUN_1448968c0`; Inferred: the lock's target is the one healed).
+            let locked = caster
+                .lock_target
+                .and_then(|number| self.player_by_number(number))
+                .and_then(|friend| friends.iter().find(|(bits, ..)| *bits == friend.to_bits()))
+                .map(|(_, pos, _)| *pos)
+                .filter(in_reach);
+            locked.unwrap_or_else(|| {
+                friends
+                    .iter()
+                    .map(|(_, pos, _)| *pos)
+                    .filter(|pos| in_reach(pos) && pos.horizontal_distance(aimed) <= FRIEND_SNAP_M)
+                    .min_by(|a, b| {
+                        a.horizontal_distance(aimed)
+                            .total_cmp(&b.horizontal_distance(aimed))
+                    })
+                    .unwrap_or(caster.from)
+            })
         } else {
             aimed_point(&*self.ground, caster, reach_m, now_ms)
         };
@@ -2842,6 +2852,49 @@ mod tests {
             !holds_ground(&mut self_world, 2),
             "explicit SelfCast must not jump to the far friend"
         );
+    }
+
+    /// A Divine Embrace cast on a locked friend in its reach heals the friend, not the caster,
+    /// wherever the caster aims; a locked friend out of its reach is not healed (the client's
+    /// script casts the targeted heal only with the lock's target in reach, `FUN_1418320b0`).
+    #[test]
+    fn a_heal_on_a_locked_friend_in_reach_heals_the_friend() {
+        const NEAR_M: f32 = 10.0;
+        const FAR_M: f32 = 30.0;
+        const FRIEND: u64 = 2;
+        let embrace = SpellRow {
+            id: "Spell_LifeStaff_DivineEmbrace_ReducedCost".to_owned(),
+            radius_m: Some(0.5),
+            cast_distance_m: Some(25.0),
+            duration_ms: Some(500),
+            status_effects: vec![GROUND.to_owned()],
+            target_types: Some("Friend".to_owned()),
+            ..spell()
+        };
+        for (away_m, friend_healed) in [(NEAR_M, true), (FAR_M, false)] {
+            let (mut world, caster) = spell_fight(&[]);
+            with_ground_effect(&mut world);
+            join(&mut world, FRIEND, CASTER_X - away_m);
+            world
+                .world
+                .get_mut::<super::super::Vitals>(caster)
+                .expect("vitals")
+                .set_lock_target(Some(FRIEND));
+            world.cast_ability_spell(
+                caster,
+                "Ability_Life_Staff_TouchOfLife_Cast",
+                &embrace,
+                CastKind::Plain,
+                NOW,
+            );
+            world.tick_spell_areas(NOW);
+            assert_eq!(
+                holds_ground(&mut world, FRIEND),
+                friend_healed,
+                "{away_m} m"
+            );
+            assert_eq!(holds_ground(&mut world, 1), !friend_healed, "{away_m} m");
+        }
     }
 
     /// A mob's spell area hits each player in it once by its row of the mob's damage table,

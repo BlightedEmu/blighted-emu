@@ -51,9 +51,14 @@ pub(super) const CAST: u64 = 0x1_4488_c690;
 /// locked on is within the spell's `CastDistance` (row `+0x34`). The distance runs from the
 /// camera or, as here with none, from [`EYES_M`] over the feet (`FUN_142c8f870`).
 pub(super) const LOCKED_IN_REACH: u64 = 0x1_4489_68c0;
-/// The record's place and id of the locked target, no id for none (`FUN_1407f7f20`).
+/// The record's place and raw id of the locked target, all zero bytes for none
+/// (`FUN_1407f7f20`). Observed in the machine code: the record reader `FUN_142a26d30` writes
+/// the place to `+0x3c0` and the id's 16 bytes to `+0x3e0`; the id object starts at `+0x3d0`
+/// with two table pointers (the record constructor `FUN_142a1e3a0`), and `FUN_1448968c0` tests
+/// its bytes at `+0x10` (`FUN_141721060`). Live 2026-12-30: with the id read at `+0x3d0` the
+/// script stopped on those pointers (27 stops, every locked Divine Embrace and Sacred Ground).
 const RECORD_LOCKED_PLACE: i64 = 0x3c0;
-const RECORD_LOCKED_ID: i64 = 0x3d0;
+const RECORD_LOCKED_ID: i64 = 0x3e0;
 const LOCKED_ID_BYTES: u32 = 0x10;
 /// The place of the eyes over the feet (`DAT_148133f30`).
 const EYES_M: f32 = 1.8;

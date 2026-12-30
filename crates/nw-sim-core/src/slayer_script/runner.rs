@@ -600,8 +600,7 @@ mod local_data_tests {
                     record.bit_0 = record.bit_0.map(|flags| flags | 1 << JUMP_PAD_FLAG_BIT);
                 }
                 if let Some(target) = scene.locked_on {
-                    record.bit_0 = record.bit_0.map(|flags| flags | CAMERA_LOCKED);
-                    record.row_3_position = Some(target);
+                    record = record.locked_on(LOCKED_TARGET, target);
                 }
                 before = controls;
                 let mut state = scene.state;
@@ -1105,9 +1104,9 @@ mod local_data_tests {
         }
     }
 
-    /// The record flag of a camera that is locked on a target (the ctx's entry `0x1150`,
-    /// `FUN_144896610`), whose place row 3 of the record then has.
-    const CAMERA_LOCKED: u64 = 1 << 8;
+    /// The raw id of the target a camera of a scene is locked on: the record then has the lock's
+    /// flag (the ctx's entry `0x1150`, `FUN_144896610`) and row 3, the target's place and id.
+    const LOCKED_TARGET: [u8; RAW_ID_LEN] = [0x7c; RAW_ID_LEN];
 
     /// A player with a locked camera plays on, also once the target is behind it for longer than
     /// the lock keeps one (`FUN_1424889f0`: past 90 degrees for 1 s).
@@ -2052,16 +2051,9 @@ mod local_data_tests {
             held
         }
 
-        /// How far the body goes in each of `records` records from the first of `sequence`, m,
-        /// when a player who learned the whole tree and has `ability` on the first ability key
-        /// holds `keys` after a rest, else as in `scene`.
-        fn cast_moves(
-            &'static self,
-            (ability, keys): NamedKeys,
-            scene: Scene,
-            sequence: u32,
-            records: usize,
-        ) -> Vec<f32> {
+        /// What each record left when a player who learned the whole tree and has `ability` on
+        /// the first ability key holds `keys` after a rest, else as in `scene`.
+        fn play_ability(&'static self, (ability, keys): NamedKeys, scene: Scene) -> Vec<Record> {
             let holds =
                 |weapon: &&WeaponMastery| weapon.nodes.iter().any(|node| node.id == ability);
             let weapon = self.builds.weapons.iter().find(holds).unwrap();
@@ -2074,7 +2066,19 @@ mod local_data_tests {
                 ..scene
             };
             let keys = [&[REST], keys].concat();
-            let played = play_scene(&self.template, &scene, &keys).unwrap();
+            play_scene(&self.template, &scene, &keys).unwrap_or_else(|error| panic!("{error}"))
+        }
+
+        /// How far the body goes in each of `records` records from the first of `sequence`, m,
+        /// when the player of [`Self::play_ability`] plays.
+        fn cast_moves(
+            &'static self,
+            named_keys: NamedKeys,
+            scene: Scene,
+            sequence: u32,
+            records: usize,
+        ) -> Vec<f32> {
+            let played = self.play_ability(named_keys, scene);
             let first = played
                 .iter()
                 .position(|record| record.step.layers[0].sequence == Some(sequence))
@@ -2228,6 +2232,48 @@ mod local_data_tests {
         scene.state.multipliers.move_speed += haste;
         let went = arsenal.cast_moves(FLAME_AIM, scene, AIM_STRAFE, client_m.len());
         assert_went_as_the_client(&went, &client_m);
+    }
+
+    /// A life staff heal goes to the target the camera is locked on when the target is within
+    /// the spell's `CastDistance` (25 m), as the client's own script casts it: with the whole
+    /// tree learned, Divine Embrace casts `Spell_LifeStaff_DivineEmbrace_ReducedCost`
+    /// (`FUN_1418320b0`) and Sacred Ground `Spell_LifeStaff_SacredGround_Upgrade2`
+    /// (`FUN_14182f4e0`); both ask for the lock and its target in reach (`FUN_1448968c0`). A
+    /// target out of reach gets neither. Live 2026-12-30 (game VM, sim-1, 15:17:38 to 15:18:25):
+    /// the script of a life staff player locked on another player stopped 27 times in these two
+    /// abilities, as the server read the lock's id from the wrong field of the record.
+    #[test]
+    fn a_locked_heal_casts_on_its_target_within_reach() {
+        const ABILITIES: [(&str, &str); 2] = [
+            (
+                "Ability_Lifestaff_DivineEmbrace",
+                "Spell_LifeStaff_DivineEmbrace_ReducedCost",
+            ),
+            (
+                "Ability_Lifestaff_SacredGround",
+                "Spell_LifeStaff_SacredGround_Upgrade2",
+            ),
+        ];
+        const PRESS: &[(u16, &[ClientKey])] = &[(6, &[ClientKey::Ability1]), CAST];
+        const NEAR_M: f32 = 3.0;
+        const FAR_M: f32 = 30.0;
+        let arsenal = arsenal();
+        let casts_on_target = |(ability, spell): (&'static str, &str), away_m: f32| {
+            let scene = Scene {
+                locked_on: InputPosition::from_metres(0.0, away_m, 0.0),
+                ..Scene::default()
+            };
+            let played = arsenal.play_ability((ability, PRESS), scene);
+            let cast = asked(&played, |action| match action {
+                StepAction::Cast { spell, .. } => Some(*spell),
+                _ => None,
+            });
+            cast.contains(&lowercase_crc32(spell))
+        };
+        for heal in ABILITIES {
+            assert!(casts_on_target(heal, NEAR_M), "{heal:?} at {NEAR_M} m");
+            assert!(!casts_on_target(heal, FAR_M), "{heal:?} at {FAR_M} m");
+        }
     }
 
     /// Every weapon of the mastery trees plays its attacks, its aim or block, its moves and
