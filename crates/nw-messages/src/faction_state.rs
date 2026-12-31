@@ -177,23 +177,45 @@ impl FactionStateChange {
         Ok(writer.finish())
     }
 
-    /// `faction` of the recorded state `body` ([`FACTION_TYPE_INDEX`]); `None` when it sends none.
+    /// The children that the recorded state `body` ([`FACTION_TYPE_INDEX`]) sets; the others
+    /// are `None`.
     ///
     /// # Errors
     ///
     /// Returns [`MessageError`] when the body ends early or sets another slot or child.
-    pub fn faction_in(body: &[u8]) -> Result<Option<u8>, MessageError> {
+    pub fn read(body: &[u8]) -> Result<Self, MessageError> {
         let mut reader = Reader::new(body);
         let slots = read_slot_byte(&mut reader, FIELD, SLOTS)?;
+        let mut change = Self::default();
+        let flag = |reader: &mut Reader<'_>| reader.u8().map(|value| Some(value != 0));
         if slots & OWNER_SLOT != 0 {
             read_children(&mut reader, FIELD, OWNER_CHILDREN, |reader, child| {
                 match child {
-                    PVP_PENDING_END_CHILD | CHANGED_AT_CHILD | FFA_PENDING_END_CHILD => {
-                        reader.u64()?;
+                    PVP_PENDING_CHILD => change.pvp_flag_pending = flag(reader)?,
+                    NOTIFY_PENDING_CHILD => change.notify_pending = flag(reader)?,
+                    PVP_PENDING_END_CHILD => change.pvp_flag_pending_end_ns = Some(reader.u64()?),
+                    CHANGED_AT_CHILD => change.last_faction_change_ns = Some(reader.u64()?),
+                    CHANGES_CHILD => change.faction_change_count = Some(reader.u16()?),
+                    FFA_PENDING_END_CHILD => change.ffa_pending_end_ns = Some(reader.u64()?),
+                    FFA_CURSING_CHILD => change.ffa_anti_grouping_cursing = flag(reader)?,
+                    _ => {
+                        return Err(MessageError::Unsized {
+                            field: FIELD,
+                            byte: child,
+                        });
                     }
-                    CHANGES_CHILD => {
-                        reader.u16()?;
-                    }
+                }
+                Ok(())
+            })?;
+        }
+        if slots & PUBLIC_SLOT != 0 {
+            read_children(&mut reader, FIELD, PUBLIC_CHILDREN, |reader, child| {
+                match child {
+                    FACTION_CHILD => change.faction = Some(reader.u8()?),
+                    PVP_FLAG_CHILD => change.pvp_flag = flag(reader)?,
+                    SANCTUARY_CHILD => change.has_sanctuary = flag(reader)?,
+                    // `ffaAntiGroupingCurseStacks` (child 4) has no field here.
+                    FFA_FLAG_CHILD => change.ffa_flag = flag(reader)?,
                     _ => {
                         reader.u8()?;
                     }
@@ -201,17 +223,7 @@ impl FactionStateChange {
                 Ok(())
             })?;
         }
-        let mut faction = None;
-        if slots & PUBLIC_SLOT != 0 {
-            read_children(&mut reader, FIELD, PUBLIC_CHILDREN, |reader, child| {
-                let value = reader.u8()?;
-                if child == FACTION_CHILD {
-                    faction = Some(value);
-                }
-                Ok(())
-            })?;
-        }
-        Ok(faction)
+        Ok(change)
     }
 
     /// The own member of the change.
@@ -344,7 +356,7 @@ mod tests {
     /// The retail bodies of the module doc: the first join, a switch, and two logins.
     #[test]
     fn the_faction_reads_from_the_retail_bodies() {
-        let read = |body: &[u8]| FactionStateChange::faction_in(body).expect("reads");
+        let read = |body: &[u8]| FactionStateChange::read(body).expect("reads").faction;
         assert_eq!(read(&[0x04, 0x01, 0x03]), Some(3));
         assert_eq!(
             read(&[0x06, 0x18, 1, 2, 3, 4, 5, 6, 7, 8, 0, 1, 1, 1]),
@@ -435,6 +447,24 @@ mod tests {
             ..change()
         };
         assert_eq!(toggle_off.body().expect("off"), [0x02, 0x03, 0x00, 0x01]);
+        for change in [toggle_on, entered, left, flagged, back_in, toggle_off] {
+            let body = change.body().expect("body");
+            assert_eq!(FactionStateChange::read(&body).expect("reads"), change);
+        }
+    }
+
+    /// The free-for-all bodies of the module doc: the flags go on, then off.
+    #[test]
+    fn the_free_for_all_flags_read_from_the_retail_bodies() {
+        let on =
+            FactionStateChange::read(&[0x06, 0x22, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0x0a, 0x01, 0x01])
+                .expect("on");
+        assert_eq!(on.pvp_flag, Some(true));
+        assert_eq!(on.ffa_flag, Some(true));
+        assert_eq!(on.notify_pending, Some(true));
+        let off = FactionStateChange::read(&[0x06, 0x20, 0, 0, 0, 0, 0, 0, 0, 0, 0x0a, 0x00, 0x00])
+            .expect("off");
+        assert_eq!((off.pvp_flag, off.ffa_flag), (Some(false), Some(false)));
     }
 
     #[test]

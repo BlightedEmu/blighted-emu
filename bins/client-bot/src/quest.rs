@@ -20,6 +20,7 @@ use nw_formats::quest_guide::{
     FactionNeed, GuideMission, GuideNpc, GuideObject, GuideObjective, GuideSource, GuideTask,
     QuestGuide, ServiceKind, TaskKind,
 };
+use nw_formats::territory_plots::TerritoryPlots;
 use nw_messages::RAW_ID_LEN;
 use nw_messages::client_input::{Bit8, InteractionRequest, TALK_KIND};
 use nw_messages::conversation_client::{
@@ -34,7 +35,9 @@ use nw_messages::facet::{
 };
 use nw_messages::facet_of_raw_id;
 use nw_messages::level_info::{OPEN_WORLD_LEVEL, TUTORIAL_LEVEL};
+use nw_messages::objective_interactor::BOARD_EXPIRATION_NS;
 use nw_messages::objectives::{ObjectiveRecord, TaskEntry, TaskWireState};
+use nw_messages::time_synch::NS_PER_MS;
 
 use crate::brain::distance;
 use crate::diary::Diary;
@@ -43,13 +46,15 @@ use crate::errand::{
     Approach, Counter, Errands, KILL_ROUNDS, ObjectUse, RoundRule, Rounds, Scene, object_raw_id,
 };
 use crate::events::{place_of_reward, work_at};
+use crate::fellows::{Fellows, Step};
 use crate::fish::Fisher;
 use crate::gates::GateKeeper;
 use crate::gunner::Gunner;
-use crate::matches::{EXPEDITION_PREFIX, TeamWork, battle, own_raid};
+use crate::matches::{EXPEDITION_PREFIX, Match, MatchKind, TeamWork, battle, own_raid};
 use crate::musician::Musician;
 use crate::outpost;
-use crate::pick::{ARTIFACT_KIND, Pick, hunting_place};
+use crate::pairs::{ALONE, Meetings};
+use crate::pick::{ARTIFACT_KIND, NO_FACTION, Pick, hunting_place, requirement_met};
 use crate::sends::{Choices, Fill};
 use crate::tour::Tour;
 use crate::wall_cannon::WallCannon;
@@ -67,6 +72,12 @@ pub const TALK_REACH_M: f32 = 2.5;
 /// The longest wait for the own objectives state to show an accept or a hand-in, from the start
 /// of the talk, ms: the retail talk recipe lasts about 20 s.
 pub const ANSWER_WAIT_MS: u64 = 60_000;
+/// The longest wait for the server to give an objective that no NPC offers, or for the
+/// achievements an objective needs, ms (our choice: the game gives such an objective as its
+/// need is met: a quest's end starts its `ObjectiveReward`, as retail started
+/// `1625_0701_challengingpharaoh` with no accept, and a met requirement pushes a
+/// `PushObjectiveOnReqMet` one).
+pub const GIVE_WAIT_MS: u64 = 60_000;
 /// How near a go-to place counts as reached, m.
 pub const GO_REACH_M: f32 = 3.0;
 /// How near the mark of a go-to task the bot walks, m: the area around it may be thin (that of
@@ -85,8 +96,19 @@ pub const GO_WAIT_MS: u64 = 10_000;
 pub const GO_ON_MS: u64 = 30_000;
 /// The `KillEnemyType` of a player.
 const PLAYER_ENEMY: &str = "Player";
+/// The matched game modes whose matches count kills of players for a quest task (Observed: the
+/// `GameMode` of the 30 such tasks of the client's objective tasks is one of these).
+const KILL_MATCHES: [MatchKind; 3] = [
+    MatchKind::Arena,
+    MatchKind::OutpostRush,
+    MatchKind::CaptureTheFlag,
+];
+/// The game event of a kill of a player.
+const PLAYER_KILL_EVENT: &str = "PlayerKill";
+/// The game event of a fort take.
+const FORT_TAKEOVER_EVENT: &str = "PvP_FortTakeover";
 /// The game events of a fight with players that a task counts.
-const PLAYER_EVENTS: [&str; 2] = ["PlayerKill", "PvP_FortTakeover"];
+const PLAYER_EVENTS: [&str; 2] = [PLAYER_KILL_EVENT, FORT_TAKEOVER_EVENT];
 /// The trade skill a bot trains with its pole.
 const FISHING_SKILL: &str = "Fishing";
 /// How near its start a quick course runs, m (Observed: retail `EF_Tour_0` ran 60 m from it).
@@ -141,6 +163,10 @@ const HAND_IN_TAGS: [&str; 2] = ["ReturnToGiver", "ReturnToAnyGiver"];
 /// How long after a round at the board the bot looks for new missions, ms (Inferred: retail
 /// offered new ones in a later hour, and the missions of one round take most of it).
 const BOARD_AGAIN_MS: u64 = 3_600_000;
+/// How long the missions a faction board offers hold, ms: after them it offers new ones. A bot
+/// that plays for a faction rank goes back then (retail: each of 29 board opens named an
+/// expiration 300 s later; two opens 35 s apart held one list, a later open a new one).
+const BOARD_OFFERS_MS: u64 = BOARD_EXPIRATION_NS / NS_PER_MS;
 /// The recipe of an emote.
 pub const EMOTE_RECIPE: &str = "emote";
 /// The emote of a task that asks for any: the wave, which every character has for free
@@ -304,13 +330,18 @@ pub struct Quester {
     stalled: Vec<u32>,
     /// How often the bot died on the objective in hand since its last progress.
     deaths: u32,
+    /// The match the bot queued for last, for a task that counts kills of players in its mode.
+    queued: Option<QueuedMatch>,
     /// The task (CRC-32) whose one act the bot did last, and until when it waits for the task to
     /// count before it does it again, ms.
     acted: Option<(u32, u64)>,
     /// The missions (CRC-32) the bot asked its board for in this round; `None` with no round.
     asked: Option<Vec<u32>>,
-    /// When the next round at the board starts, ms.
-    board_from_ms: u64,
+    /// When the last round at the board ended, ms; `None` before the first one.
+    board_ended_ms: Option<u64>,
+    /// The faction rank task (CRC-32) for which the bot last went to play a mission, and the
+    /// points of that faction then: a mission that did not raise them is not played for it again.
+    rank_points: Option<(u32, u64)>,
     /// The mission instance the bot handed in last, and until when it waits for its end, ms.
     handed_in: Option<(u64, u64)>,
     errands: Errands,
@@ -331,6 +362,9 @@ pub struct Quester {
     last: Option<(QuestNext, usize)>,
     /// The event task with no place (CRC-32) the bot fights for, and where it stood when it began.
     stand: Option<(u32, [f32; 2])>,
+    /// The objectives the bot put before the ones that wait for them ([`Self::play_first`]): each
+    /// only once, so that one which does not end what waits for it is not played again and again.
+    firsts: Vec<String>,
     /// The task of the last step of an objective's tasks.
     task: Option<String>,
     /// Why the tasks before it did not go on in the last step.
@@ -353,9 +387,11 @@ impl Quester {
             deaths: 0,
             acted: None,
             asked: None,
-            board_from_ms: 0,
+            board_ended_ms: None,
+            rank_points: None,
             handed_in: None,
             errands: Errands::new(Arc::clone(&guide), seed),
+            queued: None,
             gates: GateKeeper::default(),
             wall_cannon: WallCannon::default(),
             fisher: Fisher::default(),
@@ -367,6 +403,7 @@ impl Quester {
             lines: Vec::new(),
             last: None,
             stand: None,
+            firsts: Vec::new(),
             task: None,
             refused: Vec::new(),
             diary: Diary::default(),
@@ -386,6 +423,24 @@ impl Quester {
     #[must_use]
     pub fn in_levels(mut self, guides: Arc<LevelGuides>) -> Self {
         self.guides = guides;
+        self
+    }
+
+    /// This quester of bot `seat` of the fleet whose board is `board`: it plays the steps that
+    /// need other players with the other bots ([`Fellows`]), in the areas that the territory
+    /// shapes `plots` bound.
+    #[must_use]
+    pub fn in_fleet(
+        mut self,
+        board: Arc<Meetings>,
+        seat: usize,
+        plots: Option<Arc<TerritoryPlots>>,
+    ) -> Self {
+        let fellows = Fellows::in_fleet(board, seat);
+        self.errands.fellows = match plots {
+            Some(plots) => fellows.with_plots(plots),
+            None => fellows,
+        };
         self
     }
 
@@ -661,12 +716,15 @@ impl Quester {
     }
 
     /// Moves the first objective of the list that the server already gave the bot to the
-    /// front: the bot plays what it has before it asks for more.
+    /// front: the bot plays what it has before it asks for more, but not before an objective
+    /// that the ones it has wait for.
     fn active_first(&mut self, world: &World) {
-        let active = self
-            .list
-            .iter()
-            .position(|id| !self.waits_outside(id) && record_of(&self.guide, world, id).is_some());
+        if self.list.front().is_some_and(|id| self.firsts.contains(id)) {
+            return;
+        }
+        let active = self.list.iter().position(|id| {
+            !self.waits_outside(id, world) && record_of(&self.guide, world, id).is_some()
+        });
         if let Some(index) = active.filter(|index| *index > 0)
             && let Some(id) = self.list.remove(index)
         {
@@ -674,22 +732,33 @@ impl Quester {
         }
     }
 
-    /// Whether the objective `id` waits until the bot is back in the open world: the instance it is
-    /// in does not know it.
-    fn waits_outside(&self, id: &str) -> bool {
-        let knows =
-            |guide: &QuestGuide| guide.objective(id).is_some() || guide.mission(id).is_some();
-        self.guide.level != OPEN_WORLD_LEVEL.folder
-            && !knows(&self.guide)
-            && self
-                .guides
-                .get(OPEN_WORLD_LEVEL.folder)
-                .is_some_and(|guide| knows(guide))
+    /// Whether the objective `id` of the open world waits until the bot is back there: the
+    /// instance it is in does not know it, or the server did not give it and no NPC of the
+    /// instance offers it. The guide of each level lists every objective, with the places of that
+    /// level only: the tutorial's names no NPC.
+    fn waits_outside(&self, id: &str, world: &World) -> bool {
+        let of_open_world = self
+            .guides
+            .get(OPEN_WORLD_LEVEL.folder)
+            .is_some_and(|guide| objective_or_mission(guide, id).is_some());
+        if self.guide.level == OPEN_WORLD_LEVEL.folder || !of_open_world {
+            return false;
+        }
+        objective_or_mission(&self.guide, id).is_none_or(|objective| {
+            record_of(&self.guide, world, id).is_none()
+                && !objective
+                    .givers
+                    .iter()
+                    .any(|npc| self.guide.npc(npc).is_some())
+        })
     }
 
     /// Moves the first objective of the list that the bot can play where it is to the front.
-    fn playable_first(&mut self) {
-        let playable = self.list.iter().position(|id| !self.waits_outside(id));
+    fn playable_first(&mut self, world: &World) {
+        let playable = self
+            .list
+            .iter()
+            .position(|id| !self.waits_outside(id, world));
         if let Some(id) = playable.and_then(|index| self.list.remove(index)) {
             self.list.push_front(id);
         }
@@ -826,6 +895,9 @@ impl Quester {
         if !self.follow_level(world) {
             return QuestNext::Fight { at: here };
         }
+        if let Some(next) = self.step_queued(world, here, now_ms) {
+            return next;
+        }
         if let Some(close) = self.errands.leave_board(here) {
             return close;
         }
@@ -845,13 +917,15 @@ impl Quester {
         }
         loop {
             if self.stage == Stage::Start {
-                self.playable_first();
+                self.playable_first(world);
                 self.active_first(world);
             }
             let guide = Arc::clone(&self.guide);
             let playable = |quester: &Self| {
                 let first = quester.list.front();
-                first.filter(|id| !quester.waits_outside(id)).cloned()
+                first
+                    .filter(|id| !quester.waits_outside(id, world))
+                    .cloned()
             };
             if playable(self).is_none()
                 && let Some(pick) = self.pick.as_mut()
@@ -861,7 +935,9 @@ impl Quester {
                     && picked
                         .as_deref()
                         .is_some_and(|id| comes_first(&guide, world, id));
-                if !before_the_board && let Some(next) = self.board_round(world, here, now_ms) {
+                if !before_the_board
+                    && let Some(next) = self.board_round(world, here, now_ms, BOARD_AGAIN_MS)
+                {
                     return next;
                 }
                 if let Some(picked) = picked {
@@ -880,16 +956,27 @@ impl Quester {
                     (Some(_), None) => QuestNext::Stand,
                 };
             };
-            let Some(objective) = guide
-                .objective(&id)
-                .or_else(|| guide.mission(&id).map(|mission| &mission.objective))
-            else {
+            let Some(objective) = objective_or_mission(&guide, &id) else {
                 self.finish(&id, "not in the quest guide", now_ms);
                 continue;
             };
             let crc = lowercase_crc32(&objective.id);
             let active = record_of(&guide, world, &id);
+            // A giver offers a quest only from its level on: under it the bot fights first.
+            let under_level = objective
+                .required_level
+                .filter(|needed| active.is_none() && *needed > world.level());
             let next = match self.stage {
+                Stage::Start if under_level.is_some() => {
+                    let needed = under_level.unwrap_or_default();
+                    if self.stalls(crc, experience(world), now_ms) {
+                        Err(format!(
+                            "it needs character level {needed}, and the experience did not grow"
+                        ))
+                    } else {
+                        self.grow(world, here, needed)
+                    }
+                }
                 Stage::Start => {
                     let stage = if active.is_some() {
                         Stage::Tasks
@@ -900,25 +987,11 @@ impl Quester {
                     continue;
                 }
                 Stage::ToGiver => {
-                    let giver = objective
-                        .givers
-                        .iter()
-                        .filter_map(|npc| guide.npc(npc))
-                        .min_by(|a, b| {
-                            distance(here, flat(a.place)).total_cmp(&distance(here, flat(b.place)))
-                        });
-                    let Some(giver) = giver else {
-                        self.finish(&id, "no NPC with a place offers it", now_ms);
+                    if active.is_some() {
+                        self.enter(Stage::Tasks, now_ms);
                         continue;
-                    };
-                    self.talk(
-                        world,
-                        here,
-                        giver,
-                        Talk::Accept(crc),
-                        Stage::Accepting,
-                        now_ms,
-                    )
+                    }
+                    self.walk_to_giver(world, here, objective, now_ms)
                 }
                 Stage::Accepting => {
                     if active.is_some() {
@@ -961,6 +1034,11 @@ impl Quester {
                     self.wait_answer(&id, "the hand-in did not end it", now_ms)
                 }
             };
+            // An item of the step comes at the end of another objective: the bot plays it first.
+            let next = match (next, self.errands.take_wanted_objective()) {
+                (Ok(_), Some(wanted)) => self.play_first(&wanted),
+                (next, _) => next,
+            };
             match next {
                 Ok(next) => {
                     let tasks = active.map_or(0, |record| {
@@ -975,6 +1053,81 @@ impl Quester {
                 }
                 Err(why) => self.finish(&id, &why, now_ms),
             }
+        }
+    }
+
+    /// The step to the start of `objective`, which the server did not give the bot yet: the talk
+    /// with its nearest giver of the level; a wait while its needed achievements are not met
+    /// (`RequiredAchievementId`) or while no NPC offers it (the server gives it: a pushed one, an
+    /// earlier quest's `ObjectiveReward`), for [`GIVE_WAIT_MS`]; else why it cannot start. An
+    /// objective whose own achievement is set is over: another quest that gives the same one
+    /// ended it (`09A_M1_EnterZone_BS` ends the `_EG`, `_SM` and `_RW` ones).
+    fn walk_to_giver(
+        &mut self,
+        world: &World,
+        here: [f32; 2],
+        objective: &GuideObjective,
+        now_ms: u64,
+    ) -> Result<QuestNext, String> {
+        let guide = Arc::clone(&self.guide);
+        let has = |id: &str| {
+            guide
+                .achievement(id)
+                .is_some_and(|bit| world.has_achievement(bit))
+        };
+        if let Some(own) = objective.achievement.as_deref().filter(|id| has(id)) {
+            return Err(format!("its achievement {own} is set already"));
+        }
+        let waited = now_ms.saturating_sub(self.since_ms) >= GIVE_WAIT_MS;
+        let unmet = objective
+            .required_achievement
+            .as_deref()
+            .filter(|needs| !requirement_met(needs, &has));
+        if let Some(needs) = unmet {
+            return if waited {
+                Err(format!("its needs ({needs}) are not met"))
+            } else {
+                Ok(QuestNext::Stand)
+            };
+        }
+        let giver = objective
+            .givers
+            .iter()
+            .filter_map(|npc| guide.npc(npc))
+            .min_by(|a, b| distance(here, flat(a.place)).total_cmp(&distance(here, flat(b.place))));
+        if let Some(giver) = giver {
+            let accept = Talk::Accept(lowercase_crc32(&objective.id));
+            return self.talk(world, here, giver, accept, Stage::Accepting, now_ms);
+        }
+        if !objective.givers.is_empty() {
+            return Err(format!(
+                "no NPC with a place offers it ({})",
+                objective.givers.join(", ")
+            ));
+        }
+        if waited {
+            Err("no NPC offers it, and the server did not give it".to_owned())
+        } else {
+            Ok(QuestNext::Stand)
+        }
+    }
+
+    /// Why the bot cannot play the talk task `task` here: its NPC `npc` stands in another level, or
+    /// in none. A task
+    /// that names a game mode went there first ([`only_in_mode`]): the trial of
+    /// `09A_M15_FightArtemis` holds its Morgaine and its Artemis.
+    fn npc_elsewhere(&self, npc: &str, task: &GuideTask) -> String {
+        let level = self
+            .guides
+            .values()
+            .find(|guide| guide.npc(npc).is_some())
+            .map(|guide| guide.level.as_str());
+        match level {
+            Some(level) => format!(
+                "the NPC {npc} of task {} stands in level {level}, not in this one",
+                task.id
+            ),
+            None => format!("the NPC {npc} of task {} has a place in no level", task.id),
         }
     }
 
@@ -1062,7 +1215,14 @@ impl Quester {
             if self.stalled.contains(&crc) {
                 continue;
             }
-            let stalls = self.stalls(crc, progress, now_ms);
+            // The clock and the rounds stay those of the task the bot plays: a task it cannot
+            // play gives them back (else a refused task beside a waited one starts the wait over
+            // at each step, and the wait never ends).
+            let held = self
+                .progress
+                .filter(|(held, _, _)| *held != crc)
+                .map(|slot| (slot, self.rounds.clone()));
+            let stalls = self.stalls(crc, clock_progress(task, progress, world), now_ms);
             let gives_way = matches!(task.kind, TaskKind::Go)
                 && self
                     .rounds
@@ -1098,6 +1258,10 @@ impl Quester {
                     return Ok(next);
                 }
                 Err(reason) => {
+                    if let Some((slot, rounds)) = held {
+                        self.progress = Some(slot);
+                        self.rounds = rounds;
+                    }
                     self.refused.push(format!("{}: {reason}", task.id));
                     if artifact {
                         // the other perks are open too, and this one would start their rounds over
@@ -1110,13 +1274,27 @@ impl Quester {
         Err(why.unwrap_or_else(|| "no task made progress".to_owned()))
     }
 
-    /// One step of a round at the board of the bot's faction: the way there, then the take of
-    /// each offered mission the bot can do; `None` when it is over or not due.
-    fn board_round(&mut self, world: &World, here: [f32; 2], now_ms: u64) -> Option<QuestNext> {
-        let has_board = self.guide.services.iter().any(|service| {
+    /// Whether the level has a mission board of the bot's faction.
+    fn has_own_board(&self, world: &World) -> bool {
+        self.guide.services.iter().any(|service| {
             service.kind == ServiceKind::FactionBoard && service.faction == Some(world.faction())
-        });
-        if now_ms < self.board_from_ms || !has_board {
+        })
+    }
+
+    /// One step of a round at the board of the bot's faction: the way there, then the take of
+    /// each offered mission the bot can do; `None` when it is over, or when `again_ms` did not
+    /// pass since the last round.
+    fn board_round(
+        &mut self,
+        world: &World,
+        here: [f32; 2],
+        now_ms: u64,
+        again_ms: u64,
+    ) -> Option<QuestNext> {
+        let due = self
+            .board_ended_ms
+            .is_none_or(|ended| ended.saturating_add(again_ms) <= now_ms);
+        if !due || !self.has_own_board(world) {
             return None;
         }
         let scene = Scene {
@@ -1135,7 +1313,7 @@ impl Quester {
             Err(why) => {
                 self.lines.push(format!("the mission board: {why}"));
                 self.asked = None;
-                self.board_from_ms = now_ms + BOARD_AGAIN_MS;
+                self.board_ended_ms = Some(now_ms);
                 return None;
             }
         }
@@ -1149,7 +1327,7 @@ impl Quester {
         });
         let Some((offer, index)) = offer else {
             self.asked = None;
-            self.board_from_ms = now_ms + BOARD_AGAIN_MS;
+            self.board_ended_ms = Some(now_ms);
             return None;
         };
         asked.push(offer.mission);
@@ -1217,9 +1395,17 @@ impl Quester {
         };
         let missing = task.count.saturating_sub(progress).max(1);
         let in_tutorial = guide.level == TUTORIAL_LEVEL.folder;
-        // the places are those of the open world, and only what is done in the game mode counts
+        self.lines.extend(self.errands.fellows.take_lines());
+        if !with_fellows(task)
+            && let Some(next) = self.errands.fellows.idle(&scene)
+        {
+            return Ok(next);
+        }
+        // the places are those of the open world, and only what is done in the game mode counts;
+        // in a private instance of the guide's level the bot is in the mode already
         if let Some(mode) = task.mode.as_deref()
             && guide.enemies.is_empty()
+            && instance_enemies(&guide, world, task).is_none()
             && only_in_mode(&guide, task)
         {
             match self.errands.enter(&scene, mode) {
@@ -1257,10 +1443,11 @@ impl Quester {
             {
                 self.hand_in_mission(&scene, record)
             }
-            TaskKind::Kill { enemy, .. } if enemy == PLAYER_ENEMY => Err(match &task.mode {
-                Some(mode) => format!("task {} needs kills of players in {mode}", task.id),
-                None => format!("task {} needs kills of players", task.id),
-            }),
+            TaskKind::Kill { enemy, .. } if enemy == PLAYER_ENEMY => match &task.mode {
+                Some(mode) => self.queue_for_kills(&scene, task, mode, progress),
+                // Its one place in the data is a settlement, a sanctuary: the kills count anywhere.
+                None => self.trade_kills(&scene, task, None),
+            },
             TaskKind::Kill { .. } | TaskKind::ControlPoint
                 if guide.places_of(task).next().is_some() =>
             {
@@ -1273,8 +1460,13 @@ impl Quester {
             TaskKind::Kill { .. } | TaskKind::Interact { .. } | TaskKind::Cyclic { .. } => self
                 .errands
                 .work_any(&scene, &task.id, progress, &task.sources, missing),
-            TaskKind::Event { event } if PLAYER_EVENTS.contains(&event.as_str()) => {
-                Err(format!("task {} needs a fight with players", task.id))
+            // Its place is in a free-for-all area, where the two foes meet.
+            TaskKind::Event { event } if event == PLAYER_KILL_EVENT => {
+                self.trade_kills(&scene, task, task.places.first().copied())
+            }
+            TaskKind::Event { event } if event == FORT_TAKEOVER_EVENT => {
+                let step = self.errands.fellows.take_fort(&scene, progress)?;
+                Ok(self.fellow_step(step, now_ms))
             }
             TaskKind::Event { event } if task.sources.is_empty() => {
                 self.fight_for(&scene, task, event, record.mission != NO_MISSION)
@@ -1286,7 +1478,7 @@ impl Quester {
             TaskKind::Talk { npc, topic } => {
                 let npc = guide
                     .npc(npc)
-                    .ok_or_else(|| format!("the NPC {npc} of task {} has no place", task.id))?;
+                    .ok_or_else(|| self.npc_elsewhere(npc, task))?;
                 let talk = topic
                     .as_deref()
                     .map_or(Talk::Plain, |topic| Talk::Topic(lowercase_crc32(topic)));
@@ -1296,14 +1488,13 @@ impl Quester {
                 let on = record_objective(&guide, record)
                     .and_then(|objective| walk_on(&objective.tasks, task));
                 let places: Vec<_> = task.places.iter().copied().chain(on).collect();
-                self.go(task, &places, GO_WAIT_MS, here, now_ms)
+                self.go(&scene, task, &places, GO_WAIT_MS)
             }
             TaskKind::Patrol { seconds } => self.go(
+                &scene,
                 task,
                 &task.places,
                 u64::from(*seconds) * MS_PER_S + GO_WAIT_MS,
-                here,
-                now_ms,
             ),
             TaskKind::Leave => Ok(leave(task, here)),
             TaskKind::Have { item: None } if in_tutorial => self.errands.take_satchel(&scene),
@@ -1331,6 +1522,16 @@ impl Quester {
                 }
                 Err(why)
             }
+            TaskKind::Play if instance_enemies(&guide, world, task).is_some() => self
+                .rounds
+                .next(
+                    instance_enemies(&guide, world, task).unwrap_or_default(),
+                    KILL_ROUNDS,
+                    here,
+                    now_ms,
+                )
+                .map(|at| QuestNext::Fight { at })
+                .ok_or_else(|| format!("the game mode of task {} has no enemy", task.id)),
             TaskKind::Play if !guide.enemies.is_empty() => self
                 .rounds
                 .next(&guide.enemies, KILL_ROUNDS, here, now_ms)
@@ -1340,15 +1541,14 @@ impl Quester {
                 Some(mode) => self.errands.enter(&scene, mode),
                 None => Err(format!("task {} names no game mode", task.id)),
             },
+            // The server gives the objective at the task's start and ends the task with it
+            // (`TaskObjective`): the bot plays it once it has it, and then comes back.
             TaskKind::Objective { objective } => {
-                if !self
-                    .list
-                    .iter()
-                    .any(|id| id.eq_ignore_ascii_case(objective))
-                {
-                    self.list.push_back(objective.clone());
+                if record_of(&guide, world, objective).is_some() {
+                    self.play_first(objective)
+                } else {
+                    Ok(QuestNext::Stand)
                 }
-                Err(format!("it needs the objective {objective} first"))
             }
             TaskKind::Level {
                 progression: Some(progression),
@@ -1364,12 +1564,15 @@ impl Quester {
                     .ok_or_else(|| "the data has no place to fish".to_owned())
             }
             TaskKind::Level {
-                progression,
+                progression: None,
                 target,
-            } => Err(match progression {
-                Some(progression) => format!("it needs level {target} of {progression}"),
-                None => format!("it needs character level {target}"),
-            }),
+            } => self.grow(world, here, *target),
+            // The other progressions of the data's level tasks are the faction reputations
+            // (`Covenant` of the rank quests `98_C_*_RankUp`): the missions of its board raise them.
+            TaskKind::Level {
+                progression: Some(progression),
+                target,
+            } => self.raise_rank(world, here, task, (progression, *target), now_ms),
             TaskKind::Course {
                 course,
                 nodes,
@@ -1418,11 +1621,32 @@ impl Quester {
                 self.errands
                     .work_any(&scene, &task.id, progress, &task.sources, missing)
             }
-            // its mark is where the server sets it
-            TaskKind::Achievement { .. } if !task.places.is_empty() => {
-                self.go(task, &task.places, GO_WAIT_MS, here, now_ms)
+            // An achievement that the end of another objective gives: the bot plays that one
+            // first, also when the task has a mark (the trials of the rank quests: the mark of
+            // `98_M_0102_d_02_TaskAchievement_TrialComplete_Ravager_V2` is their giver). Else
+            // its mark is where the server sets it, or a task of the same objective or the
+            // server gives it.
+            TaskKind::Achievement { expression } => {
+                match self.giving_objective(world, expression) {
+                    Some(needed) => self.play_first(&needed),
+                    None if !task.places.is_empty() => {
+                        self.go(&scene, task, &task.places, GO_WAIT_MS)
+                    }
+                    None => Ok(QuestNext::Stand),
+                }
             }
-            TaskKind::Achievement { .. } | TaskKind::Server { .. } | TaskKind::Other { .. } => {
+            // The server's script counts each object of the puzzle once: the bot uses the next
+            // one it did not use a moment ago, and stands by while the script ends the task.
+            TaskKind::Script { .. } => {
+                let unused = unused_sources(&self.errands, &scene, &guide, &task.sources);
+                if unused.is_empty() {
+                    Ok(QuestNext::Stand)
+                } else {
+                    self.errands
+                        .work_any(&scene, &task.id, progress, &unused, missing)
+                }
+            }
+            TaskKind::Unlock { .. } | TaskKind::Server { .. } | TaskKind::Other { .. } => {
                 Ok(QuestNext::Stand)
             }
             TaskKind::Screen { screen } => self.errands.screen(&scene, screen),
@@ -1461,6 +1685,104 @@ impl Quester {
             },
             TaskKind::HouseScore => self.errands.buy_house(&scene),
         }
+    }
+
+    /// The kill trade of `task`, which counts kills of players, with a foe of the fleet
+    /// ([`Fellows::trade_kills`]); `area`: the task's place in a free-for-all area. A bot with a
+    /// list of quests waits for a foe; one that picks its own goes on without one.
+    fn trade_kills(
+        &mut self,
+        scene: &Scene<'_>,
+        task: &GuideTask,
+        area: Option<[f32; 2]>,
+    ) -> Result<QuestNext, String> {
+        let waits = self.pick.is_none();
+        let step = self
+            .errands
+            .fellows
+            .trade_kills(scene, &task.id, area, waits)?;
+        // A death in a kill trade is a step of the trade, not a quest too hard for the bot.
+        self.deaths = 0;
+        Ok(self.fellow_step(step, scene.now_ms))
+    }
+
+    /// The match of `task`, which counts kills of players in the matched game mode `mode` and
+    /// counted `progress`: the bot queues alone, as a player does from the player-versus-player
+    /// screen ([`Match`]), so the matchmaker may put the bots of the fleet on both teams. After a
+    /// match it queues again while the task misses kills.
+    ///
+    /// # Errors
+    ///
+    /// Returns the reason when no queue of the bot serves `mode`, when the last match stopped,
+    /// or when a whole match counted no kill.
+    fn queue_for_kills(
+        &mut self,
+        scene: &Scene<'_>,
+        task: &GuideTask,
+        mode: &str,
+        progress: u32,
+    ) -> Result<QuestNext, String> {
+        let Some(kind) = MatchKind::of_mode(mode).filter(|kind| KILL_MATCHES.contains(kind)) else {
+            return Err(format!(
+                "task {} needs kills of players in {mode}, which no queue of the bot serves",
+                task.id
+            ));
+        };
+        if let Some(last) = self.queued.take().filter(|last| last.task == task.id) {
+            if last.game.refusal().is_some() {
+                return Err(format!("task {}: {}", task.id, last.game.line()));
+            }
+            if progress <= last.progress {
+                return Err(format!(
+                    "task {} counted no kill of a player in a whole match ({})",
+                    task.id,
+                    last.game.line()
+                ));
+            }
+        }
+        self.lines
+            .push(format!("task {}: queues for {mode} at {progress}", task.id));
+        self.queued = Some(QueuedMatch {
+            task: task.id.clone(),
+            progress,
+            game: Match::new(kind, ALONE),
+        });
+        Ok(self
+            .step_queued(scene.world, scene.here, scene.now_ms)
+            .unwrap_or(QuestNext::Stand))
+    }
+
+    /// The next step of the match the bot queued for, with its team's work; `None` with no
+    /// match or once it is over.
+    fn step_queued(&mut self, world: &World, here: [f32; 2], now_ms: u64) -> Option<QuestNext> {
+        let mut queued = self.queued.take()?;
+        if queued.game.over() {
+            self.queued = Some(queued);
+            return None;
+        }
+        let mut next = queued.game.step(world, here, now_ms);
+        if let Some(work) = queued.game.at_work()
+            && let Some(step) = self.team_work(work, world, here, now_ms)
+        {
+            next = step;
+        }
+        let over = queued.game.over();
+        self.task = Some(queued.task.clone());
+        self.queued = Some(queued);
+        // A death in a match is a step of the match, not a quest too hard for the bot.
+        self.deaths = 0;
+        (!over).then(|| self.fellow_step(Step::waits(next), now_ms))
+    }
+
+    /// The next step of `step`, of a task with fellows: a wait for a fellow or for the game is no
+    /// stall of the task.
+    fn fellow_step(&mut self, step: Step, now_ms: u64) -> QuestNext {
+        if step.waits
+            && let Some((_, _, since_ms)) = &mut self.progress
+        {
+            *since_ms = now_ms;
+        }
+        step.next
     }
 
     /// The fight that ends with the game event `event` of `task`: at an event of the map that gives
@@ -1555,23 +1877,25 @@ impl Quester {
     }
 
     /// The walk of a go-to task: each of its places in turn, `wait_ms` at each, until the task
-    /// counts.
+    /// counts. A place whose height the data gives ([`GuideTask::floors`]) is reached only on
+    /// its floor: a quest volume over or under the bot does not hold it (`9401_Goto_Cave`, a cave
+    /// 14 m under the rock the bot stood on, live 2026-12-31).
     fn go(
         &mut self,
+        scene: &Scene<'_>,
         task: &GuideTask,
         places: &[[f32; 2]],
         wait_ms: u64,
-        here: [f32; 2],
-        now_ms: u64,
     ) -> Result<QuestNext, String> {
         let rule = RoundRule {
             reach_m: GO_REACH_M,
             wait_ms,
             roam: false,
         };
+        let here = scene.here;
         let place = self
             .rounds
-            .next(places, rule, here, now_ms)
+            .next(places, rule, here, scene.now_ms)
             .ok_or_else(|| {
                 format!(
                     "task {} did not count at any of its {} places",
@@ -1579,14 +1903,146 @@ impl Quester {
                     places.len()
                 )
             })?;
-        Ok(if distance(here, place) > GO_MARK_M {
+        let goal = Goal {
+            place,
+            height_m: task
+                .floors
+                .iter()
+                .find(|floor| flat(**floor) == place)
+                .map(|[_, _, height_m]| *height_m),
+        };
+        let off_floor = scene
+            .world
+            .own_place()
+            .is_some_and(|feet| !goal.is_on_floor(feet.z()));
+        if off_floor {
+            // not there yet: the wait at the place starts on its floor
+            self.rounds.progress();
+        }
+        Ok(if off_floor || distance(here, place) > GO_MARK_M {
             QuestNext::Walk {
-                to: place.into(),
+                to: goal,
                 arrive_m: GO_MARK_M,
             }
         } else {
             QuestNext::Stand
         })
+    }
+
+    /// The fight for experience until the character has level `target`: at the enemies of the
+    /// quests a little under its level ([`hunting_place`]), as a bot that picks its own quests
+    /// fights while no quest is open to it.
+    fn grow(&self, world: &World, here: [f32; 2], target: u32) -> Result<QuestNext, String> {
+        hunting_place(&self.guide, world, here)
+            .map(|at| QuestNext::Fight { at })
+            .ok_or_else(|| {
+                format!(
+                    "it needs character level {target}, and no quest near level {} has enemies \
+                     with a place",
+                    world.level()
+                )
+            })
+    }
+
+    /// Puts the objective `needed`, which the one in hand waits for, at the front of the list:
+    /// the bot plays it, and then the one in hand again, as a player does. Each objective goes
+    /// first only once ([`Self::firsts`]).
+    fn play_first(&mut self, needed: &str) -> Result<QuestNext, String> {
+        if objective_or_mission(&self.guide, needed).is_none() {
+            return Err(format!(
+                "it needs the objective {needed} first, which is not in the quest guide"
+            ));
+        }
+        let in_hand = self
+            .list
+            .front()
+            .is_some_and(|id| id.eq_ignore_ascii_case(needed));
+        if in_hand
+            || self
+                .firsts
+                .iter()
+                .any(|first| first.eq_ignore_ascii_case(needed))
+        {
+            return Err(format!(
+                "it needs the objective {needed} first, which did not end what it waits for"
+            ));
+        }
+        self.firsts.push(needed.to_owned());
+        Ok(self.put_first(needed))
+    }
+
+    /// Puts the objective or mission `id` at the front of the list, to play it now.
+    fn put_first(&mut self, id: &str) -> QuestNext {
+        self.list.retain(|listed| !listed.eq_ignore_ascii_case(id));
+        self.list.push_front(id.to_owned());
+        self.stage = Stage::Start;
+        self.start_over();
+        QuestNext::Stand
+    }
+
+    /// The next step of the faction rank task `task`, which needs `target` points of the faction
+    /// reputation `progression`: as a player raises it, the bot plays the missions of its faction
+    /// it has, one at a time, and takes new ones at its faction's board when it has none. A
+    /// mission's success event pays the reputation (data: `FactionMission_C_06_EXP_01_quest`
+    /// ends with `Faction++V2_25`, `FactionReputation` 1085); a mission that did not raise it
+    /// ends the task.
+    fn raise_rank(
+        &mut self,
+        world: &World,
+        here: [f32; 2],
+        task: &GuideTask,
+        (progression, target): (&str, u32),
+        now_ms: u64,
+    ) -> Result<QuestNext, String> {
+        let needs = format!("it needs {target} points of {progression}");
+        if world.faction() == NO_FACTION {
+            return Err(format!("{needs}, and the character has no faction"));
+        }
+        let crc = lowercase_crc32(&task.id);
+        let (_, points) = world.progression(progression);
+        let mission = world
+            .own_objectives()
+            .iter()
+            .filter(|record| record.mission != NO_MISSION)
+            .find_map(|record| self.guide.mission_of_crc(record.mission))
+            .map(|mission| mission.id.clone());
+        if let Some(mission) = mission {
+            if self.rank_points == Some((crc, points)) {
+                return Err(format!(
+                    "{needs}, and the mission it played last did not raise them"
+                ));
+            }
+            self.rank_points = Some((crc, points));
+            return Ok(self.put_first(&mission));
+        }
+        if !self.has_own_board(world) {
+            return Err(format!(
+                "{needs}, and the level has no board of its faction"
+            ));
+        }
+        Ok(self
+            .board_round(world, here, now_ms, BOARD_OFFERS_MS)
+            .unwrap_or(QuestNext::Stand))
+    }
+
+    /// The objective of the guide, other than the one in hand, that gives an achievement that
+    /// `expression` needs and the character of `world` does not hold ([`gives_achievement`]).
+    fn giving_objective(&self, world: &World, expression: &str) -> Option<String> {
+        let in_hand = self.list.front()?;
+        needed_achievements(expression)
+            .filter(|name| {
+                !self
+                    .guide
+                    .achievement(name)
+                    .is_some_and(|bit| world.has_achievement(bit))
+            })
+            .find_map(|name| {
+                self.guide.objectives.iter().find(|objective| {
+                    !objective.id.eq_ignore_ascii_case(in_hand)
+                        && gives_achievement(objective, name)
+                })
+            })
+            .map(|objective| objective.id.clone())
     }
 
     /// Whether the task `crc` (0: none the guide knows) made no progress past `progress` for
@@ -1725,6 +2181,26 @@ impl Quester {
     }
 }
 
+/// Whether `objective` sets the achievement `name`: at its end, or with a task that unlocks it
+/// (`C10A_M3_OxenListenedTo` of `C10A_M3_MedusaRaidVector` sets `C10A_ListenToOxen`, which a task
+/// of `C10A_M1_CutlassKeys` waits for).
+fn gives_achievement(objective: &GuideObjective, name: &str) -> bool {
+    objective
+        .achievement
+        .as_deref()
+        .is_some_and(|gives| gives.eq_ignore_ascii_case(name))
+        || objective.tasks.iter().any(|task| {
+            matches!(&task.kind, TaskKind::Unlock { achievement } if achievement.eq_ignore_ascii_case(name))
+        })
+}
+
+/// The objective `id` of `guide`, or the template of its mission `id`.
+fn objective_or_mission<'g>(guide: &'g QuestGuide, id: &str) -> Option<&'g GuideObjective> {
+    guide
+        .objective(id)
+        .or_else(|| guide.mission(id).map(|mission| &mission.objective))
+}
+
 /// The own record of the objective or the mission `id`, while it is active.
 pub fn record_of<'w>(
     guide: &QuestGuide,
@@ -1760,6 +2236,32 @@ fn open_mission(mission: &GuideMission, world: &World) -> bool {
         && mission
             .faction
             .is_none_or(|needed| needed.met_by(world.faction()))
+}
+
+/// A match the bot queued for, for a task that counts kills of players in its game mode.
+#[derive(Debug, Clone)]
+struct QueuedMatch {
+    /// The task's id.
+    task: String,
+    /// What the task counted when the bot queued.
+    progress: u32,
+    game: Match,
+}
+
+/// Whether `task` is played with other players ([`Fellows`]): kills of players, a fort take, or a
+/// game mode of its own or of a source.
+fn with_fellows(task: &GuideTask) -> bool {
+    let fights_players = match &task.kind {
+        TaskKind::Kill { enemy, .. } => enemy == PLAYER_ENEMY,
+        TaskKind::Event { event } => PLAYER_EVENTS.contains(&event.as_str()),
+        _ => false,
+    };
+    fights_players
+        || task.mode.is_some()
+        || task
+            .sources
+            .iter()
+            .any(|source| matches!(source, GuideSource::Play { .. }))
 }
 
 /// Whether nothing in the level of `guide` serves `task`, which has a game mode: some of its steps
@@ -1938,13 +2440,76 @@ fn artifact_tasks<'t>(tasks: &'t [GuideTask], entries: &[&TaskEntry]) -> Vec<(&'
         .collect()
 }
 
+/// What counts as progress of `task`, of which `progress` counted, on the stall clock
+/// ([`TASK_STALL_MS`]): for a character level the experience, which grows long before the level
+/// does; for a faction rank the points of its reputation; else what counted.
+fn clock_progress(task: &GuideTask, progress: u32, world: &World) -> u32 {
+    match &task.kind {
+        TaskKind::Level {
+            progression: None, ..
+        } => experience(world),
+        TaskKind::Level {
+            progression: Some(progression),
+            ..
+        } if !progression.eq_ignore_ascii_case(FISHING_SKILL) => {
+            let (_, points) = world.progression(progression);
+            u32::try_from(points).unwrap_or(u32::MAX)
+        }
+        _ => progress,
+    }
+}
+
+/// The own experience of `world`; nothing before the server sent it.
+fn experience(world: &World) -> u32 {
+    world.growth().experience().unwrap_or_default()
+}
+
 /// Whether the server ends `task` by itself, with nothing the bot can do for it.
 const fn waits_on_server(task: &GuideTask) -> bool {
     match &task.kind {
-        TaskKind::Achievement { .. } | TaskKind::Event { .. } => task.sources.is_empty(),
-        TaskKind::Server { .. } | TaskKind::Other { .. } => true,
+        TaskKind::Achievement { .. } | TaskKind::Event { .. } | TaskKind::Script { .. } => {
+            task.sources.is_empty()
+        }
+        TaskKind::Unlock { .. } | TaskKind::Server { .. } | TaskKind::Other { .. } => true,
         _ => false,
     }
+}
+
+/// Where the mobs of the game mode of `task` spawn, while the character of `world` is in a
+/// private instance and the mode runs in the guide's level itself ([`GuideMode::enemies`]).
+fn instance_enemies<'g>(
+    guide: &'g QuestGuide,
+    world: &World,
+    task: &GuideTask,
+) -> Option<&'g [[f32; 2]]> {
+    let mode = guide.mode(task.mode.as_deref()?)?;
+    (world.instance_phase() != 0 && !mode.enemies.is_empty()).then_some(mode.enemies.as_slice())
+}
+
+/// The sources of `sources` that the bot may use now: each gather of an object that it did not
+/// use a moment ago and that is not spent ([`Errands::may_use`]), and each source of another
+/// kind.
+fn unused_sources(
+    errands: &Errands,
+    scene: &Scene<'_>,
+    guide: &QuestGuide,
+    sources: &[GuideSource],
+) -> Vec<GuideSource> {
+    sources
+        .iter()
+        .filter(|source| match source {
+            GuideSource::Gather { gatherable, .. } => {
+                guide.gatherable(gatherable).is_some_and(|known| {
+                    known
+                        .objects
+                        .iter()
+                        .any(|object| errands.may_use(scene, object))
+                })
+            }
+            _ => true,
+        })
+        .cloned()
+        .collect()
 }
 
 /// The walk out of the places of `task`: straight away from the nearest one, until [`LEAVE_M`]
@@ -1995,11 +2560,13 @@ fn needed_achievements(expression: &str) -> impl Iterator<Item = &str> {
 
 #[cfg(test)]
 mod tests {
-    use nw_formats::quest_guide::{GuideGates, GuideItem, GuideMode, GuideService};
+    use nw_formats::quest_guide::{
+        GuideGates, GuideGatherable, GuideItem, GuideMode, GuideService,
+    };
     use nw_messages::objective_interactor::MissionParams;
 
     use super::*;
-    use crate::errand::{BOARD_CLOSE_RECIPE, FACTION_BOARD_RECIPE};
+    use crate::errand::{BOARD_CLOSE_RECIPE, FACTION_BOARD_RECIPE, USE_REACH_M};
 
     const QUEST: &str = "01_Intro";
     const KILL: &str = "01_Intro_Kill";
@@ -2368,6 +2935,64 @@ mod tests {
     const DOOR: [f32; 3] = [40.0, 0.0, 0.0];
     const STOOD: [f32; 2] = [7.0, 8.0];
 
+    /// `QuestApophis` runs in a private instance of the open world itself: inside it the bot
+    /// fights at its script's mob places and does not go to its door again.
+    #[test]
+    fn a_trial_in_the_open_world_s_own_instance_is_fought_at_its_mob_places() {
+        const TRIAL_MOBS: [f32; 2] = [4724.0, 9052.0];
+        let mut only = objective(QUEST, None, None);
+        only.tasks = vec![GuideTask {
+            id: KILL.to_owned(),
+            kind: TaskKind::Play,
+            mode: Some(TRIAL.to_owned()),
+            count: 1,
+            ..GuideTask::default()
+        }];
+        let guide = QuestGuide {
+            level: OPEN_WORLD_LEVEL.folder.to_owned(),
+            objectives: vec![only],
+            modes: vec![GuideMode {
+                id: TRIAL.to_owned(),
+                capacity: 1,
+                door: Some(GuideObject {
+                    place: DOOR,
+                    ..GuideObject::default()
+                }),
+                enemies: vec![TRIAL_MOBS],
+                ..GuideMode::default()
+            }],
+            ..(*guide()).clone()
+        };
+        let entry = TaskEntry {
+            instance: INSTANCE,
+            index: 1,
+            task: lowercase_crc32(KILL),
+            progress: 0,
+            state: TaskWireState::Active,
+        };
+        let record = || vec![ObjectiveRecord::available(lowercase_crc32(QUEST), INSTANCE)];
+        let stood = [STOOD[0], STOOD[1], 0.0];
+        let world = |phase| {
+            World::with_objectives(record(), vec![entry]).in_instance(
+                OPEN_WORLD_LEVEL.folder,
+                phase,
+                stood,
+            )
+        };
+        let guide = Arc::new(guide);
+        let mut inside = Quester::new(Arc::clone(&guide), vec![QUEST.to_owned()], 3);
+        assert_eq!(
+            inside.step(&world(INSTANCE), STOOD, 0),
+            QuestNext::Fight { at: TRIAL_MOBS }
+        );
+        let mut outside = Quester::new(guide, vec![QUEST.to_owned()], 3);
+        let door = [DOOR[0], DOOR[1]];
+        assert!(
+            matches!(outside.step(&world(0), STOOD, 0), QuestNext::Walk { to, .. } if to.place == door),
+            "outside the instance it goes to the door"
+        );
+    }
+
     #[test]
     fn a_step_in_a_trial_goes_to_its_door_and_one_outside_does_not() {
         let to_the_door = |kind: TaskKind, places: &[[f32; 2]]| {
@@ -2414,8 +3039,99 @@ mod tests {
             "{:?}",
             quester.lines()
         );
-        let (next, _) = step_of(event(PLAYER_EVENTS[0]), false);
+        let (next, quester) = step_of(event(PLAYER_KILL_EVENT), false);
         assert_eq!(next, QuestNext::Done);
+        assert!(
+            quester.lines()[0].contains("the fleet has no other bot"),
+            "{:?}",
+            quester.lines()
+        );
+    }
+
+    /// A quester of bot 0 of a fleet of two, whose one quest has the one task `task` with
+    /// `progress`, and the world of its character.
+    fn fleet_quester(task: GuideTask, progress: u32) -> (Quester, World) {
+        let mut only = objective(QUEST, None, None);
+        only.tasks = vec![task];
+        let guide = QuestGuide {
+            objectives: vec![only],
+            ..(*guide()).clone()
+        };
+        let entry = TaskEntry {
+            instance: INSTANCE,
+            index: 1,
+            task: lowercase_crc32(KILL),
+            progress,
+            state: TaskWireState::Active,
+        };
+        let mut world = World::with_objectives(
+            vec![ObjectiveRecord::available(lowercase_crc32(QUEST), INSTANCE)],
+            vec![entry],
+        );
+        world.play_as("a".to_owned());
+        let quester = Quester::new(Arc::new(guide), vec![QUEST.to_owned()], 3).in_fleet(
+            Arc::new(Meetings::new(2)),
+            0,
+            None,
+        );
+        (quester, world)
+    }
+
+    #[test]
+    fn a_kill_of_players_goes_to_its_free_for_all_area_to_meet_a_foe_of_the_fleet() {
+        const AREA: [f32; 2] = [5401.976, 739.7903];
+        let task = GuideTask {
+            id: KILL.to_owned(),
+            kind: TaskKind::Event {
+                event: PLAYER_KILL_EVENT.to_owned(),
+            },
+            count: 3,
+            places: vec![AREA],
+            ..GuideTask::default()
+        };
+        let (mut quester, world) = fleet_quester(task, 0);
+        let next = quester.step(&world, STOOD, 0);
+        assert!(
+            matches!(&next, QuestNext::Walk { to, .. } if to.place == AREA),
+            "{next:?}"
+        );
+    }
+
+    #[test]
+    fn kills_of_players_in_a_matched_mode_queue_for_its_match() {
+        let task = GuideTask {
+            id: KILL.to_owned(),
+            kind: TaskKind::Kill {
+                enemy: PLAYER_ENEMY.to_owned(),
+                bound: false,
+            },
+            count: 10,
+            mode: Some(MatchKind::OutpostRush.mode().to_owned()),
+            ..GuideTask::default()
+        };
+        let (mut quester, world) = fleet_quester(task.clone(), 0);
+        let next = quester.step(&world, STOOD, 0);
+        assert!(
+            matches!(&next, QuestNext::Play { recipe, .. } if *recipe == "opr_queue"),
+            "{next:?}"
+        );
+        assert!(
+            quester
+                .lines()
+                .iter()
+                .any(|line| line.contains("queues for OutpostRush"))
+        );
+        let unmatched = GuideTask {
+            mode: Some("DungeonAmrine".to_owned()),
+            ..task
+        };
+        let (mut quester, world) = fleet_quester(unmatched, 0);
+        assert_eq!(quester.step(&world, STOOD, 0), QuestNext::Done);
+        assert!(
+            quester.lines()[0].contains("which no queue of the bot serves"),
+            "{:?}",
+            quester.lines()
+        );
     }
 
     #[test]
@@ -2583,13 +3299,17 @@ mod tests {
         assert_eq!(walk_on(&tasks, &tasks[3]), None);
     }
 
-    #[test]
-    fn a_bot_takes_the_missions_of_its_faction_board_and_hands_one_in() {
-        const FACTION: u8 = 2;
-        const MISSION: &str = "FM_C_01_quest";
-        const LATER: &str = "FM_C_02_quest";
-        const RETURN: &str = "M_ReturnToGiver";
-        let board = GuideService {
+    /// The faction of the missions of the tests.
+    const FACTION: u8 = 2;
+    /// A mission the bot may take, and its objective template.
+    const MISSION: &str = "FM_C_01_quest";
+    const MISSION_TEMPLATE: &str = "FM_template";
+    /// The hand-in task of a mission.
+    const RETURN: &str = "M_ReturnToGiver";
+
+    /// The board of [`FACTION`], at the giver's place.
+    fn faction_board() -> GuideService {
+        GuideService {
             kind: ServiceKind::FactionBoard,
             name: "@01_Giver".to_owned(),
             object: GuideObject {
@@ -2598,34 +3318,63 @@ mod tests {
                 tags: Vec::new(),
             },
             faction: Some(FACTION),
-        };
-        let mission = |id: &str, least| GuideMission {
+        }
+    }
+
+    /// The hand-in of a mission at its board.
+    fn return_task() -> GuideTask {
+        GuideTask {
+            id: RETURN.to_owned(),
+            kind: TaskKind::Interact {
+                tag: Some(HAND_IN_TAGS[0].to_owned()),
+            },
+            count: 1,
+            ..GuideTask::default()
+        }
+    }
+
+    /// The mission `id` from level `least` on, whose one task is `task`.
+    fn mission(id: &str, least: Option<u32>, task: GuideTask) -> GuideMission {
+        GuideMission {
             id: id.to_owned(),
             levels: (least, None),
             objective: GuideObjective {
-                id: "FM_template".to_owned(),
-                tasks: vec![GuideTask {
-                    id: RETURN.to_owned(),
-                    kind: TaskKind::Interact {
-                        tag: Some(HAND_IN_TAGS[0].to_owned()),
-                    },
-                    count: 1,
-                    ..GuideTask::default()
-                }],
+                id: MISSION_TEMPLATE.to_owned(),
+                tasks: vec![task],
                 ..GuideObjective::default()
             },
             ..GuideMission::default()
-        };
-        let guide = Arc::new(QuestGuide {
-            services: vec![board],
-            missions: vec![mission(MISSION, None), mission(LATER, Some(60))],
-            ..QuestGuide::default()
-        });
-        let offer = |id: &str| MissionParams {
+        }
+    }
+
+    /// The board's offer of the mission `id`.
+    fn offer(id: &str) -> MissionParams {
+        MissionParams {
             mission: lowercase_crc32(id),
             available: true,
             ..MissionParams::default()
-        };
+        }
+    }
+
+    /// The own record of the taken mission `id`, of the instance `instance`.
+    fn taken(id: &str, instance: u64) -> ObjectiveRecord {
+        ObjectiveRecord {
+            mission: lowercase_crc32(id),
+            ..ObjectiveRecord::available(lowercase_crc32(MISSION_TEMPLATE), instance)
+        }
+    }
+
+    #[test]
+    fn a_bot_takes_the_missions_of_its_faction_board_and_hands_one_in() {
+        const LATER: &str = "FM_C_02_quest";
+        let guide = Arc::new(QuestGuide {
+            services: vec![faction_board()],
+            missions: vec![
+                mission(MISSION, None, return_task()),
+                mission(LATER, Some(60), return_task()),
+            ],
+            ..QuestGuide::default()
+        });
         let here = [GIVER_PLACE[0], GIVER_PLACE[1]];
         let world = World::at_board(FACTION, vec![offer(LATER), offer(MISSION)], Vec::new());
         let mut quester = Quester::new(Arc::clone(&guide), Vec::new(), 1).on_its_own();
@@ -2654,11 +3403,7 @@ mod tests {
             Some(&Fill::Mission(1)),
             "the first offer needs a higher level"
         );
-        let taken = ObjectiveRecord {
-            mission: lowercase_crc32(MISSION),
-            ..ObjectiveRecord::available(lowercase_crc32("FM_template"), INSTANCE)
-        };
-        let world = World::at_board(FACTION, Vec::new(), vec![taken]);
+        let world = World::at_board(FACTION, Vec::new(), vec![taken(MISSION, INSTANCE)]);
         let handed_in =
             (8..16_u64).find_map(|step| match quester.step(&world, here, step * 3_000) {
                 QuestNext::Play {
@@ -2701,6 +3446,184 @@ mod tests {
         quester.step(&outside, here, 1);
         assert!(quester.lines().is_empty(), "the quest is played now");
         assert_eq!(quester.stage, Stage::Accepting);
+    }
+
+    #[test]
+    fn the_tutorial_keeps_the_open_world_list_while_nothing_there_offers_it() {
+        let open_world = QuestGuide {
+            level: OPEN_WORLD_LEVEL.folder.to_owned(),
+            ..QuestGuide::clone(&guide())
+        };
+        let tutorial = QuestGuide {
+            level: TUTORIAL_LEVEL.folder.to_owned(),
+            objectives: open_world.objectives.clone(),
+            enemies: vec![KILL_PLACE],
+            ..QuestGuide::default()
+        };
+        let guides = LevelGuides::from([
+            (open_world.level.clone(), Arc::new(open_world.clone())),
+            (tutorial.level.clone(), Arc::new(tutorial)),
+        ]);
+        let mut quester = Quester::new(Arc::new(open_world), vec![QUEST.to_owned()], 1)
+            .in_levels(Arc::new(guides));
+        let here = flat(GIVER_PLACE);
+        let inside = World::default().in_instance(TUTORIAL_LEVEL.folder, INSTANCE, GIVER_PLACE);
+        assert_eq!(
+            quester.step(&inside, here, 0),
+            QuestNext::Fight { at: KILL_PLACE },
+            "the tutorial's guide names no giver of it: the bot fights where it is"
+        );
+        assert!(
+            quester.lines().is_empty() && !quester.done(),
+            "the list stays"
+        );
+
+        let given =
+            active(TaskWireState::Active).in_instance(TUTORIAL_LEVEL.folder, INSTANCE, GIVER_PLACE);
+        quester.step(&given, here, 1);
+        assert_eq!(
+            quester.stage,
+            Stage::Tasks,
+            "the server gave it in the tutorial"
+        );
+    }
+
+    #[test]
+    fn an_objective_whose_achievement_is_set_ends_with_no_talk() {
+        const DONE_ACHIEVEMENT: &str = "Intro_Done";
+        const DONE_BIT: u32 = 5;
+        let mut guide = QuestGuide::clone(&guide());
+        guide.objectives[0].achievement = Some(DONE_ACHIEVEMENT.to_owned());
+        guide
+            .achievements
+            .insert(DONE_ACHIEVEMENT.to_lowercase(), DONE_BIT);
+        let mut quester = Quester::new(Arc::new(guide), vec![QUEST.to_owned()], 3);
+        let world = World::with_progress(1, &[DONE_BIT]);
+        assert_eq!(quester.step(&world, [0.0, 0.0], 0), QuestNext::Done);
+        assert_eq!(
+            quester.lines(),
+            [format!(
+                "{QUEST}: its achievement {DONE_ACHIEVEMENT} is set already"
+            )]
+        );
+    }
+
+    #[test]
+    fn an_objective_waits_for_its_needs_and_then_ends_without_them() {
+        const NEED: &str = "First_Done";
+        const NEED_BIT: u32 = 4;
+        let mut guide = QuestGuide::clone(&guide());
+        guide.objectives[0].required_achievement = Some(NEED.to_owned());
+        guide.achievements.insert(NEED.to_lowercase(), NEED_BIT);
+        let guide = Arc::new(guide);
+        let far = [0.0, 0.0];
+
+        let mut met = Quester::new(Arc::clone(&guide), vec![QUEST.to_owned()], 3);
+        assert_eq!(
+            met.step(&World::with_progress(1, &[NEED_BIT]), far, 0),
+            QuestNext::Walk {
+                to: GIVER_PLACE.into(),
+                arrive_m: TALK_REACH_M
+            },
+            "its needs are met: the bot walks to the giver"
+        );
+
+        let mut unmet = Quester::new(guide, vec![QUEST.to_owned()], 3);
+        let world = World::default();
+        assert_eq!(unmet.step(&world, far, 0), QuestNext::Stand);
+        assert_eq!(unmet.step(&world, far, GIVE_WAIT_MS - 1), QuestNext::Stand);
+        assert_eq!(unmet.step(&world, far, GIVE_WAIT_MS), QuestNext::Done);
+        assert_eq!(
+            unmet.lines(),
+            [format!("{QUEST}: its needs ({NEED}) are not met")]
+        );
+    }
+
+    #[test]
+    fn an_objective_no_npc_offers_waits_for_the_server_to_give_it() {
+        let mut guide = QuestGuide::clone(&guide());
+        guide.objectives[0].givers.clear();
+        let guide = Arc::new(guide);
+        let far = [0.0, 0.0];
+
+        let mut given = Quester::new(Arc::clone(&guide), vec![QUEST.to_owned()], 3);
+        assert_eq!(given.step(&World::default(), far, 0), QuestNext::Stand);
+        assert_eq!(
+            given.step(&active(TaskWireState::Active), far, 1),
+            QuestNext::Fight { at: KILL_PLACE },
+            "the server gave it: the bot plays it"
+        );
+
+        let mut not_given = Quester::new(guide, vec![QUEST.to_owned()], 3);
+        assert_eq!(not_given.step(&World::default(), far, 0), QuestNext::Stand);
+        assert_eq!(
+            not_given.step(&World::default(), far, GIVE_WAIT_MS),
+            QuestNext::Done
+        );
+        assert_eq!(
+            not_given.lines(),
+            [format!(
+                "{QUEST}: no NPC offers it, and the server did not give it"
+            )]
+        );
+    }
+
+    #[test]
+    fn an_objective_whose_givers_have_no_place_names_them_at_once() {
+        const UNPLACED: &str = "09a_Morgaine_EG";
+        let mut guide = QuestGuide::clone(&guide());
+        guide.objectives[0].givers = vec![UNPLACED.to_owned()];
+        let mut quester = Quester::new(Arc::new(guide), vec![QUEST.to_owned()], 3);
+        assert_eq!(
+            quester.step(&World::default(), [0.0, 0.0], 0),
+            QuestNext::Done
+        );
+        assert_eq!(
+            quester.lines(),
+            [format!(
+                "{QUEST}: no NPC with a place offers it ({UNPLACED})"
+            )]
+        );
+    }
+
+    #[test]
+    fn a_talk_with_an_npc_of_another_level_names_that_level() {
+        const FAR_NPC: &str = "09a_Morgaine_EP";
+        const FAR_LEVEL: &str = "nw_ori_fl_questadiana";
+        let mut open_world = QuestGuide {
+            level: OPEN_WORLD_LEVEL.folder.to_owned(),
+            ..QuestGuide::clone(&guide())
+        };
+        open_world.objectives[0].tasks[0].kind = TaskKind::Talk {
+            npc: FAR_NPC.to_owned(),
+            topic: None,
+        };
+        let trial = QuestGuide {
+            level: FAR_LEVEL.to_owned(),
+            npcs: vec![GuideNpc {
+                id: FAR_NPC.to_owned(),
+                ..guide().npcs[0].clone()
+            }],
+            ..QuestGuide::default()
+        };
+        let guides = LevelGuides::from([
+            (open_world.level.clone(), Arc::new(open_world.clone())),
+            (FAR_LEVEL.to_owned(), Arc::new(trial)),
+        ]);
+        let mut quester = Quester::new(Arc::new(open_world), vec![QUEST.to_owned()], 3)
+            .in_levels(Arc::new(guides));
+        let world = World::with_objectives(
+            vec![ObjectiveRecord::available(lowercase_crc32(QUEST), INSTANCE)],
+            Vec::new(),
+        );
+        assert_eq!(quester.step(&world, [0.0, 0.0], 0), QuestNext::Done);
+        assert_eq!(
+            quester.lines(),
+            [format!(
+                "{QUEST}: the NPC {FAR_NPC} of task {KILL} stands in level {FAR_LEVEL}, not in \
+                 this one"
+            )]
+        );
     }
 
     #[test]
@@ -2897,5 +3820,495 @@ mod tests {
             [format!("{QUEST}: task {KILL} made no progress")]
         );
         assert!(!quester.done(), "it goes on by itself");
+    }
+
+    const HUNT: &str = "01_Hunt";
+    const HUNT_LEVEL: u32 = 1;
+    const HUNT_PLACE: [f32; 2] = [-50.0, 0.0];
+    const SUB: &str = "02_Sub";
+    const SUB_KILL: &str = "02_Sub_Kill";
+    const SUB_INSTANCE: u64 = 78;
+    const SUB_PLACE: [f32; 2] = [0.0, -200.0];
+    const FAR: [f32; 2] = [0.0, 0.0];
+
+    /// [`guide`] with `objectives` and a quest of the first level, whose enemies at
+    /// [`HUNT_PLACE`] the bot fights for experience.
+    fn hunting_guide(objectives: Vec<GuideObjective>) -> Arc<QuestGuide> {
+        let mut hunt = objective(HUNT, None, None);
+        hunt.kind = "Journey".to_owned();
+        hunt.required_level = Some(HUNT_LEVEL);
+        hunt.tasks[0].places = vec![HUNT_PLACE];
+        Arc::new(QuestGuide {
+            objectives: objectives.into_iter().chain([hunt]).collect(),
+            ..(*guide()).clone()
+        })
+    }
+
+    fn running(instance: u64, task: &str) -> TaskEntry {
+        TaskEntry {
+            instance,
+            index: 1,
+            task: lowercase_crc32(task),
+            progress: 0,
+            state: TaskWireState::Active,
+        }
+    }
+
+    #[test]
+    fn a_quest_over_the_own_level_waits_while_the_bot_fights_for_experience() {
+        const NEEDED: u32 = 5;
+        let late = || GuideObjective {
+            required_level: Some(NEEDED),
+            ..objective(QUEST, None, None)
+        };
+        let mut quester = Quester::new(hunting_guide(vec![late()]), vec![QUEST.to_owned()], 3);
+        let under = World::with_progress(HUNT_LEVEL, &[]);
+        assert_eq!(
+            quester.step(&under, FAR, 0),
+            QuestNext::Fight { at: HUNT_PLACE }
+        );
+        assert_eq!(
+            quester.step(&World::with_progress(NEEDED, &[]), FAR, 1),
+            QuestNext::Walk {
+                to: GIVER_PLACE.into(),
+                arrive_m: TALK_REACH_M
+            }
+        );
+
+        let mut stuck = Quester::new(hunting_guide(vec![late()]), vec![QUEST.to_owned()], 3);
+        stuck.step(&under, FAR, 0);
+        assert_eq!(stuck.step(&under, FAR, TASK_STALL_MS), QuestNext::Done);
+        assert_eq!(
+            stuck.lines(),
+            [format!(
+                "{QUEST}: it needs character level {NEEDED}, and the experience did not grow"
+            )]
+        );
+    }
+
+    #[test]
+    fn a_level_task_is_fought_for_at_the_enemies_of_the_own_level() {
+        let mut levelled = objective(QUEST, None, None);
+        levelled.tasks[0].kind = TaskKind::Level {
+            progression: None,
+            target: 5,
+        };
+        let mut quester = Quester::new(hunting_guide(vec![levelled]), vec![QUEST.to_owned()], 3);
+        let world = active(TaskWireState::Active);
+        assert_eq!(
+            quester.step(&world, KILL_PLACE, 0),
+            QuestNext::Fight { at: HUNT_PLACE }
+        );
+        assert_eq!(
+            quester.step(&world, KILL_PLACE, TASK_STALL_MS),
+            QuestNext::Done,
+            "no experience came in all that time"
+        );
+    }
+
+    #[test]
+    fn an_objective_a_quest_gives_is_played_first_and_then_the_quest_again() {
+        let mut parent = objective(QUEST, None, None);
+        parent.tasks[0].kind = TaskKind::Objective {
+            objective: SUB.to_owned(),
+        };
+        let mut sub = objective(SUB, None, None);
+        sub.tasks[0].id = SUB_KILL.to_owned();
+        sub.tasks[0].places = vec![SUB_PLACE];
+        let guide = Arc::new(QuestGuide {
+            objectives: vec![parent, sub],
+            ..(*guide()).clone()
+        });
+        let parent_record = || ObjectiveRecord::available(lowercase_crc32(QUEST), INSTANCE);
+        let not_given =
+            World::with_objectives(vec![parent_record()], vec![running(INSTANCE, KILL)]);
+        let given = World::with_objectives(
+            vec![
+                parent_record(),
+                ObjectiveRecord::available(lowercase_crc32(SUB), SUB_INSTANCE),
+            ],
+            vec![running(INSTANCE, KILL), running(SUB_INSTANCE, SUB_KILL)],
+        );
+        let mut quester = Quester::new(guide, vec![QUEST.to_owned()], 3);
+        assert_eq!(
+            quester.step(&not_given, KILL_PLACE, 0),
+            QuestNext::Stand,
+            "the server gives it"
+        );
+        assert_eq!(quester.step(&given, KILL_PLACE, 1), QuestNext::Stand);
+        assert_eq!(
+            quester.step(&given, KILL_PLACE, 2),
+            QuestNext::Fight { at: SUB_PLACE }
+        );
+        assert_eq!(quester.step(&not_given, KILL_PLACE, 3), QuestNext::Stand);
+        assert_eq!(quester.lines(), [format!("{SUB}: done")]);
+        assert!(
+            quester
+                .in_hand()
+                .is_some_and(|line| line.starts_with(QUEST)),
+            "{:?}",
+            quester.in_hand()
+        );
+    }
+
+    #[test]
+    fn an_achievement_the_end_of_another_quest_gives_is_played_for_first() {
+        const GIVES: &str = "02_Sub_Done";
+        let mut parent = objective(QUEST, None, None);
+        parent.tasks[0].kind = TaskKind::Achievement {
+            expression: GIVES.to_owned(),
+        };
+        let guide = Arc::new(QuestGuide {
+            objectives: vec![parent, objective(SUB, None, Some(GIVES))],
+            ..(*guide()).clone()
+        });
+        let mut quester = Quester::new(guide, vec![QUEST.to_owned()], 3);
+        let world = active(TaskWireState::Active);
+        assert_eq!(quester.step(&world, FAR, 0), QuestNext::Stand);
+        assert_eq!(
+            quester.step(&world, FAR, 1),
+            QuestNext::Walk {
+                to: GIVER_PLACE.into(),
+                arrive_m: TALK_REACH_M
+            },
+            "the bot takes the other quest, though it has this one"
+        );
+        assert!(quester.in_hand().is_some_and(|line| line.starts_with(SUB)));
+    }
+
+    /// `C10A_M1_ListenToOxen` waits for `C10A_ListenToOxen`, which the task
+    /// `C10A_M3_OxenListenedTo` of `C10A_M3_MedusaRaidVector` unlocks, not its end.
+    #[test]
+    fn an_achievement_a_task_of_another_quest_unlocks_is_played_for_first() {
+        const UNLOCKED: &str = "02_Sub_Heard";
+        let mut parent = objective(QUEST, None, None);
+        parent.tasks[0].kind = TaskKind::Achievement {
+            expression: UNLOCKED.to_owned(),
+        };
+        let mut sub = objective(SUB, None, None);
+        sub.tasks.push(GuideTask {
+            id: "02_Sub_Unlock".to_owned(),
+            kind: TaskKind::Unlock {
+                achievement: UNLOCKED.to_owned(),
+            },
+            count: 1,
+            ..GuideTask::default()
+        });
+        let guide = Arc::new(QuestGuide {
+            objectives: vec![parent, sub],
+            ..(*guide()).clone()
+        });
+        let mut quester = Quester::new(guide, vec![QUEST.to_owned()], 3);
+        let world = active(TaskWireState::Active);
+        assert_eq!(quester.step(&world, FAR, 0), QuestNext::Stand);
+        assert_eq!(
+            quester.step(&world, FAR, 1),
+            QuestNext::Walk {
+                to: GIVER_PLACE.into(),
+                arrive_m: TALK_REACH_M
+            }
+        );
+        assert!(quester.in_hand().is_some_and(|line| line.starts_with(SUB)));
+    }
+
+    /// `darkness_azothstaff_t1` comes at the end of `99A_MSQ_11_ForgeStaff`, after its cut scene.
+    #[test]
+    fn an_item_that_the_end_of_another_objective_gives_is_got_by_playing_it_first() {
+        const STAFF: &str = "darkness_azothstaff_t1";
+        const STAFF_INDEX: u32 = 136;
+        let mut parent = objective(QUEST, None, None);
+        parent.tasks[0].kind = TaskKind::Equip {
+            item: STAFF.to_owned(),
+        };
+        let staff = |objective: &str| GuideItem {
+            id: STAFF.to_owned(),
+            index: Some(STAFF_INDEX),
+            sources: vec![GuideSource::Quest {
+                objective: objective.to_owned(),
+            }],
+        };
+        let guide = |item| {
+            Arc::new(QuestGuide {
+                objectives: vec![parent.clone(), objective(SUB, None, None)],
+                items: vec![item],
+                ..(*guide()).clone()
+            })
+        };
+        let world = active(TaskWireState::Active);
+        let mut quester = Quester::new(guide(staff(SUB)), vec![QUEST.to_owned()], 3);
+        assert_eq!(quester.step(&world, FAR, 0), QuestNext::Stand);
+        assert_eq!(
+            quester.step(&world, FAR, 1),
+            QuestNext::Walk {
+                to: GIVER_PLACE.into(),
+                arrive_m: TALK_REACH_M
+            }
+        );
+        assert!(quester.in_hand().is_some_and(|line| line.starts_with(SUB)));
+        let elsewhere = guide(staff("99A_MSQ_11_ForgeStaff"));
+        let mut quester = Quester::new(elsewhere, vec![QUEST.to_owned()], 3);
+        quester.step(&world, FAR, 0);
+        assert!(
+            quester
+                .lines()
+                .iter()
+                .any(|line| line.contains("plays in another level")),
+            "{:?}",
+            quester.lines()
+        );
+    }
+
+    /// `99G_MSQ_SM_AttackMentally_CompletePuzzle` (`TaskSlayerScript`): the server's script
+    /// counts one gather of each altar, and ends the task itself.
+    #[test]
+    fn a_puzzle_task_uses_each_of_its_objects_once_and_then_waits() {
+        const FIRST: &str = "Altar_A";
+        const SECOND: &str = "Altar_B";
+        const FIRST_PLACE: [f32; 3] = [KILL_PLACE[0], KILL_PLACE[1], 0.0];
+        const SECOND_PLACE: [f32; 3] = [0.0, 220.0, 0.0];
+        let altar = |id: &str, place, object| GuideGatherable {
+            id: id.to_owned(),
+            objects: vec![GuideObject {
+                place,
+                id: Some(object),
+                tags: Vec::new(),
+            }],
+            ..GuideGatherable::default()
+        };
+        let mut puzzle = objective(QUEST, None, None);
+        puzzle.tasks[0].kind = TaskKind::Script {
+            script: "PuzzleMSQAttackMentally".to_owned(),
+        };
+        puzzle.tasks[0].places = Vec::new();
+        puzzle.tasks[0].sources = [FIRST, SECOND]
+            .map(|gatherable| GuideSource::Gather {
+                gatherable: gatherable.to_owned(),
+                tag: None,
+            })
+            .to_vec();
+        let guide = Arc::new(QuestGuide {
+            objectives: vec![puzzle],
+            gatherables: vec![altar(FIRST, FIRST_PLACE, 1), altar(SECOND, SECOND_PLACE, 2)],
+            ..(*guide()).clone()
+        });
+        let mut quester = Quester::new(guide, vec![QUEST.to_owned()], 3);
+        let world = active(TaskWireState::Active);
+        let used = |next: QuestNext| matches!(next, QuestNext::Play { .. });
+        assert!(used(quester.step(&world, KILL_PLACE, 0)));
+        assert_eq!(
+            quester.step(&world, KILL_PLACE, 1),
+            QuestNext::Walk {
+                to: SECOND_PLACE.into(),
+                arrive_m: USE_REACH_M
+            },
+            "the first altar counted already"
+        );
+        let there = flat(SECOND_PLACE);
+        assert!(used(quester.step(&world, there, 2)));
+        assert_eq!(
+            quester.step(&world, there, 3),
+            QuestNext::Stand,
+            "the script ends the task"
+        );
+    }
+
+    #[test]
+    fn a_task_the_bot_cannot_play_does_not_hold_the_wait_beside_it_open() {
+        const WAIT: &str = "01_Intro_Wait";
+        /// A faction rank, which a character of no faction cannot raise.
+        const RANK: &str = "Covenant";
+        let mut both = objective(QUEST, None, None);
+        both.tasks[0].kind = TaskKind::Level {
+            progression: Some(RANK.to_owned()),
+            target: 2,
+        };
+        both.tasks.push(GuideTask {
+            id: WAIT.to_owned(),
+            kind: TaskKind::Server {
+                name: "TaskTimer".to_owned(),
+            },
+            count: 1,
+            ..GuideTask::default()
+        });
+        let guide = Arc::new(QuestGuide {
+            objectives: vec![both],
+            ..(*guide()).clone()
+        });
+        let world = World::with_objectives(
+            vec![ObjectiveRecord::available(lowercase_crc32(QUEST), INSTANCE)],
+            vec![running(INSTANCE, KILL), running(INSTANCE, WAIT)],
+        );
+        let mut quester = Quester::new(guide, vec![QUEST.to_owned()], 3);
+        assert_eq!(quester.step(&world, KILL_PLACE, 0), QuestNext::Stand);
+        assert_eq!(
+            quester.step(&world, KILL_PLACE, TASK_STALL_MS),
+            QuestNext::Done
+        );
+        assert_eq!(quester.lines().len(), 1, "{:?}", quester.lines());
+    }
+
+    /// The faction reputation of the rank tests, and the points its rank task needs.
+    const REPUTATION: &str = "Covenant";
+    const RANK_POINTS: u32 = 3_000;
+    /// The reputation one mission pays (`FactionReputation` of `Faction++V2_25`).
+    const MISSION_PAY: u64 = 1_085;
+    /// The instance of the taken mission of the rank tests.
+    const MISSION_INSTANCE: u64 = 79;
+    /// How far apart the steps of the rank tests are, ms.
+    const RANK_STEP_MS: u64 = 3_000;
+
+    /// A guide whose quest needs [`RANK_POINTS`] of [`REPUTATION`], with the board of
+    /// [`FACTION`] and the mission [`MISSION`], whose one task is `task`.
+    fn rank_guide(task: GuideTask) -> Arc<QuestGuide> {
+        let mut rank = objective(QUEST, None, None);
+        rank.tasks[0].kind = TaskKind::Level {
+            progression: Some(REPUTATION.to_owned()),
+            target: RANK_POINTS,
+        };
+        Arc::new(QuestGuide {
+            objectives: vec![rank],
+            services: vec![faction_board()],
+            missions: vec![mission(MISSION, None, task)],
+            ..(*guide()).clone()
+        })
+    }
+
+    /// A world of [`FACTION`] at its board that offers `offers`, with the quest of
+    /// [`rank_guide`], `points` of [`REPUTATION`] and, when `taken_mission`, [`MISSION`] taken.
+    fn rank_world(offers: Vec<MissionParams>, taken_mission: bool, points: u64) -> World {
+        let mut objectives = vec![ObjectiveRecord::available(lowercase_crc32(QUEST), INSTANCE)];
+        let mut tasks = vec![running(INSTANCE, KILL)];
+        if taken_mission {
+            objectives.push(taken(MISSION, MISSION_INSTANCE));
+            tasks.push(running(MISSION_INSTANCE, RETURN));
+        }
+        World::at_board(FACTION, offers, objectives)
+            .with_tasks(tasks)
+            .with_points(REPUTATION, points)
+    }
+
+    /// The recipes `quester` plays in `world` at the board in the steps `steps`.
+    fn recipes_at_board(
+        quester: &mut Quester,
+        world: &World,
+        steps: std::ops::Range<u64>,
+    ) -> Vec<&'static str> {
+        steps
+            .filter_map(
+                |step| match quester.step(world, flat(GIVER_PLACE), step * RANK_STEP_MS) {
+                    QuestNext::Play { recipe, .. } => Some(recipe),
+                    _ => None,
+                },
+            )
+            .collect()
+    }
+
+    #[test]
+    fn a_faction_rank_is_raised_with_the_missions_of_the_faction_board() {
+        let mut quester = Quester::new(rank_guide(return_task()), vec![QUEST.to_owned()], 3);
+        let offered = rank_world(vec![offer(MISSION)], false, 0);
+        assert_eq!(
+            recipes_at_board(&mut quester, &offered, 0..8),
+            [
+                TALK_RECIPE,
+                FACTION_BOARD_RECIPE,
+                MISSION_TAKE_RECIPE,
+                BOARD_CLOSE_RECIPE
+            ],
+            "a list's quest takes the missions too"
+        );
+        let with_mission = rank_world(Vec::new(), true, 0);
+        let handed_in = (8..16_u64).find_map(|step| {
+            match quester.step(&with_mission, flat(GIVER_PLACE), step * RANK_STEP_MS) {
+                QuestNext::Play {
+                    recipe: MISSION_HAND_IN_RECIPE,
+                    choices,
+                    ..
+                } => choices.fill(HAND_IN_MISSION_TYPE_INDEX).cloned(),
+                _ => None,
+            }
+        });
+        assert_eq!(handed_in, Some(Fill::MissionInstance(MISSION_INSTANCE)));
+        let paid = rank_world(vec![offer(MISSION)], false, MISSION_PAY);
+        let offers_end = BOARD_OFFERS_MS / RANK_STEP_MS;
+        assert!(
+            !recipes_at_board(&mut quester, &paid, 16..offers_end).contains(&MISSION_TAKE_RECIPE),
+            "the board offers new missions only once its offers expired"
+        );
+        assert!(
+            recipes_at_board(&mut quester, &paid, offers_end + 16..offers_end + 24)
+                .contains(&MISSION_TAKE_RECIPE)
+        );
+        assert!(
+            quester.lines().contains(&format!("{MISSION}: {DONE}")),
+            "{:?}",
+            quester.lines()
+        );
+    }
+
+    #[test]
+    fn a_mission_that_did_not_raise_the_faction_rank_ends_the_rank_task() {
+        // The mission's one task needs a character level for which the guide has no enemies.
+        let unplayable = GuideTask {
+            kind: TaskKind::Level {
+                progression: None,
+                target: RANK_POINTS,
+            },
+            ..return_task()
+        };
+        let mut quester = Quester::new(rank_guide(unplayable), vec![QUEST.to_owned()], 3);
+        let world = rank_world(Vec::new(), true, 0);
+        assert_eq!(quester.step(&world, flat(GIVER_PLACE), 0), QuestNext::Stand);
+        assert_eq!(
+            quester.step(&world, flat(GIVER_PLACE), RANK_STEP_MS),
+            QuestNext::Done
+        );
+        assert_eq!(
+            quester.lines().last(),
+            Some(&format!(
+                "{QUEST}: it needs {RANK_POINTS} points of {REPUTATION}, and the mission it \
+                 played last did not raise them"
+            ))
+        );
+    }
+
+    /// `9401_Goto_Cave` (live 2026-12-31): its volume `TV_Befriend_Cave` is a cave at 143.8 m,
+    /// and the bot stood at 158 m on the rock over it, within a metre of its centre.
+    #[test]
+    fn a_go_to_place_with_a_height_is_reached_only_on_its_floor() {
+        const CAVE: [f32; 3] = [9101.822, 5147.275, 143.8];
+        const ROCK_M: f32 = 158.0;
+        let cave = [CAVE[0], CAVE[1]];
+        let mut go = objective(QUEST, None, None);
+        go.tasks[0] = GuideTask {
+            id: KILL.to_owned(),
+            kind: TaskKind::Go,
+            count: 1,
+            places: vec![cave],
+            floors: vec![CAVE],
+            ..GuideTask::default()
+        };
+        let guide = Arc::new(QuestGuide {
+            level: OPEN_WORLD_LEVEL.folder.to_owned(),
+            objectives: vec![go],
+            ..(*guide()).clone()
+        });
+        let at = |height_m| {
+            World::with_objectives(
+                vec![ObjectiveRecord::available(lowercase_crc32(QUEST), INSTANCE)],
+                vec![running(INSTANCE, KILL)],
+            )
+            .in_instance(OPEN_WORLD_LEVEL.folder, 0, [cave[0], cave[1], height_m])
+        };
+        let mut quester = Quester::new(guide, vec![QUEST.to_owned()], 3);
+        assert_eq!(
+            quester.step(&at(ROCK_M), cave, 0),
+            QuestNext::Walk {
+                to: CAVE.into(),
+                arrive_m: GO_MARK_M
+            },
+            "over the cave the bot is not there yet"
+        );
+        assert_eq!(quester.step(&at(CAVE[2]), cave, 1), QuestNext::Stand);
     }
 }

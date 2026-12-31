@@ -58,6 +58,7 @@ use nw_messages::social::groups::{
 };
 use nw_messages::social::states::GroupsState;
 use nw_messages::status_effects::{LightweightValue, LocalEffect};
+use nw_messages::travel::{TravelServerMsg, UnstuckDenial};
 use nw_messages::war::{
     UPDATE_FULL_WARBOARD_MANIFEST_TYPE_INDEX, UPDATE_WARBOARD_MANIFEST_TYPE_INDEX,
 };
@@ -216,6 +217,46 @@ const RUIN_STATE: u8 = 6;
 /// hit it for 12 each time it walked past).
 pub const OUTMATCH_LEVELS: u32 = 5;
 
+/// The faction and the PvP flags of a player, from its faction state (3152).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PvpFlags {
+    /// The faction; 0: none.
+    pub faction: u8,
+    /// `pvpFlag`: the player is flagged for PvP.
+    pub pvp: bool,
+    /// `pvpFlagPending`: the flag waits for its countdown or for the player to leave a
+    /// sanctuary.
+    pub pending: bool,
+    /// `ffaFlag`: the player is flagged in a free-for-all area.
+    pub ffa: bool,
+}
+
+/// The faction value of a player with no faction.
+const NO_FACTION: u8 = 0;
+
+impl PvpFlags {
+    /// Takes the children that `change` sets.
+    fn take(&mut self, change: &FactionStateChange) {
+        self.faction = change.faction.unwrap_or(self.faction);
+        self.pvp = change.pvp_flag.unwrap_or(self.pvp);
+        self.pending = change.pvp_flag_pending.unwrap_or(self.pending);
+        self.ffa = change.ffa_flag.unwrap_or(self.ffa);
+    }
+
+    /// Whether a player with these flags and one with `other` may fight each other: both have
+    /// the free-for-all flag, or both have the PvP flag and two factions (Inferred from the
+    /// flags' names and the free-for-all ledgers of `nw_messages::faction_state`, where a
+    /// player killed another one; the client's own target rule was not read).
+    pub fn foes(self, other: Self) -> bool {
+        let flagged = self.pvp
+            && other.pvp
+            && self.faction != NO_FACTION
+            && other.faction != NO_FACTION
+            && self.faction != other.faction;
+        flagged || (self.ffa && other.ffa)
+    }
+}
+
 /// An entity in view.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Seen {
@@ -239,6 +280,8 @@ pub struct Seen {
     /// A player's `lastTeamIndex` (its game mode participant state): only players have one
     /// (retail sends no character id in another player's card).
     pub team: Option<u8>,
+    /// A player's faction and PvP flags (the public slot of its faction state).
+    pub flags: PvpFlags,
     /// A player's visible worn items: their paperdoll slots.
     pub visible_slots: Vec<u32>,
     /// The items in [`Seen::visible_slots`], in the same order.
@@ -313,6 +356,14 @@ impl Seen {
                 }
                 MemberState::GameModeParticipant(state) => {
                     self.team = state.last_team.or(self.team);
+                }
+                MemberState::Recorded {
+                    class: FACTION_TYPE_INDEX,
+                    body,
+                } => {
+                    if let Ok(change) = FactionStateChange::read(body) {
+                        self.flags.take(&change);
+                    }
                 }
                 MemberState::Paperdoll(state) => {
                     if let Some(public) = &state.public {
@@ -544,12 +595,17 @@ pub struct World {
     achievements: Vec<u8>,
     /// The own faction; 0: none.
     faction: u8,
+    /// The own PvP flags (the faction of [`PvpFlags`] stays 0: [`Self::faction`] holds it).
+    own_flags: PvpFlags,
     /// The own character level, zero-based, once a state named it.
     own_level: Option<u32>,
     /// The folder name of the level the character is in (`ftue_v2`), once a 1635 named it.
     level_folder: Option<&'static str>,
     /// The phase of the private instance the character is in; 0 outside one.
     instance_phase: u64,
+    /// The entry ([`Self::entries`]) in whose level the server refused the unstuck for it knows
+    /// no safe place there (2774 `NoBreadcrumbs`).
+    unstuck_refused_entry: Option<u32>,
     /// The phases of the sectors of the world ([`SectorPhases`]).
     sectors: SectorPhases,
     /// Whether the own character rides.
@@ -794,7 +850,18 @@ impl World {
             ServerMessage::Economy(EconomyMessage::Seasons(answer)) => {
                 self.holdings.read_season_answer(answer);
             }
-            ServerMessage::Travel(answer) => self.holdings.read_travel(&answer),
+            ServerMessage::Travel(answer) => {
+                if matches!(
+                    answer,
+                    TravelServerMsg::UnstuckDenied {
+                        reason: UnstuckDenial::NoBreadcrumbs,
+                        ..
+                    }
+                ) {
+                    self.unstuck_refused_entry = Some(self.entries);
+                }
+                self.holdings.read_travel(&answer);
+            }
             ServerMessage::AvailableTitles(titles) => self.holdings.read_titles(titles.available),
             ServerMessage::Inventories(InventoriesMsg::QueryInventories { inventory, .. }) => {
                 self.holdings.read_inventory(&inventory);
@@ -1109,6 +1176,53 @@ impl World {
         }
     }
 
+    /// A world of a player in the open world with the faction and flags `own` and `deaths`
+    /// deaths, and a player of each of `players` in view (its flags and place).
+    #[cfg(test)]
+    pub(crate) fn flagged_with(
+        own: PvpFlags,
+        deaths: u32,
+        players: &[(PvpFlags, [f32; 2])],
+    ) -> Self {
+        let entities = (1_u8..)
+            .zip(players)
+            .map(|(id, (flags, [x, y]))| {
+                let seen = Seen {
+                    place: WorldPosition::from_metres(*x, *y, 0.0),
+                    id: Some([id; RAW_ID_LEN]),
+                    flags: *flags,
+                    ..Seen::default()
+                };
+                (u64::from(id), seen)
+            })
+            .collect();
+        Self {
+            faction: own.faction,
+            own_flags: own,
+            own_deaths: deaths,
+            entities,
+            ..Self::default()
+        }
+    }
+
+    /// A world of a player of faction `faction` with the dealings `social`, in the group
+    /// `own_group`, with the group invite `invite`.
+    #[cfg(test)]
+    pub(crate) fn grouping(
+        faction: u8,
+        social: Social,
+        own_group: Option<[u8; RAW_ID_LEN]>,
+        invite: Option<[u8; RAW_ID_LEN]>,
+    ) -> Self {
+        Self {
+            faction,
+            social,
+            own_group,
+            group_invites: invite.into_iter().collect(),
+            ..Self::default()
+        }
+    }
+
     /// A world of a player in a run of the made map `run_map`, with the match `match_view` and an
     /// object of each slice asset of `objects` at its place: a foe where it has no state.
     #[cfg(test)]
@@ -1163,6 +1277,22 @@ impl World {
             own_objectives: objectives,
             ..Self::default()
         }
+    }
+
+    /// This world with the own task states `tasks`.
+    #[cfg(test)]
+    pub(crate) fn with_tasks(mut self, tasks: Vec<TaskEntry>) -> Self {
+        self.own_tasks = tasks;
+        self
+    }
+
+    /// This world whose own progression `name` has `points` points, in its first rank.
+    #[cfg(test)]
+    pub(crate) fn with_points(mut self, name: &str, points: u64) -> Self {
+        self.progression_ids = vec![lowercase_crc32(name)];
+        self.progression_ranks = vec![0];
+        self.progression_points = vec![points];
+        self
     }
 
     /// A world whose own objectives are `objectives`, with the task states `tasks`.
@@ -1495,8 +1625,9 @@ impl World {
                     class: FACTION_TYPE_INDEX,
                     body,
                 } => {
-                    if let Ok(Some(faction)) = FactionStateChange::faction_in(body) {
-                        self.faction = faction;
+                    if let Ok(change) = FactionStateChange::read(body) {
+                        self.faction = change.faction.unwrap_or(self.faction);
+                        self.own_flags.take(&change);
                     }
                 }
                 MemberState::GameEvents(state) => {
@@ -1883,6 +2014,14 @@ impl World {
         self.faction
     }
 
+    /// The own faction and PvP flags.
+    pub const fn own_flags(&self) -> PvpFlags {
+        PvpFlags {
+            faction: self.faction,
+            ..self.own_flags
+        }
+    }
+
     /// A world whose own reward track has `rewards` and the `taken` slots
     /// ([`Holdings::with_reward_track`]).
     #[cfg(test)]
@@ -2072,18 +2211,20 @@ impl World {
     }
 
     /// The living players in view, with a place, of another team of the own game mode than
-    /// the own team (none while the bot is in no team): the duel opponent, the match enemies
-    /// (retail duel: the own player team 0 and the opponent team 1, then the other way round).
+    /// the own team: the duel opponent, the match enemies (retail duel: the own player team 0
+    /// and the opponent team 1, then the other way round); while the bot is in no team, the
+    /// players its own flags make foes ([`PvpFlags::foes`]).
     pub fn opponents(&self) -> impl Iterator<Item = (u64, &Seen)> {
         let own_team = self.own_team();
+        let own_flags = self.own_flags();
         self.entities
             .iter()
             .filter(move |(_, seen)| {
-                let other_team = seen
-                    .team
-                    .zip(own_team)
-                    .is_some_and(|(team, own)| team != NO_TEAM && team != own);
-                other_team && !seen.dead && seen.place.is_some()
+                let foe = match own_team {
+                    Some(own) => seen.team.is_some_and(|team| team != NO_TEAM && team != own),
+                    None => !seen.mob && own_flags.foes(seen.flags),
+                };
+                foe && !seen.dead && seen.place.is_some()
             })
             .map(|(entity, seen)| (*entity, seen))
     }
@@ -2711,6 +2852,12 @@ impl World {
     /// The phase of the private instance the character is in; 0 outside one.
     pub const fn instance_phase(&self) -> u64 {
         self.instance_phase
+    }
+
+    /// Whether the server refused the unstuck in this level, for it knows no safe place in it:
+    /// another ask gets the same answer until the bot is in another level.
+    pub fn unstuck_refused_here(&self) -> bool {
+        self.unstuck_refused_entry == Some(self.entries)
     }
 
     /// The phases of the sectors of the world.
@@ -3354,6 +3501,36 @@ pub(crate) mod tests {
             })
             .expect("the message reads");
         (world, answers)
+    }
+
+    #[test]
+    fn an_unstuck_refused_for_no_safe_place_holds_in_that_level_only() {
+        use nw_messages::FacetHeader;
+        use nw_messages::travel::UNSTUCK_DENIED_TYPE_INDEX;
+
+        let refused = |reason| {
+            TravelServerMsg::UnstuckDenied {
+                header: FacetHeader {
+                    target: 0,
+                    entity: 0,
+                },
+                reason,
+                cooldown_ns: 0,
+            }
+            .encode()
+        };
+        let mut world = after_message(
+            UNSTUCK_DENIED_TYPE_INDEX,
+            refused(UnstuckDenial::NoBreadcrumbs),
+        );
+        assert!(world.unstuck_refused_here());
+        world.entries += 1;
+        assert!(!world.unstuck_refused_here(), "another level");
+        let cooling = after_message(
+            UNSTUCK_DENIED_TYPE_INDEX,
+            refused(UnstuckDenial::OnCooldown),
+        );
+        assert!(!cooling.unstuck_refused_here(), "a cooldown ends");
     }
 
     #[test]

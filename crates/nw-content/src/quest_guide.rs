@@ -18,6 +18,7 @@
 //!   `POITag`. Where the level's spawns give a kill or an item's enemy no place, the places are
 //!   those of the dungeon scripts of the task's game mode (of each mode of the level for a task
 //!   without one). At most [`MAX_TASK_PLACES`], the first ones; none where the data gives none.
+//!   The `OverrideLocation` and the volume centres among them keep their height (`floors`).
 //! - Every vitals spawn of the mobs that count as the `KillEnemyType` of any other kill, by that
 //!   type ([`KillTypes::spawn_counts`], the sim's rule).
 //! - Each NPC that gives, takes or talks in an objective and has a place in the level: its
@@ -117,7 +118,8 @@ const LEAVE_TYPES: [&str; 1] = ["taskexitpoitag"];
 /// The `TriggerAreaType` of a trigger area that is left.
 const LEAVE_AREA: &str = "Leave";
 /// The lowercase `Type`s of a task the player does nothing for ([`TaskKind::Server`]). The two
-/// `TaskHaveItemsWith...Family` rows stand beside the craft that gives the item.
+/// `TaskHaveItemsWith...Family` rows stand beside the craft that gives the item. A slayer script
+/// or an achievement unlock with an `ItemName` is [`TaskKind::Script`] or [`TaskKind::Unlock`].
 const SERVER_TYPES: [&str; 12] = [
     "taskunlockachievement",
     "tasklockachievement",
@@ -268,6 +270,15 @@ pub struct LevelSpawn {
 /// Steps per metre of the place fields of a slice's GDE id: x and y, then z
 /// (`nw_world::slice_data::spawned_gde_id`).
 const PLACE_STEPS_PER_METRE: [f32; 3] = [8.0, 8.0, 4.0];
+/// How far from an NPC's place the capital that is the NPC may stand, when no spawned slice is
+/// the NPC, m (our choice: the farthest of the open world is 1.41 m, `9401_Horse`, whose
+/// capital `MountRaces/9401_Horse_2JochiKhan` stands off its `npcData` point).
+const NPC_CAPITAL_REACH_M: f32 = 2.0;
+/// How near an NPC's place a capital stands on it, m: one step of a GDE id's place field
+/// ([`PLACE_STEPS_PER_METRE`]).
+const ON_POINT_M: f32 = 0.125;
+/// The slice name of a capital that only marks a plot (`nw_world::capitals::PLOT_SLICE`).
+const PLOT_SLICE: &str = "<PLOT>";
 
 /// The cell of `place` in the steps of a GDE id's place fields: a record of an object and the
 /// slice that spawns the object share it.
@@ -277,6 +288,15 @@ pub(crate) fn place_cell(place: Place) -> [i64; 3] {
         reason = "world coordinates in steps"
     )]
     std::array::from_fn(|axis| (place[axis] * PLACE_STEPS_PER_METRE[axis]).round() as i64)
+}
+
+/// The square of side [`NPC_CAPITAL_REACH_M`] that holds `place`.
+fn reach_square(place: Place) -> [i64; 2] {
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "world coordinates in squares"
+    )]
+    [place[0], place[1]].map(|metres| (metres / NPC_CAPITAL_REACH_M).floor() as i64)
 }
 
 /// The cell `cell` when it holds text.
@@ -307,6 +327,8 @@ pub struct PlacedSlice {
 struct LevelIndex<'a> {
     npc_places: HashMap<u32, Place>,
     actors: HashMap<[i64; 3], Vec<&'a PlacedSlice>>,
+    /// The capitals that are no plot, by their square of [`NPC_CAPITAL_REACH_M`].
+    capitals: HashMap<[i64; 2], Vec<&'a (String, GuideObject)>>,
     territory_spots: HashMap<u32, Place>,
     volumes: &'a [(String, Place)],
     /// The spawns of each vitals id and spawner category, in level order.
@@ -383,9 +405,21 @@ impl<'a> LevelIndex<'a> {
                 .or_default()
                 .push(slice);
         }
+        let mut capitals: HashMap<[i64; 2], Vec<&(String, GuideObject)>> = HashMap::new();
+        for capital in level
+            .capital_slices
+            .iter()
+            .filter(|(slice, _)| slice != PLOT_SLICE)
+        {
+            capitals
+                .entry(reach_square(capital.1.place))
+                .or_default()
+                .push(capital);
+        }
         Self {
             npc_places,
             actors,
+            capitals,
             territory_spots,
             volumes: &level.volumes,
             spawns,
@@ -451,16 +485,59 @@ impl<'a> LevelIndex<'a> {
 
     /// The GDE id of the slice spawned at `place` that is the NPC `npc`: the only one there, or the
     /// one with the variant of its id (retail: `@01_Aelstrom` on the beach has the id of
-    /// `01_aelstrommb_01`, `newchar-linux-2026-09-12` at 1792415762766 ms). `None` when no slice
-    /// is, or when more than one is there and none has its name.
+    /// `01_aelstrommb_01`, `newchar-linux-2026-09-12` at 1792415762766 ms). With no slice there,
+    /// the capital that is the NPC ([`Self::capital_actor`]). `None` when neither is, or when more
+    /// than one is there and none has its name.
     fn actor(&self, npc: &str, place: Place) -> Option<u64> {
-        let here = self.actors.get(&place_cell(place))?;
+        let Some(here) = self.actors.get(&place_cell(place)) else {
+            return self.capital_actor(npc, place);
+        };
         let named = here
             .iter()
             .find(|slice| slice.variant.eq_ignore_ascii_case(npc));
         match (named, here.as_slice()) {
             (Some(slice), _) | (None, [slice]) => Some(slice.id),
             _ => None,
+        }
+    }
+
+    /// The id of the capital within [`NPC_CAPITAL_REACH_M`] of `place` that is the NPC `npc`, an
+    /// NPC of the level's own slices: the one whose slice name holds the NPC's id, else the only
+    /// capital there that is no plot, else the only one on its point ([`ON_POINT_M`]; the board
+    /// `WF_Rally_1` has a lore note 1.96 m off). Observed: retail's interactions with
+    /// `9401_Horse` (`9401_befriendhorse`, 2473 at 96.401 s), with the board `EF_Rally_1`
+    /// (`Warrior-s-Path-Circuit-Start-Radiant-Hills-Rally`, 2473 at 85.642 s) and with the
+    /// recruiter `9814_Beyza` (`Hive join yellow faction quest`, 2473 at 755.452 s) named the
+    /// capital ids of `MountRaces/9401_Horse_2JochiKhan` (`0712a155276fca23`, 1.41 m off the
+    /// NPC's point), of `EF_Rally_1_Board_3542718046` (`31f67844ead21683`) and of
+    /// `NPC_1609_Adjudicator_3144628975` (`cb5f2a8a9e0c83bb`), both on the point.
+    fn capital_actor(&self, npc: &str, place: Place) -> Option<u64> {
+        let [east, north] = reach_square(place);
+        let near: Vec<&(String, GuideObject)> = (east - 1..=east + 1)
+            .flat_map(|east| (north - 1..=north + 1).map(move |north| [east, north]))
+            .filter_map(|square| self.capitals.get(&square))
+            .flatten()
+            .copied()
+            .filter(|(_, object)| {
+                (object.place[0] - place[0]).hypot(object.place[1] - place[1])
+                    <= NPC_CAPITAL_REACH_M
+            })
+            .collect();
+        let wanted = npc.to_lowercase();
+        let named = near
+            .iter()
+            .find(|(slice, _)| slice.to_lowercase().contains(&wanted));
+        let on_point = |(_, object): &&&(String, GuideObject)| {
+            (object.place[0] - place[0]).hypot(object.place[1] - place[1]) <= ON_POINT_M
+        };
+        let mut on_it = near.iter().filter(on_point);
+        let alone_on_it = match (on_it.next(), on_it.next()) {
+            (Some(capital), None) => Some(capital),
+            _ => None,
+        };
+        match (named, near.as_slice()) {
+            (Some((_, object)), _) | (None, [(_, object)]) => object.id,
+            _ => alone_on_it.and_then(|(_, object)| object.id),
         }
     }
 }
@@ -1114,11 +1191,25 @@ fn game_modes(tables: &Tables, level: &LevelRecords) -> Vec<GuideMode> {
                 remote_entry: mode.remote_entry,
                 matched: mode.kind.is_matched(),
                 door: doors.get(mode.id.as_str()).copied().cloned(),
+                enemies: script_enemies(level, &mode.id),
             }
         })
         .collect();
     modes.sort_by(|left, right| left.id.cmp(&right.id));
     modes
+}
+
+/// Where the script of game mode `mode` spawns its mobs in `level`, each place once: the mobs of
+/// a private instance of the level itself.
+fn script_enemies(level: &LevelRecords, mode: &str) -> Vec<[f32; 2]> {
+    let mut places: Vec<[f32; 2]> = Vec::new();
+    for (own, spawn) in &level.script_spawns {
+        let place = flat(spawn.place);
+        if own.eq_ignore_ascii_case(mode) && !places.contains(&place) {
+            places.push(place);
+        }
+    }
+    places
 }
 
 /// The price of each reward of the reward tracks of `tables`, by its id.
@@ -1303,8 +1394,10 @@ fn guide_task(
 ) -> GuideTask {
     let mut kind = task_kind(row, index, places, joins);
     let mut found = Vec::new();
+    let mut floors: Vec<Place> = Vec::new();
     if let Some(location) = filled(row.override_location.as_ref()).and_then(location_of) {
         found.push(flat(location));
+        floors.push(location);
     }
     if let Some(marker) = map_marker(row) {
         found.push(marker);
@@ -1319,17 +1412,18 @@ fn guide_task(
         .into_iter()
         .chain(poi_tags.iter().copied())
         .collect();
-    found.extend(
-        places
-            .volumes
-            .iter()
-            .filter(|(tag, _)| {
-                volume_tags
-                    .iter()
-                    .any(|known| known.eq_ignore_ascii_case(tag))
-            })
-            .map(|(_, centre)| flat(*centre)),
-    );
+    let centres: Vec<Place> = places
+        .volumes
+        .iter()
+        .filter(|(tag, _)| {
+            volume_tags
+                .iter()
+                .any(|known| known.eq_ignore_ascii_case(tag))
+        })
+        .map(|(_, centre)| *centre)
+        .collect();
+    found.extend(centres.iter().copied().map(flat));
+    floors.extend(centres);
     let tag_territories: Vec<u32> = poi_tags
         .iter()
         .flat_map(|tag| index.poi_tags.territories_with(tag))
@@ -1392,6 +1486,10 @@ fn guide_task(
         sources,
         mode: filled(row.game_mode_id.as_ref()).map(str::to_owned),
         kind,
+        floors: floors
+            .into_iter()
+            .filter(|floor| unique.contains(&flat(*floor)))
+            .collect(),
         places: unique,
         choices: Vec::new(),
     }
@@ -1430,6 +1528,9 @@ fn task_sources(
             joins.modes_with(enemy)
         }
         TaskKind::Event { event } => joins.of_event(event),
+        TaskKind::Script { .. } => filled(row.kill_enemy_type.as_ref())
+            .map(|tag| joins.of_script(tag))
+            .unwrap_or_default(),
         TaskKind::Achievement { expression } => joins.of_achievement(expression),
         TaskKind::Cyclic { cyclic, .. } => joins.of_cyclic(cyclic),
         TaskKind::Craft { recipes } => recipes
@@ -1571,6 +1672,10 @@ fn task_kind(
         CONTROL_POINT_TYPE => Some(TaskKind::ControlPoint),
         "taskhousescore" => Some(TaskKind::HouseScore),
         "taskobjective" => item().map(|objective| TaskKind::Objective { objective }),
+        "taskslayerscript" if item().is_some() => item().map(|script| TaskKind::Script { script }),
+        "taskunlockachievement" if item().is_some() => {
+            item().map(|achievement| TaskKind::Unlock { achievement })
+        }
         server if SERVER_TYPES.contains(&server) => Some(TaskKind::Server {
             name: row.r#type.clone(),
         }),
@@ -2063,6 +2168,35 @@ mod tests {
         );
     }
 
+    /// `QuestApophis` runs in a private instance of the open world itself (`GameModeMapData`
+    /// names `NewWorld_VitaeEterna`): its mode has the places of its own script's mobs.
+    #[test]
+    fn a_mode_in_the_level_itself_has_the_places_of_its_script_s_mobs() {
+        const MODE: &str = "QuestApophis";
+        const BOSS_PLACE: Place = [4724.0, 9052.0, 96.0];
+        const ADD_PLACE: Place = [4730.0, 9060.0, 96.0];
+        let spawn = |mode: &str, place: Place| {
+            let spawn = LevelSpawn {
+                place,
+                ..LevelSpawn::default()
+            };
+            (mode.to_owned(), spawn)
+        };
+        let mut level = level();
+        level.script_spawns = vec![
+            spawn(MODE, BOSS_PLACE),
+            spawn(MODE, BOSS_PLACE),
+            spawn("QuestWolf", TALKER_PLACE),
+            spawn(MODE, ADD_PLACE),
+        ];
+        assert_eq!(
+            script_enemies(&level, "questapophis"),
+            [flat(BOSS_PLACE), flat(ADD_PLACE)],
+            "each place of its own script once"
+        );
+        assert!(script_enemies(&level, "QuestMedea").is_empty());
+    }
+
     #[test]
     fn an_innkeeper_with_no_slice_has_the_id_of_the_inn_at_its_place() {
         const KEEPER: &str = "12_InnkeepBiton";
@@ -2084,7 +2218,214 @@ mod tests {
         assert_eq!(keeper.object.id, Some(INN));
     }
 
+    /// Retail's interactions named the capital ids of `MountRaces/9401_Horse_2JochiKhan`, 1.41 m
+    /// off the horse's `npcData` point, and of `EF_Rally_1_Board_3542718046`, on the board's
+    /// point (2473 of `9401_befriendhorse` and of the Radiant Hills rally).
+    #[test]
+    fn an_npc_of_the_level_s_own_slices_has_the_id_of_its_capital() {
+        const HORSE: &str = "9401_Horse";
+        const HORSE_PLACE: Place = [8_953.742, 5_227.418_5, 150.884_67];
+        const HORSE_CAPITAL: u64 = 0x0712_a155_276f_ca23;
+        const BOARD: &str = "EF_Rally_1";
+        const BOARD_PLACE: Place = [8_912.709, 5_067.095_7, 153.325_03];
+        const BOARD_CAPITAL: u64 = 0x31f6_7844_ead2_1683;
+        const TWINS_PLACE: Place = [100.0, 100.0, 0.0];
+        const WF_BOARD_PLACE: Place = [200.0, 200.0, 0.0];
+        const WF_BOARD_CAPITAL: u64 = 6;
+        let capital = |slice: &str, place: Place, id| {
+            let object = GuideObject {
+                place,
+                id: Some(id),
+                tags: Vec::new(),
+            };
+            (slice.to_owned(), object)
+        };
+        let mut level = level();
+        level.capital_slices = vec![
+            capital(PLOT_SLICE, HORSE_PLACE, 1),
+            capital(
+                "POIs/Lore/Lore_RidersRaces_Title_01_01",
+                [8955.28, 5226.42, 151.59],
+                2,
+            ),
+            capital(
+                "MountRaces/9401_Horse_2JochiKhan",
+                [8954.74, 5228.42, 150.88],
+                HORSE_CAPITAL,
+            ),
+            capital(
+                "CoatGen\\7b53567b\\EF_Rally_1_Board_3542718046.dynamicslice",
+                BOARD_PLACE,
+                BOARD_CAPITAL,
+            ),
+            capital("MasterNpc_SwapHidden_Spawner_1", TWINS_PLACE, 3),
+            capital("MasterNpc_SwapShown_Spawner_2", TWINS_PLACE, 4),
+            capital(
+                "WF_Rally_Board_2363437963",
+                WF_BOARD_PLACE,
+                WF_BOARD_CAPITAL,
+            ),
+            capital(
+                "POIs/Lore/Lore_RidersRaces_Title_01_02",
+                [
+                    WF_BOARD_PLACE[0] + 1.96,
+                    WF_BOARD_PLACE[1],
+                    WF_BOARD_PLACE[2],
+                ],
+                5,
+            ),
+        ];
+        let tables = tables();
+        let places = LevelIndex::new(&level, &tables);
+        assert_eq!(
+            places.actor(HORSE, HORSE_PLACE),
+            Some(HORSE_CAPITAL),
+            "the capital that names it, before a lore note nearer its point"
+        );
+        assert_eq!(places.actor(BOARD, BOARD_PLACE), Some(BOARD_CAPITAL));
+        assert_eq!(
+            places.actor("1438_Cultist", TWINS_PLACE),
+            None,
+            "two capitals, and neither names it"
+        );
+        assert_eq!(
+            places.actor("WF_Rally_1", WF_BOARD_PLACE),
+            Some(WF_BOARD_CAPITAL),
+            "the one on its point"
+        );
+        assert_eq!(
+            places.actor(TALKER, TALKER_PLACE),
+            Some(TALKER_ACTOR),
+            "a spawned slice comes first"
+        );
+    }
+
+    /// `99F_MSQ_ER_MeetWiseman_Puzzle`: the gongs of `PuzzleMSQGong` are the quest gatherables
+    /// whose variants discover `99F_MSQ_02_Puzzle`, and weapon hits strike them.
+    #[test]
+    fn a_puzzle_step_has_the_placed_objects_its_script_discovers() {
+        const PUZZLE: &str = "99F_Puzzle";
+        const SCRIPT: &str = "PuzzleMSQGong";
+        const DISCOVERY: &str = "99F_MSQ_02_Puzzle";
+        const GONG: &str = "Gong1";
+        const GONG_PLACE: Place = [8267.0, 6713.41, 188.34];
+        let mut tables = tables_with(task(
+            PUZZLE,
+            "TaskSlayerScript",
+            json!({ "item_name": SCRIPT, "kill_enemy_type": DISCOVERY }),
+        ));
+        let gong = |id: &str| {
+            row(json!({ "gatherable_id": id, "base_gather_time": 1.0,
+                        "max_respawn_rate": 2.0, "min_respawn_rate": 2.0 }))
+        };
+        tables.gatherable_data = table(vec![gong(GONG), gong("Gong2")]);
+        let variant = |variant: &str, gatherable: &str, marker: Option<&str>| {
+            row(json!({
+                "variant_id": variant, "gatherable_entry_id": gatherable,
+                "interact_tag": format!("IO_{gatherable}"), "interact_only_on_quest": true,
+                "marker_creature_type_override": marker, "script_discovery_tag": DISCOVERY
+            }))
+        };
+        tables.variation_data[0].rows.extend([
+            variant(GONG, GONG, None),
+            variant("Gong_A", GONG, Some("DamageableGatherable")),
+            variant("Gong_B", "Gong2", Some("DamageableGatherable")),
+        ]);
+        let mut level = level();
+        level.gather_points = vec![GatherPoint {
+            gatherable: lowercase_crc32(GONG),
+            place: GONG_PLACE,
+            plant: None,
+        }];
+        let guide = from_tables(&tables, &level);
+        let step = &guide.objective(PUZZLE).expect("the objective").tasks[0];
+        assert_eq!(
+            step.kind,
+            TaskKind::Script {
+                script: SCRIPT.to_owned()
+            }
+        );
+        assert_eq!(
+            step.sources,
+            [GuideSource::Gather {
+                gatherable: GONG.to_owned(),
+                tag: Some(format!("IO_{GONG}")),
+            }],
+            "once, and not the gong the level does not place"
+        );
+        let placed = guide.gatherable(GONG).expect("the gong");
+        assert!(placed.strike);
+        assert_eq!(placed.objects.len(), 1);
+    }
+
+    /// `C10A_M3_OxenListenedTo` sets `C10A_ListenToOxen`, which a task of `C10A_M1` waits for.
+    #[test]
+    fn an_unlock_step_keeps_the_achievement_it_sets() {
+        const UNLOCK: &str = "C10A_M3_OxenListenedTo";
+        let tables = tables_with(task(
+            UNLOCK,
+            "TaskUnlockAchievement",
+            json!({ "item_name": "C10A_ListenToOxen" }),
+        ));
+        let guide = from_tables(&tables, &level());
+        assert_eq!(
+            guide.objective(UNLOCK).expect("the objective").tasks[0].kind,
+            TaskKind::Unlock {
+                achievement: "C10A_ListenToOxen".to_owned()
+            }
+        );
+        let tables = tables_with(task(UNLOCK, "TaskUnlockAchievement", json!({})));
+        assert_eq!(
+            from_tables(&tables, &level())
+                .objective(UNLOCK)
+                .expect("the objective")
+                .tasks[0]
+                .kind,
+            TaskKind::Server {
+                name: "TaskUnlockAchievement".to_owned()
+            },
+            "a row with no achievement"
+        );
+    }
+
     /// The tables with an objective of the one task `only`, which gives it its id.
+    #[test]
+    fn an_item_that_the_end_of_an_objective_gives_has_that_objective_as_a_source() {
+        const NEEDS: &str = "05_NeedsStaff";
+        const STAFF: &str = "Darkness_AzothStaff_T1";
+        const FORGE: &str = "99A_MSQ_11_ForgeStaff";
+        const FORGED: &str = "99A_MSQ_11_ForgeStaff_success";
+        const LATER: &str = "99_Later_Gift";
+        let mut tables = tables_with(task(
+            NEEDS,
+            "TaskHaveItems",
+            json!({ "item_name": STAFF, "target_qty": 1 }),
+        ));
+        tables.objectives[0].rows.extend([
+            row(json!({
+                "objective_id": LATER, "task": "No_Such_Task", "type": "Side",
+                "difficulty_level": 30, "item_reward_name": STAFF
+            })),
+            row(json!({
+                "objective_id": FORGE, "task": "No_Such_Task", "type": "MainStoryQuest",
+                "difficulty_level": 24, "success_game_event_id": FORGED
+            })),
+        ]);
+        tables.game_event_data = table(vec![row(json!({
+            "event_id": FORGED, "item_reward": STAFF, "item_reward_qty": 1
+        }))]);
+        let guide = from_tables(&tables, &level());
+        let staff = guide
+            .items
+            .iter()
+            .find(|item| item.id.eq_ignore_ascii_case(STAFF))
+            .expect("the staff");
+        let quest = |objective: &str| GuideSource::Quest {
+            objective: objective.to_owned(),
+        };
+        assert_eq!(staff.sources, [quest(FORGE), quest(LATER)]);
+    }
+
     fn tables_with(only: ObjectiveTasks) -> Tables {
         let id = only.task_id.clone();
         let mut tables = tables();
@@ -2322,6 +2663,15 @@ mod tests {
                 [900.0, 901.0],
                 [VOLUME_CENTRE[0], VOLUME_CENTRE[1]]
             ]
+        );
+        assert_eq!(
+            tasks[3].floors,
+            [[1.0, 2.0, 3.0], VOLUME_CENTRE],
+            "the location and the volume keep their height, the map marker has none"
+        );
+        assert!(
+            tasks[1].floors.is_empty(),
+            "an NPC's place has no height here"
         );
         for task in &tasks[4..] {
             assert!(task.places.is_empty(), "{}", task.id);

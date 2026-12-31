@@ -6,12 +6,16 @@
 //!   else the level's tagged objects.
 //! - An item: the placed gatherables whose loot table gives it, the remains of the mobs that give
 //!   it when skinned, a recipe that makes it at a station of the level, a shop, the gatherables
-//!   whose game event rewards it, and the mobs whose loot gives it. A table can hold an item its
+//!   whose game event rewards it, the mobs whose loot gives it, and the objectives whose end gives
+//!   it (`ItemRewardName`, or the item of the `SuccessGameEventId`). A table can hold an item its
 //!   rolls almost never give, so a source counts only when [`SOURCE_ROLLS`] rolls give the item.
 //! - A game event: the placed gatherables whose gather fires it, and the recipes whose craft does.
 //!   The event of a built camp: the own camp.
 //! - An achievement: the lore notes of the level that set it, and what else grants it.
 //! - An enemy with no spawn in the level: the game modes whose levels spawn it.
+//! - The puzzle of a server script (`TaskSlayerScript`): the placed gatherables with a variant
+//!   whose `ScriptDiscoveryTag` is the task's `KillEnemyType` (the gongs of `PuzzleMSQGong`, the
+//!   altars of `PuzzleMSQAttackMentally`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -45,7 +49,7 @@ const ROLL_SEED: u64 = 0x5155_4553_5447_5549;
 const ROLL_STEP: u64 = 0x9e37_79b9_7f4a_7c15;
 const ROLL_MIX: u64 = 0xbf58_476d_1ce4_e5b9;
 const ROLL_SHIFT: u32 = 32;
-/// The most gatherables, kinds of remains and mobs an item names each.
+/// The most gatherables, kinds of remains, mobs and objectives an item names each.
 const MAX_SOURCES_OF_KIND: usize = 3;
 /// The most items an ingredient lists.
 const MAX_INGREDIENT_ITEMS: usize = 20;
@@ -90,6 +94,9 @@ pub(crate) struct SourceIndex<'a> {
     tagged: HashMap<String, Vec<u32>>,
     /// The gatherables that weapon hits break, by lowercase id.
     struck: HashMap<String, Vec<String>>,
+    /// The gatherables of each script's puzzle, each with the interact tag of its variant: by the
+    /// lowercase `ScriptDiscoveryTag` of the variants, in table order.
+    scripted: HashMap<String, Vec<(String, Option<String>)>>,
     cyclics: CyclicGatherables,
     /// How many gather points and objects of the level each gatherable has that has any.
     placed: HashMap<u32, usize>,
@@ -108,6 +115,9 @@ pub(crate) struct SourceIndex<'a> {
     /// The NPCs of each shop, by the lowercase progression of the shop.
     sellers: HashMap<String, Vec<GuideNpc>>,
     kits: StarterKits,
+    /// The objectives whose end gives each item, the lowest `DifficultyLevel` first, by lowercase
+    /// item id.
+    quest_rewards: HashMap<String, Vec<String>>,
     /// Where each item that is worn goes and its `Tier`, by lowercase id.
     worn: BTreeMap<String, (GearSlot, i64)>,
 }
@@ -128,7 +138,25 @@ impl<'a> SourceIndex<'a> {
         }
         let cyclics = CyclicGatherables::from_tables(tables);
         let mut of_variant: HashMap<String, Vec<u32>> = HashMap::new();
+        let mut scripted: HashMap<String, Vec<(String, Option<String>)>> = HashMap::new();
         for row in tables.variation_data.iter().flat_map(|table| &table.rows) {
+            if let (Some(script), Some(gatherable)) = (
+                row.script_discovery_tag
+                    .as_deref()
+                    .filter(|tag| !tag.is_empty()),
+                row.gatherable_entry_id
+                    .as_deref()
+                    .filter(|id| !id.is_empty()),
+            ) {
+                let known = scripted.entry(script.to_lowercase()).or_default();
+                if !known
+                    .iter()
+                    .any(|(id, _)| id.eq_ignore_ascii_case(gatherable))
+                {
+                    let tag = row.interact_tag.clone().filter(|tag| !tag.is_empty());
+                    known.push((gatherable.to_owned(), tag));
+                }
+            }
             let Some(variant) = row.variant_id.as_deref().filter(|id| !id.is_empty()) else {
                 continue;
             };
@@ -200,6 +228,8 @@ impl<'a> SourceIndex<'a> {
                 Some((row.item_id.to_lowercase(), (slot, tier)))
             })
             .collect();
+        let rewards = Rewards::from_tables(tables);
+        let quest_rewards = quest_rewards(tables, &rewards);
         Self {
             level,
             kill_types,
@@ -208,6 +238,7 @@ impl<'a> SourceIndex<'a> {
             names,
             tagged,
             struck: damageable_quest_tags(tables),
+            scripted,
             cyclics,
             placed,
             object_gatherables,
@@ -216,11 +247,12 @@ impl<'a> SourceIndex<'a> {
             recipes: Recipes::from_tables(tables),
             loot: LootTables::from_tables(tables),
             mob_loot: MobLoot::from_tables(tables),
-            rewards: Rewards::from_tables(tables),
+            rewards,
             grants: EventGrants::from_tables(tables),
             shops: ShopCatalog::from_tables(tables),
             sellers,
             kits: StarterKits::from_tables(tables),
+            quest_rewards,
             worn,
         }
     }
@@ -303,6 +335,22 @@ impl<'a> SourceIndex<'a> {
         self.spawns(enemy).then(|| GuideSource::Kill {
             enemy: enemy.to_owned(),
         })
+    }
+
+    /// The objects of the puzzle whose variants carry the script discovery tag `tag` (a
+    /// `TaskSlayerScript` row's `KillEnemyType`): a gather of each placed gatherable of it, with
+    /// the interact tag of its variant. The gongs are struck ([`GuideGatherable::strike`]).
+    pub(crate) fn of_script(&self, tag: &str) -> Vec<GuideSource> {
+        self.scripted
+            .get(&tag.to_lowercase())
+            .into_iter()
+            .flatten()
+            .filter(|(gatherable, _)| self.placed(lowercase_crc32(gatherable)).is_some())
+            .map(|(gatherable, tag)| GuideSource::Gather {
+                gatherable: gatherable.clone(),
+                tag: tag.clone(),
+            })
+            .collect()
     }
 
     /// The objects that carry interact tag `tag`: gathers of the placed gatherables with a
@@ -608,6 +656,16 @@ impl<'a> SourceIndex<'a> {
         }));
         sources.extend(self.offer_of(item));
         sources.extend(self.mobs_giving(item));
+        sources.extend(
+            self.quest_rewards
+                .get(&item.to_lowercase())
+                .into_iter()
+                .flatten()
+                .take(MAX_SOURCES_OF_KIND)
+                .map(|objective| GuideSource::Quest {
+                    objective: objective.clone(),
+                }),
+        );
         sources
     }
 
@@ -963,9 +1021,45 @@ impl<'a> SourceIndex<'a> {
             | GuideSource::Chest
             | GuideSource::Play { .. }
             | GuideSource::Lore { .. }
-            | GuideSource::Camp => {}
+            | GuideSource::Camp
+            | GuideSource::Quest { .. } => {}
         }
     }
+}
+
+/// The objectives of `tables` whose end gives each item, by lowercase item id: the item of the
+/// objective (`ItemRewardName`) and the item of its success event (`ItemReward` of the
+/// `GameEventData` row of `SuccessGameEventId`), the lowest `DifficultyLevel` first.
+fn quest_rewards(tables: &Tables, rewards: &Rewards) -> HashMap<String, Vec<String>> {
+    let mut given: HashMap<String, Vec<(i64, String)>> = HashMap::new();
+    for row in tables.objectives.iter().flat_map(|table| &table.rows) {
+        let own = row.item_reward_name.as_deref();
+        let of_event = row
+            .success_game_event_id
+            .as_deref()
+            .and_then(|event| rewards.item_of(event));
+        let difficulty = row.difficulty_level.unwrap_or(i64::MAX);
+        for item in own
+            .into_iter()
+            .chain(of_event)
+            .filter(|item| !item.is_empty())
+        {
+            let objectives = given.entry(item.to_lowercase()).or_default();
+            if !objectives
+                .iter()
+                .any(|(_, id)| id.eq_ignore_ascii_case(&row.objective_id))
+            {
+                objectives.push((difficulty, row.objective_id.clone()));
+            }
+        }
+    }
+    given
+        .into_iter()
+        .map(|(item, mut objectives)| {
+            objectives.sort();
+            (item, objectives.into_iter().map(|(_, id)| id).collect())
+        })
+        .collect()
 }
 
 /// The guide entry of level object `object`.

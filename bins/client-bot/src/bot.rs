@@ -26,7 +26,7 @@ use crate::brain::{
     EQUIP_ITEM, Game, GoalSource, HEAVY_ATTACK, LIGHT_ATTACK, RESPAWN, SPEND_ATTRIBUTES,
     SPEND_WEAPON_POINTS, Then, USE_CONSUMABLE, Visit, WEAPON_SWAP, built_recipe,
 };
-use crate::build::Build;
+use crate::build::{Build, give_line};
 use crate::chests::ChestRun;
 use crate::config::{BuildSource, QuestPick, WarConfig, WarSide};
 use crate::dress::Dress;
@@ -37,11 +37,11 @@ use crate::fight::ABILITY_RECIPES;
 use crate::fleet::FleetBot;
 use crate::hang::Hang;
 use crate::matches::{Match, MatchKind};
-use crate::pairs::{ALONE, PAIR_SIZE, Pairs};
+use crate::pairs::{ALONE, Meetings, PAIR_SIZE, Pairs};
 use crate::quest::{LevelGuides, Quester, TALK_RECIPE, TOPIC_RECIPE};
 use crate::recipe::{Recipe, read_recipes, retail_head};
 use crate::sends::PreparedSends;
-use crate::setup::{Setup, teleport_line};
+use crate::setup::{Setup, quest_line, teleport_line};
 use crate::sight::{Posts, Sight};
 use crate::store::Catalog;
 use crate::territories::Territories;
@@ -106,6 +106,9 @@ pub struct Kit {
     pub partner_course: Vec<String>,
     /// The character ids of the fleet's bots and the size of its groups.
     pub pairs: Pairs,
+    /// The board on which the fleet's bots find each other for the quest steps that need other
+    /// players.
+    pub meetings: Arc<Meetings>,
     /// What each bot of the fleet says of itself.
     pub posts: Posts,
     /// Whether each bot leaves the tutorial at once.
@@ -143,6 +146,10 @@ pub struct Kit {
     pub then: Option<Then>,
     /// Where each bot is set before its course ([`crate::setup::teleport_line`]).
     pub start_at: Option<[f32; 3]>,
+    /// The objectives each bot gets open before its course ([`crate::setup::quest_line`]).
+    pub open_quests: Vec<String>,
+    /// The items each bot gets before its course ([`crate::build::give_line`]).
+    pub give_items: Vec<String>,
     /// Each seat's build, when the fleet has a build table.
     pub builds: Vec<Build>,
     /// The table the bots know their items by ([`Wardrobe`]).
@@ -235,11 +242,14 @@ impl Kit {
             course,
             partner_course,
             pairs: Pairs::default(),
+            meetings: Arc::default(),
             posts: Posts::default(),
             device,
             head,
             then,
             start_at: None,
+            open_quests: Vec::new(),
+            give_items: Vec::new(),
             builds: Vec::new(),
             items: None,
             hit_volumes: None,
@@ -266,6 +276,13 @@ impl Kit {
     #[must_use]
     pub fn with_group_size(mut self, size: usize) -> Self {
         self.pairs = Pairs::new(size);
+        self
+    }
+
+    /// This kit of a fleet of `bots` bots, which find each other on one board.
+    #[must_use]
+    pub fn with_fleet(mut self, bots: usize) -> Self {
+        self.meetings = Arc::new(Meetings::new(bots));
         self
     }
 
@@ -367,14 +384,40 @@ impl Kit {
         self
     }
 
-    /// The setup of a bot with `build`: the start teleport, then the build's lines; `None`
-    /// with neither.
+    /// This kit with the objectives `open_quests` open on each bot before its course.
+    #[must_use]
+    pub fn with_open_quests(mut self, open_quests: Vec<String>) -> Self {
+        self.open_quests = open_quests;
+        self
+    }
+
+    /// This kit with one of each item `give_items` given to each bot before its course.
+    #[must_use]
+    pub fn with_given_items(mut self, give_items: Vec<String>) -> Self {
+        self.give_items = give_items;
+        self
+    }
+
+    /// The setup of a bot with `build`: the start teleport, then the build's lines, the given
+    /// items and the open quests; `None` with none of them.
     fn setup(&self, build: Option<&Build>) -> Option<Setup> {
         let lines: Vec<_> = self
             .start_at
             .map(teleport_line)
             .into_iter()
             .chain(build.map(Build::setup_lines).into_iter().flatten())
+            .chain(self.give_items.iter().map(|item| {
+                let index = self
+                    .items
+                    .as_ref()
+                    .and_then(|table| table.item_indexes.get(item));
+                give_line(item, index.copied())
+            }))
+            .chain(
+                self.open_quests
+                    .iter()
+                    .map(|objective| quest_line(objective)),
+            )
             .collect();
         (!lines.is_empty()).then(|| Setup::new(lines))
     }
@@ -555,7 +598,12 @@ impl Kit {
             && let Some(guide) = guides.values().next()
         {
             let quester = Quester::new(Arc::clone(guide), list.clone(), seat_seed)
-                .in_levels(Arc::clone(guides));
+                .in_levels(Arc::clone(guides))
+                .in_fleet(
+                    Arc::clone(&self.meetings),
+                    seat,
+                    self.territory_plots.as_ref().map(Arc::clone),
+                );
             let quester = if self.skip_tutorial {
                 quester.out_of_the_tutorial()
             } else {
@@ -665,6 +713,8 @@ pub struct BotReport {
     pub build: Option<String>,
     /// The setup line the sim did not carry out, with its answer.
     pub setup_refused: Option<String>,
+    /// The level the setup waited in before the open world ([`Setup::wait_line`]).
+    pub setup_waited: Option<String>,
     /// The build step task the bot could not carry out, and why.
     pub dress_refused: Option<String>,
     /// How far it is with each stop of its tour.
@@ -734,13 +784,20 @@ impl FleetBot for LightBot {
                 report(client, &call)?;
             }
         }
-        // The course starts once the setup is done: no game master line in a measured part.
-        if let Some(setup) = self.setup.as_mut().filter(|setup| !setup.done()) {
-            setup.step(&mut self.body, client, now_ms)?;
-            return self.body.tick(client, now_ms);
-        }
+        // The course starts once the setup is done: no game master line in a measured part. While
+        // the setup waits for the open world, the bot plays on to it (the tutorial skip).
+        let setup_waits = match self.setup.as_mut().filter(|setup| !setup.done()) {
+            Some(setup) => {
+                setup.step(&mut self.body, client, now_ms)?;
+                if !setup.waits_for_the_level() {
+                    return self.body.tick(client, now_ms);
+                }
+                true
+            }
+            None => false,
+        };
         // Then the bot wears its gear and spends its points, as a player does on its screens.
-        if let Some(dress) = self.dress.as_mut().filter(|dress| !dress.done()) {
+        if !setup_waits && let Some(dress) = self.dress.as_mut().filter(|dress| !dress.done()) {
             dress.step(&mut self.body, &self.kit.recipes, &self.kit.sends, now_ms)?;
             return self.body.tick(client, now_ms);
         }
@@ -796,6 +853,7 @@ impl FleetBot for LightBot {
             dead: self.body.world().own_dead() == Some(true),
             respawns: self.brain.respawns(),
             build: self.build.as_ref().map(Build::summary),
+            setup_waited: self.setup.as_ref().and_then(Setup::wait_line),
             setup_refused: self
                 .setup
                 .as_ref()

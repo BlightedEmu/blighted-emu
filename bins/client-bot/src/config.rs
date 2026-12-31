@@ -169,6 +169,16 @@ pub struct FleetConfig {
     /// teleport line before the measured part (the account needs the game master rank).
     #[serde(default)]
     pub start_at: Option<[f32; 3]>,
+    /// The objective ids each bot gets open before its course, for a test start: a game master
+    /// line `!quest <objective id>` each, after the start teleport and the build (the account
+    /// needs the game master rank). Never part of the quest path. Left out: none.
+    #[serde(default)]
+    pub open_quests: Vec<String>,
+    /// The item ids each bot gets one of before its course, for a test start: a game master
+    /// line `!give <item id> 1` each, after the build; an item the bot already owns is left
+    /// out. Never part of the quest path. Left out: none.
+    #[serde(default)]
+    pub give_items: Vec<String>,
     /// Where each bot walks after its course, east and north, m; left out: it stands.
     #[serde(default)]
     pub walk_to: Option<[f32; 2]>,
@@ -262,6 +272,24 @@ const fn pair_size() -> usize {
 }
 
 impl FleetConfig {
+    /// The start place of each bot ([`Self::start_at`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns the config fault when `start_at` comes without `skip_tutorial`: a new character
+    /// comes into the tutorial, and the setup teleport waits for the open world, which the
+    /// tutorial reaches only at its end.
+    pub fn start(&self) -> Result<Option<[f32; 3]>, String> {
+        if self.start_at.is_some() && !self.skip_tutorial {
+            return Err(
+                "config fault: [fleet] start_at needs skip_tutorial = true: a new \
+                        character is in the tutorial, where the start place is off the level"
+                    .to_owned(),
+            );
+        }
+        Ok(self.start_at)
+    }
+
     /// What each bot does after its course.
     ///
     /// # Errors
@@ -409,6 +437,23 @@ mod tests {
                 arrive_m: fleet.arrive_m,
             })))
         );
+    }
+
+    #[test]
+    fn a_start_place_needs_the_tutorial_skip() {
+        let mut fleet = load_bot_config(Path::new(COMMITTED_CONFIG))
+            .expect("the example loads")
+            .fleet;
+        let place = [9914.5, 4820.25, 123.75];
+        fleet.start_at = Some(place);
+        fleet.skip_tutorial = false;
+        assert!(
+            fleet
+                .start()
+                .is_err_and(|why| why.starts_with("config fault"))
+        );
+        fleet.skip_tutorial = true;
+        assert_eq!(fleet.start(), Ok(Some(place)));
     }
 
     #[test]

@@ -312,6 +312,26 @@ pub struct Social {
 }
 
 impl Social {
+    /// The dealings of the character `own`, which is in one group with the characters `group`.
+    #[cfg(test)]
+    pub(crate) fn grouped(own: &str, group: &[&str]) -> Self {
+        let mut fellows: [Fellow; GROUP_SIZE] = Default::default();
+        for (fellow, character) in fellows
+            .iter_mut()
+            .zip(std::iter::once(own).chain(group.iter().copied()))
+        {
+            fellow.character = Some(character.to_owned());
+        }
+        let mut social = Self {
+            own: Some(own.to_owned()),
+            ..Self::default()
+        };
+        if !group.is_empty() {
+            social.groups.insert(1, fellows);
+        }
+        social
+    }
+
     /// A player does not come into the listing of the bot, for `reason`.
     pub const fn invite_declined(&mut self, reason: u8) {
         self.finder.declined = Some(reason);

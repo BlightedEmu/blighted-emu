@@ -1461,11 +1461,14 @@ impl Brain {
         };
         let here = [place.x, place.y];
         let feet = [place.x, place.y, place.z()];
-        let fell = self
-            .run
-            .as_mut()
-            .is_some_and(|run| run.asks_unstuck(feet, now_ms));
-        if fell || self.detour.asks_unstuck(now_ms) {
+        // Where the server knows no safe place, the detours go on and the bot does not ask.
+        let may_ask = !body.world().unstuck_refused_here();
+        let fell = may_ask
+            && self
+                .run
+                .as_mut()
+                .is_some_and(|run| run.asks_unstuck(feet, now_ms));
+        if fell || (may_ask && self.detour.asks_unstuck(now_ms)) {
             stop(body);
             let recipe = built_recipe(recipes, UNSTUCK, body.device())
                 .ok_or_else(|| no_recipe_for_device(UNSTUCK))?;
@@ -2193,11 +2196,14 @@ impl Brain {
                     .wardrobe
                     .as_ref()
                     .and_then(|wardrobe| wardrobe.wear(body.world(), index));
+                let why = if self.wardrobe.is_some() {
+                    "the build table does not know the item to wear"
+                } else {
+                    "the bot has no build table (`builds_file`) to wear an item by"
+                };
                 match (task, self.quester.as_mut()) {
                     (Some(task), _) => self.chore = Some(Dress::one(task)),
-                    (None, Some(quester)) => {
-                        quester.failed("the build table does not know the item to wear");
-                    }
+                    (None, Some(quester)) => quester.failed(why),
                     (None, None) => {}
                 }
             }

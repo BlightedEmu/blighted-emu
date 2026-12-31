@@ -7,7 +7,7 @@
 use nw_messages::InputPosition;
 use nw_rep_client::own_state::KeptState;
 
-use crate::body_state::{self, FALL, JUMP, LAND, RUN, SWIM, WALK};
+use crate::body_state::{self, FALL, IDLE, JUMP, LAND, RUN, SWIM, WALK};
 
 /// From this height of the feet over the floor (`distGround`, a byte over 10 m) a body in any
 /// state hangs: 0.25 m, more than a rest on uneven ground (our choice).
@@ -19,10 +19,10 @@ const HANG_ROOM_M: f32 = 0.25;
 /// How far a body that runs against a wall may slide along it, m (live 2026-12-24 10:16:49 UTC: 1.9 m
 /// to and fro at a closed door for 129 s; in that run of 15 min 2 m finds eight stuck places and
 /// no fight or walk).
-const RUN_ROOM_M: f32 = 2.0;
+pub(crate) const RUN_ROOM_M: f32 = 2.0;
 /// How long a body may hop at one place before the bot stops, ms: a bot that is stuck jumps to get
 /// free, so its detours ([`crate::detour`]) and the unstuck after them come first.
-const HOP_HANG_MS: u64 = 30_000;
+pub(crate) const HOP_HANG_MS: u64 = 30_000;
 /// The longest walk between two hops at one place, ms (Observed live 2026-12-26 00:49:19 UTC: one
 /// frame of the walk state between the landing and the next run).
 const HOP_WALK_MS: u64 = 500;
@@ -67,11 +67,12 @@ impl Hang {
         };
         if self.why.is_none() {
             self.why = Some(format!(
-                "{does} in body state {:?} at ({:.2}, {:.2}, {:.2}) for {} s",
+                "{does} in body state {:?} at ({:.2}, {:.2}, {:.2}), ground distance {:?}, for {} s",
                 body_state::of(state),
                 place.x,
                 place.y,
                 place.z(),
+                state.ground_distance,
                 limit_ms / MS_PER_S
             ));
         }
@@ -118,9 +119,14 @@ impl Stay {
     }
 }
 
+/// Whether a state holds the body at its place: a swim, a fall or a run there, or any state but
+/// the rest over the floor. A body at rest stands on what is under it, also where the floor under
+/// its middle is lower (live 2026-12-31 08:06:18 UTC in `nw_dungeon_windsward_00`: at rest, speed
+/// 0, feet at 146.13 m on the edge of a step whose floor under them is 145.80 m, `floorat`).
 fn is_held(state: &KeptState) -> bool {
-    body_state::of(state).is_some_and(|state| [SWIM, FALL, RUN].contains(&state))
-        || is_over_floor(state)
+    let body = body_state::of(state);
+    body.is_some_and(|state| [SWIM, FALL, RUN].contains(&state))
+        || body != Some(IDLE) && is_over_floor(state)
 }
 
 /// Whether the body of `state` is so high over the floor that it hangs once it stays there.
@@ -215,6 +221,29 @@ mod tests {
         assert!(slides(RUN, RUN_ROOM_M - 0.1));
         assert!(!slides(RUN, RUN_ROOM_M + 0.1));
         assert!(!slides(SWIM, RUN_ROOM_M - 0.1));
+    }
+
+    #[test]
+    fn a_body_at_rest_on_the_edge_of_a_step_does_not_hang() {
+        let mut hang = Hang::default();
+        let mut look = |now_ms| {
+            hang.look(Some(&body(IDLE, HANG_DISTANCE + 1, 1.0)), now_ms)
+                .is_some()
+        };
+        assert!(!look(0));
+        assert!(!look(HANG_MS * 2));
+    }
+
+    #[test]
+    fn the_stop_line_names_the_ground_distance() {
+        let mut hang = Hang::default();
+        let state = body(SWING, HANG_DISTANCE, 1.0);
+        hang.look(Some(&state), 0);
+        let why = hang.look(Some(&state), HANG_MS + 1).expect("it hangs");
+        assert!(
+            why.contains(&format!("ground distance Some({HANG_DISTANCE})")),
+            "{why}"
+        );
     }
 
     #[test]

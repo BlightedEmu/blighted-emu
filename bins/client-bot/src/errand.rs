@@ -40,8 +40,8 @@ use nw_messages::{RAW_ID_LEN, facet_of_raw_id};
 use crate::brain::distance;
 use crate::camp;
 use crate::dungeon::WayIn;
+use crate::fellows::{Fellows, Grouping};
 use crate::growth::Progress;
-use crate::pairs::ALONE;
 use crate::quest::{
     CINEMATIC_MESSAGES, FIRST_DEPTH, KILL_AREA_M, KILL_WAIT_MS, QuestNext, TALK_RECIPE, flat,
 };
@@ -238,11 +238,23 @@ const STEP_KEY: char = '#';
 /// The bytes of a GDE id at the start of an object id.
 const GDE_ID_LEN: usize = 8;
 
+/// A place of [`Rounds`] that the bot came no [`ROUND_CLOSER_M`] nearer to in this long is out
+/// of its reach, ms (our choice: longer than four detours and the unstuck after them; live
+/// 2026-12-31 07:45:38 to 09:05 UTC: a bot ran 80 minutes at a cliff of the tutorial, 613 m short
+/// of an enemy place on the wreck that no way from there reaches).
+pub const ROUND_STALL_MS: u64 = 120_000;
+/// How much nearer to a place of [`Rounds`] the bot must come to be on its way there, m.
+pub const ROUND_CLOSER_M: u32 = 5;
+
 /// The places of one step, tried one after the other.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Rounds {
     /// The indexes of the places tried.
     tried: Vec<usize>,
+    /// The indexes of the places out of the bot's reach ([`ROUND_STALL_MS`]).
+    out_of_reach: Vec<usize>,
+    /// The place the bot goes to, the nearest it came to it, whole metres, and since when, ms.
+    toward: Option<(usize, u32, u64)>,
     /// Since when the bot stands at the current place, ms.
     arrived_ms: Option<u64>,
     /// When the first place was tried with no progress, ms.
@@ -272,10 +284,12 @@ impl Rounds {
     /// The step made progress: the wait at the current place starts over.
     pub fn progress(&mut self) {
         self.arrived_ms = None;
+        self.toward = None;
     }
 
     /// The place of `places` the bot tries at `now_ms`, standing at `here`; `None` once each was
-    /// tried.
+    /// tried. A place the bot comes no nearer to is out of its reach: the bot tries the others,
+    /// and roaming, it tries that one again once every other one is out of reach too.
     pub fn next(
         &mut self,
         places: &[[f32; 2]],
@@ -283,24 +297,66 @@ impl Rounds {
         here: [f32; 2],
         now_ms: u64,
     ) -> Option<[f32; 2]> {
-        if rule.roam && self.tried.len() >= places.len() {
+        let open = |rounds: &Self| {
+            (0..places.len())
+                .filter(|index| {
+                    !rounds.tried.contains(index) && !rounds.out_of_reach.contains(index)
+                })
+                .collect::<Vec<_>>()
+        };
+        if rule.roam && open(self).is_empty() {
             self.tried.clear();
+            if open(self).is_empty() {
+                self.out_of_reach.clear();
+            }
         }
-        let untried = (0..places.len()).filter(|index| !self.tried.contains(index));
+        let untried = open(self).into_iter();
         let index = if rule.roam {
             untried.min_by(|a, b| distance(here, places[*a]).total_cmp(&distance(here, places[*b])))
         } else {
             untried.min()
         }?;
         let place = places[index];
-        if distance(here, place) > rule.reach_m {
+        let gap_m = distance(here, place);
+        if gap_m > rule.reach_m {
             self.arrived_ms = None;
-        } else if now_ms.saturating_sub(*self.arrived_ms.get_or_insert(now_ms)) >= rule.wait_ms {
-            self.tried.push(index);
-            self.arrived_ms = None;
-            self.missed_ms.get_or_insert(now_ms);
+            if self.stalls(index, gap_m, now_ms) {
+                self.out_of_reach.push(index);
+                self.toward = None;
+                self.missed_ms.get_or_insert(now_ms);
+                return self.next(places, rule, here, now_ms);
+            }
+        } else {
+            self.toward = None;
+            if now_ms.saturating_sub(*self.arrived_ms.get_or_insert(now_ms)) >= rule.wait_ms {
+                self.tried.push(index);
+                self.arrived_ms = None;
+                self.missed_ms.get_or_insert(now_ms);
+            }
         }
         Some(place)
+    }
+
+    /// Whether the bot, `gap_m` from the place `index` at `now_ms`, came no [`ROUND_CLOSER_M`]
+    /// nearer to it in [`ROUND_STALL_MS`].
+    fn stalls(&mut self, index: usize, gap_m: f32, now_ms: u64) -> bool {
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "a distance in a level of some kilometres; the cast saturates"
+        )]
+        let gap_m = gap_m as u32;
+        match self.toward {
+            Some((at, nearest_m, since_ms))
+                if at == index && gap_m.saturating_add(ROUND_CLOSER_M) > nearest_m =>
+            {
+                now_ms.saturating_sub(since_ms) >= ROUND_STALL_MS
+            }
+            _ => {
+                self.toward = Some((index, gap_m, now_ms));
+                false
+            }
+        }
     }
 
     /// How long ago the first place was tried with no progress, ms; `None` when none was yet.
@@ -500,6 +556,11 @@ pub struct Errands {
     striking: Option<([f32; 2], u64)>,
     /// The nodes and recipes the bot turned down, each with why.
     turned_down: BTreeMap<String, String>,
+    /// The objective of the guide whose end gives an item that a step needs
+    /// ([`GuideSource::Quest`]): the quester plays it first.
+    wanted_objective: Option<String>,
+    /// The other players of the fleet that the bot plays steps with: the group of a game mode.
+    pub(crate) fellows: Fellows,
 }
 
 impl Errands {
@@ -528,7 +589,14 @@ impl Errands {
             struck: None,
             striking: None,
             turned_down: BTreeMap::new(),
+            wanted_objective: None,
+            fellows: Fellows::new(),
         }
+    }
+
+    /// The objective whose end gives an item that the last step needs, once.
+    pub const fn take_wanted_objective(&mut self) -> Option<String> {
+        self.wanted_objective.take()
     }
 
     /// One report line for each node and recipe the bot turned down for its trade skill or tool.
@@ -983,8 +1051,9 @@ impl Errands {
             .ok_or_else(|| format!("{enemy} has no spawn place in the data"))
     }
 
-    /// The way into game mode `id`: through its door when the level has one, as a player walks up to
-    /// it, else from afar.
+    /// The way into game mode `id`: with its group of the fleet, when its team has more than
+    /// one player ([`Fellows::group`]); through its door when the level has one, as a player
+    /// walks up to it, else from afar.
     pub fn enter(&mut self, scene: &Scene<'_>, id: &str) -> Result<QuestNext, String> {
         let guide = Arc::clone(&self.guide);
         let mode = guide
@@ -993,12 +1062,16 @@ impl Errands {
         if mode.matched {
             return Err(format!("game mode {id} is entered through its queue"));
         }
+        let group_size = match self.fellows.group(scene, mode) {
+            Grouping::Go(size) => size,
+            Grouping::Gather(step) => return Ok(step.next),
+        };
         let Some(door) = &mode.door else {
             return if mode.remote_entry {
                 Ok(QuestNext::Enter {
                     mode: mode.id.clone(),
                     way_in: WayIn::Afar,
-                    group_size: ALONE,
+                    group_size,
                 })
             } else {
                 Err(format!("game mode {id} has no door in the level"))
@@ -1008,7 +1081,7 @@ impl Errands {
             return Ok(QuestNext::Enter {
                 mode: mode.id.clone(),
                 way_in: WayIn::Door,
-                group_size: ALONE,
+                group_size,
             });
         }
         let name = if mode.capacity == SOLO_CAPACITY {
@@ -1465,6 +1538,19 @@ impl Errands {
                 let next = camp::build(&guide, self, scene, &mut acted_ms);
                 self.camp_ms = acted_ms;
                 next
+            }
+            GuideSource::Quest { objective } => {
+                let guide = Arc::clone(&self.guide);
+                let here = guide
+                    .objective(objective)
+                    .or_else(|| guide.mission(objective).map(|mission| &mission.objective));
+                if here.is_none() {
+                    return Err(format!(
+                        "the end of objective {objective} gives it, which plays in another level"
+                    ));
+                }
+                self.wanted_objective = Some(objective.clone());
+                Ok(QuestNext::Stand)
             }
         }
     }
@@ -2056,6 +2142,7 @@ mod tests {
     use nw_messages::ItemRecord;
 
     use super::*;
+    use crate::pairs::ALONE;
 
     const ORE: &str = "OreT1";
     const ORE_INDEX: u32 = 11;
@@ -2069,6 +2156,43 @@ mod tests {
     const DOOR_PLACE: [f32; 3] = [-30.0, 0.0, 0.0];
     const TRIAL: &str = "QuestTrial";
     const FEE: u32 = 5;
+
+    /// Live 2026-12-31: in the tutorial a bot ran 80 minutes at a cliff short of an enemy place
+    /// on the wreck.
+    #[test]
+    fn a_round_place_the_bot_comes_no_nearer_to_is_left_for_the_others() {
+        const STUCK: [f32; 2] = [480.0, 235.0];
+        const WRECK: [f32; 2] = [484.3, 848.6];
+        const CAMP: [f32; 2] = [580.1, 383.2];
+        let places = [WRECK, CAMP];
+        let mut rounds = Rounds {
+            tried: vec![1],
+            ..Rounds::default()
+        };
+        assert_eq!(rounds.next(&places, KILL_ROUNDS, STUCK, 0), Some(WRECK));
+        let nearer = [STUCK[0], STUCK[1] + 10.0];
+        assert_eq!(
+            rounds.next(&places, KILL_ROUNDS, nearer, ROUND_STALL_MS - 1),
+            Some(WRECK),
+            "it came nearer: the watch starts again"
+        );
+        assert_eq!(
+            rounds.next(&places, KILL_ROUNDS, nearer, 2 * ROUND_STALL_MS - 2),
+            Some(WRECK)
+        );
+        assert_eq!(
+            rounds.next(&places, KILL_ROUNDS, nearer, 2 * ROUND_STALL_MS),
+            Some(CAMP),
+            "out of reach: the bot goes to the camp"
+        );
+        let in_order = RoundRule {
+            roam: false,
+            ..KILL_ROUNDS
+        };
+        let mut once = Rounds::default();
+        assert_eq!(once.next(&[WRECK], in_order, STUCK, 0), Some(WRECK));
+        assert_eq!(once.next(&[WRECK], in_order, STUCK, ROUND_STALL_MS), None);
+    }
 
     fn guide() -> Arc<QuestGuide> {
         let source = |id: &str, index, source| GuideItem {

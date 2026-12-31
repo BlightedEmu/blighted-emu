@@ -37,6 +37,7 @@ pub mod duet;
 pub mod dungeon;
 pub mod errand;
 pub mod events;
+pub mod fellows;
 pub mod fight;
 pub mod fish;
 pub mod flags;

@@ -38,7 +38,9 @@ pub const ARTIFACT_KIND: &str = "Artifact";
 /// The start of the lowercase `Type` of a faction's story (`FactionStory_Covenant`).
 const FACTION_STORY: &str = "factionstory_";
 /// The faction of a player that joined none.
-const NO_FACTION: u8 = 0;
+pub const NO_FACTION: u8 = 0;
+/// The `RequiredLevel` and `DifficultyLevel` of a quest that names no level.
+const NO_LEVEL: u32 = 0;
 
 /// The quests a bot put aside.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -99,21 +101,40 @@ impl Pick {
     }
 }
 
-/// The place, nearest to `here`, of the enemies of a quest a little under the own level.
+/// The place, nearest to `here`, of the enemies of a quest a little under the own level; with
+/// none in those levels, of a quest of the highest level under it that has enemies with a place.
+/// A quest's level is its `RequiredLevel`, else the level it is made for (`DifficultyLevel`): most
+/// quests of the first levels and of the main story name only the second.
 pub fn hunting_place(guide: &QuestGuide, world: &World, here: [f32; 2]) -> Option<[f32; 2]> {
     let level = world.level();
-    guide
+    let hunts: Vec<(u32, [f32; 2])> = guide
         .objectives
         .iter()
-        .filter(|objective| {
-            objective.required_level.is_some_and(|needed| {
-                needed <= level && needed.saturating_add(HUNT_LEVELS) >= level
-            })
+        .filter_map(|objective| Some((quest_level(objective)?, objective)))
+        .filter(|(made_for, _)| *made_for <= level)
+        .flat_map(|(made_for, objective)| {
+            objective
+                .tasks
+                .iter()
+                .filter(|task| matches!(task.kind, TaskKind::Kill { .. }))
+                .flat_map(|task| guide.places_of(task))
+                .map(move |place| (made_for, place))
         })
-        .flat_map(|objective| &objective.tasks)
-        .filter(|task| matches!(task.kind, TaskKind::Kill { .. }))
-        .flat_map(|task| guide.places_of(task))
+        .collect();
+    let highest = hunts.iter().map(|(made_for, _)| *made_for).max()?;
+    let lowest = level.saturating_sub(HUNT_LEVELS).min(highest);
+    hunts
+        .into_iter()
+        .filter(|(made_for, _)| *made_for >= lowest)
+        .map(|(_, place)| place)
         .min_by(|a, b| distance(here, *a).total_cmp(&distance(here, *b)))
+}
+
+/// The level of `objective`: its `RequiredLevel`, else the level it is made for; `None` when it
+/// names neither (a 0 names none).
+fn quest_level(objective: &GuideObjective) -> Option<u32> {
+    let named = |level: &Option<u32>| level.filter(|level| *level > NO_LEVEL);
+    named(&objective.required_level).or_else(|| named(&objective.difficulty))
 }
 
 /// Whether the own character may take `objective` from an NPC now.
@@ -326,6 +347,38 @@ mod tests {
         let place = |level| hunting_place(&guide, &World::with_progress(level, &[]), HERE);
         assert_eq!(place(1), Some([5.0, 0.0]));
         assert_eq!(place(10), Some([50.0, 0.0]));
+    }
+
+    #[test]
+    fn the_bot_hunts_by_the_level_a_quest_is_made_for_and_under_a_gap_of_levels() {
+        const MADE_FOR: u32 = 2;
+        const LATER: u32 = 20;
+        const OVER_THE_GAP: u32 = 40;
+        let kill = |required_level, difficulty, east| GuideObjective {
+            required_level,
+            difficulty,
+            tasks: vec![GuideTask {
+                kind: TaskKind::Kill {
+                    enemy: String::new(),
+                    bound: false,
+                },
+                places: vec![[east, 0.0]],
+                ..GuideTask::default()
+            }],
+            ..GuideObjective::default()
+        };
+        let guide = QuestGuide {
+            objectives: vec![
+                kill(None, Some(MADE_FOR), 5.0),
+                kill(Some(LATER), None, 50.0),
+                kill(None, None, 1.0),
+            ],
+            ..QuestGuide::default()
+        };
+        let place = |level| hunting_place(&guide, &World::with_progress(level, &[]), HERE);
+        assert_eq!(place(1), None, "a quest with no level is no hunt");
+        assert_eq!(place(MADE_FOR), Some([5.0, 0.0]));
+        assert_eq!(place(OVER_THE_GAP), Some([50.0, 0.0]));
     }
 
     #[test]

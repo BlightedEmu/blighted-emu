@@ -603,6 +603,13 @@ pub enum GuideSource {
     },
     /// Build the own camp near the task's places ([`QuestGuide::camps`]).
     Camp,
+    /// Finish objective `objective`: its end gives the item (its `ItemRewardName`, or the
+    /// `ItemReward` of its `SuccessGameEventId`; `99A_MSQ_11_ForgeStaff` gives the first azoth
+    /// staff after its cut scene). The objective can be one of another level.
+    Quest {
+        /// `ObjectiveID`.
+        objective: String,
+    },
 }
 
 /// The camp of one rank of the camping skill.
@@ -784,6 +791,12 @@ pub struct GuideMode {
     /// Its entrance in the level.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub door: Option<GuideObject>,
+    /// Where the mobs of its script spawn, east and north, m, when it runs in a private
+    /// instance of this level itself (the solo trials of the open world, `QuestApophis`, and
+    /// `DungeonEbonscale00`: `GameModeMapData` names `NewWorld_VitaeEterna`); empty for a mode of
+    /// a level of its own, whose guide has [`QuestGuide::enemies`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub enemies: Vec<[f32; 2]>,
 }
 
 /// One NPC of the level.
@@ -870,6 +883,11 @@ pub struct GuideTask {
     /// `POITag`, the territories of its `POITag` and `TerritoryID`, the NPC of a talk, and the
     /// spawns of a kill's enemy (at most 20).
     pub places: Vec<[f32; 2]>,
+    /// The places of [`Self::places`] whose height the data gives, east, north and up, m: the
+    /// `OverrideLocation` and the centres of the quest volumes. A step there counts only at that
+    /// height (`9401_Goto_Cave`: its volume is a cave under the rock above it).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub floors: Vec<[f32; 3]>,
     /// What the step can be done with, for a task that uses objects, wants items or counts a
     /// game event. For an item it holds the task's own quest drops; the item's other sources are
     /// [`QuestGuide::item_sources`].
@@ -1033,6 +1051,18 @@ pub enum TaskKind {
         /// `ObjectiveID`.
         objective: String,
     },
+    /// Solve the puzzle of the server script `script` (`TaskSlayerScript`): use each object of
+    /// the task's sources once, which the server's script counts; the server ends the task.
+    Script {
+        /// `ItemName`: the script.
+        script: String,
+    },
+    /// A task that the server ends at once and that sets the achievement `achievement`
+    /// (`TaskUnlockAchievement`): the objective that holds it is the one that gives it.
+    Unlock {
+        /// `ItemName`: the achievement.
+        achievement: String,
+    },
     /// A task the player does nothing for: the server ends it, or it is a limit of its
     /// neighbours (a timer, an achievement or item the quest gives or takes, a death that resets
     /// a step). `name` is its `Type`.
@@ -1128,6 +1158,7 @@ mod tests {
                         },
                         count: 3,
                         places: vec![[10.0, 20.0]],
+                        floors: Vec::new(),
                         sources: vec![GuideSource::Gather {
                             gatherable: "Quest_Bell".to_owned(),
                             tag: None,
@@ -1143,6 +1174,7 @@ mod tests {
                         },
                         count: 1,
                         places: Vec::new(),
+                        floors: Vec::new(),
                         sources: Vec::new(),
                         mode: None,
                         choices: Vec::new(),

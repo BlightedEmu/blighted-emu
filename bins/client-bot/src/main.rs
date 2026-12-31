@@ -227,6 +227,7 @@ fn fleet(config_path: &Path, bots: Option<usize>) -> Result<(), String> {
     let password = std::env::var(PASSWORD_ENV).map_err(|_| format!("{PASSWORD_ENV} is not set"))?;
     let settings = Arc::new(fleet_settings(&config, bots, password)?);
     let then = config.fleet.then()?;
+    let start = config.fleet.start()?;
     let kit = Kit::load(
         &config.recipes_dir,
         &config.captures_dir,
@@ -236,6 +237,7 @@ fn fleet(config_path: &Path, bots: Option<usize>) -> Result<(), String> {
     )?;
     let kit = kit
         .with_group_size(config.fleet.group_size)
+        .with_fleet(settings.bots)
         .with_tutorial_skip(config.fleet.skip_tutorial)
         .with_tour(config.fleet.tour)
         .with_dungeon_vote(config.fleet.dungeon_vote)
@@ -281,7 +283,9 @@ fn fleet(config_path: &Path, bots: Option<usize>) -> Result<(), String> {
             )?,
             None => kit,
         }
-        .with_start(config.fleet.start_at),
+        .with_start(start)
+        .with_open_quests(config.fleet.open_quests.clone())
+        .with_given_items(config.fleet.give_items.clone()),
     );
     nw_common::tls::install_crypto_provider();
     let http = config
@@ -405,6 +409,9 @@ fn print_run(
         println!("bot {seat} build: {build}");
     }
     for (seat, bot) in run.bots.iter().enumerate() {
+        if let Some(waited) = &bot.setup_waited {
+            println!("bot {seat} setup {waited}");
+        }
         if let Some(refused) = &bot.setup_refused {
             println!("bot {seat} setup refused: {refused}");
         }

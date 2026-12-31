@@ -93,6 +93,11 @@ impl Growth {
         self.achieved = Some((first, held));
     }
 
+    /// The own experience the server sent last; `None` before it sent any.
+    pub const fn experience(&self) -> Option<u32> {
+        self.experience
+    }
+
     /// Whether the status effect `key` (its place among the client's sorted effect ids) is on the
     /// character.
     pub fn has_effect(&self, key: u16) -> bool {

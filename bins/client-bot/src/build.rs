@@ -38,7 +38,7 @@ use nw_formats::player_builds::{
 use nw_messages::paperdoll::slot;
 
 use crate::rng::Rng;
-use crate::setup::SetupLine;
+use crate::setup::{Held, SetupLine};
 
 /// The owned nodes the last row of a tree needs above it (`masterynode.luac`).
 pub const FINAL_ROW_NODES: usize = 10;
@@ -192,16 +192,16 @@ impl Build {
     /// weapons, the shield and the armor, in that order.
     #[must_use]
     pub fn setup_lines(&self) -> Vec<SetupLine> {
-        let no_item = |text| SetupLine { text, item: None };
+        let no_item = |text| SetupLine { text, held: None };
         let level = no_item(format!("{LEVEL_COMMAND} {}", self.level));
         let ranks = self
             .weapons
             .iter()
             .map(|weapon| no_item(format!("{MASTERY_COMMAND} {} {}", weapon.pool, weapon.rank)));
-        let items = self.equips().into_iter().map(|(item, _)| SetupLine {
-            text: format!("{GIVE_COMMAND} {item} {GIVEN_QUANTITY}"),
-            item: self.item_indexes.get(item).copied(),
-        });
+        let items = self
+            .equips()
+            .into_iter()
+            .map(|(item, _)| give_line(item, self.item_indexes.get(item).copied()));
         std::iter::once(level).chain(ranks).chain(items).collect()
     }
 
@@ -451,6 +451,16 @@ impl<'a> Tree<'a> {
     }
 }
 
+/// The game master line that gives the bot one `item`, whose client item index is `index`
+/// (`None`: unknown, the line always goes out).
+#[must_use]
+pub fn give_line(item: &str, index: Option<u32>) -> SetupLine {
+    SetupLine {
+        text: format!("{GIVE_COMMAND} {item} {GIVEN_QUANTITY}"),
+        held: index.map(Held::Item),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
@@ -584,6 +594,19 @@ mod tests {
             .map(|node| &node.id)
             .collect();
         assert_eq!(abilities, weapon.slots.iter().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_given_item_is_one_give_line_with_its_index() {
+        const ARTIFACT: &str = "Artifact_Set1_HeavyHead";
+        const INDEX: u32 = 41;
+        assert_eq!(
+            give_line(ARTIFACT, Some(INDEX)),
+            SetupLine {
+                text: format!("!give {ARTIFACT} 1"),
+                held: Some(Held::Item(INDEX)),
+            }
+        );
     }
 
     #[test]
@@ -734,12 +757,12 @@ mod tests {
         let lines = build.setup_lines();
         let texts: Vec<&str> = lines.iter().map(|line| line.text.as_str()).collect();
         assert_eq!(texts, expected);
-        let give_items: Vec<Option<u32>> = build
+        let give_items: Vec<Option<Held>> = build
             .equips()
             .into_iter()
-            .map(|(item, _)| build.item_indexes.get(item).copied())
+            .map(|(item, _)| build.item_indexes.get(item).copied().map(Held::Item))
             .collect();
-        let line_items: Vec<Option<u32>> = lines.iter().map(|line| line.item).collect();
+        let line_items: Vec<Option<Held>> = lines.iter().map(|line| line.held).collect();
         assert_eq!(line_items[..3], [None; 3], "level and ranks give no item");
         assert_eq!(line_items[3..], give_items, "each give names its item");
     }

@@ -8,9 +8,14 @@ use std::f32::consts::{FRAC_PI_2, FRAC_PI_3};
 
 use crate::brain::{WALK_BREAK_MS, distance};
 use crate::dungeon::unstuck_allowed;
+use crate::hang::RUN_ROOM_M;
 
-/// A walking bot that came no farther than this in [`DETOUR_AFTER_MS`] is blocked, m.
-pub const DETOUR_MOVE_M: f32 = 1.0;
+/// A walking bot that came no farther than this in [`DETOUR_AFTER_MS`] is blocked, m: the room in
+/// which the hang watch ([`crate::hang`]) sees a body that runs and hops at one place, so the
+/// detours and the unstuck after them come before that watch stops the bot (live 2026-12-31
+/// 07:58:20 to 07:58:57 UTC: a bot hopped to and fro 1 to 2 m in a hollow, no detour began, and
+/// the watch stopped it after 30 s).
+pub const DETOUR_MOVE_M: f32 = RUN_ROOM_M;
 /// How long a walking bot may come no farther than [`DETOUR_MOVE_M`] before it turns off, ms.
 pub const DETOUR_AFTER_MS: u64 = 3_000;
 /// How long a bot walks off its goal on one detour, ms.
@@ -23,6 +28,11 @@ pub const DETOUR_TURNS: [f32; 4] = [FRAC_PI_3, -FRAC_PI_3, FRAC_PI_2, -FRAC_PI_2
 pub const DETOUR_FREE_M: f32 = 10.0;
 /// Detours in a row with no progress at the goal before the bot asks for the unstuck.
 pub const DETOURS_BEFORE_UNSTUCK: u32 = 4;
+/// A walk that paused this long is a new walk, and the detours of the one before it do not count,
+/// ms (our choice: longer than a way search, shorter than a fight; live 2026-12-31 07:56:49 UTC:
+/// three detours of a walk two minutes before, and one new one, sent a bot to the unstuck 5 s
+/// after it was blocked).
+pub const DETOUR_FORGET_MS: u64 = 10_000;
 
 /// The detour watch of one bot's open-world walk.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -48,13 +58,18 @@ pub struct Detour {
 impl Detour {
     /// The turn off the goal to hold at `here` at `now_ms`, radians (0: face the goal).
     pub fn turn(&mut self, here: [f32; 2], now_ms: u64) -> f32 {
-        if self
+        let paused_ms = self
             .stepped_ms
-            .is_some_and(|stepped_ms| now_ms.saturating_sub(stepped_ms) > WALK_BREAK_MS)
-        {
+            .map_or(0, |stepped_ms| now_ms.saturating_sub(stepped_ms));
+        if paused_ms > WALK_BREAK_MS {
             self.anchor = None;
             self.turn = None;
             self.hop = false;
+        }
+        if paused_ms > DETOUR_FORGET_MS {
+            self.failed = 0;
+            self.next = 0;
+            self.blocked = None;
         }
         self.stepped_ms = Some(now_ms);
         if let Some((turn, until_ms)) = self.turn {
@@ -123,6 +138,7 @@ impl Detour {
 mod tests {
     use super::*;
     use crate::dungeon::UNSTUCK_PAUSE_MS;
+    use crate::hang::HOP_HANG_MS;
 
     /// A frame time that divides the watch and the detour times.
     const FRAME_MS: u64 = 50;
@@ -184,6 +200,54 @@ mod tests {
         assert_eq!(detour.turn(farther, back_ms + FRAME_MS), 0.0);
         assert_eq!(detour.failed, 0, "it came on toward the goal");
         assert_eq!(detour.next, 0, "the next detour starts at the first turn");
+    }
+
+    /// Live 2026-12-31: three detours, a fight of two minutes, then a new walk that was blocked.
+    #[test]
+    fn a_walk_after_a_long_pause_does_not_count_the_detours_before_it() {
+        let mut detour = Detour::default();
+        let mut now_ms = 0;
+        for _ in 1..DETOURS_BEFORE_UNSTUCK {
+            stand(
+                &mut detour,
+                AT,
+                now_ms,
+                now_ms + DETOUR_AFTER_MS + DETOUR_MS,
+            );
+            now_ms += DETOUR_AFTER_MS + DETOUR_MS + FRAME_MS;
+        }
+        assert_eq!(detour.failed, DETOURS_BEFORE_UNSTUCK - 1);
+        now_ms += DETOUR_FORGET_MS + FRAME_MS;
+        stand(&mut detour, AT, now_ms, now_ms + DETOUR_AFTER_MS);
+        assert_eq!(detour.failed, 1, "the new walk turned off once");
+        assert!(!detour.asks_unstuck(now_ms + DETOUR_AFTER_MS));
+    }
+
+    /// Live 2026-12-31 07:58: a bot hopped to and fro in a hollow, 1 to 2 m each way.
+    #[test]
+    fn a_bot_that_hops_to_and_fro_at_one_place_turns_off_and_asks_unstuck() {
+        const HOP_M: f32 = 1.5;
+        let mut detour = Detour::default();
+        let mut asked_ms = None;
+        for (frame, now_ms) in
+            (0..4 * DETOURS_BEFORE_UNSTUCK as u64 * (DETOUR_AFTER_MS + DETOUR_MS))
+                .step_by(usize::try_from(FRAME_MS).expect("small"))
+                .enumerate()
+        {
+            let at = if frame % 2 == 0 {
+                AT
+            } else {
+                [AT[0] + HOP_M, AT[1]]
+            };
+            detour.turn(at, now_ms);
+            if asked_ms.is_none() && detour.asks_unstuck(now_ms) {
+                asked_ms = Some(now_ms);
+            }
+        }
+        assert!(
+            asked_ms.is_some_and(|asked_ms| asked_ms < HOP_HANG_MS),
+            "before the hang watch stops it: {asked_ms:?}"
+        );
     }
 
     #[test]
