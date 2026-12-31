@@ -571,6 +571,30 @@ impl SpellArea {
             }
     }
 
+    /// Whether its effects on friends can go to `player`, when the player `caster` cast it. One
+    /// that spares its caster ([`SpellRow::ignores_self`]) never gives them to the caster. A
+    /// siphon ([`SpellRow::siphon`]) that hangs on its caster or on a friend gives them to its
+    /// caster and that friend only.
+    ///
+    /// Observed (retail status effect maps, 15 ledgers with
+    /// `Spell_Flail_DefensiveStrike_ConnectChain`, its tertiary `Spell_Flail_DefensiveStrike_Ally`
+    /// a siphon with `IgnoreSelf`): an own player that an Ally hung on took a change of the
+    /// Ally's `Status_Flail_DefensiveStrike_Upgrade_Absorption` after 72 of 72 casts; one that
+    /// stood 0.7 to 5.9 m from the Allies on others and on the caster, with none on itself, took
+    /// none after 22 of 22; 5 own casts with the Ally on the caster gave the caster none.
+    /// Unknown: a siphon held by a mob or by the level (the tethers), which stays as it was.
+    fn gives_friend(&self, player: Entity, caster: Entity) -> bool {
+        if self.spell.ignores_self && player == caster {
+            return false;
+        }
+        !self.spell.siphon
+            || match self.holder {
+                AreaHolder::Caster => player == caster,
+                AreaHolder::Friend(bits) => player == caster || player.to_bits() == bits,
+                AreaHolder::Target(_) | AreaHolder::Level => true,
+            }
+    }
+
     /// The area of an inner spell that the spell `parent` casts.
     pub(super) fn cast_by(self, parent: &SpellRow) -> Self {
         Self {
@@ -1849,7 +1873,7 @@ impl SimWorld {
             }
         }
         if !effects.is_empty() && FRIEND_TARGETS.contains(&targets.as_str()) {
-            let inside = if targets == SELF_TARGET {
+            let mut inside = if targets == SELF_TARGET {
                 vec![caster]
             } else {
                 let reach_m = area.spell.ahead_box.map_or(radius, |shape| {
@@ -1866,6 +1890,7 @@ impl SimWorld {
                 }
                 inside
             };
+            inside.retain(|player| area.gives_friend(*player, caster));
             let cast = self.cast_of(area.spell.damage_row.as_deref(), area.starts_ms);
             for player in &inside {
                 let held = area.players_in.contains(player);
@@ -2210,7 +2235,10 @@ pub(super) mod tests {
             tertiary: None,
             slice_lasting_ms: None,
             attach_to_owner: false,
+            aim_spawn: None,
+            chains: false,
             siphon: false,
+            ignores_self: false,
             blasts: Vec::new(),
             ahead_box: None,
             slice_life_ms: None,

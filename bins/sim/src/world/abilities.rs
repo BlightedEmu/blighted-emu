@@ -21,7 +21,7 @@ use nw_content::attribute_bonuses::AbilityStats;
 use nw_content::character_points::FOCUS;
 use nw_content::combat::CombatData;
 use nw_content::passive_abilities::Trigger;
-use nw_content::player_abilities::{SpellProjectile, SpellRow};
+use nw_content::player_abilities::{AimSpawn, SpellProjectile, SpellRow};
 use nw_content::player_items::ComboRule;
 use nw_content::shot_entities::ShotSource;
 use nw_content::status_effects::{RowKey, StatusEffectRules};
@@ -1046,9 +1046,9 @@ impl SimWorld {
         self.effect_flights_due(now_ms);
         self.tick_spell_areas(now_ms)
     }
-    /// Casts `spell` of ability action `action` for player `entity` at `now_ms`: a spell with a
-    /// projectile flies ([`SimWorld::fire_ability_spell`]), any other opens its area at once
-    /// ([`SimWorld::ability_spell_area`]).
+    /// Casts `spell` of ability action `action` for player `entity` at `now_ms`, as `kind` aims
+    /// it: a spell with a projectile flies ([`SimWorld::fire_ability_spell`]), any other opens its
+    /// area at once ([`SimWorld::ability_spell_area`]).
     pub(super) fn cast_ability_spell(
         &mut self,
         entity: Entity,
@@ -1072,7 +1072,7 @@ impl SimWorld {
             Some(projectile) => self.fire_ability_spell(&caster, spell, projectile, now_ms),
             None if self.place_pylon(&caster, spell, now_ms) => Vec::new(),
             None => {
-                self.ability_spell_area(&caster, action, spell, now_ms);
+                self.ability_spell_area(&caster, (action, kind), spell, now_ms);
                 Vec::new()
             }
         }
@@ -1355,16 +1355,38 @@ impl SimWorld {
         })
     }
 
-    /// Opens the area `spell` of `caster` at `now_ms` where the caster aims ([`aimed_point`]), or
-    /// as far ahead of its feet as its box says ([`nw_content::player_abilities::AheadBox`])
-    /// ([`super::spell_areas`]), and its secondary and tertiary spells' areas at the same place,
-    /// within its own area ([`SpellRow::inner_spells`]). Observed in
-    /// the data: the Slam upgrade `Spell_Flail_Slam_AOE_Upgrade` holds no status effect, and its
-    /// damage over time is its secondary `Spell_Flail_Slam_AOE_DoT`'s `Status_Flail_HexDoT`
-    /// (live 2026-11-12: without it the upgraded Slam left no damage over time). Inferred: an
-    /// area that flies nowhere opens its secondary where it opens itself, as a projectile's
-    /// opens where the projectile ends.
-    fn ability_spell_area(&mut self, caster: &Caster, action: &str, spell: &SpellRow, now_ms: u64) {
+    /// Opens the area `spell` of `caster` at `now_ms` ([`super::spell_areas`]), and its secondary
+    /// and tertiary spells' areas at the same place, within its own area
+    /// ([`SpellRow::inner_spells`]). A spell the client's cast turns from its caster's forward
+    /// ([`AimSpawn::Turned`]) opens there ([`turned_spawn`]), whatever place its script found.
+    /// Else it opens as far ahead of the caster's feet as its box says
+    /// ([`nw_content::player_abilities::AheadBox`]); where the caster aims ([`aimed_point`]) when
+    /// the cast of `action` (`kind`) is at the place its script found ([`CastKind::Raycast`]) or
+    /// the client puts the spell where its weapon aims ([`AimSpawn::WeaponAim`]); else at the
+    /// caster's feet.
+    ///
+    /// Observed (client code): the cast (`FUN_14679ee80`) starts any other spell at its owner's
+    /// transform, and the script asks for a place (`FUN_14488ea20`) only for the spells that have
+    /// one (Rain of Arrows, Pillar of Fire, Fire Storm, Sacred Ground, Light's Embrace, Divine
+    /// Embrace, Ice Storm and the sandworm rune). Retail (1,223 ledgers, own casts): Null Chamber
+    /// (`VoidGauntlet_NullChamber_AoE_BonusStamina`) opened at its caster's feet in 144 of 144
+    /// casts, also with the aim point 14.7 m away (ledger `20261002-184508-050`, 8289.408 s);
+    /// Clear Out's `WarHammer_Spell_ClearOut_Fortify` in 91 of 92; Ice Storm opened away from its
+    /// caster after a passed place in 25 of 25.
+    ///
+    /// Observed in the data: the Slam upgrade `Spell_Flail_Slam_AOE_Upgrade` holds no status
+    /// effect, and its damage over time is its secondary `Spell_Flail_Slam_AOE_DoT`'s
+    /// `Status_Flail_HexDoT` (live 2026-11-12: without it the upgraded Slam left no damage over
+    /// time). Inferred: an area that flies nowhere opens its secondary where it opens itself, as a
+    /// projectile's opens where the projectile ends. A chain's tertiary opens there too, on its
+    /// caster, and on each friend in the chain's reach ([`SpellRow::chains`]).
+    fn ability_spell_area(
+        &mut self,
+        caster: &Caster,
+        (action, kind): (&str, CastKind),
+        spell: &SpellRow,
+        now_ms: u64,
+    ) {
         let reach_m = spell.cast_distance_m.unwrap_or_default().max(0.0);
         // Self-cast Life Staff spells (`*_SelfCast`, `*_SelfLoop`, `*_Self*` in
         // `player-abilities.json`: `Spell_LifeStaff_LightsEmbrace_Self`,
@@ -1381,7 +1403,9 @@ impl SimWorld {
         let single_friend_heal = spell.target_types.as_deref() == Some("Friend")
             && spell.radius_m.is_some_and(|radius| radius <= 1.0)
             && reach_m > 0.0;
-        let at = if let Some(shape) = spell.ahead_box {
+        let at = if let Some(AimSpawn::Turned { way }) = spell.aim_spawn {
+            turned_spawn(&*self.ground, caster, way, reach_m)
+        } else if let Some(shape) = spell.ahead_box {
             ahead_of(caster.from, caster.yaw(), shape.ahead_m)
         } else if self_cast {
             caster.from
@@ -1410,16 +1434,40 @@ impl SimWorld {
                     })
                     .unwrap_or(caster.from)
             })
-        } else {
+        } else if spell.aim_spawn == Some(AimSpawn::WeaponAim) || kind == CastKind::Raycast {
             aimed_point(&*self.ground, caster, reach_m, now_ms)
+        } else {
+            caster.from
         };
         let heal_base = self.spell_heal_base(caster.entity);
         self.open_spell_area(SpellArea::new(caster, spell, at, now_ms, heal_base));
+        let linked = spell.tertiary.as_deref().filter(|_| spell.chains);
+        let links = linked.map_or_else(Vec::new, |_| self.chain_links(caster, spell));
         for inner in spell.inner_spells() {
             self.open_spell_area(
                 SpellArea::new(caster, &inner, at, now_ms, heal_base).cast_by(spell),
             );
+            if linked.is_some_and(|tertiary| tertiary.id == inner.id) {
+                for &(bits, place) in &links {
+                    self.open_spell_area(
+                        SpellArea::new(caster, &inner, place, now_ms, heal_base)
+                            .cast_by(spell)
+                            .held_by(AreaHolder::Friend(bits)),
+                    );
+                }
+            }
         }
+    }
+
+    /// The living friends of `caster` (by entity bits) within the `Radius` of its chain `spell`
+    /// ([`SpellRow::chains`]), and their places: each takes the chain's tertiary.
+    fn chain_links(&mut self, caster: &Caster, spell: &SpellRow) -> Vec<(u64, Position)> {
+        let reach_m = spell.radius_m.unwrap_or_default();
+        self.friend_places(caster.entity)
+            .into_iter()
+            .filter(|(_, place, _)| place.horizontal_distance(caster.from) <= reach_m)
+            .map(|(bits, place, _)| (bits, place))
+            .collect()
     }
 
     /// The base of the `HealthModifierDamageBased` heals of the spell effects of player
@@ -1794,6 +1842,29 @@ fn aimed_point(ground: &dyn Ground, caster: &Caster, reach_m: f32, now_ms: u64) 
     at
 }
 
+/// The height over its caster's place from which the client's cast hands a turned spawn's line
+/// to the server, m (`FUN_14679ee80`, `0x148081a20`; [`AimSpawn::Turned`]).
+const TURNED_SPAWN_RAY_HEIGHT_M: f32 = 1.7;
+
+/// Where a spell of the turned spawn `way` and reach `reach_m` that `caster` casts opens
+/// ([`AimSpawn::Turned`]): `reach_m` from the caster along `way` turned by the caster's yaw,
+/// on the floor under the end of the client's line. The caster's look stands in for its
+/// transform: the 22 retail Ice Showers turned from the look's yaw by their own angle within
+/// 4 degrees. Inferred: the server's slot (empty in the client) puts the spell on the floor
+/// under the line's end; a ground with no data there keeps the caster's height.
+fn turned_spawn(ground: &dyn Ground, caster: &Caster, way: [f32; 3], reach_m: f32) -> Position {
+    let (sin, cos) = caster.yaw().sin_cos();
+    let [right, forward, _] = way;
+    let x = caster.from.x + (right * cos - forward * sin) * reach_m;
+    let y = caster.from.y + (right * sin + forward * cos) * reach_m;
+    let ray_z = caster.from.z + TURNED_SPAWN_RAY_HEIGHT_M;
+    Position {
+        x,
+        y,
+        z: ground.floor_at(x, y, ray_z).unwrap_or(caster.from.z),
+    }
+}
+
 /// The point `distance_m` ahead of `from` along `yaw`, at its height.
 pub(super) fn ahead_of(from: Position, yaw: f32, distance_m: f32) -> Position {
     Position {
@@ -1828,6 +1899,7 @@ mod tests {
     use nw_content::player_attacks::{Bounce, Flight};
     use nw_content::status_effects::{EffectSourceRow, StatusEffectSource};
     use nw_sim_core::Motion;
+    use nw_world::records::VitalsSpawn;
 
     use super::*;
     use crate::combat::test_support::TEST_SWORD_DAMAGE;
@@ -2027,6 +2099,8 @@ mod tests {
     const COST: f32 = 16.0;
     /// Yaw toward -x.
     const FACING_WEST: f32 = std::f32::consts::FRAC_PI_2;
+    /// The way of a type 9 spell with no turn: its caster's forward ([`AimSpawn::Turned`]).
+    const FORWARD: [f32; 3] = [0.0, 1.0, 0.0];
     const MOB_X: f32 = CELL_M / 2.0;
     const CASTER_X: f32 = MOB_X + 10.0;
     /// A row of the test combat data.
@@ -2071,7 +2145,10 @@ mod tests {
             tertiary: None,
             slice_lasting_ms: None,
             attach_to_owner: false,
+            aim_spawn: None,
+            chains: false,
             siphon: false,
+            ignores_self: false,
             blasts: Vec::new(),
             ahead_box: None,
             slice_life_ms: None,
@@ -2091,7 +2168,9 @@ mod tests {
     }
 
     /// An area spell with a secondary spell opens both where it aims: the upgraded Slam's damage
-    /// over time is its secondary's effect.
+    /// over time is its secondary's effect. The Slam (`Spell_Flail_Slam_AOE_Upgrade`, client data
+    /// `CastingTypes` `NoTargetSpawnFromRaycast`, no turn) opens its `CastDistance` ahead of its
+    /// caster by itself ([`AimSpawn::Turned`]).
     #[test]
     fn an_area_spell_opens_its_secondary_spell_with_it() {
         let (mut world, caster) = spell_fight(&[MOB_X]);
@@ -2105,6 +2184,7 @@ mod tests {
         let slam = SpellRow {
             radius_m: Some(SPLASH_M),
             cast_distance_m: Some(CASTER_X - MOB_X),
+            aim_spawn: Some(AimSpawn::Turned { way: FORWARD }),
             secondary: Some(Box::new(hex)),
             ..spell()
         };
@@ -2114,16 +2194,78 @@ mod tests {
         assert!(holds_effect(held, &world.content.status_effects, GROUND));
     }
 
+    /// The first wall of an Ice Shower (`IceMagic_Spell_Shower1_Long_Rend`, client data:
+    /// `NoTargetSpawnFromRaycast`, `CastDistance` 2.8, `CharRelRotOffsetZ` 60, `Radius` 0.5)
+    /// opens 2.8 m from its caster, turned 60 degrees left of its look, also when its script
+    /// found a place (the client's cast takes its own way for type 9, `FUN_14679ee80`). Retail:
+    /// 5 own casts, 2.80 m and 60.1 degrees (medians, places of 1,223 ledgers). Before, it
+    /// opened where the look met the floor ahead.
+    #[test]
+    fn an_ice_shower_wall_opens_turned_from_its_caster_s_look() {
+        const WALL_REACH_M: f32 = 2.8;
+        const WALL_RADIUS_M: f32 = 0.5;
+        const WALL_TURN_DEG: f32 = 60.0;
+        let [_, line_y, line_z] = test_spawn(CASTER_X).position;
+        let (sin, cos) = (FACING_WEST + WALL_TURN_DEG.to_radians()).sin_cos();
+        let turned = VitalsSpawn {
+            position: [
+                CASTER_X - sin * WALL_REACH_M,
+                line_y + cos * WALL_REACH_M,
+                line_z,
+            ],
+            ..test_spawn(CASTER_X)
+        };
+        let ahead = test_spawn(CASTER_X - WALL_REACH_M);
+        let (mut world, caster) = spell_fight_among(vec![turned, ahead]);
+        let from = world
+            .world
+            .get::<Body>(caster)
+            .expect("body")
+            .motion
+            .position();
+        assert_eq!(
+            (from.y, from.z),
+            (line_y, line_z),
+            "the caster stands on the mobs' line"
+        );
+        with_ground_effect(&mut world);
+        let (way_sin, way_cos) = WALL_TURN_DEG.to_radians().sin_cos();
+        let wall = SpellRow {
+            radius_m: Some(WALL_RADIUS_M),
+            cast_distance_m: Some(WALL_REACH_M),
+            aim_spawn: Some(AimSpawn::Turned {
+                way: [-way_sin, way_cos, 0.0],
+            }),
+            damage_row: None,
+            status_effects: vec![GROUND.to_owned()],
+            ..spell()
+        };
+        world.cast_ability_spell(caster, "Test", &wall, CastKind::Raycast, NOW);
+        world.tick_spell_areas(NOW);
+        let rules = &world.content.status_effects;
+        let holds = |mob: u32| {
+            world
+                .mob_effects
+                .get(&mob_entity(mob))
+                .is_some_and(|held| holds_effect(held, rules, GROUND))
+        };
+        assert!(holds(0), "the mob 60 degrees left of the look");
+        assert!(!holds(1), "the mob straight ahead");
+    }
+
     /// Oblivion (`VoidGauntlet_NullChamber_AoE`, client data): an area whose slice keeps it
     /// opens its secondary and its tertiary in its own area, with its radius, for as long as it
     /// lasts. Before, the damage over time took a point and one pass, and the empower never
-    /// opened.
+    /// opened. It opens at its caster's feet
+    /// ([`oblivion_opens_at_its_caster_s_feet_and_stays_there`]).
     #[test]
     fn an_area_opens_its_inner_spells_in_its_own_area_for_its_whole_life() {
-        /// Off the aim, past a point's reach and inside the area.
-        const OFF_AIM_M: f32 = 2.5;
+        /// Ahead of the caster's feet, within a point's reach.
+        const NEAR_M: f32 = 0.5;
+        /// Behind the caster's feet, past a point's reach and inside the area.
+        const OFF_FEET_M: f32 = 2.5;
         const LASTING_MS: u64 = 6_000;
-        let (mut world, caster) = spell_fight(&[MOB_X, MOB_X + OFF_AIM_M]);
+        let (mut world, caster) = spell_fight(&[CASTER_X - NEAR_M, CASTER_X + OFF_FEET_M]);
         with_ground_effect(&mut world);
         let inner = |id: &str, targets: &str| SpellRow {
             id: id.to_owned(),
@@ -2160,6 +2302,161 @@ mod tests {
         assert_eq!(world.spell_areas.len(), 3, "open through its life");
         world.tick_spell_areas(NOW + LASTING_MS);
         assert!(world.spell_areas.is_empty(), "closed at its end");
+    }
+
+    /// Retail (ledger `20261002-184508-050`): each of 69 casts of
+    /// `VoidGauntlet_NullChamber_AoE_BonusStamina` opened 0.01 m or less from its caster's feet,
+    /// also at 8289.408 s with the aim point 14.67 m away; 144 of 144 own casts in 20 ledgers. Its
+    /// script asks for no place, and the client's cast starts it at its owner (`FUN_14679ee80`).
+    /// It does not go with its caster (no `AttachToOwner`). Before, it opened at the aim, as far
+    /// as its `CastDistance` of 20 m.
+    #[test]
+    fn oblivion_opens_at_its_caster_s_feet_and_stays_there() {
+        /// `Radius` and `CastDistance` of the retail row.
+        const CHAMBER_RADIUS_M: f32 = 5.0;
+        const CHAMBER_REACH_M: f32 = 20.0;
+        /// Ahead of the caster's feet, within the area.
+        const NEAR_M: f32 = 1.0;
+        /// Where the caster walks to, and a friend stands: past the area.
+        const WALKED_M: f32 = 8.0;
+        const FRIEND: u64 = 2;
+        // The second mob stands where the look of the caster meets its reach: the old place.
+        let (mut world, caster) = spell_fight(&[CASTER_X - NEAR_M, CASTER_X - CHAMBER_REACH_M]);
+        with_ground_effect(&mut world);
+        join(&mut world, FRIEND, CASTER_X + WALKED_M);
+        let oblivion = SpellRow {
+            id: "VoidGauntlet_NullChamber_AoE_BonusStamina".to_owned(),
+            radius_m: Some(CHAMBER_RADIUS_M),
+            cast_distance_m: Some(CHAMBER_REACH_M),
+            target_types: Some("All".to_owned()),
+            status_effects: vec![GROUND.to_owned()],
+            ..spell()
+        };
+        world.cast_ability_spell(caster, "Test", &oblivion, CastKind::Plain, NOW);
+        world.tick_spell_areas(NOW);
+        {
+            let limits = world.settings.limits;
+            let mut body = world.world.get_mut::<Body>(caster).expect("body");
+            let from = body.motion.position();
+            let walked = Position {
+                x: from.x + WALKED_M,
+                ..from
+            };
+            body.motion = Motion::new(walked, NOW, &limits);
+        }
+        world.tick_spell_areas(NOW + TICK_MS);
+        let rules = &world.content.status_effects;
+        let holds = |mob: u32| {
+            world
+                .mob_effects
+                .get(&mob_entity(mob))
+                .is_some_and(|held| holds_effect(held, rules, GROUND))
+        };
+        assert!(holds(0), "the mob at the caster's feet");
+        assert!(!holds(1), "the mob at the end of its reach");
+        assert!(
+            !holds_ground(&mut world, FRIEND),
+            "the friend where the caster walked to"
+        );
+    }
+
+    /// Defensive Strike's chain (`Spell_Flail_DefensiveStrike_ConnectChain`, client data:
+    /// `Chain`, `Radius` 6, tertiary `Spell_Flail_DefensiveStrike_Ally` for friends) puts its
+    /// tertiary on each friend in its reach, at that friend's place. Retail: 629 of its tertiaries
+    /// hung on others at their places, 181 on the caster (183 casts). The tertiary here reaches
+    /// 1 m, so only its own place counts. Before, it opened at the caster's feet only.
+    #[test]
+    fn a_chain_puts_its_tertiary_on_each_friend_in_its_reach() {
+        const CHAIN_REACH_M: f32 = 6.0;
+        const ALLY_REACH_M: f32 = 1.0;
+        /// Inside the chain's reach.
+        const NEAR_FRIEND_M: f32 = 5.0;
+        /// Past the chain's reach.
+        const FAR_FRIEND_M: f32 = 9.0;
+        const NEAR_FRIEND: u64 = 2;
+        const FAR_FRIEND: u64 = 3;
+        let (mut world, caster) = spell_fight(&[]);
+        with_ground_effect(&mut world);
+        join(&mut world, NEAR_FRIEND, CASTER_X + NEAR_FRIEND_M);
+        join(&mut world, FAR_FRIEND, CASTER_X + FAR_FRIEND_M);
+        let ally = SpellRow {
+            id: "Spell_Flail_DefensiveStrike_Ally".to_owned(),
+            radius_m: Some(ALLY_REACH_M),
+            damage_row: None,
+            status_effects: vec![GROUND.to_owned()],
+            target_types: Some("Friend".to_owned()),
+            ..spell()
+        };
+        let chain = SpellRow {
+            id: "Spell_Flail_DefensiveStrike_ConnectChain".to_owned(),
+            radius_m: Some(CHAIN_REACH_M),
+            damage_row: None,
+            target_types: Some("All".to_owned()),
+            chains: true,
+            tertiary: Some(Box::new(ally)),
+            ..spell()
+        };
+        world.cast_ability_spell(caster, "Test", &chain, CastKind::Plain, NOW);
+        world.tick_spell_areas(NOW);
+        assert!(holds_ground(&mut world, NEAR_FRIEND), "the friend in reach");
+        assert!(
+            !holds_ground(&mut world, FAR_FRIEND),
+            "the friend past the reach"
+        );
+    }
+
+    /// Defensive Strike's Ally (`Spell_Flail_DefensiveStrike_Ally`, client data: `Siphon`,
+    /// `IgnoreSelf`, `Radius` 6, `Friend`) gives its effects to the friend it hangs on only.
+    /// Retail (status effect maps of 15 ledgers): an own player that an Ally hung on took its
+    /// effect after 72 of 72 casts, one 0.7 to 5.9 m from the Allies on others took none after
+    /// 22 of 22, and the caster took none in 5 own casts. Before, each Ally gave its effects to
+    /// every friend within 6 m of it, its caster too.
+    #[test]
+    fn a_defensive_strike_ally_gives_its_effects_to_the_friend_it_hangs_on_only() {
+        const CHAIN_REACH_M: f32 = 6.0;
+        const ALLY_REACH_M: f32 = 6.0;
+        /// Inside the chain's reach: an Ally hangs on it.
+        const LINKED_FRIEND_M: f32 = 5.0;
+        /// Past the chain's reach, 2 m from the Ally on the linked friend.
+        const NEAR_FRIEND_M: f32 = 7.0;
+        const CASTER: u64 = 1;
+        const LINKED_FRIEND: u64 = 2;
+        const NEAR_FRIEND: u64 = 3;
+        let (mut world, caster) = spell_fight(&[]);
+        with_ground_effect(&mut world);
+        join(&mut world, LINKED_FRIEND, CASTER_X + LINKED_FRIEND_M);
+        join(&mut world, NEAR_FRIEND, CASTER_X + NEAR_FRIEND_M);
+        let ally = SpellRow {
+            id: "Spell_Flail_DefensiveStrike_Ally".to_owned(),
+            radius_m: Some(ALLY_REACH_M),
+            damage_row: None,
+            status_effects: vec![GROUND.to_owned()],
+            target_types: Some("Friend".to_owned()),
+            siphon: true,
+            ignores_self: true,
+            ..spell()
+        };
+        let chain = SpellRow {
+            id: "Spell_Flail_DefensiveStrike_ConnectChain".to_owned(),
+            radius_m: Some(CHAIN_REACH_M),
+            damage_row: None,
+            target_types: Some("All".to_owned()),
+            chains: true,
+            siphon: true,
+            tertiary: Some(Box::new(ally)),
+            ..spell()
+        };
+        world.cast_ability_spell(caster, "Test", &chain, CastKind::Plain, NOW);
+        world.tick_spell_areas(NOW);
+        assert!(
+            holds_ground(&mut world, LINKED_FRIEND),
+            "the friend the Ally hangs on"
+        );
+        assert!(
+            !holds_ground(&mut world, NEAR_FRIEND),
+            "the friend near another's Ally"
+        );
+        assert!(!holds_ground(&mut world, CASTER), "the caster");
     }
 
     /// Retail (`20261010-110909-222`, two walls): the haste of an Ice Shower (`BaseDuration` -1)
@@ -2296,7 +2593,12 @@ mod tests {
     /// A world with mobs at `xs` (the test spawns' line) and player 1 at [`CASTER_X`] looking
     /// west at them, after a tick that wakes them.
     fn spell_fight(xs: &[f32]) -> (SimWorld, Entity) {
-        let mut world = world_with_spawns(xs.iter().map(|x| test_spawn(*x)).collect());
+        spell_fight_among(xs.iter().map(|x| test_spawn(*x)).collect())
+    }
+
+    /// [`spell_fight`] with the mobs `spawns`.
+    fn spell_fight_among(spawns: Vec<VitalsSpawn>) -> (SimWorld, Entity) {
+        let mut world = world_with_spawns(spawns);
         world.set_table(&table(&["sim-a", "sim-b"])).expect("table");
         join(&mut world, 1, CASTER_X);
         let entity = world.player_by_number(1).expect("player");

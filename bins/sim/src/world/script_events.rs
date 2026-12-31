@@ -66,6 +66,9 @@ pub(super) struct ScriptBatch {
     pub(super) started: Option<Vec<(u8, u32)>>,
     /// The events, in order.
     pub(super) events: Vec<StepEvent>,
+    /// The spells of its casts that start at the place their script found
+    /// ([`super::spell_place::ToldSpellPlace::cast`]), in order.
+    pub(super) casts_at_place: Vec<u32>,
 }
 
 /// The layers a record's events can come from: those it left (`after`), then those it ended or
@@ -304,13 +307,12 @@ impl SimWorld {
                         .iter()
                         .find_map(|layer| played(slayer, layer))
                         .map_or("", |sequence| sequence.fragment);
-                    results.extend(self.cast_ability_spell(
-                        entity,
-                        action,
-                        row,
-                        CastKind::Plain,
-                        now_ms,
-                    ));
+                    let kind = if batch.casts_at_place.contains(spell) {
+                        CastKind::Raycast
+                    } else {
+                        CastKind::Plain
+                    };
+                    results.extend(self.cast_ability_spell(entity, action, row, kind, now_ms));
                 }
                 StepAction::CastGoesOn(spell, seconds) => {
                     if let Some(channel_s) = data.script_channel_s(*spell) {
@@ -836,6 +838,7 @@ mod tests {
                 playing: Vec::new(),
                 started: None,
                 events: vec![StepEvent { step: None, action }],
+                casts_at_place: Vec::new(),
             };
             world.land_script_batch(&batch, NOW);
             let player = world.world.get::<Player>(entity).expect("player");
@@ -875,6 +878,7 @@ mod tests {
                 playing: Vec::new(),
                 started: None,
                 events: vec![StepEvent { step: None, action }],
+                casts_at_place: Vec::new(),
             };
             let died = |world: &SimWorld| {
                 let vitals = world.world.get::<Vitals>(entity).expect("vitals");
@@ -925,6 +929,7 @@ mod tests {
                     playing: Vec::new(),
                     started: None,
                     events: vec![StepEvent { step: None, action }],
+                    casts_at_place: Vec::new(),
                 };
                 world.land_script_batch(&batch, now_ms);
                 world

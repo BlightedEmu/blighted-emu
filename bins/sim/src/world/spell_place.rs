@@ -10,6 +10,10 @@
 //! Observed (3 retail recordings): the aim alone keeps [`SpellPlace::Pending`] (87 to 2,867 ms),
 //! the ask for the place turns it to [`SpellPlace::Passed`], the cast turns it back to
 //! [`SpellPlace::None`], and each change goes out again until the client has it.
+//!
+//! Observed (client code): the ask for the place (`FUN_14488ea20`) names its spell, and the cast
+//! (`FUN_14679ee80`) starts a spell at that place only when the state is [`SpellPlace::Passed`]
+//! and the place is of that same spell; else at its caster.
 
 use nw_messages::BundleMember;
 use nw_messages::player_components::spell_place_member;
@@ -27,6 +31,11 @@ pub(super) struct ToldSpellPlace {
     answers: bool,
     /// The newest input record and the newest bundle its client had, when it named one.
     client: Option<(u16, u64)>,
+    /// The spell the script asked the place for, by the CRC-32 of its lowercase id, while the
+    /// place is [`SpellPlace::Passed`].
+    spell: Option<u32>,
+    /// The spells cast at the place since [`ToldSpellPlace::take_casts_at_place`], in order.
+    casts_at_place: Vec<u32>,
 }
 
 impl ToldSpellPlace {
@@ -53,6 +62,14 @@ impl ToldSpellPlace {
     pub(super) fn found(&mut self, found: SpellPlace) {
         self.set(found);
         self.answers = true;
+        self.spell = None;
+    }
+
+    /// The script asked for the place of spell `spell` (CRC-32 of its lowercase id), and the ray
+    /// went as `found`.
+    pub(super) fn found_for(&mut self, spell: u32, found: SpellPlace) {
+        self.found(found);
+        self.spell = (found == SpellPlace::Passed).then_some(spell);
     }
 
     /// The aim ends. A place the script has stays while the loadout is closed
@@ -64,11 +81,20 @@ impl ToldSpellPlace {
         }
     }
 
-    /// A spell was cast: its place is used up.
-    pub(super) fn cast(&mut self) {
+    /// Spell `spell` (CRC-32 of its lowercase id) was cast: the place is used up. The cast starts
+    /// at that place when it passed for that same spell (`FUN_14679ee80`).
+    pub(super) fn cast(&mut self, spell: u32) {
         if self.state == SpellPlace::Passed {
+            if self.spell == Some(spell) {
+                self.casts_at_place.push(spell);
+            }
             self.found(SpellPlace::None);
         }
+    }
+
+    /// The spells cast at the place since the last call, in order.
+    pub(super) fn take_casts_at_place(&mut self) -> Vec<u32> {
+        std::mem::take(&mut self.casts_at_place)
     }
 
     /// No spell has a place, and the script knows it.
@@ -121,6 +147,10 @@ mod tests {
 
     use super::*;
 
+    /// The spell of the bow shot, by the CRC-32 of its lowercase id (made up: the test is about
+    /// the records and bundles).
+    const SHOT: u32 = 0x5107;
+
     fn body(member: Option<BundleMember>) -> Option<String> {
         member.map(|member| match member.state {
             MemberState::Recorded { body, .. } => {
@@ -144,7 +174,7 @@ mod tests {
         place.aim();
         assert_eq!(body(place.take_member(false, 5599)), Some(AIMED.into()));
         assert_eq!(place.take_answer(2467), None, "the aim has no answer");
-        place.found(SpellPlace::Passed);
+        place.found_for(SHOT, SpellPlace::Passed);
         assert_eq!(body(place.take_member(false, 5605)), Some(PLACED.into()));
         for (record, newest) in [(2468, 5602), (2469, 5604)] {
             place.note_input(record, Some(newest));
@@ -157,9 +187,40 @@ mod tests {
         assert_eq!(body(place.take_member(false, 5609)), None);
         place.aim_ends(false);
         assert_eq!(body(place.take_member(false, 5610)), None);
-        place.cast();
+        place.cast(SHOT);
         assert_eq!(body(place.take_member(false, 5620)), Some(USED_UP.into()));
         assert_eq!(place.take_answer(2478), Some(SpellPlace::None));
+        assert_eq!(place.take_casts_at_place(), [SHOT]);
+    }
+
+    /// The client's cast (`FUN_14679ee80`, Observed in both sweeps and the machine code: it reads
+    /// the state and the spell of the place) starts a spell at the place only when the place
+    /// passed for that same spell; any other cast starts at its caster and still uses the place
+    /// up, as our cast did before. Retail (ledger `20261002-184508-050`): the Null Chamber, whose
+    /// script never asks for a place, opened at its caster's feet in 69 of 69 casts.
+    #[test]
+    fn only_the_spell_the_place_passed_for_starts_at_it() {
+        /// `IceMagic_Spell_IceStorm`, whose script asks for its place (`FUN_142153f20`).
+        const STORM: u32 = 0x3a6b_4342;
+        /// `VoidGauntlet_NullChamber_AoE_BonusStamina`.
+        const CHAMBER: u32 = 0x00bb_f129;
+        let mut place = ToldSpellPlace::default();
+        place.cast(CHAMBER);
+        assert!(place.take_casts_at_place().is_empty(), "no place");
+        place.found_for(STORM, SpellPlace::Passed);
+        place.cast(CHAMBER);
+        assert!(
+            place.take_casts_at_place().is_empty(),
+            "the place of another spell"
+        );
+        assert_eq!(place.take_answer(0), Some(SpellPlace::None), "used up");
+        place.found_for(STORM, SpellPlace::Failed);
+        place.cast(STORM);
+        assert!(place.take_casts_at_place().is_empty(), "a failed place");
+        place.found_for(STORM, SpellPlace::Passed);
+        place.cast(STORM);
+        assert_eq!(place.take_casts_at_place(), [STORM]);
+        assert!(place.take_casts_at_place().is_empty(), "taken once");
     }
 
     /// An older record that came late in the same input was made before the newest one, so the

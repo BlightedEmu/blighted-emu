@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::generated::SpellData;
 use crate::layout::{ContentLayout, PLAYER_ABILITIES, write_atomic};
+use crate::mutations::CHAIN_CASTING;
 use crate::player_attacks::{BasicAttack, Bounce, DamageFalloff, Flight, ShapeKind, pose_between};
 use crate::slice_signals::SignalArea;
 use crate::spell_throws::SpellThrow;
@@ -55,8 +56,11 @@ pub enum PlayerAbilitiesError {
 /// around their shape ([`PulseShape::Boxed`]). Form 9 holds the name of each shot
 /// ([`crate::player_attacks::HitCase::shot_name`]). Form 11 holds the volumes that give effects
 /// ([`SpellRow::gifts`]), what a spell leaves on its way ([`SpellRow::trail`]) and what it casts by
-/// itself ([`SpellRow::casts`]).
-const TABLE_VERSION: u32 = 11;
+/// itself ([`SpellRow::casts`]). Form 12 says where the client's cast puts a spell by itself
+/// ([`SpellRow::aim_spawn`]): without it a Slam would open at the caster's feet; and which
+/// spells chain ([`SpellRow::chains`]). Form 13 says which spells spare their caster
+/// ([`SpellRow::ignores_self`]).
+const TABLE_VERSION: u32 = 13;
 
 /// The number of a file's form.
 #[derive(Deserialize)]
@@ -116,6 +120,21 @@ pub struct SpellRow {
     /// `AttachToOwner`: its area moves with its caster.
     #[serde(default)]
     pub attach_to_owner: bool,
+    /// Where the client's cast puts it by itself, with no place its script asked for
+    /// ([`AimSpawn`]); `None`: a spell of any other `CastingTypes`, which starts at the place its
+    /// script found when the place passed for that spell, else at its caster's transform.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aim_spawn: Option<AimSpawn>,
+    /// `CastingTypes` `Chain`. A chain's tertiary opens on its caster and on each living friend
+    /// within its `Radius`, at that friend's place and hanging on it. Observed (retail spell
+    /// states, `strtpos` and `attch`, 183 casts of `Spell_Flail_DefensiveStrike_ConnectChain`
+    /// in 15 ledgers): the chain opened at its caster's feet and hung on nothing; its tertiary
+    /// `Spell_Flail_DefensiveStrike_Ally` hung on its caster in 181 casts and on 629 others,
+    /// each at that one's place, 0.0 to 7.2 m (median 2.85) from the chain, up to 16 in one
+    /// cast with a `Radius` of 6 and a `MaxChainNum` of 1; 1,042 of the 1,060 it hung on cast
+    /// spells of their own (players).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub chains: bool,
     /// `Siphon`: it ties its caster to the one target its shot met, at most its radius away; it
     /// takes no other target in that radius. Observed in 24 retail ledgers (both
     /// `VoidGauntlet_DrainingTether`, 20 m, and `Blunderbuss_ClawShot_Tether`, 100 m): 659 own
@@ -123,6 +142,13 @@ pub struct SpellRow {
     /// a target that was not tied.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub siphon: bool,
+    /// `IgnoreSelf`: its area gives its caster none of its effects. Observed (retail status
+    /// effect maps, 5 own casts of `Spell_Flail_DefensiveStrike_ConnectChain` in 2 ledgers, each
+    /// with its tertiary `Spell_Flail_DefensiveStrike_Ally` hung on the caster): the caster's own
+    /// map took `Status_Flail_DefensiveStrike_Reinforced` and never the Ally's
+    /// `Status_Flail_DefensiveStrike_Upgrade_Absorption` or `_Empower`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ignores_self: bool,
     /// The one-shot damage volumes of the slice of its `SpellPrefabPath`
     /// ([`SpellBlast`]), in slice order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -653,6 +679,74 @@ impl PulseVolume {
     }
 }
 
+/// Where the client's cast puts a spell by itself, with no place its script asked for. Observed
+/// (client code): the cast (`FUN_14679ee80`, `MagicComponent` slot `0x108`, both sweeps) has its
+/// own way for `CastingTypes` 9 and 12, ahead of the place its script found.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum AimSpawn {
+    /// `NoTargetSpawnFromRaycast` (type 9): `CastDistance` from the caster along `way`, the
+    /// caster's forward turned by the row's `CharRelRotOffsetX/Y/Z`, in the caster's frame
+    /// (`x` right, `y` forward, `z` up; a unit vector). Observed (client code, `FUN_14679ee80`,
+    /// the Ghidra text of the type 9 branch, its constants read from the machine image): the
+    /// cast makes the turn's quaternion of the three half angles (`0.5` at `0x147efb368`; the
+    /// row reader `FUN_14449ff60` stores the angles times `0.017453294` at `0x147f41098`, so
+    /// the data is in degrees), turns the forward axis by it and by the caster's transform,
+    /// keeps its unit length, and hands its server slot (`0x110`, empty in the client) the line
+    /// from the caster's place `1.7` m up (`0x148081a20`) to `CastDistance` along that way at
+    /// the same height. Observed (retail, 22 own Ice Shower casts of the `_Long_Rend` set in
+    /// the places of 1,223 ledgers): each opened its `CastDistance` (2.80, 2.25, 2.00, 2.25,
+    /// 2.80 m, medians) from its caster, turned from the look's yaw by its `CharRelRotOffsetZ`
+    /// (60.1, 35.1, 0.2, -34.8, -59.9 degrees against 60, 35, 0, -35, -60); 136 Slams 2.96 to
+    /// 2.99 m ahead (`CastDistance` 3, no turn).
+    Turned {
+        /// The unit way in the caster's frame.
+        way: [f32; 3],
+    },
+    /// `SpawnFromWeaponAimRaycast` (type 12): where the caster aims.
+    WeaponAim,
+}
+
+impl AimSpawn {
+    /// The spawn of the `SpellData` row `row`.
+    fn of(row: &SpellData) -> Option<Self> {
+        match row.casting_types.as_deref()? {
+            TURNED_SPAWN_CAST => {
+                // The cells of angles, degrees.
+                let degrees = [
+                    row.char_rel_rot_offset_x.map(|x| x as f32),
+                    row.char_rel_rot_offset_y.map(|y| y as f32),
+                    row.char_rel_rot_offset_z.map(|z| z as f32),
+                ]
+                .map(|angle| angle.unwrap_or_default().to_radians());
+                Some(Self::Turned {
+                    way: turned_forward(degrees),
+                })
+            }
+            WEAPON_AIM_SPAWN_CAST => Some(Self::WeaponAim),
+            _ => None,
+        }
+    }
+}
+
+/// The forward axis (`+y`) turned by the angles `[x, y, z]`, radians, as the client turns it:
+/// the quaternion of the half angles (`FUN_14679ee80`'s type 9 branch, Ghidra text; the same
+/// form as `AZ::Quaternion::CreateFromEulerAnglesRadians`), then its rotated `y` column.
+fn turned_forward([x, y, z]: [f32; 3]) -> [f32; 3] {
+    const TWO: f32 = 2.0;
+    let (sx, cx) = (x * HALF).sin_cos();
+    let (sy, cy) = (y * HALF).sin_cos();
+    let (sz, cz) = (z * HALF).sin_cos();
+    let w = cx * cy * cz + sx * sy * sz;
+    let qx = sx * cy * cz - cx * sy * sz;
+    let qy = cx * sy * cz + sx * cy * sz;
+    let qz = cx * cy * sz - sx * sy * cz;
+    [
+        TWO * (qx * qy - w * qz),
+        1.0 - TWO * (qx * qx + qz * qz),
+        TWO * (qy * qz + w * qx),
+    ]
+}
+
 /// The area of a `Box` spell with a `CharRelPosOffsetY` and no `CastDistance`
 /// (`Blunderbuss_LingeringFlow`): a box around its place, turned as the caster looked. Observed
 /// (retail, 6 casts of the own player in 3 captures): the spell stood 2.99 to 3.01 m from the
@@ -765,6 +859,10 @@ impl SpellBlast {
 const SPELL_EFFECT_SEPARATOR: char = ',';
 /// A text cell that is on (`ClearOnExit`).
 const CELL_TRUE: &str = "1";
+/// The `CastingTypes` of [`AimSpawn::Turned`]: type 9 of the client's names (`0x148349610`).
+const TURNED_SPAWN_CAST: &str = "NoTargetSpawnFromRaycast";
+/// The `CastingTypes` of [`AimSpawn::WeaponAim`]: type 12 of the client's names (`0x148349610`).
+const WEAPON_AIM_SPAWN_CAST: &str = "SpawnFromWeaponAimRaycast";
 /// The `ShapeTypes` of a box.
 const BOX_SHAPE: &str = "Box";
 /// The `ShapeTypes` of a cylinder.
@@ -814,7 +912,10 @@ impl SpellRow {
             tertiary: tertiary.map(Box::new),
             slice_lasting_ms,
             attach_to_owner: row.attach_to_owner == Some(true),
+            aim_spawn: AimSpawn::of(row),
+            chains: row.casting_types.as_deref() == Some(CHAIN_CASTING),
             siphon: row.siphon == Some(true),
+            ignores_self: row.ignore_self == Some(true),
             blasts,
             ahead_box: AheadBox::of(row),
             slice_life_ms: None,
@@ -857,7 +958,10 @@ impl SpellRow {
             tertiary: None,
             slice_lasting_ms: None,
             attach_to_owner: false,
+            aim_spawn: None,
+            chains: false,
             siphon: false,
+            ignores_self: false,
             blasts: Vec::new(),
             ahead_box: None,
             slice_life_ms: life_ms,
@@ -1397,6 +1501,50 @@ mod tests {
         );
         assert_eq!(of("Box", Some(2.8)), None);
         assert_eq!(of("Sphere", None), None);
+    }
+
+    /// Build 25810808 Ice Shower walls (`IceMagic_Spell_Shower1_Long_Rend`, `CharRelRotOffsetZ`
+    /// 60, and `_Shower3_`, none) and the Blunderbuss Vortex (`SpawnFromWeaponAimRaycast`): the
+    /// cast of type 9 turns the forward axis by the row's angles in degrees (`FUN_14679ee80`).
+    /// Retail: the first wall opened 60.1 degrees left of its caster's look (5 own casts).
+    #[test]
+    fn a_spell_that_spawns_by_itself_takes_its_turn_from_its_row() {
+        const WALL_TURN_DEG: f32 = 60.0;
+        const NEAR: f32 = 1e-6;
+        let of = |casting: &str, turn: Option<f64>| {
+            spell_row(serde_json::json!({
+                "spell_id": "IceMagic_Spell_Shower1_Long_Rend",
+                "casting_types": casting,
+                "cast_distance": 2.8,
+                "char_rel_rot_offset_z": turn,
+            }))
+            .aim_spawn
+        };
+        let way = |spawn: Option<AimSpawn>| match spawn {
+            Some(AimSpawn::Turned { way }) => way,
+            other => panic!("a turned spawn, not {other:?}"),
+        };
+        let (sin, cos) = WALL_TURN_DEG.to_radians().sin_cos();
+        let turned = way(of(TURNED_SPAWN_CAST, Some(f64::from(WALL_TURN_DEG))));
+        for (got, want) in turned.iter().zip([-sin, cos, 0.0]) {
+            assert!((got - want).abs() < NEAR, "{turned:?}");
+        }
+        assert_eq!(way(of(TURNED_SPAWN_CAST, None)), [0.0, 1.0, 0.0]);
+        assert_eq!(of(WEAPON_AIM_SPAWN_CAST, None), Some(AimSpawn::WeaponAim));
+        assert_eq!(of("AoE", Some(f64::from(WALL_TURN_DEG))), None);
+    }
+
+    /// Build 25810808 `Spell_Flail_DefensiveStrike_Ally` (`IgnoreSelf` 1) and its secondary
+    /// `Spell_Flail_DefensiveStrike_Self` (no `IgnoreSelf`): only the first spares its caster.
+    /// Retail: 5 own casts gave the caster none of the Ally's effects.
+    #[test]
+    fn a_spell_spares_its_caster_by_its_ignore_self_cell() {
+        let of = |id: &str, ignore_self: Option<bool>| {
+            spell_row(serde_json::json!({ "spell_id": id, "ignore_self": ignore_self }))
+                .ignores_self
+        };
+        assert!(of("Spell_Flail_DefensiveStrike_Ally", Some(true)));
+        assert!(!of("Spell_Flail_DefensiveStrike_Self", None));
     }
 
     /// Oblivion's rows (client data): its area has a sphere of 5 m and its secondary and

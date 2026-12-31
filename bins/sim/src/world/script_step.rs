@@ -669,6 +669,8 @@ pub(super) struct RecordRun {
     pub(super) body_s: f32,
     /// What it asks of the world: its hits, shots, casts and uses, in order.
     pub(super) events: Vec<StepEvent>,
+    /// The spells of its casts that start at the place their script found, in order.
+    pub(super) casts_at_place: Vec<u32>,
     /// What the record did to the hands.
     pub(super) hand_move: HandMove,
     /// What the body does not collide with.
@@ -784,14 +786,15 @@ fn spend_costs(
             // spell always has one.
             StepAction::PlaceSpell(spell) => {
                 let known = data.script_spell(spell).is_some();
-                player.script.spell_place.found(if known {
+                let found = if known {
                     SpellPlace::Passed
                 } else {
                     SpellPlace::Failed
-                });
+                };
+                player.script.spell_place.found_for(spell, found);
             }
-            StepAction::Cast { .. } => {
-                player.script.spell_place.cast();
+            StepAction::Cast { spell, .. } => {
+                player.script.spell_place.cast(spell);
                 others.push(event);
             }
             StepAction::AddCharge(points) => player.abilities.charge.add(points),
@@ -1081,6 +1084,7 @@ pub(super) fn run_record(
         },
     );
     let events = spend_costs(player, events, (data, tables), facts.at_ms);
+    let casts_at_place = player.script.spell_place.take_casts_at_place();
     player
         .status_effects
         .end_by_record(rules, own_record.counter, record_server_ms);
@@ -1116,6 +1120,7 @@ pub(super) fn run_record(
         clip_step,
         body_s,
         events,
+        casts_at_place,
         hand_move,
         ignores,
     })
@@ -1409,6 +1414,7 @@ pub(super) fn run_body(
         playing,
         started: plays_started,
         events,
+        casts_at_place: run.casts_at_place,
     });
     BodyRun {
         tracked,
