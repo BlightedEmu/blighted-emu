@@ -5395,6 +5395,10 @@
               "proof": "tests"
             },
             {
+              "check": "Not proven: the event tracker of `12A_MSQ_15_DefeatNavigator` showed `00:00:00` 68 s into the 180 s stage `Wave_06 - Objective: Kill Helvan Boss` (seen live on 2026-12-31). A test on the real event keeps the root on the player's point of interest list with its start time for the whole stage; the cause is open. The server now logs the root's start times and the player's point of interest list as they go out.",
+              "proof": "none"
+            },
+            {
               "check": "A player who took part in a world event gets its end (2026-11-28, tests only). Two bugs, seen with bots. `1602_0401_headofsnake`: the banner's event ended 3 s after the last kill, its success event went only to players inside the 30 m volume at that instant, and a player a few steps outside could never end the quest. `1625_0100_brimstoneundersiege`: the last kill ended the kill wave while the player stood outside, and the event reset in its 3 s clean-up stage with no success event. Now every player who was in the volume while the event ran gets the success event, and an event whose open stages all end by a time limit does not reset. That retail counts a player who left the volume is Inferred. Open: a bot or a player ends the two quests on the new build.",
               "proof": "tests"
             },
@@ -8727,5 +8731,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-31",
-  "lastCommit": "edc86dc1"
+  "lastCommit": "4ee1ef5d"
 }
