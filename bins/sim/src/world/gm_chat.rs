@@ -2106,6 +2106,42 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_game_master_with_a_tester_role_keeps_every_command() {
+        const GM_TESTER: u64 = 44;
+        let mut world = world();
+        let gm_tester = nw_bus::Admit {
+            game_master: true,
+            tester: true,
+            ..admit_at(GM_TESTER, 0.0, true)
+        };
+        world
+            .admit(&gm_tester, NOW, SERVER_TIME)
+            .expect("gm tester");
+        world.take_messages();
+        assert_eq!(chat(&mut world, GM_TESTER, "!help"), Some(GmChat::Answered));
+        let help = answer_texts(&mut world, GM_TESTER);
+        assert_ne!(help, tester_help());
+        assert!(
+            help.iter().any(|line| line.starts_with("!give")),
+            "{help:?}"
+        );
+        for line in ["!coins 9", &format!("!where player{PLAYER}")] {
+            assert_eq!(
+                chat(&mut world, GM_TESTER, line),
+                Some(GmChat::Answered),
+                "{line}"
+            );
+            assert_ne!(answer_texts(&mut world, GM_TESTER), tester_help(), "{line}");
+        }
+        let results = command_results(&mut world);
+        assert_eq!(results.len(), 3);
+        assert!(
+            results.iter().all(|(_, result)| result == ACCEPTED),
+            "{results:?}"
+        );
+    }
+
+    #[test]
     fn a_testers_command_that_does_not_read_gets_its_usage_and_plain_lines_are_chat() {
         let mut world = world_with_tester();
         assert_eq!(
