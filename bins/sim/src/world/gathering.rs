@@ -106,7 +106,7 @@ use super::quest_objects::gain_experience;
 use super::slots::Slot;
 use super::stated_solids::NodeTurn;
 use super::tradeskill::EventScale;
-use super::{Body, Player, SimWorld, gather_answer, gather_interrupted, send_now};
+use super::{Body, Player, SimWorld, gather_interrupted, send_now, tagged_answer};
 use crate::mobs::spawn_index;
 use crate::objectives::{Event, ObjectiveRun};
 use crate::server::SERVER_EPOCH_UNIX_MS;
@@ -222,8 +222,8 @@ const MS_PER_SECOND: f32 = 1_000.0;
 /// The respawn time (`MinRespawnRate`, `MaxRespawnRate`) of a gatherable without one, whose
 /// instanced lock is [`CONTAINER_LOCKOUT_MS`] ([`SimWorld::lock_of`]).
 const NO_RESPAWN_RATE: (u64, u64) = (0, 0);
-/// The interact tag of a tracker entry of an object without one (Observed: retail 0).
-const NO_TRACKED_TAG: u32 = 0;
+/// The interact tag of a tracker entry or a 3743 of an object without one (Observed: retail 0).
+pub(super) const NO_TRACKED_TAG: u32 = 0;
 /// The paperdoll slot of each tradeskill's tool (beach-quests note: retail equips of the
 /// skinning knife, the pick and the hatchet; the client's `PaperdollSlotTypes` order puts
 /// `CHOPPING_SLOT` at 33, `CUTTING_SLOT`, the sickle's, at 34, `DRESSING_SLOT` at 35 and
@@ -779,16 +779,19 @@ impl SimWorld {
     /// got the refusal (18559); ours played the crouching default `Gather` entry and then the
     /// stand-up from the crouch, and the client took both over (83 take-overs at the chest and
     /// at a glyph lock).
+    ///
+    /// The refusal names the object's interact tag (`tag`, [`tagged_answer`]).
     fn refuse_gather(
         &mut self,
         entity: Entity,
         request: InteractionRequest,
         gatherable: &Gatherable,
+        tag: u32,
     ) {
         let asked = ScriptGather::of(gatherable, &self.content.gatherables, ONE_GATHERER, None);
         if let Some(mut player) = self.world.get_mut::<Player>(entity) {
             player.script.asked_gather = Some(asked);
-            let refusal = gather_answer(player.number, request, GATHER_BUSY, NO_NAME);
+            let refusal = tagged_answer(player.number, request, GATHER_BUSY, NO_NAME, tag);
             send_now(&mut self.combat_messages, &player.connection, &[refusal]);
         }
     }
@@ -816,6 +819,7 @@ impl SimWorld {
         else {
             return;
         };
+        let tag = self.answer_tag(&request);
         // a creature that stands is used as an object, only a dead one is skinned
         let creature = self.open_creature_at(&request.target, position, GATHER_REACH_M);
         let mob = entity_of_raw_id(&request.target)
@@ -876,7 +880,7 @@ impl SimWorld {
         };
         let Some(point) = point else {
             tracing::debug!(player = number, gatherable = %gatherable.id, "gather out of reach of any such node");
-            self.refuse_gather(entity, request, &gatherable);
+            self.refuse_gather(entity, request, &gatherable, tag);
             return;
         };
         let table = self.gather_table(&gatherable, request, name);
@@ -909,7 +913,12 @@ impl SimWorld {
         };
         if let Err(refusal) = allowed {
             tracing::debug!(player = number, gatherable = %gatherable.id, ?refusal, "gather refused");
-            self.refuse_gather(entity, request, &gatherable);
+            let tag = if refusal == GatherRefusal::Opened {
+                NO_TRACKED_TAG
+            } else {
+                tag
+            };
+            self.refuse_gather(entity, request, &gatherable, tag);
             return;
         }
         let tool_efficiency =
@@ -966,7 +975,7 @@ impl SimWorld {
             (None, None) => Err(()),
         };
         let Ok(gatherers) = started else {
-            self.refuse_gather(entity, request, &gatherable);
+            self.refuse_gather(entity, request, &gatherable, tag);
             return;
         };
         let Some(mut player) = self.world.get_mut::<Player>(entity) else {
@@ -1010,7 +1019,7 @@ impl SimWorld {
             efficiency,
             gatherers,
         };
-        let accept = gather_answer(number, request, GATHER_ACCEPTED, NO_NAME);
+        let accept = tagged_answer(number, request, GATHER_ACCEPTED, NO_NAME, tag);
         send_now(&mut self.combat_messages, &player.connection, &[accept]);
         // The name tag goes with the next bundle (retail: 20 to 74 ms after the accept).
         if hides_name_tag(&gatherable) {
@@ -2150,6 +2159,21 @@ impl SimWorld {
             .of_interaction(facet, gatherable)
             .first()
             .map_or(NO_TRACKED_TAG, |tag| lowercase_crc32(tag))
+    }
+
+    /// The interact tag the 3743 answer to interaction `request` names: the tag of its object
+    /// ([`Self::tracked_tag`]), none for the chest under a loot lock. Observed (the 3743 of the
+    /// 1,476 retail ledgers): every gather, door pass and video of an object with a variant tag
+    /// names that tag, but the 16 gathers of chests under a lock (the tarot chests
+    /// `17DW_ArcanaLock_Chest_*`, the buried treasures `10WS_BuriedTreasure_*`) name none, though
+    /// their variants set a tag; the gather of the buried treasure's dig spot just before named
+    /// the tag of its gatherable (`IO_10WS_BuriedTreasure_Mining` 0xe62324d2).
+    pub(super) fn answer_tag(&self, request: &InteractionRequest) -> u32 {
+        if self.content.loot_locks.holds_chest(request.target_entity) {
+            NO_TRACKED_TAG
+        } else {
+            self.tracked_tag(request.target_entity, request.gatherable)
+        }
     }
 
     /// Player `entity` gets the character experience of one firing of gather event `event`: its
@@ -5327,6 +5351,68 @@ pub(crate) mod tests {
         assert!(world.open_gathers.is_empty(), "the lure task is done");
     }
 
+    /// The status and the interact tag (`extra`) of each 3743 that answers interaction
+    /// `interaction` of the test player.
+    fn answers_to(world: &SimWorld, interaction: u64) -> Vec<(u8, u32)> {
+        crate::world::tests::messages_to(&world.combat_messages, NUMBER)
+            .into_iter()
+            .filter_map(|message| match message {
+                ServerMessage::InteractionValidated(answer)
+                    if answer.interaction == interaction =>
+                {
+                    Some((answer.status, answer.extra))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Retail `06a_msq_05_fixwindmills` (the 3743 of the 1,476 retail ledgers): the answer to a
+    /// gather names the CRC-32 of its object's lowercase interact tag (`IO_06A_MSQ_05_cart`
+    /// 0x08ae53a5 at 303.73 s), and the chest under a loot lock names none (16 of 16,
+    /// `17DW_ArcanaLock_Chest_06_18_12` among them), though its variant sets a tag.
+    #[test]
+    fn a_gather_answer_names_its_objects_interact_tag_and_a_locked_chest_none() {
+        use nw_content::interact_tags::{InteractTags, VariantTag};
+        use nw_content::loot_locks::{LootLock, LootLocks};
+        const CART_TAG: &str = "IO_06A_MSQ_05_cart";
+        const CART_TAG_CRC: u32 = 0x08ae_53a5;
+        const CHEST_CAPITAL: u64 = 0x13;
+        const CHEST_FACET: u64 = 0x11;
+        let (mut world, entity) = admitted();
+        let interact_tags = InteractTags::build(&HashMap::new(), [], []).with_gatherables([(
+            lowercase_crc32(VEIN),
+            VariantTag {
+                tag: CART_TAG.to_owned(),
+                only_on_quest: false,
+            },
+        )]);
+        assert_eq!(lowercase_crc32(CART_TAG), CART_TAG_CRC);
+        world.content = Arc::new(PlayerContent {
+            interact_tags,
+            loot_locks: LootLocks {
+                locks: vec![LootLock {
+                    capital: CHEST_CAPITAL,
+                    ..LootLock::default()
+                }],
+                ..LootLocks::default()
+            },
+            ..(*world.content).clone()
+        });
+        world.gather_open_world(entity, NUMBER, request(1, 0x21, VEIN), &[], NOW);
+        assert_eq!(
+            answers_to(&world, 1),
+            [(GATHER_ACCEPTED, CART_TAG_CRC)],
+            "the accept names the tag"
+        );
+        world.gather_open_world(entity, NUMBER, request(CHEST_FACET, 0x22, VEIN), &[], NOW);
+        assert_eq!(
+            answers_to(&world, CHEST_FACET),
+            [(GATHER_ACCEPTED, NO_TRACKED_TAG)],
+            "the chest under a lock names no tag"
+        );
+    }
+
     #[test]
     fn a_gather_needs_a_level_node_of_its_kind_in_reach() {
         let (mut world, entity) = admitted();
@@ -6185,6 +6271,22 @@ pub(crate) mod tests {
         world.server_ms = server_ms;
         world.gathers_due(end_ms);
         (world, entity)
+    }
+
+    /// Retail `12a_msq_13_stormbeach` (1790520212880, 1792340875377): a gather of an instanced
+    /// object that its gatherer opened is refused with no interact tag (8 of 8 anchor refusals),
+    /// while its accept named the tag.
+    #[test]
+    fn a_refusal_of_an_object_its_gatherer_opened_names_no_tag() {
+        let (mut world, entity) = with_instanced_well(NOW, None);
+        assert_eq!(
+            answers_to(&world, 1),
+            [(GATHER_ACCEPTED, lowercase_crc32(WELL_TAG))],
+            "the accept names the tag"
+        );
+        world.gather_open_world(entity, NUMBER, request(2, 0x17, WELL), &[], NOW);
+        assert!(world.open_gathers.is_empty(), "locked for its gatherer");
+        assert_eq!(answers_to(&world, 2), [(GATHER_BUSY, NO_TRACKED_TAG)]);
     }
 
     /// Retail `Playthrough_Part_21` 1341.31 s: the instanced well `98_Syndicate_03_Well_01`

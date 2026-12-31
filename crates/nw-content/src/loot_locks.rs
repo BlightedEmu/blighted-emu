@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::gathering::FACET_FREE_BITS;
 use crate::layout::{ContentLayout, LOOT_LOCKS, write_atomic};
 use crate::slice_signals::SpawnRow;
 
@@ -133,6 +134,15 @@ impl LootLocks {
         Ok(serde_json::from_str(&text)?)
     }
 
+    /// Whether facet entity `facet` names the capital of a chest under a lock.
+    #[must_use]
+    pub fn holds_chest(&self, facet: u64) -> bool {
+        let key = facet & !FACET_FREE_BITS;
+        self.locks
+            .iter()
+            .any(|lock| lock.capital & !FACET_FREE_BITS == key)
+    }
+
     /// Writes it to `path`.
     ///
     /// # Errors
@@ -188,5 +198,22 @@ mod tests {
         let path = layout.level_file(LOOT_LOCKS, LEVEL);
         locks.write(&path).expect("write");
         assert_eq!(LootLocks::load(&layout, LEVEL).expect("load"), locks);
+    }
+
+    #[test]
+    fn a_facet_of_a_chest_capital_holds_its_chest() {
+        const CHEST_CAPITAL: u64 = 0x3ffa_a369_07b4_4463;
+        const CHEST_FACET: u64 = 0x3ffa_a369_07b4_4461;
+        const OTHER_FACET: u64 = 0x5d53_d906_f6d5_bb74;
+        let locks = LootLocks {
+            locks: vec![LootLock {
+                capital: CHEST_CAPITAL,
+                ..LootLock::default()
+            }],
+            ..LootLocks::default()
+        };
+        assert!(locks.holds_chest(CHEST_CAPITAL));
+        assert!(locks.holds_chest(CHEST_FACET));
+        assert!(!locks.holds_chest(OTHER_FACET));
     }
 }

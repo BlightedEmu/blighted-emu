@@ -108,7 +108,9 @@ use super::housing_states::{HouseViews, decoration_points, house_decoration};
 use super::quest_objects::gain_experience;
 use super::siege_structures::GateDoor;
 use super::wallet::CoinReason;
-use super::{Body, Placement, Player, SimWorld, Vitals, gather_answer, send_now, unix_ns};
+use super::{
+    Body, Placement, Player, SimWorld, Vitals, gather_answer, send_now, tagged_answer, unix_ns,
+};
 use nw_world::door_frames::DoorFrame;
 
 /// Whether `at` stands on the level's floor (its collision and its terrain), as a breadcrumb must:
@@ -1676,6 +1678,8 @@ impl SimWorld {
         now_ms: u64,
     ) -> bool {
         let accepted = gather_answer(number, request, ACCEPTED, name);
+        // A door pass or a teleport names the object's interact tag ([`tagged_answer`]).
+        let tagged = tagged_answer(number, request, ACCEPTED, name, self.answer_tag(&request));
         match request.kind {
             kind::DOOR => {
                 let frame = match self.gate_door(entity, &request.target) {
@@ -1691,7 +1695,7 @@ impl SimWorld {
                         .frame_of(&request.target)
                         .or_else(|| self.content.level_door_frames.of(&request.target)),
                 };
-                self.send_travel(entity, &[accepted]);
+                self.send_travel(entity, &[tagged]);
                 self.pass_door(entity, number, &request, frame, now_ms);
             }
             kind::BIND_TO_CAMP => {
@@ -1744,7 +1748,7 @@ impl SimWorld {
                     .or_else(|| self.encounter_exit(entity, request.target_entity))
                 {
                     Some(teleporter) => {
-                        self.send_travel(entity, &[accepted]);
+                        self.send_travel(entity, &[tagged]);
                         let [x, y, z] = teleporter.destination;
                         self.start_channel_after(
                             entity,
@@ -3983,6 +3987,54 @@ mod tests {
         );
         world.travel_input(&connection(PLAYER), &[position_record(START_X + 5.0)]);
         assert!((body(&mut world).x - START_X).abs() < f32::EPSILON);
+    }
+
+    /// Retail (the 3743 of the 1,476 retail ledgers): the accept of a pass through a door with
+    /// an interact tag names that tag's CRC (`IO_99B_MSQ_09_SanctumDoor` 9 of 9,
+    /// `IO_MSQ_0027_StormwallBarrier` 9 of 9); a door without one names none (167).
+    #[test]
+    fn a_door_pass_names_the_doors_interact_tag() {
+        /// A made-up door tag and the facet entity of its spawned door.
+        const DOOR_TAG: &str = "IO_Test_SanctumDoor";
+        const TAGGED_DOOR: u64 = 0x64bb_0ef5_075c_f8fb;
+        const PLAIN_DOOR: u64 = 0x64bb_0ef5_075c_f8f3;
+        let mut world = world();
+        let entity = entity(&mut world);
+        let door_tags = [DOOR_TAG.to_owned()];
+        Arc::make_mut(&mut world.content).interact_tags =
+            nw_content::interact_tags::InteractTags::build(
+                &HashMap::new(),
+                [],
+                [(TAGGED_DOOR, "", door_tags.as_slice())],
+            );
+        let tag_of = |world: &mut SimWorld, now_ms: u64| -> Vec<u32> {
+            answers(world, now_ms)
+                .into_iter()
+                .filter_map(|message| match message {
+                    ServerMessage::InteractionValidated(answer) => Some(answer.extra),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert!(world.travel_interaction(
+            entity,
+            PLAYER,
+            request(kind::DOOR, TAGGED_DOOR),
+            b"",
+            NOW
+        ));
+        assert_eq!(tag_of(&mut world, NOW + 1), [lowercase_crc32(DOOR_TAG)]);
+        assert!(world.travel_interaction(
+            entity,
+            PLAYER,
+            request(kind::DOOR, PLAIN_DOOR),
+            b"",
+            NOW + 2
+        ));
+        assert_eq!(
+            tag_of(&mut world, NOW + 3),
+            [crate::world::gathering::NO_TRACKED_TAG]
+        );
     }
 
     fn housing_call(world: &mut SimWorld, call: fn(FacetHeader) -> TravelClientMsg, now_ms: u64) {

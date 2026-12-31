@@ -1557,7 +1557,10 @@ pub struct InteractionValidatedMsg {
     pub status: u8,
     /// The display name string id of the object.
     pub name: Vec<u8>,
-    /// A number of unknown meaning (0 in the capture).
+    /// The CRC-32 of the used object's lowercase interact tag, 0 for an object without one
+    /// (Observed: retail `06a_msq_05_fixwindmills`, `IO_06A_MSQ_05_cart` 0x08ae53a5). Retail
+    /// fills it with other CRCs for other kinds: a crafting station's or storage's settlement
+    /// name (`SettlementStorage` 0x3fa1daea), an NPC's faction (`Covenant` 0xf4eb80f7).
     pub extra: u32,
     /// An id of unknown meaning.
     pub id: [u8; RAW_ID_LEN],

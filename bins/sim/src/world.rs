@@ -5320,7 +5320,8 @@ impl SimWorld {
             // interaction animation is taken with the same 3743 status 1 (kind 64). The client
             // opens the map of a travel point itself.
             PLAY_CINEMATIC_VIDEO_KIND | PLAY_INTERACTION_ANIMATION_KIND | OPEN_MAP_KIND => {
-                let accepted = gather_answer(number, request, INTERACTION_ACCEPTED, name);
+                let tag = self.answer_tag(&request);
+                let accepted = tagged_answer(number, request, INTERACTION_ACCEPTED, name, tag);
                 self.send_to(entity, &[accepted]);
             }
             kind => {
@@ -6957,12 +6958,31 @@ const fn opens_before_its_records(kind: u8) -> bool {
 
 /// The answer to player `number`'s gather `request` (3743; ftue-static-entities note, section
 /// 5): `status` 1 accepts it, 2 refuses a busy one; the chest's accept names it (`name`), an
-/// open-world node's names nothing.
+/// open-world node's names nothing. It names no interact tag ([`tagged_answer`]).
 fn gather_answer(
     number: u64,
     request: InteractionRequest,
     status: u8,
     name: &[u8],
+) -> ServerMessage {
+    tagged_answer(number, request, status, name, gathering::NO_TRACKED_TAG)
+}
+
+/// [`gather_answer`] whose `extra` is `tag`: the CRC-32 of the used object's lowercase interact
+/// tag ([`SimWorld::answer_tag`]). Observed (the 3743 of the 1,476 retail ledgers of the capture
+/// index): 1,705 gathers (kind 14), 48 door passes (kind 67), 42 videos (kind 81) and 3
+/// teleports (kind 82) of an object with a tag carry that tag's CRC (`06a_msq_05_fixwindmills`:
+/// `IO_06A_MSQ_05_windmillB` 0x31b65cd2, `IO_06A_MSQ_05_windmillA` 0xa8bf0d68,
+/// `IO_06A_MSQ_05_cart` 0x08ae53a5), and 354 more gathers of a region point the tag of a variant
+/// of its gatherable. The refusals of an object that the player had gathered carry 0 (the anchor
+/// of `12a_msq_13_stormbeach` 8 times, `06A_MSQ_13_verdantJewel`, `17_IQ_02_FirstSeraphEye`);
+/// 24 other refusals (glyph locks, a dig spot) carry the tag.
+fn tagged_answer(
+    number: u64,
+    request: InteractionRequest,
+    status: u8,
+    name: &[u8],
+    tag: u32,
 ) -> ServerMessage {
     ServerMessage::InteractionValidated(InteractionValidatedMsg {
         header: nw_messages::FacetHeader::of(nw_messages::facet::component::INTERACTOR, number),
@@ -6972,7 +6992,7 @@ fn gather_answer(
         kind: request.kind,
         status,
         name: name.to_vec(),
-        extra: 0,
+        extra: tag,
         // An id of unknown meaning: one per player and interaction.
         id: *Uuid::new_v5(
             &Uuid::from_u64_pair(number, request.interaction),
@@ -18177,19 +18197,24 @@ pub(crate) mod tests {
             gatherable: None,
         };
         world.interact(&who, request, b"", NOW + OWN_CARD_DELAY_MS);
-        let answered: Vec<(u8, u8)> =
+        let answered: Vec<(u8, u8, u32)> =
             messages_to(&tick(&mut world, NOW + OWN_CARD_DELAY_MS + 1).messages, 1)
                 .into_iter()
                 .filter_map(|message| match message {
                     ServerMessage::InteractionValidated(answer) => {
-                        Some((answer.kind, answer.status))
+                        Some((answer.kind, answer.status, answer.extra))
                     }
                     _ => None,
                 })
                 .collect();
+        // Retail names the object's tag in the accept (`IO_99B_MSQ_02_GalahadJournal`, 5 of 5).
         assert_eq!(
             answered,
-            [(PLAY_CINEMATIC_VIDEO_KIND, INTERACTION_ACCEPTED)],
+            [(
+                PLAY_CINEMATIC_VIDEO_KIND,
+                INTERACTION_ACCEPTED,
+                nw_formats::objectstream::lowercase_crc32(STORAGE_TAG)
+            )],
             "retail takes the video interaction at once"
         );
         assert_eq!(world.quests_of_player(1).len(), 1, "the video plays");
