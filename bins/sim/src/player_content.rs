@@ -15,6 +15,7 @@ use nw_content::creature_animations::{CreatureAnimation, CreatureAnimations};
 use nw_content::deaths_door::DeathsDoorRules;
 use nw_content::drop_rolls::DropRolls;
 use nw_content::dungeon_entrances::{EntranceDoor, entrance_rest};
+use nw_content::dungeon_gates::DungeonGates;
 use nw_content::emotes::EmoteTable;
 use nw_content::equip_load::EquipLoads;
 use nw_content::fishing::FishingRules;
@@ -1821,12 +1822,31 @@ pub struct QuestObject {
     pub takes_hits: bool,
     /// The radius of its gatherable's detection sphere ([`DetectionSpheres`]) times its
     /// capital's scale, in metres: a player inside it sets off its game event (Observed:
-    /// GothicTorch capitals scale 1.5, entries at 9.1-11.4 m of a 7 m sphere).
+    /// GothicTorch capitals scale 1.5, entries at 9.1-11.4 m of a 7 m sphere), else the plate
+    /// radius of its gatherable ([`QuestObjects::with_plates`]).
     pub detection_m: Option<f32>,
     /// The quest tags of its gatherable's damageable variants
     /// ([`nw_content::interact_tags::damageable_quest_tags`]): a hit breaks it while an active
     /// task of the player names one, whether or not a task counts its game event.
     pub quest_tags: Vec<String>,
+}
+
+impl QuestObject {
+    /// Whether weapon hits break it: its capital is a slice that hits break
+    /// ([`Self::takes_hits`]) or its gatherable has damageable quest variants
+    /// ([`Self::quest_tags`]). Every other quest object is gathered by its interaction or set
+    /// off by its detection sphere.
+    ///
+    /// Observed (the 1,476 retail ledgers of the capture index): the 480 retail hits on level
+    /// objects (2071) named 141 capitals, all of a `*_Damageable_*` slice, a corruption nodule,
+    /// a plot on a nodule's point or a gong; each of the 104 of them that is a quest object of
+    /// the open world is damageable here. The 3743 interactions named 523 quest objects, 389 of
+    /// them `Master_Quest_Instanced` capitals. `06a_msq_05_fixwindmills`: windmill B, windmill A
+    /// and the cart were gathers (kind 14 at 216.5, 260.7 and 303.7 s, each task done with
+    /// its 3746 3 s later), and no 2071 named them.
+    pub fn is_damageable(&self) -> bool {
+        self.takes_hits || !self.quest_tags.is_empty()
+    }
 }
 
 /// The parts of a slice name (lower case) that mark an object with a damage receiver at its
@@ -2199,6 +2219,39 @@ impl QuestObjects {
                 })
             })
             .collect();
+        Self::indexed(objects)
+    }
+
+    /// These objects, each without a detection sphere taking the plate radius of its gatherable
+    /// in `gates` ([`DungeonGates::plate_radius_m`]) as its sphere: a player who comes onto a
+    /// plate sets off its game event.
+    ///
+    /// Observed (build 25810808, `instances/dungeon-gates.json`): 50 of the 52
+    /// `PressurePlate_Ancient` parts of the gate slices are plates (`m_isProximityGatherable`,
+    /// detection radius 0.75 to 3 m), and no retail hit (2071, 1,476 ledgers) named a plate.
+    /// Estimate (our choice): the level data of an open world point of a plate gatherable names
+    /// no slice, so the point is a plate of the largest radius of its gatherable (3 m, the plain
+    /// `interactobject_pressureplate_ancient`). Known play: in the Yonas cave the walk up to
+    /// the fog wall sets off the next step (`99E_MSQ_10_d_04_04_02_02_ApproachFogwall`, the
+    /// only task that counts `PressurePlate_Ancient_interact`; its plate point stands 2.9 m
+    /// from the cave's `BossFogwall`).
+    #[must_use]
+    pub fn with_plates(self, gates: &DungeonGates) -> Self {
+        let objects = self
+            .objects
+            .into_iter()
+            .map(|mut object| {
+                object.detection_m = object
+                    .detection_m
+                    .or_else(|| gates.plate_radius_m(&object.gatherable));
+                object
+            })
+            .collect();
+        Self::indexed(objects)
+    }
+
+    /// `objects` with the squares of their detection spheres.
+    fn indexed(objects: Vec<QuestObject>) -> Self {
         let detection_cell_m = objects
             .iter()
             .filter_map(|object| object.detection_m)

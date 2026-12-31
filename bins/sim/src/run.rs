@@ -842,6 +842,8 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
             nw_content::dungeon_gates::DungeonGates::default()
         }
     };
+    content.quest_objects =
+        std::mem::take(&mut content.quest_objects).with_plates(&content.dungeon_gates);
     if config.role == SimRole::Instance {
         let player_script = scripts
             .template()

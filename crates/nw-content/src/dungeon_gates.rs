@@ -620,6 +620,23 @@ impl DungeonGates {
     pub fn gate_count(&self) -> usize {
         self.levels.iter().map(|level| level.gates.len()).sum()
     }
+
+    /// The largest plate radius ([`GatePart::plate_radius_m`]) of the parts of every level that
+    /// are the gatherable `gatherable` (case ignored), metres; `None` when no part of it is a
+    /// plate.
+    pub fn plate_radius_m(&self, gatherable: &str) -> Option<f32> {
+        self.levels
+            .iter()
+            .flat_map(|level| &level.gates)
+            .flat_map(|gate| &gate.parts)
+            .filter(|part| {
+                part.gatherable
+                    .as_deref()
+                    .is_some_and(|id| id.eq_ignore_ascii_case(gatherable))
+            })
+            .filter_map(|part| part.plate_radius_m)
+            .reduce(f32::max)
+    }
 }
 
 fn read(path: &Path) -> Result<String, DungeonGatesError> {
@@ -719,6 +736,53 @@ mod tests {
         assert_eq!(timeline("TimelineToDepleted").role(), TimelineRole::Open);
         assert_eq!(timeline("TimelineToHealthy").role(), TimelineRole::Close);
         assert_eq!(timeline("Timeline_Death").role(), TimelineRole::Other);
+    }
+
+    /// Retail build 25810808 (`instances/dungeon-gates.json`): the `PressurePlate_Ancient` parts
+    /// are plates of 0.75 to 3 m (`interactobject_pressureplate_ancient` 3 m, the sandworm
+    /// arena's glyph pillars 1.5 m) and two of Reekwater's are used by hand.
+    #[test]
+    fn a_plate_gatherable_has_the_largest_radius_of_its_plates() {
+        const PLATE: &str = "PressurePlate_Ancient";
+        const SMALL_PLATE_M: f32 = 1.5;
+        const LARGE_PLATE_M: f32 = 3.0;
+        let part = |gatherable: &str, plate_radius_m| GatePart {
+            name: "Plate".to_owned(),
+            position: [0.0; 3],
+            component: 2,
+            gatherable: Some(gatherable.to_owned()),
+            first: 4,
+            plays: Vec::new(),
+            stops: Vec::new(),
+            use_plays: Vec::new(),
+            plate_radius_m,
+        };
+        let gates = DungeonGates::new(
+            "test".to_owned(),
+            vec![GateLevel {
+                gates: vec![Gate {
+                    parts: vec![
+                        part(PLATE, Some(SMALL_PLATE_M)),
+                        part(PLATE, None),
+                        part(PLATE, Some(LARGE_PLATE_M)),
+                        part("Dungeon_AzothSeal", None),
+                    ],
+                    ..Gate::default()
+                }],
+                ..GateLevel::default()
+            }],
+            BTreeMap::new(),
+        );
+        assert_eq!(
+            gates.plate_radius_m("pressureplate_ancient"),
+            Some(LARGE_PLATE_M)
+        );
+        assert_eq!(
+            gates.plate_radius_m("Dungeon_AzothSeal"),
+            None,
+            "used by hand"
+        );
+        assert_eq!(gates.plate_radius_m("06A_MSQ_05_windmillTurnA"), None);
     }
 
     #[test]

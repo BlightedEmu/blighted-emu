@@ -70,13 +70,6 @@ const QUEST_OBJECT_BODY: Capsule = Capsule {
 /// First slot key of a quest object: its index in the level's objects is added. Keys are never
 /// sent; they stay above every other entity range.
 pub(super) const QUEST_OBJECT_ENTITY_BASE: u64 = 1 << 42;
-/// The quest objects whose counted game event is a gather, not a weapon hit: the Sirius jewel
-/// (`06A_MSQ_18_ReturnSiriusJewel`, a tester placed it by its interaction live). Every quest
-/// object with no hit slice and no damageable quest tags was 1,931 of the 2,143 of the open
-/// world (pressure plates, glyph locks, powder kegs, the corruption clots and blossoms of the
-/// main story, ...); which of those retail breaks with a hit is not checked, so they stay
-/// weapon targets.
-const INTERACTION_QUEST_OBJECTS: [&str; 1] = ["06A_MSQ_18_siriusJewel"];
 /// The quest object's `DamageReceiverComponent` (Observed: component 1 of the retail nodule
 /// groups, not blocking, block weapon slot alias 0x20, the values of a player's).
 const OBJECT_DAMAGE_RECEIVER_COMPONENT: u64 = 1;
@@ -562,16 +555,17 @@ impl SimWorld {
             .is_none_or(|gatherable| !gatherable.tool_required)
     }
 
-    /// Whether a quest of player `number` wants quest object `object` broken: one counts its
-    /// game event (not for an object of [`INTERACTION_QUEST_OBJECTS`]), an active task names
+    /// Whether a quest of player `number` wants quest object `object` broken: one counts the
+    /// game event of a damageable object ([`QuestObject::is_damageable`]), an active task names
     /// one of its quest tags ([`crate::player_content::QuestObject::quest_tags`]), or a waiting
-    /// item task drops from its gatherable.
+    /// item task drops from its gatherable. A counted object that is not damageable is no
+    /// target: its event comes from its gather or its detection sphere (Observed: live
+    /// 2026-12-26T01:53:59 a sword swing at a mob broke windmill A of `06A_MSQ_05_FixWindmills`
+    /// and counted its task with no interaction; retail gathers it).
     fn wants_broken(&self, number: u64, object: &QuestObject) -> bool {
-        let interaction = INTERACTION_QUEST_OBJECTS
-            .iter()
-            .any(|gatherable| gatherable.eq_ignore_ascii_case(&object.gatherable));
+        let damageable = object.is_damageable();
         self.quests_of_player(number).iter().any(|quest| {
-            (!interaction && quest.run.counts_game_event(&object.event))
+            (damageable && quest.run.counts_game_event(&object.event))
                 || object
                     .quest_tags
                     .iter()
@@ -2068,15 +2062,28 @@ mod tests {
         assert!(!growth_counted(&world), "its quest step waits for a gather");
     }
 
+    /// Retail `06A_MSQ_05_windmillTurnA` on its `Master_Quest_Instanced` capital (variant only in
+    /// `javelindata_variations_gatherables_quest`, no damageable marker). Retail
+    /// `06a_msq_05_fixwindmills`: windmill A was a gather (3743 kind 14 at 260.7 s, its task done
+    /// at 263.71 s) and no 2071 named it. Live 2026-12-26T01:53:59: a sword swing at a mob broke
+    /// it on our server with no interaction.
     #[test]
-    fn a_shot_cannot_complete_an_instanced_interaction_or_lock_its_object() {
-        let (mut world, entity, from, id) = object_world(
-            SHOT_RANGE_M,
-            "Master_Quest_Instanced",
-            INTERACTION_QUEST_OBJECTS[0],
-        );
+    fn a_hit_cannot_complete_an_instanced_interaction_or_lock_its_object() {
+        const WINDMILL: &str = "06A_MSQ_05_windmillTurnA";
+        const SWING_M: f32 = 3.0;
+        let (mut world, entity, from, id) =
+            object_world(SHOT_RANGE_M, "Master_Quest_Instanced", WINDMILL);
         assert!(world.quest_object_places(entity).is_empty());
         assert!(!shoot_north(&mut world, entity, from).contains(&true));
+        let near = Position {
+            y: from.y + SHOT_RANGE_M - SWING_M,
+            ..from
+        };
+        world.place_player(entity, near, None, crate::world::Placement::Stand, NOW);
+        assert!(
+            world.quest_object_places(entity).is_empty(),
+            "no swing or spell area meets it from near"
+        );
         assert_eq!(
             world.quest_object_hit(entity, PLAYER, quest_object_number(0), NOW),
             Some(Err(AttackRefusal::UnknownTarget))
@@ -2084,6 +2091,85 @@ mod tests {
         assert!(!growth_counted(&world));
         let player = world.world.get::<Player>(entity).expect("player");
         assert!(player.loot.listed(&object_ref(id)).is_none());
+        world.quest_event(PLAYER, Event::GameEvent(GROWTH_EVENT), NOW);
+        assert!(growth_counted(&world), "its gather's game event counts it");
+    }
+
+    /// Retail `1127_MalignNodeA` on its `Master_Quest_Damageable_Instanced` capital (no quest
+    /// tags): retail hits (2071) named the Malign nodes' capitals, and a task counts their game
+    /// event.
+    #[test]
+    fn a_hit_breaks_a_damageable_capital_for_its_counted_event() {
+        const MALIGN_NODE: &str = "1127_MalignNodeA";
+        let (mut world, entity, _, _) = object_world(
+            SHOT_RANGE_M,
+            "Master_Quest_Damageable_Instanced",
+            MALIGN_NODE,
+        );
+        let number = quest_object_number(0);
+        assert!(
+            world
+                .quest_object_places(entity)
+                .iter()
+                .any(|(place, _, _)| *place == number)
+        );
+        assert!(matches!(
+            world.quest_object_hit(entity, PLAYER, number, NOW),
+            Some(Ok(AttackOutcome::Hit { .. }))
+        ));
+        assert!(growth_counted(&world));
+    }
+
+    /// Retail `PressurePlate_Ancient` (build 25810808): no variant, plates of 1.5 and 3 m in the
+    /// gate slices (`instances/dungeon-gates.json`), and its point in the Yonas cave stands at
+    /// the cave script's place. Estimate ([`QuestObjects::with_plates`]): the walk onto the
+    /// plate sets off its event, and no hit does.
+    #[test]
+    fn coming_onto_a_plate_sets_off_its_event_and_a_hit_does_not() {
+        use std::collections::BTreeMap;
+
+        use nw_content::dungeon_gates::{DungeonGates, Gate, GateLevel, GatePart};
+
+        use super::super::gates::tests::part;
+        const PLATE: &str = "PressurePlate_Ancient";
+        const SMALL_PLATE_M: f32 = 1.5;
+        const LARGE_PLATE_M: f32 = 3.0;
+        /// Just inside and just outside the largest plate.
+        const ON_PLATE_M: f32 = 2.9;
+        const OFF_PLATE_M: f32 = 3.1;
+        let (mut world, entity, from, _) =
+            object_world(SHOT_RANGE_M, "Dungeon/YonasCave/YonasScript", PLATE);
+        let plate = |plate_radius_m| GatePart {
+            gatherable: Some(PLATE.to_owned()),
+            plate_radius_m: Some(plate_radius_m),
+            ..part("Plate", [0.0; 3])
+        };
+        let gates = DungeonGates::new(
+            "test".to_owned(),
+            vec![GateLevel {
+                gates: vec![Gate {
+                    parts: vec![plate(SMALL_PLATE_M), plate(LARGE_PLATE_M)],
+                    ..Gate::default()
+                }],
+                ..GateLevel::default()
+            }],
+            BTreeMap::new(),
+        );
+        let mut content = (*world.content).clone();
+        content.quest_objects = std::mem::take(&mut content.quest_objects).with_plates(&gates);
+        world.content = Arc::new(content);
+        assert!(
+            world.quest_object_places(entity).is_empty(),
+            "no hit target"
+        );
+        let at = |north_m: f32| Position {
+            y: from.y + SHOT_RANGE_M - north_m,
+            ..from
+        };
+        detect_at(&mut world, entity, at(OFF_PLATE_M), NOW);
+        assert!(!growth_counted(&world), "beside the plate");
+        detect_at(&mut world, entity, at(ON_PLATE_M), NOW + 1);
+        assert!(growth_counted(&world), "on the plate");
     }
 
     /// A growth no quest of the player wants is no target.
