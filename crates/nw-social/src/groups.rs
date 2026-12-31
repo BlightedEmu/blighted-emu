@@ -35,6 +35,7 @@ use std::collections::BTreeMap;
 
 use nw_bus::{Companions, GroupAnswer, LayerCount, LayerId};
 use nw_db::SocialGroup;
+use nw_messages::new_dynamic_raw_id;
 use nw_messages::social::group_data::{CHOOSABLE_ROLES, GroupMemberPings, PingData};
 use nw_messages::social::groups::{
     ERROR_INVITEE_OFFLINE, INVITE_ENDED_ACCEPTED, INVITE_ENDED_REJECTED,
@@ -390,7 +391,7 @@ impl SocialWorld {
             Some(group) => group,
             None => {
                 let group = SocialGroup {
-                    id: Uuid::new_v4(),
+                    id: Uuid::from_bytes(new_dynamic_raw_id()),
                     leader: inviter,
                     voice_channel: new_group_channel(),
                     members: vec![inviter],
@@ -633,6 +634,55 @@ pub(crate) mod tests {
         );
         assert!(world.groups.is_empty());
         assert_eq!(world.people[&character(1)].group, None);
+    }
+
+    /// Groups made one after another.
+    const NEW_GROUPS: usize = 32;
+
+    /// Every new group's id has the dynamic form: it goes out as the `GdeRef` of the group
+    /// entity's card. Observed: the 377 distinct group entity ids of the retail group cards (127
+    /// ledgers) all have bit 0 of the first byte clear, and `FUN_146167060` takes an id with that
+    /// bit set as a level (offline) object, so the client shows no group of it.
+    #[test]
+    fn every_new_group_id_has_the_dynamic_form() {
+        let mut world = world();
+        join(&mut world, 1, "Ann", "sim-a");
+        join(&mut world, 2, "Bob", "sim-b");
+        for _ in 0..NEW_GROUPS {
+            call(
+                &mut world,
+                1,
+                "sim-a",
+                GROUP_INVITE_TYPE_INDEX,
+                &invite_args(2),
+                NOW_MS,
+            );
+            let invite = *world.group_invites.keys().next().expect("an open invite");
+            let mut reply = invite.to_vec();
+            reply.extend(REPLY_ACCEPT.to_be_bytes());
+            call(
+                &mut world,
+                2,
+                "sim-b",
+                REPLY_TO_INVITE_TYPE_INDEX,
+                &reply,
+                NOW_MS,
+            );
+            let group = world.people[&character(2)].group.expect("Bob's group");
+            assert!(
+                nw_messages::is_dynamic_raw_id(group.as_bytes()),
+                "group {group} is no dynamic id"
+            );
+            call(
+                &mut world,
+                2,
+                "sim-b",
+                LEAVE_GROUP_TYPE_INDEX,
+                &[0; 4],
+                NOW_MS,
+            );
+            assert!(world.groups.is_empty());
+        }
     }
 
     fn group_error(effects: &[Effect]) -> Vec<(Vec<Uuid>, SocialPush)> {

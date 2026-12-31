@@ -213,8 +213,8 @@ pub use entitlement_state::{
 pub use entity_ids::number_of_facet;
 pub use entity_ids::{
     Adopted, IdHolder, RawIdError, adopt_raw_id, as_dynamic_raw_id, entity_of_facet,
-    facet_of_raw_id, hold_raw_id, holds_raw_id, is_dynamic_raw_id, number_of_seen_raw_id,
-    raw_id_count, release_raw_id, renew_raw_id,
+    facet_of_raw_id, hold_raw_id, holds_raw_id, is_dynamic_raw_id, new_dynamic_raw_id,
+    number_of_seen_raw_id, raw_id_count, release_raw_id, renew_raw_id,
 };
 pub use entity_slots::{EntitySlots, SlotRead, SlotUpdate};
 pub use facet::{

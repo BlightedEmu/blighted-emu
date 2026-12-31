@@ -1403,4 +1403,94 @@ mod infra_tests {
         })
         .await;
     }
+
+    /// The last world migration before 0095 (`dynamic_group_ids`).
+    const BEFORE_DYNAMIC_GROUP_IDS: i64 = 94;
+    /// Bit 0 of the first byte of an id: set on a level (offline) object (`FUN_146167060`).
+    const OFFLINE_BIT: u8 = 1;
+    /// A made-up raid id and voice channel of the stored players' raid.
+    const RAID: i64 = 0x1_0004;
+    const CHANNEL: &str = "made-up-raid-channel";
+
+    /// A made-up id with bit 0 of its first byte set, as half of the old random ids were.
+    fn level_form_id(number: u128) -> Uuid {
+        let mut id = *Uuid::from_u128(number).as_bytes();
+        id[0] |= OFFLINE_BIT;
+        Uuid::from_bytes(id)
+    }
+
+    /// `id` with bit 0 of its first byte cleared.
+    fn dynamic_form_id(id: Uuid) -> Uuid {
+        let mut id = *id.as_bytes();
+        id[0] &= !OFFLINE_BIT;
+        Uuid::from_bytes(id)
+    }
+
+    /// Migration 0095 clears bit 0 of the first byte of every stored group id and raid group id,
+    /// keeps the members with their group and the raid groups in order. Observed: the 377
+    /// distinct group entity ids of the retail group cards all have the bit clear, and
+    /// `FUN_146167060` takes an id with it set as a level (offline) object.
+    #[tokio::test]
+    async fn the_migration_gives_stored_group_ids_the_dynamic_form() {
+        let (records, group, raid_groups) = with_test_schema(async |pool| {
+            WORLD_MIGRATOR
+                .run_to(BEFORE_DYNAMIC_GROUP_IDS, pool)
+                .await
+                .expect("old schema");
+            let ann = character(pool, "Ann").await;
+            let group = level_form_id(0x51);
+            sqlx::query(
+                "INSERT INTO social_group (group_id, leader_id, voice_channel) VALUES ($1, $2, '')",
+            )
+            .bind(group)
+            .bind(ann)
+            .execute(pool)
+            .await
+            .expect("old group");
+            sqlx::query("INSERT INTO social_group_member (character_id, group_id) VALUES ($1, $2)")
+                .bind(ann)
+                .bind(group)
+                .execute(pool)
+                .await
+                .expect("old member");
+            let raid_groups = vec![
+                level_form_id(0x61),
+                Uuid::from_u128(0x62),
+                level_form_id(0x63),
+                Uuid::from_u128(0x64),
+            ];
+            sqlx::query(
+                "INSERT INTO player_raid (raid_entity, raid_id, group_ids, voice_channel) \
+                 VALUES ($1, $2, $3, $4)",
+            )
+            .bind(Uuid::from_u128(0x70))
+            .bind(RAID)
+            .bind(&raid_groups)
+            .bind(CHANNEL)
+            .execute(pool)
+            .await
+            .expect("old raid");
+            WORLD_MIGRATOR.run(pool).await.expect("migrate");
+            let records = load_social(pool).await.expect("load");
+            (records, group, raid_groups)
+        })
+        .await;
+        let groups: Vec<(Uuid, usize)> = records
+            .groups
+            .iter()
+            .map(|group| (group.id, group.members.len()))
+            .collect();
+        assert_eq!(
+            groups,
+            vec![(dynamic_form_id(group), 1)],
+            "the member kept its group"
+        );
+        let stored: Vec<Vec<Uuid>> = records
+            .player_raids
+            .iter()
+            .map(|raid| raid.groups.clone())
+            .collect();
+        let expected: Vec<Uuid> = raid_groups.into_iter().map(dynamic_form_id).collect();
+        assert_eq!(stored, vec![expected], "the raid groups in their order");
+    }
 }

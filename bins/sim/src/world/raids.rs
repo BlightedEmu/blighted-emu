@@ -36,7 +36,9 @@
 //!   exit's 3951 at 516.051 s).
 //!
 //! Inferred: the raid entity's id and the group ids are name-based ids of the war (a war raid:
-//! every sim names the same ones without a store) or of the instance (a match team); a war
+//! every sim names the same ones without a store) or of the instance (a match team), with bit 0
+//! of the first byte cleared (Observed: no retail raid or group card id has it set; with it set
+//! the client takes the id as a level object, `FUN_146167060`); a war
 //! player's raid group is its roster group (both have ten groups of five); a match player's raid
 //! group is its team place divided by the group size (Observed: the arena team of
 //! `20261010-125035-658` in group 0, the Outpost Rush player of `opr_match_2` in group 2); a run
@@ -130,7 +132,9 @@ pub(super) fn raid_spec(namespace: Uuid, raid: u64, kind: u8, opposing: u64) -> 
         .map(|index| {
             let mut name = raid_name.to_vec();
             name.extend_from_slice(&index.to_be_bytes());
-            Uuid::new_v5(&namespace, &name)
+            Uuid::from_bytes(as_dynamic_raw_id(
+                *Uuid::new_v5(&namespace, &name).as_bytes(),
+            ))
         })
         .collect();
     RaidSpec {
@@ -885,6 +889,31 @@ pub(in crate::world) mod tests {
             as_dynamic_raw_id(first.entity),
             "a dynamic id"
         );
+    }
+
+    /// Every raid group id of a war, a match and a run has the dynamic form. Observed: the 377
+    /// distinct group entity ids of the retail group cards (127 ledgers, war ledgers among them)
+    /// all have bit 0 of the first byte clear, and `FUN_146167060` takes an id with that bit set
+    /// as a level (offline) object, so the client shows no group of it.
+    #[test]
+    fn every_raid_group_id_has_the_dynamic_form() {
+        const NAMESPACES: u128 = 64;
+        for namespace in (0..NAMESPACES).map(Uuid::from_u128) {
+            let specs = [
+                raid_spec(namespace, 9428, RAID_TYPE_WAR, 9429),
+                raid_spec(namespace, 1, RAID_TYPE_GAME_MODE, NO_OPPOSING_RAID),
+                run_raid_spec(namespace),
+            ];
+            for spec in specs {
+                for group in &spec.groups {
+                    assert!(
+                        nw_messages::is_dynamic_raw_id(group.as_bytes()),
+                        "group {group} of raid {} is no dynamic id",
+                        spec.raid
+                    );
+                }
+            }
+        }
     }
 
     /// The pre-raid statuses `world` sent to the test player since the last call.

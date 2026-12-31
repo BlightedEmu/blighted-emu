@@ -117,7 +117,7 @@ impl Registry {
     /// A new random id that no entity here has.
     fn fresh_id(&self) -> [u8; RAW_ID_LEN] {
         loop {
-            let id = random_dynamic_id();
+            let id = new_dynamic_raw_id();
             if self.is_free(&id) {
                 return id;
             }
@@ -242,12 +242,16 @@ pub fn phased_gde_ref(id: u64, phase_id: u64) -> [u8; RAW_ID_LEN] {
     gde_ref
 }
 
-/// A new id of the dynamic form, from the operating system's random source.
+/// A new id of the dynamic form, from the operating system's random source. Every server-made
+/// id that goes to a client as the `GdeRef` of a dynamic entity takes this form, also an id that
+/// lives outside this registry (group, Group Finder and raid group ids of `nw_social`).
+/// Observed: the 377 distinct group entity ids of the retail group cards (127 ledgers) all have
+/// bit 0 of the first byte clear.
 ///
 /// # Panics
 ///
 /// Panics when the operating system has no random source.
-fn random_dynamic_id() -> [u8; RAW_ID_LEN] {
+pub fn new_dynamic_raw_id() -> [u8; RAW_ID_LEN] {
     loop {
         let mut id = [0; RAW_ID_LEN];
         getrandom::fill(&mut id).expect("the operating system's random source");
@@ -501,7 +505,7 @@ mod tests {
     fn an_adopted_id_stays_with_its_entity() {
         let number = TEST_BASE + SPAWNS + 3;
         let holder = IdHolder::new();
-        let id = random_dynamic_id();
+        let id = new_dynamic_raw_id();
         assert_eq!(adopt_raw_id(holder, number, id), Ok(Adopted::New));
         assert_eq!(adopt_raw_id(holder, number, id), Ok(Adopted::Same));
         assert_eq!(raw_id_of_entity(number), id);
@@ -510,7 +514,7 @@ mod tests {
             adopt_raw_id(holder, number + 1, id),
             Err(RawIdError::IdTaken { other: number })
         );
-        let respawned = random_dynamic_id();
+        let respawned = new_dynamic_raw_id();
         assert_eq!(
             adopt_raw_id(holder, number, respawned),
             Ok(Adopted::Renewed),
@@ -522,13 +526,13 @@ mod tests {
 
     #[test]
     fn a_level_object_id_is_not_adopted() {
-        let mut odd = random_dynamic_id();
+        let mut odd = new_dynamic_raw_id();
         odd[0] |= OFFLINE_BIT;
         assert_eq!(
             adopt_raw_id(IdHolder::new(), TEST_BASE + SPAWNS + 4, odd),
             Err(RawIdError::NotDynamic)
         );
-        let mut zero_half = random_dynamic_id();
+        let mut zero_half = new_dynamic_raw_id();
         zero_half[HALF_LEN..].fill(0);
         assert!(!is_dynamic_raw_id(&zero_half));
     }
@@ -536,7 +540,7 @@ mod tests {
     #[test]
     fn a_client_numbers_the_ids_it_sees_once() {
         let holder = IdHolder::new();
-        let id = random_dynamic_id();
+        let id = new_dynamic_raw_id();
         let number = number_of_seen_raw_id(holder, &id);
         assert!(number >= SEEN_NUMBER_BASE);
         assert_eq!(number_of_seen_raw_id(holder, &id), number);

@@ -73,7 +73,7 @@ use nw_messages::social::groups::{
 };
 use nw_messages::social::raid_data::{PLAYER_RAID_GROUPS, RAID_TYPE_PLAYER};
 use nw_messages::social::{CharacterRef, GroupPush, SocialPush};
-use nw_messages::{NS_PER_MS, SERVER_EPOCH_UNIX_MS, as_dynamic_raw_id};
+use nw_messages::{NS_PER_MS, SERVER_EPOCH_UNIX_MS, new_dynamic_raw_id};
 use uuid::Uuid;
 
 use crate::effects::{Effect, StoreOp};
@@ -366,7 +366,11 @@ impl SocialWorld {
             refused();
             return;
         }
-        let spec = self.new_player_raid(character, Uuid::new_v4(), new_group_channel());
+        let spec = self.new_player_raid(
+            character,
+            Uuid::from_bytes(new_dynamic_raw_id()),
+            new_group_channel(),
+        );
         self.join_raid(character, spec, CONVERTED_GROUP);
     }
 
@@ -374,14 +378,14 @@ impl SocialWorld {
     fn new_player_raid(&mut self, leader: Uuid, group: Uuid, voice_channel: String) -> RaidSpec {
         let raid = self.next_player_raid;
         self.next_player_raid = self.next_player_raid.saturating_add(1);
-        let entity = as_dynamic_raw_id(*Uuid::new_v4().as_bytes());
+        let entity = new_dynamic_raw_id();
         let spec = RaidSpec {
             raid,
             kind: RAID_TYPE_PLAYER,
             opposing: NO_OPPOSING_RAID,
             entity,
             groups: std::iter::once(group)
-                .chain((1..PLAYER_RAID_GROUPS).map(|_| Uuid::new_v4()))
+                .chain((1..PLAYER_RAID_GROUPS).map(|_| Uuid::from_bytes(new_dynamic_raw_id())))
                 .collect(),
         };
         self.raids.insert(
@@ -775,6 +779,32 @@ pub(crate) mod tests {
             accept_last_invite(&mut world, invitee);
         }
         (world, entity)
+    }
+
+    /// Players' raids made one after another.
+    const NEW_RAIDS: usize = 32;
+
+    /// A new players' raid's entity id and every one of its raid group ids have the dynamic
+    /// form: they go out as the `GdeRef` of the raid entity's and the group entities' cards.
+    /// Observed: the 21 distinct ids of the retail raid cards and the 377 distinct group entity
+    /// ids of the retail group cards all have bit 0 of the first byte clear, and
+    /// `FUN_146167060` takes an id with that bit set as a level (offline) object.
+    #[test]
+    fn every_new_players_raid_id_has_the_dynamic_form() {
+        for _ in 0..NEW_RAIDS {
+            let mut world = grouped(1, 1);
+            world.make_solo_raid(character(1));
+            let entity = world.player_raid_of(character(1)).expect("a raid");
+            assert!(nw_messages::is_dynamic_raw_id(&entity), "the raid entity");
+            let groups = &world.raids[&entity].spec.groups;
+            assert_eq!(groups.len(), PLAYER_RAID_GROUPS);
+            for group in groups {
+                assert!(
+                    nw_messages::is_dynamic_raw_id(group.as_bytes()),
+                    "raid group {group} is no dynamic id"
+                );
+            }
+        }
     }
 
     /// A raid trial (`RaidCutlassKeys00`: 10 players, at least 5) opens for a players' raid:

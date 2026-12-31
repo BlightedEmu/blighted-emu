@@ -21,7 +21,6 @@
 use std::collections::BTreeSet;
 
 use nw_db::SocialGroup;
-use nw_messages::FullList;
 use nw_messages::lookups::LOBBY_COUNT_SLOTS;
 use nw_messages::social::group_data::GROUP_SIZE;
 use nw_messages::social::group_finder::{
@@ -32,6 +31,7 @@ use nw_messages::social::group_finder::{
     GroupFinderListEntryTail, GroupFinderMemberBlob, GroupFinderPush,
 };
 use nw_messages::social::{CharacterRef, ICON_LEN, SocialPush};
+use nw_messages::{FullList, new_dynamic_raw_id};
 use uuid::Uuid;
 
 use crate::effects::StoreOp;
@@ -369,7 +369,7 @@ impl SocialWorld {
         if !self.is_online(creator) || self.group_finder_lobby_of(creator).is_some() {
             return None;
         }
-        let id = Uuid::new_v4();
+        let id = Uuid::from_bytes(new_dynamic_raw_id());
         self.group_finder_lobbies.insert(
             id,
             GroupFinderLobby {
@@ -853,7 +853,7 @@ impl SocialWorld {
             return;
         }
         let leader = lobby.creator;
-        let group_id = Uuid::new_v4();
+        let group_id = Uuid::from_bytes(new_dynamic_raw_id());
         let group = SocialGroup {
             id: group_id,
             leader,
@@ -1169,6 +1169,35 @@ mod tests {
             &args,
             NOW_MS,
         )
+    }
+
+    /// Listings made and converted one after another.
+    const NEW_LISTINGS: usize = 32;
+
+    /// Every new listing's id and the id of the group made from it have the dynamic form: they
+    /// go out as the `GdeRef` of the Group Finder entity's and the group entity's cards.
+    /// Observed: the retail Group Finder cards (2 distinct ids) and the 377 distinct group entity
+    /// ids of the retail group cards all have bit 0 of the first byte clear, and
+    /// `FUN_146167060` takes an id with that bit set as a level (offline) object.
+    #[test]
+    fn every_listing_and_converted_group_id_has_the_dynamic_form() {
+        for _ in 0..NEW_LISTINGS {
+            let mut world = world();
+            join(&mut world, 1, "Ann", "sim-1");
+            let lobby = listed(&mut world, 1);
+            assert!(
+                nw_messages::is_dynamic_raw_id(lobby.as_bytes()),
+                "listing {lobby} is no dynamic id"
+            );
+            send(&mut world, 1, GroupFinderCall::ConvertToGroup);
+            let group = world.people[&character(1)]
+                .group
+                .expect("the converted group");
+            assert!(
+                nw_messages::is_dynamic_raw_id(group.as_bytes()),
+                "group {group} is no dynamic id"
+            );
+        }
     }
 
     #[test]
