@@ -5039,6 +5039,14 @@
             {
               "check": "The journal's reset button resets a quest (2026-12-30, tests, not played; Discord thread 1587681390302986251 item 2): its tasks stop, it starts again from its first step about 2 s later with a new instance, and the items its gather steps made the player bring are taken back, as 3 retail resets show. It survives a logout during the wait. Before, the server ignored the reset.",
               "proof": "tests"
+            },
+            {
+              "check": "A weapon hit breaks a quest object only when the game data makes it damageable, so the Windsward windmills and the cart need an interact, as retail (2026-12-30, tests, not played; Discord thread 1587681390302986251 item 3). Before, a swing near a windmill repaired it. A pressure plate step completes by stepping on it (the 3 m reach of the Yonas cave plate is an estimate).",
+              "proof": "tests"
+            },
+            {
+              "check": "The interact answer names the object's interact tag, and 0 for an object the player already opened or a chest under a loot lock, as retail (2026-12-30, tests).",
+              "proof": "tests"
             }
           ]
         },
@@ -6659,6 +6667,10 @@
             {
               "check": "A voice channel the client was given stays joinable for one token lifetime after a teleport, and a refused voice join writes a log line (2026-12-29, tests only). Bug: \"VoIP failed to join\" every minute after a teleport.",
               "proof": "tests"
+            },
+            {
+              "check": "Every new group, group finder listing and raid group gets an id the client takes as a live entity, so the group list, the compass and the map show its members (2026-12-30, tests, not played; GitHub issue #30). Before, about half of new groups never showed: a random id with bit 0 of its first byte set is a level object for the client (`FUN_146167060`). 377 of 377 retail group ids have the bit clear. Migration `0095` clears it in the saved groups and raids.",
+              "proof": "tests"
             }
           ]
         },
@@ -8223,7 +8235,7 @@
     }
   ],
   "nextSteps": [
-    "**Bug report fixes (2026-12-30):** a live check: cast Oblivion and walk away from it; fight a razor lotus and see its petals; break a shield mob's guard and see it stagger; reset a quest from the journal and see it start again.",
+    "**Bug report fixes (2026-12-30):** a live check: cast Oblivion and walk away from it; fight a razor lotus and see its petals; break a shield mob's guard and see it stagger; reset a quest from the journal and see it start again; repair the Windsward windmills by interact; make a group and see it on the compass.",
     "**Play run fixes (2026-12-29):** a live check: unseal a Brimstone glyph with the Azoth staff and read its page, then open its Elite chest; die, give up twice and respawn each time; ride a horse up the town stairs; teleport and join voice; set day and night from the admin site; kill a tier 5 elite a few times and see the perk counts change.",
     "**Capture list from the play of 2026-12-29 (no proof yet, no change made):** the skill bar shows no cooldown timer (a client trace of the cooldown total and the trigger is ready); the horse falls off stair sides later than the client's; the flail Blast moves the server body while the client stands; a fast travel channel starts two records apart; a mob hits through a catacomb wall (mob line of sight is not checked).",
     "**Titles, rewards and fishing (2026-12-28):** a live check: earn a title in play and see its unlock note, claim a reward and open the achievements window again, finish the fishing quest steps and read the journal counts, choose a bait and see the window stay closed.",
@@ -8268,7 +8280,7 @@
     "**Target lock pick on retail:** our first lock takes the nearest mob inside a small circle around the crosshair, as the client code does (`FUN_142c8b350`). Check it on retail: stand near 2 mobs close together, aim at the farther one, lock."
   ],
   "done": [
-    "**Bug report fixes (2026-12-30):** Oblivion opens at the caster's feet, mob shots that do not aim no longer fly high and fall straight down, a blocking mob staggers when its guard breaks, and the journal's reset button resets a quest. Tests only.",
+    "**Bug report fixes (2026-12-30):** Oblivion opens at the caster's feet, mob shots that do not aim no longer fly high and fall straight down, a blocking mob staggers when its guard breaks, the journal's reset button resets a quest, the Windsward windmills need an interact, and every new group shows on the client. Tests only.",
     "**Play run fixes (2026-12-29):** Brimstone glyphs with the Azoth staff, the respawn screen after a second death, legendary drops, the horse on stair ramps, voice after a teleport, refused gathers and tunnel teleports without corrections, and new admin tools (time of day, unlock, close ids). Tests only.",
     "**Titles, rewards and fishing (2026-12-28):** a title earned in play now goes to the right player, a reward clear gets an empty reward list back as on retail, a done fishing step keeps its full count in the journal, and choosing a bait no longer opens the bait window again. Tests only.",
     "**Start beach pick (2026-12-28):** a new character now leaves the tutorial onto the beach with the most of its friends (Steam and in-game), else the one with fewer players, as the retail client code does; the level change names the Windsward area at Windsward. Tests only.",
@@ -8681,5 +8693,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-30",
-  "lastCommit": "f52d63e8"
+  "lastCommit": "7e339ea7"
 }
