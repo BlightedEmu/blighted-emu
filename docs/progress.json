@@ -2866,6 +2866,10 @@
             {
               "check": "The stamina price of a block (2026-12-25, tests): it is lower against a mob of a lower level (5 % for each level, at least half; 858 of 1,075 retail blocks fit), it takes the shield's own stability (152 of 156), and a second blocked hit within half a second costs 15 % less. Not known: why 26 of 96 such great sword blocks fit neither price.",
               "proof": "tests"
+            },
+            {
+              "check": "A blocking mob whose guard breaks under a player's hits plays its broken guard reaction and rises again, and a mob with no broken guard reaction staggers, as retail (2026-12-30, tests, not played; Discord thread 1587681390302986251 item 5). Before, the guard broke but the client was never told, so no stagger showed. 735 of 740 retail guard breaks played the reaction; 11 of 11 inquisitor warden breaks staggered.",
+              "proof": "tests"
             }
           ]
         },
@@ -3415,6 +3419,18 @@
             },
             {
               "check": "A falling shot that meets no body and no solid comes down on the terrain under its arc, so the musket trap toss lands and places its trap (2026-12-08, tests).",
+              "proof": "tests"
+            },
+            {
+              "check": "An area spell opens at its caster's feet unless its cast type goes along the aim or its own script found a place for it, as the client's cast does (2026-12-30, tests, not played; Discord thread 1587681390302986251 item 1). Before, every area spell opened at the aim point, so Oblivion opened under the cursor up to 20 m away. 144 of 144 retail Oblivion casts opened at the feet.",
+              "proof": "tests"
+            },
+            {
+              "check": "Ice Shower and the other spells that spawn by themselves open at the turn and distance of their own row from the caster's look (2026-12-30, tests, not played): 22 retail Ice Shower casts fit the row's 60, 35, 0, -35 and -60 degrees.",
+              "proof": "tests"
+            },
+            {
+              "check": "The flail's Defensive Strike gives its ally effects to each friend its chain hangs on and not to its caster, and a spell with `IgnoreSelf` spares its caster (2026-12-30, tests, not played; retail own casts of 5 spells, none against it). Not known: why some friends within the chain's reach got no link in retail, and `CheckObstructions`.",
               "proof": "tests"
             }
           ]
@@ -4545,6 +4561,14 @@
             {
               "check": "A mob notices a player by sight only when no level solid blocks the line from its eye to the player, for the mob kinds whose retail data asks for that check, so a wall stops a mob from seeing and hitting a player behind it (2026-12-30, tests, not played). A held target is kept as before; dropping a target when the view is blocked and ranged mobs moving for a clear view are not done.",
               "proof": "tests"
+            },
+            {
+              "check": "A mob shot whose clip does not aim at its target flies without a lob, and a throw with no lob height sends no gravity, as retail (2026-12-30, tests, not played; Discord thread 1587681390302986251 item 4). Before, razor lotus petals went 30 to 45 m up and fell straight down on the player. Each mob shot also sends when it starts to fall, as retail does.",
+              "proof": "tests"
+            },
+            {
+              "check": "Open: the razor lotus fires its petals in a ring of 72 degree steps on retail; ours fly straight at the player. Not known: where the client takes a creature's aim height and pitch from.",
+              "proof": "none"
             }
           ]
         },
@@ -5010,6 +5034,10 @@
             },
             {
               "check": "An open world event stage that asks the player to kill its boss, with a timer and no mob of its own, ends when the boss dies, and the event objective ends with its last task, as a retail recording shows (2026-12-30, tests, not played). Before, the timer stayed up to its end.",
+              "proof": "tests"
+            },
+            {
+              "check": "The journal's reset button resets a quest (2026-12-30, tests, not played; Discord thread 1587681390302986251 item 2): its tasks stop, it starts again from its first step about 2 s later with a new instance, and the items its gather steps made the player bring are taken back, as 3 retail resets show. It survives a logout during the wait. Before, the server ignored the reset.",
               "proof": "tests"
             }
           ]
@@ -8195,6 +8223,7 @@
     }
   ],
   "nextSteps": [
+    "**Bug report fixes (2026-12-30):** a live check: cast Oblivion and walk away from it; fight a razor lotus and see its petals; break a shield mob's guard and see it stagger; reset a quest from the journal and see it start again.",
     "**Play run fixes (2026-12-29):** a live check: unseal a Brimstone glyph with the Azoth staff and read its page, then open its Elite chest; die, give up twice and respawn each time; ride a horse up the town stairs; teleport and join voice; set day and night from the admin site; kill a tier 5 elite a few times and see the perk counts change.",
     "**Capture list from the play of 2026-12-29 (no proof yet, no change made):** the skill bar shows no cooldown timer (a client trace of the cooldown total and the trigger is ready); the horse falls off stair sides later than the client's; the flail Blast moves the server body while the client stands; a fast travel channel starts two records apart; a mob hits through a catacomb wall (mob line of sight is not checked).",
     "**Titles, rewards and fishing (2026-12-28):** a live check: earn a title in play and see its unlock note, claim a reward and open the achievements window again, finish the fishing quest steps and read the journal counts, choose a bait and see the window stay closed.",
@@ -8239,6 +8268,7 @@
     "**Target lock pick on retail:** our first lock takes the nearest mob inside a small circle around the crosshair, as the client code does (`FUN_142c8b350`). Check it on retail: stand near 2 mobs close together, aim at the farther one, lock."
   ],
   "done": [
+    "**Bug report fixes (2026-12-30):** Oblivion opens at the caster's feet, mob shots that do not aim no longer fly high and fall straight down, a blocking mob staggers when its guard breaks, and the journal's reset button resets a quest. Tests only.",
     "**Play run fixes (2026-12-29):** Brimstone glyphs with the Azoth staff, the respawn screen after a second death, legendary drops, the horse on stair ramps, voice after a teleport, refused gathers and tunnel teleports without corrections, and new admin tools (time of day, unlock, close ids). Tests only.",
     "**Titles, rewards and fishing (2026-12-28):** a title earned in play now goes to the right player, a reward clear gets an empty reward list back as on retail, a done fishing step keeps its full count in the journal, and choosing a bait no longer opens the bait window again. Tests only.",
     "**Start beach pick (2026-12-28):** a new character now leaves the tutorial onto the beach with the most of its friends (Steam and in-game), else the one with fewer players, as the retail client code does; the level change names the Windsward area at Windsward. Tests only.",
@@ -8651,5 +8681,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-30",
-  "lastCommit": "dabf106e"
+  "lastCommit": "f52d63e8"
 }
