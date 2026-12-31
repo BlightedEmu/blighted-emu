@@ -111,7 +111,7 @@ mod key_arena;
 pub(super) use key_arena::holds as in_volume;
 
 use super::day_night::holds;
-use super::encounter_roots::{EncounterObjects, RootStep};
+use super::encounter_roots::{EncounterObjects, EncounterRoots, RootStep};
 use super::gear::ItemReason;
 use super::loot_bag::LimitsSent;
 use super::tradeskill::ONE_FIRING;
@@ -2026,6 +2026,31 @@ pub(super) fn starts_when_enabled(encounter: &Encounter) -> bool {
         || encounter
             .spawner
             .is_none_or(|spawner| spawner.spawn_on_enable)
+}
+
+/// The ring of an event goal: the middle and the radius of its encounter's volume, and its goal
+/// id.
+type GoalRing = (Position, f32, u64);
+
+/// The rings of the goals of the shown roots of `roots` ([`EncounterRoots::goal_ids`]), by the
+/// volumes of their encounters in `run`.
+fn event_goal_rings(roots: &EncounterRoots, run: &DungeonRun) -> Vec<GoalRing> {
+    roots
+        .goal_ids()
+        .filter_map(|(index, id)| {
+            let encounter = run.script.encounters.get(index)?;
+            Some((volume_middle(encounter), volume_radius_m(encounter), id))
+        })
+        .collect()
+}
+
+/// The goal ids of the rings of `rings` that hold `at` in the ground plane.
+fn goals_inside(rings: &[GoalRing], at: Position) -> Vec<u64> {
+    rings
+        .iter()
+        .filter(|(middle, radius_m, _)| at.horizontal_distance(*middle) <= *radius_m)
+        .map(|(.., id)| *id)
+        .collect()
 }
 
 /// The radius around `encounter`'s place within which a player stays in its volume: the radius
@@ -4805,22 +4830,10 @@ impl SimWorld {
     /// Lists in each player's journal the events of `run` whose ring they stand in: the client
     /// shows the goal of a listed event.
     fn show_event_goals(&mut self, run: &DungeonRun, now_ms: u64) {
-        let rings: Vec<(Position, f32, u64)> = self
-            .encounter_roots
-            .goal_ids()
-            .filter_map(|(index, id)| {
-                let encounter = run.script.encounters.get(index)?;
-                Some((volume_middle(encounter), volume_radius_m(encounter), id))
-            })
-            .collect();
+        let rings = event_goal_rings(&self.encounter_roots, run);
         let mut players = self.world.query::<(&mut Player, &Body)>();
         for (mut player, body) in players.iter_mut(&mut self.world) {
-            let at = body.motion.position();
-            let inside: Vec<u64> = rings
-                .iter()
-                .filter(|(middle, radius_m, _)| at.horizontal_distance(*middle) <= *radius_m)
-                .map(|(.., id)| *id)
-                .collect();
+            let inside = goals_inside(&rings, body.motion.position());
             if let Some(quest) = player.quest.as_mut() {
                 quest.sense_pois(&inside, now_ms);
             } else if !inside.is_empty() {
@@ -10616,8 +10629,130 @@ mod tests {
         );
     }
 
+    /// The tick step of the real Helvan altar event's tests.
+    #[cfg(feature = "local-data")]
+    const HELVAN_STEP_MS: u64 = 100;
+    /// The server time at the sim time [`T0`] of those tests: a server that ran for days before
+    /// the sim started.
+    #[cfg(feature = "local-data")]
+    const HELVAN_SERVER_AT_T0_MS: u64 = 851_000_000_000;
+    /// Within the 180 s of `Wave_06 - Objective: Kill Helvan Boss`, 10 s before its end.
+    #[cfg(feature = "local-data")]
+    const HELVAN_WATCH_MS: u64 = 170_000;
+
     /// The real Helvan altar event (`WorldEvent_SpawnGroup_Single_Master` of
-    /// `enc_worldevent_12mb01_ancientstonetablet_waveevent`) keeps the timed task of
+    /// `enc_worldevent_12mb01_ancientstonetablet_waveevent`) and what its tests read of it.
+    #[cfg(feature = "local-data")]
+    struct RealHelvan {
+        event: Encounter,
+        /// The stage `Wave_06 - Objective: Kill Helvan Boss`.
+        kill_stage: usize,
+        /// Helvan's vitals id.
+        helvan: String,
+        tasks: EncounterTasks,
+        /// The task of the kill stage.
+        kill_task: usize,
+    }
+
+    #[cfg(feature = "local-data")]
+    impl RealHelvan {
+        /// The event of the open world script file, with its kill task checked: retail task
+        /// index 9, 180 s.
+        fn load() -> Self {
+            use nw_content::layout::repo_layout;
+            use nw_world::dungeon_scripts::DungeonScripts;
+            const HELVAN_EVENT: &str = "enc_worldevent_12mb01_ancientstonetablet_waveevent";
+            const HELVAN_BOSS: &str = "worldevent_ai_12mb01_helvan_boss";
+            const KILL_HELVAN: &str = "Wave_06 - Objective: Kill Helvan Boss";
+            /// The retail task index of [`KILL_HELVAN`].
+            const KILL_HELVAN_TASK: u8 = 9;
+            const KILL_HELVAN_LIMIT_S: u32 = 180;
+            let scripts = DungeonScripts::load(&repo_layout()).expect("dungeon scripts file");
+            let event = scripts
+                .game_mode(OPEN_WORLD_LEVEL)
+                .expect("open world")
+                .encounters
+                .iter()
+                .find(|encounter| encounter.slice.contains(HELVAN_EVENT))
+                .expect("the Helvan altar event")
+                .clone();
+            let kill_stage = event
+                .stages
+                .iter()
+                .position(|stage| stage.name == KILL_HELVAN)
+                .expect("the kill stage");
+            assert_eq!(
+                event.stages[kill_stage].objectives[0].time_limit_s,
+                KILL_HELVAN_LIMIT_S
+            );
+            let helvan = event
+                .targets
+                .iter()
+                .find(|target| target.name.contains(HELVAN_BOSS))
+                .and_then(|target| target.slices.first()?.mob.as_ref())
+                .expect("Helvan's mob")
+                .vitals_id
+                .clone();
+            let tasks = event.objective_tasks().expect("tasks");
+            let kill_task = tasks
+                .tasks
+                .iter()
+                .position(|task| task.stage == kill_stage)
+                .expect("the kill task");
+            assert_eq!(tasks.tasks[kill_task].index, KILL_HELVAN_TASK);
+            Self {
+                event,
+                kill_stage,
+                helvan,
+                tasks,
+                kill_task,
+            }
+        }
+
+        /// The open world run of the event alone.
+        fn run(&self) -> DungeonRun {
+            DungeonRun::of_open_world(script(vec![self.event.clone()]), open_rules(), &|_| false)
+        }
+
+        /// The sim time and the server time at sim time `now_ms` ([`server_time_of`]).
+        fn clock(now_ms: u64) -> (u64, u64) {
+            (now_ms, HELVAN_SERVER_AT_T0_MS + now_ms - T0)
+        }
+
+        /// `run` steps on from `now_ms` until the kill stage starts, while the player uses the
+        /// altar and kills each mob as it comes, but Helvan; `each` sees `run` after each step.
+        /// The time of the step that started it.
+        fn reach_kill(
+            &self,
+            run: &mut DungeonRun,
+            host: &mut Host,
+            mut now_ms: u64,
+            mut each: impl FnMut(&DungeonRun, u64),
+        ) -> u64 {
+            /// Past the setup, the sub-waves' 180 s hold out and both intermissions.
+            const REACH_MS: u64 = 300_000;
+            let at = self.event.position;
+            let until_ms = now_ms + REACH_MS;
+            while stage_status(run, self.kill_stage) == StageStatus::Pending {
+                assert!(
+                    now_ms < until_ms,
+                    "the kill stage starts: {:?}",
+                    host.spawned
+                );
+                now_ms += HELVAN_STEP_MS;
+                run.tick(host, &view(&[at]), &[], now_ms);
+                for (entity, (spawned, _)) in (1_u64..).zip(&host.spawned) {
+                    if *spawned != self.helvan {
+                        host.health.entry(entity).and_modify(|health| *health = 0);
+                    }
+                }
+                each(run, now_ms);
+            }
+            now_ms
+        }
+    }
+
+    /// The real Helvan altar event keeps the timed task of
     /// `Wave_06 - Objective: Kill Helvan Boss` (180 s) with its start on the server clock while
     /// Helvan lives. Retail (`quests-helvan` ledger, 2026-12-20): that task is key 9 of the
     /// root's task start times (beside keys 3 and 7 of `Wave_03` and `Wave_04`), and it stayed
@@ -10628,95 +10763,170 @@ mod tests {
     #[cfg(feature = "local-data")]
     #[test]
     fn the_real_helvan_kill_task_keeps_its_server_start_while_helvan_lives() {
-        use nw_content::layout::repo_layout;
-        use nw_world::dungeon_scripts::DungeonScripts;
-        const HELVAN_EVENT: &str = "enc_worldevent_12mb01_ancientstonetablet_waveevent";
-        const HELVAN_BOSS: &str = "worldevent_ai_12mb01_helvan_boss";
-        const KILL_HELVAN: &str = "Wave_06 - Objective: Kill Helvan Boss";
-        /// The retail task index of [`KILL_HELVAN`].
-        const KILL_HELVAN_TASK: u8 = 9;
-        const KILL_HELVAN_LIMIT_S: u32 = 180;
-        /// The server time at the sim time [`T0`]: a server that ran for days before this sim
-        /// started.
-        const SERVER_AT_T0_MS: u64 = 851_000_000_000;
-        const STEP_MS: u64 = 100;
-        /// Past the setup, the sub-waves' 180 s hold out and both intermissions.
-        const REACH_MS: u64 = 300_000;
-        /// Within the task's 180 s, 10 s before its end.
-        const WATCH_MS: u64 = 170_000;
-        let scripts = DungeonScripts::load(&repo_layout()).expect("dungeon scripts file");
-        let event = scripts
-            .game_mode(OPEN_WORLD_LEVEL)
-            .expect("open world")
-            .encounters
-            .iter()
-            .find(|encounter| encounter.slice.contains(HELVAN_EVENT))
-            .expect("the Helvan altar event")
-            .clone();
-        let kill_stage = event
-            .stages
-            .iter()
-            .position(|stage| stage.name == KILL_HELVAN)
-            .expect("the kill stage");
-        assert_eq!(
-            event.stages[kill_stage].objectives[0].time_limit_s,
-            KILL_HELVAN_LIMIT_S
-        );
-        let helvan = event
-            .targets
-            .iter()
-            .find(|target| target.name.contains(HELVAN_BOSS))
-            .and_then(|target| target.slices.first()?.mob.as_ref())
-            .expect("Helvan's mob")
-            .vitals_id
-            .clone();
-        let tasks = event.objective_tasks().expect("tasks");
-        let kill_task = tasks
-            .tasks
-            .iter()
-            .position(|task| task.stage == kill_stage)
-            .expect("the kill task");
-        assert_eq!(tasks.tasks[kill_task].index, KILL_HELVAN_TASK);
-        let at = event.position;
-        let mut run = DungeonRun::of_open_world(script(vec![event]), open_rules(), &|_| false);
+        let helvan = RealHelvan::load();
+        let at = helvan.event.position;
+        let mut run = helvan.run();
         let mut host = Host::default();
-        let clock = |now_ms: u64| (now_ms, SERVER_AT_T0_MS + now_ms - T0);
-        let mut now = T0;
-        // The player uses the altar and kills each mob as it comes, but Helvan.
-        while stage_status(&run, kill_stage) == StageStatus::Pending {
-            assert!(
-                now < T0 + REACH_MS,
-                "the kill stage starts: {:?}",
-                host.spawned
-            );
-            now += STEP_MS;
-            run.tick(&mut host, &view(&[at]), &[], now);
-            for (entity, (spawned, _)) in (1_u64..).zip(&host.spawned) {
-                if *spawned != helvan {
-                    host.health.entry(entity).and_modify(|health| *health = 0);
-                }
-            }
-        }
-        let kill_started = now;
+        let kill_started = helvan.reach_kill(&mut run, &mut host, T0, |_, _| {});
+        let mut now = kill_started;
         let mut watched = Vec::new();
-        while now < kill_started + WATCH_MS {
-            let Some(ObjectivePhase::Running(runs)) = run.objective_phase(0, &tasks, clock(now))
+        while now < kill_started + HELVAN_WATCH_MS {
+            let Some(ObjectivePhase::Running(runs)) =
+                run.objective_phase(0, &helvan.tasks, RealHelvan::clock(now))
             else {
                 panic!("the objective runs at {} ms", now - kill_started);
             };
-            watched.push(runs[kill_task]);
-            now += STEP_MS;
+            watched.push(runs[helvan.kill_task]);
+            now += HELVAN_STEP_MS;
             run.tick(&mut host, &view(&[at]), &[], now);
         }
         let started_ms = watched[0].started_ms.expect("the kill task started");
         assert!(
-            (clock(kill_started - STEP_MS).1..=clock(kill_started).1).contains(&started_ms),
+            (RealHelvan::clock(kill_started - HELVAN_STEP_MS).1
+                ..=RealHelvan::clock(kill_started).1)
+                .contains(&started_ms),
             "the stage's start on the server clock: {started_ms}"
         );
         let changed = watched
             .iter()
             .find(|task| task.started_ms != Some(started_ms) || !task.timed || task.done);
         assert_eq!(changed, None, "the timed task stands while Helvan lives");
+    }
+
+    /// What a player at the real Helvan altar has of the event's root after each step: the root's
+    /// task start times as the root's objectives state (3857) gives them, and the newest
+    /// `objectivePoiEntityIds` of the player's own objectives state.
+    #[cfg(feature = "local-data")]
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct HelvanSeen {
+        start_times: Option<Vec<(nw_messages::TaskKey, u64)>>,
+        pois: Option<Vec<u64>>,
+    }
+
+    /// The real Helvan altar event, with its root of the mined encounter roots table, lists the
+    /// facet entity of the root's card in the `objectivePoiEntityIds` of a player at the altar,
+    /// the root's objective is the one the client names by that facet ([`objective_id`]), and the
+    /// root
+    /// keeps the start of key 9 (`Wave_06 - Objective: Kill Helvan Boss`) while Helvan lives.
+    /// The client finds the start of an event's task only through that list
+    /// (`FUN_143a42560`, `GetTaskStartTime`: its own keys, then each entity of the list at
+    /// `+0x550`, which `FUN_143a44650` fills from `objectivePoiEntityIds`; else 0; Observed in
+    /// the Ghidra and the Zword text). A start of 0 draws `00:00:00`. Retail (`quests-helvan`
+    /// ledger, 2026-12-20, 33.364 s): the player's list held 16827792533653510248, the first
+    /// 8 bytes of the root's raw id `685863e2265488e9f203fdc16516526c` (its card, ledger offset
+    /// 78100), and the root's keys 3, 7 and 9. That id is retail's runtime id of its own root
+    /// (the second half is not 0, and no other ledger holds it): our root has its own. Live 2026-12-31 19:07:20 UTC: the
+    /// player stood at (7822.449, 4206.898), 2.64 m from the ring's middle.
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn the_real_helvan_root_and_its_kill_start_stay_listed_for_a_player_at_the_altar() {
+        use nw_content::layout::{ENCOUNTER_ROOTS, repo_layout};
+        use nw_content::town_props::TownProps;
+        use nw_messages::keyed_list::{IndexedList, KeyedList};
+
+        use crate::world::encounter_roots::objective_id;
+        use crate::world::encounter_roots::tests::{card_facet_in, objective_in, slot};
+        use crate::world::quest_tracker::QuestTracker;
+        /// The live player's place at the altar.
+        const LIVE_PLAYER_XY: [f32; 2] = [7822.449, 4206.898];
+        const PLAYER: u64 = 7;
+        let helvan = RealHelvan::load();
+        let component = helvan
+            .event
+            .objectives_component
+            .expect("the root's objectives component");
+        let table = TownProps::load(&repo_layout(), ENCOUNTER_ROOTS).expect("encounter roots");
+        let mut roots = EncounterRoots::build(&table, std::slice::from_ref(&helvan.event));
+        let (number, ..) = roots.tree_look(0).expect("the event's root");
+        let player_at = Position {
+            x: LIVE_PLAYER_XY[0],
+            y: LIVE_PLAYER_XY[1],
+            z: helvan.event.position[2],
+        };
+        let mut tracker = QuestTracker::new(PLAYER);
+        let mut pois = None;
+        // As the open world's step: the root shows the run, then the player senses the rings.
+        let mut seen = |run: &DungeonRun, now_ms: u64| {
+            let (manager, stages) = run.client_status(0).expect("its statuses");
+            roots.set(0, run.chosen(0) && run.stands(0), manager, &stages);
+            roots.set_objective(0, |tasks| {
+                run.objective_phase(0, tasks, RealHelvan::clock(now_ms))
+            });
+            let inside = goals_inside(&event_goal_rings(&roots, run), player_at);
+            tracker.sense_pois(&inside, now_ms);
+            while let Some(state) = tracker.take_change() {
+                if let Some(IndexedList::Full(list)) = state.poi_entities {
+                    pois = Some(list.elements);
+                }
+            }
+            let start_times = roots
+                .group(number, slot(false), &mut HashMap::new())
+                .filter(|group| {
+                    group
+                        .members
+                        .iter()
+                        .any(|member| member.component == component)
+                })
+                .and_then(|group| objective_in(&group, component).task_start_times)
+                .map(|times| match times {
+                    KeyedList::Full(list) => list.elements,
+                    KeyedList::Changes(changes) => panic!("a whole map: {changes:?}"),
+                });
+            HelvanSeen {
+                start_times,
+                pois: pois.clone(),
+            }
+        };
+        let mut run = helvan.run();
+        let mut host = Host::default();
+        let kill_started = helvan.reach_kill(&mut run, &mut host, T0, |run, now| {
+            seen(run, now);
+        });
+        let at = helvan.event.position;
+        let mut now = kill_started;
+        let mut watched = vec![seen(&run, now)];
+        while now < kill_started + HELVAN_WATCH_MS {
+            now += HELVAN_STEP_MS;
+            run.tick(&mut host, &view(&[at]), &[], now);
+            watched.push(seen(&run, now));
+        }
+        let first = &watched[0];
+        let whole = roots
+            .group(number, slot(true), &mut HashMap::new())
+            .expect("the root's whole group");
+        let facet = card_facet_in(&whole).expect("the root's card");
+        assert_eq!(
+            first.pois,
+            Some(vec![facet]),
+            "the facet of the root's card"
+        );
+        let active = objective_in(&whole, component).active.expect("active");
+        assert_eq!(
+            active.elements.first().map(|record| record.objective),
+            Some(objective_id(facet)),
+            "the client names the root's objective by that facet"
+        );
+        let kill_key = helvan.tasks.tasks[helvan.kill_task].index;
+        let kill_start = first
+            .start_times
+            .as_ref()
+            .and_then(|times| times.iter().find(|(key, _)| key.index == kill_key))
+            .map(|(_, start)| *start);
+        let started = (
+            crate::world::unix_ns(RealHelvan::clock(kill_started - HELVAN_STEP_MS).1),
+            crate::world::unix_ns(RealHelvan::clock(kill_started).1),
+        );
+        assert!(
+            kill_start.is_some_and(|start| (started.0..=started.1).contains(&start)),
+            "key {kill_key} holds the stage's start: {:?}",
+            first.start_times
+        );
+        let changed = watched.iter().position(|step| step != first);
+        assert_eq!(
+            changed.map(|step| (step, &watched[step])),
+            None,
+            "the list and the keys stand while Helvan lives: {first:?}"
+        );
     }
 
     /// The open world script file keeps the spawn counts and comebacks the retail ledgers show:

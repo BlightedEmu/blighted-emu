@@ -223,7 +223,7 @@ const DONE_PROGRESS: u32 = 1;
 /// stronghold siren `poi[8276886751297730654]` 0xe9903c40 (`Playthrough_Part_18`). An id the
 /// client did not make names no objective of its own: the event panel showed no name and no
 /// task text (live 2026-12-30, Discord thread 1584192305479286834).
-fn objective_id(facet: u64) -> u32 {
+pub(super) fn objective_id(facet: u64) -> u32 {
     nw_formats::objectstream::lowercase_crc32(&format!("{OBJECTIVE_ID_PREFIX}[{facet}]"))
 }
 
@@ -840,7 +840,6 @@ impl EncounterRoots {
         root.shown.then_some(root)
     }
 
-    /// whether root `number` shows and has tags
     /// The encounter and goal id of each shown root with a goal: the id is the facet entity of
     /// the root's card, which retail lists in the `objectivePoiEntityIds` of a player in the
     /// event's ring (capture 20261202-153729-574).
@@ -851,6 +850,7 @@ impl EncounterRoots {
             .filter_map(|root| Some((root.encounter, card_facet(&root.members)?)))
     }
 
+    /// whether root `number` shows and has tags
     pub(super) fn is_tree_place(&self, number: u64) -> bool {
         self.shown(number).is_some_and(|root| !root.tags.is_empty())
     }
@@ -952,6 +952,14 @@ impl EncounterRoots {
         let phase = phase(&objective.tasks);
         if objective.step(phase) {
             root.version += 1;
+            tracing::debug!(
+                encounter,
+                component = objective.component,
+                version = objective.version,
+                start_times_version = objective.versions.start_times,
+                start_times = ?objective.start_times,
+                "encounter objective out"
+            );
         }
     }
 
@@ -3008,7 +3016,7 @@ pub(in crate::world) mod tests {
         }
     }
 
-    fn slot(new: bool) -> Slot {
+    pub(in crate::world) fn slot(new: bool) -> Slot {
         Slot { interest: 5, new }
     }
 
@@ -3188,6 +3196,18 @@ pub(in crate::world) mod tests {
         }]))
     }
 
+    /// The facet entity of the card of `group`: the client's entity id of the root.
+    #[cfg(feature = "local-data")]
+    pub(in crate::world) fn card_facet_in(group: &BundleGroup) -> Option<u64> {
+        card_facet(&group.members)
+    }
+
+    /// The objectives state (3857) of `group` in its objectives component `component`.
+    pub(in crate::world) fn objective_in(group: &BundleGroup, component: u64) -> ObjectivesState {
+        let body = body_of(group, component);
+        ObjectivesState::read(&mut Reader::new(&body)).expect("objectives")
+    }
+
     /// The root's objective as a viewer that has the root gets it after a change.
     fn objective_of(
         roots: &EncounterRoots,
@@ -3195,8 +3215,7 @@ pub(in crate::world) mod tests {
         sent: &mut HashMap<u64, u32>,
     ) -> ObjectivesState {
         let group = roots.group(number, slot(false), sent).expect("change");
-        let body = body_of(&group, OBJECTIVES_COMPONENT);
-        ObjectivesState::read(&mut Reader::new(&body)).expect("objectives")
+        objective_in(&group, OBJECTIVES_COMPONENT)
     }
 
     fn entries(state: &ObjectivesState) -> Vec<(u8, u32, u32, TaskWireState)> {

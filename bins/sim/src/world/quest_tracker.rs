@@ -311,6 +311,11 @@ impl QuestTracker {
             poi_entities: self.poi_list(),
             ..ObjectivesState::default()
         };
+        tracing::debug!(
+            player = self.player,
+            pois = ?state.poi_entities,
+            "objective poi list out"
+        );
         self.pending
             .extend(std::iter::repeat_n(state, EMPTY_REPEATS));
     }
