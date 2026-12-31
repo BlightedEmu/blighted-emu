@@ -4993,6 +4993,8 @@ mod tests {
     const NESTED_ENCOUNTER: &str = "corruptedpriest_monolith";
     /// The start object of `WorldEvent_Enc_99B_MSQ_YonasRetreat` (`The Gates of Great Cleave`).
     const YONAS_RETREAT_OBJECT: &str = "io_99b_msq_05_yonasretreatprox";
+    /// The start object of the Helvan altar event (`Wave_01 - Objective: Interact`).
+    const HELVAN_ALTAR: &str = "io_12a_defeatnavigator_12mb01_altar";
     const ADD_VITALS: &str = "Risen_DG_Windsward_00";
     const LEVEL: u32 = 25;
     const T0: u64 = 1_000;
@@ -5069,6 +5071,7 @@ mod tests {
                 LAKESIDE_CART,
                 CHAPLAIN_PORTAL,
                 YONAS_RETREAT_OBJECT,
+                HELVAN_ALTAR,
                 NESTED_ENCOUNTER,
             ]
             .iter()
@@ -10611,6 +10614,109 @@ mod tests {
             [(PLAYER, ADDED.to_owned())],
             "the player became a participant once"
         );
+    }
+
+    /// The real Helvan altar event (`WorldEvent_SpawnGroup_Single_Master` of
+    /// `enc_worldevent_12mb01_ancientstonetablet_waveevent`) keeps the timed task of
+    /// `Wave_06 - Objective: Kill Helvan Boss` (180 s) with its start on the server clock while
+    /// Helvan lives. Retail (`quests-helvan` ledger, 2026-12-20): that task is key 9 of the
+    /// root's task start times (beside keys 3 and 7 of `Wave_03` and `Wave_04`), and it stayed
+    /// until Helvan's death. The client draws the time left as that start plus the task's
+    /// `TimeLimit` less its server now (`lyshineui/objectives/hud/pinnedobjectivetask.lua`).
+    /// Live 2026-12-31: the stage started at 19:06:14.424 UTC and the tracker showed
+    /// `00:00:00` at 19:07:22.770 UTC, 68 s into its 180 s.
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn the_real_helvan_kill_task_keeps_its_server_start_while_helvan_lives() {
+        use nw_content::layout::repo_layout;
+        use nw_world::dungeon_scripts::DungeonScripts;
+        const HELVAN_EVENT: &str = "enc_worldevent_12mb01_ancientstonetablet_waveevent";
+        const HELVAN_BOSS: &str = "worldevent_ai_12mb01_helvan_boss";
+        const KILL_HELVAN: &str = "Wave_06 - Objective: Kill Helvan Boss";
+        /// The retail task index of [`KILL_HELVAN`].
+        const KILL_HELVAN_TASK: u8 = 9;
+        const KILL_HELVAN_LIMIT_S: u32 = 180;
+        /// The server time at the sim time [`T0`]: a server that ran for days before this sim
+        /// started.
+        const SERVER_AT_T0_MS: u64 = 851_000_000_000;
+        const STEP_MS: u64 = 100;
+        /// Past the setup, the sub-waves' 180 s hold out and both intermissions.
+        const REACH_MS: u64 = 300_000;
+        /// Within the task's 180 s, 10 s before its end.
+        const WATCH_MS: u64 = 170_000;
+        let scripts = DungeonScripts::load(&repo_layout()).expect("dungeon scripts file");
+        let event = scripts
+            .game_mode(OPEN_WORLD_LEVEL)
+            .expect("open world")
+            .encounters
+            .iter()
+            .find(|encounter| encounter.slice.contains(HELVAN_EVENT))
+            .expect("the Helvan altar event")
+            .clone();
+        let kill_stage = event
+            .stages
+            .iter()
+            .position(|stage| stage.name == KILL_HELVAN)
+            .expect("the kill stage");
+        assert_eq!(
+            event.stages[kill_stage].objectives[0].time_limit_s,
+            KILL_HELVAN_LIMIT_S
+        );
+        let helvan = event
+            .targets
+            .iter()
+            .find(|target| target.name.contains(HELVAN_BOSS))
+            .and_then(|target| target.slices.first()?.mob.as_ref())
+            .expect("Helvan's mob")
+            .vitals_id
+            .clone();
+        let tasks = event.objective_tasks().expect("tasks");
+        let kill_task = tasks
+            .tasks
+            .iter()
+            .position(|task| task.stage == kill_stage)
+            .expect("the kill task");
+        assert_eq!(tasks.tasks[kill_task].index, KILL_HELVAN_TASK);
+        let at = event.position;
+        let mut run = DungeonRun::of_open_world(script(vec![event]), open_rules(), &|_| false);
+        let mut host = Host::default();
+        let clock = |now_ms: u64| (now_ms, SERVER_AT_T0_MS + now_ms - T0);
+        let mut now = T0;
+        // The player uses the altar and kills each mob as it comes, but Helvan.
+        while stage_status(&run, kill_stage) == StageStatus::Pending {
+            assert!(
+                now < T0 + REACH_MS,
+                "the kill stage starts: {:?}",
+                host.spawned
+            );
+            now += STEP_MS;
+            run.tick(&mut host, &view(&[at]), &[], now);
+            for (entity, (spawned, _)) in (1_u64..).zip(&host.spawned) {
+                if *spawned != helvan {
+                    host.health.entry(entity).and_modify(|health| *health = 0);
+                }
+            }
+        }
+        let kill_started = now;
+        let mut watched = Vec::new();
+        while now < kill_started + WATCH_MS {
+            let Some(ObjectivePhase::Running(runs)) = run.objective_phase(0, &tasks, clock(now))
+            else {
+                panic!("the objective runs at {} ms", now - kill_started);
+            };
+            watched.push(runs[kill_task]);
+            now += STEP_MS;
+            run.tick(&mut host, &view(&[at]), &[], now);
+        }
+        let started_ms = watched[0].started_ms.expect("the kill task started");
+        assert!(
+            (clock(kill_started - STEP_MS).1..=clock(kill_started).1).contains(&started_ms),
+            "the stage's start on the server clock: {started_ms}"
+        );
+        let changed = watched
+            .iter()
+            .find(|task| task.started_ms != Some(started_ms) || !task.timed || task.done);
+        assert_eq!(changed, None, "the timed task stands while Helvan lives");
     }
 
     /// The open world script file keeps the spawn counts and comebacks the retail ledgers show:
