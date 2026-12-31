@@ -1116,6 +1116,9 @@ pub struct Mobs {
     paths: Option<PathPool>,
     /// The mobs that take no hits now, by spawn index ([`Mobs::set_invulnerable`]).
     invulnerable: FxHashMap<u32, Invulnerable>,
+    /// The living mobs whose shown action's `Invulnerability` clip held at their last step, by
+    /// spawn index ([`TreeMind::clip_invulnerable`], [`Mobs::step_clip_invulnerability`]).
+    clip_invulnerable: FxHashMap<u32, Invulnerable>,
     /// The mobs at death's door, by spawn index, with when the door's time is over.
     doors: FxHashMap<u32, u64>,
     /// the mobs that stood up from the door since the last [`Mobs::take_risen`]
@@ -1610,6 +1613,7 @@ impl Mobs {
             reset: Vec::new(),
             paths: None,
             invulnerable: FxHashMap::default(),
+            clip_invulnerable: FxHashMap::default(),
             standing_by: BTreeSet::new(),
             structures: FxHashMap::default(),
             creature_groups: companions::CreatureGroups::default(),
@@ -1695,9 +1699,41 @@ impl Mobs {
             .is_some_and(|summoned| summoned.stood_up)
     }
 
-    /// How mob `entity` shows that it takes no hits; `None` while it takes them.
+    /// How mob `entity` shows that it takes no hits; `None` while it takes them. Its owner's
+    /// order ([`Self::set_invulnerable`]) goes before the clip of its action
+    /// ([`TreeMind::clip_invulnerable`]).
     pub fn invulnerable(&self, entity: u64) -> Option<Invulnerable> {
-        self.invulnerable.get(&spawn_index(entity)?).copied()
+        let index = spawn_index(entity)?;
+        self.invulnerable
+            .get(&index)
+            .or_else(|| self.clip_invulnerable.get(&index))
+            .copied()
+    }
+
+    /// The awake tree mobs take their action's `Invulnerability` clip at `now_ms`
+    /// ([`TreeMind::clip_invulnerable`]); a mob that is gone or dead has none. An asleep mob keeps
+    /// the clip of the action it shows.
+    fn step_clip_invulnerability(&mut self, now_ms: u64) {
+        for index in &self.awake {
+            let clip = self
+                .live
+                .get(index)
+                .and_then(Mob::tree)
+                .and_then(|mind| mind.clip_invulnerable(&self.ai, now_ms));
+            match clip {
+                Some(clip) => {
+                    self.clip_invulnerable.insert(*index, clip);
+                }
+                None => {
+                    self.clip_invulnerable.remove(index);
+                }
+            }
+        }
+        let live = &self.live;
+        self.clip_invulnerable.retain(|index, _| {
+            live.get(index)
+                .is_some_and(|mob| mob.dead_since_ms.is_none() && !mob.health.is_dead())
+        });
     }
 
     /// The mobs' way searches run off the tick, on `threads` threads of their own over `ground`
@@ -3303,6 +3339,7 @@ impl Mobs {
                 self.sleep_if_alone(step.index, now_ms);
             }
         }
+        self.step_clip_invulnerability(now_ms);
         self.step_objects(&player_grid, &near, ground, (wake_m, now_ms));
         self.step_dying(ground, now_ms);
         self.end_doors(now_ms);
@@ -4164,9 +4201,11 @@ impl Mobs {
     }
 
     /// Whether a hit on mob `index` counts: none does on a dead one, on one that takes no hits now
-    /// ([`Mobs::set_invulnerable`]) or on one in a leash reset.
+    /// ([`Mobs::set_invulnerable`], [`TreeMind::clip_invulnerable`]) or on one in a leash reset.
     fn takes_hits(&self, index: u32) -> bool {
-        self.stands_to_hits(index) && !self.invulnerable.contains_key(&index)
+        self.stands_to_hits(index)
+            && !self.invulnerable.contains_key(&index)
+            && !self.clip_invulnerable.contains_key(&index)
     }
 
     /// whether mob `index` lives and is not in a leash reset
@@ -7696,6 +7735,7 @@ pub(crate) mod tests {
 mod retail_tests {
     mod boss_bars;
     mod called_beetle;
+    mod clip_invulnerability;
     mod comeback_replay;
     mod deaths_door;
     mod mage_panthers;
