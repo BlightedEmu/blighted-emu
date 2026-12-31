@@ -198,6 +198,7 @@ mod quest_cooldowns;
 mod quest_credit;
 mod quest_objects;
 mod quest_push;
+mod quest_reset;
 mod quest_tracker;
 mod quest_walk;
 mod queue;
@@ -284,6 +285,7 @@ use members::{
 };
 pub use members::{OWN_STATE_LEAD_FREE, OWN_STATE_LEAD_RETAIL};
 use mob_timeline::{Animations, animations_of};
+use quest_reset::{QuestRestart, ResetJournal};
 use quest_tracker::{JournalRecord, QuestTracker, instance_of};
 pub use quest_walk::QuestGuide;
 pub(crate) use quest_walk::{Outcome, QuestWalk};
@@ -1866,6 +1868,9 @@ pub struct SimWorld {
     tutorials: HashMap<u64, Tutorial>,
     /// Open-world sims: the running quests of each player, by entity number.
     quests: HashMap<u64, Vec<ActiveQuest>>,
+    /// The quests a journal reset (5600) took back, each waiting for its restart
+    /// ([`quest_reset`]).
+    quest_restarts: Vec<QuestRestart>,
     /// Each player's progress in each puzzle its quests wait on, by player and slayer script
     /// ([`puzzles`]).
     puzzle_runs: HashMap<(u64, &'static str), puzzles::PuzzleRun>,
@@ -2234,6 +2239,7 @@ impl SimWorld {
             ),
             tutorials: HashMap::new(),
             quests: HashMap::new(),
+            quest_restarts: Vec::new(),
             puzzle_runs: HashMap::new(),
             last_now_ms: 0,
             left_connections: HashSet::new(),
@@ -3201,6 +3207,9 @@ impl SimWorld {
         // An expedition keeps the player's place offline until it comes again.
         self.expedition_went_offline(entity);
         self.keep_held_credits(entity);
+        if let Some(number) = self.world.get::<Player>(entity).map(|player| player.number) {
+            self.restart_reset_quests_of(number);
+        }
         let departure = self.departure(entity);
         self.end_session(connection, entity);
         self.left_connections.insert(connection.clone());
@@ -3606,6 +3615,7 @@ impl SimWorld {
     /// their last save.
     fn positions_where(&mut self, picked: impl Fn(Uuid) -> bool) -> Vec<Departure> {
         let saves = !self.is_tutorial();
+        let restarting = self.players_awaiting_quest_restart();
         let quests = &self.quests;
         let now_ms = self.last_now_ms;
         let mut query = self.world.query::<(&mut Player, &Body)>();
@@ -3619,7 +3629,11 @@ impl SimWorld {
                     .as_mut()
                     .filter(|_| saves)
                     .and_then(Gear::take_unsaved);
-                let changed = saves && std::mem::take(&mut player.quests_unsaved);
+                // A quest that waits for its journal restart keeps the quests saved before its
+                // reset until the restart saves them.
+                let changed = saves
+                    && !restarting.contains(&player.number)
+                    && std::mem::take(&mut player.quests_unsaved);
                 let saved_quests = changed.then(|| quests_of(quests, now_ms, &player));
                 let progression = saves.then(|| player.take_unsaved_progression()).flatten();
                 departure_of(&player, body, items, saved_quests, progression)
@@ -3925,6 +3939,21 @@ impl SimWorld {
         self.quests.get(&number).map_or(&[][..], Vec::as_slice)
     }
 
+    /// The journal instance of quest `objective` (its id) of player `number`: its journal entry's
+    /// ([`QuestTracker::instance`]), the one its id names for a player with no journal yet.
+    fn quest_instance(&self, number: u64, objective: &str) -> u64 {
+        self.world
+            .try_query::<&Player>()
+            .and_then(|mut players| {
+                players
+                    .iter(&self.world)
+                    .find(|player| player.number == number)
+                    .and_then(|player| player.quest.as_ref())
+                    .map(|journal| journal.instance(objective))
+            })
+            .unwrap_or_else(|| instance_of(objective, number))
+    }
+
     /// The journal of player `entity`'s client, made when it has none yet: its lists go on above
     /// the ones the client has, after the objectives the player finished.
     fn journal_of(player: &mut Player) -> &mut QuestTracker {
@@ -4190,7 +4219,7 @@ impl SimWorld {
             return;
         }
         if let Some(mut player) = self.world.get_mut::<Player>(entity) {
-            Self::journal_of(&mut player).resume(&id, record, tasks);
+            Self::journal_of(&mut player).resume(&id, (record, run.instance), tasks);
         }
     }
 
@@ -4347,14 +4376,15 @@ impl SimWorld {
         let Some(entity) = self.player_by_number(number) else {
             return;
         };
-        let Some(quests) = self.quests.get_mut(&number) else {
-            return;
-        };
-        let Some(position) = quests
+        let Some(position) = self
+            .quests_of_player(number)
             .iter()
-            .position(|quest| instance_of(&quest.def.id, number) == instance)
+            .position(|quest| self.quest_instance(number, &quest.def.id) == instance)
         else {
             tracing::debug!(player = number, instance, "drop of a quest not running");
+            return;
+        };
+        let Some(quests) = self.quests.get_mut(&number) else {
             return;
         };
         let quest = quests.remove(position);
@@ -4393,6 +4423,18 @@ impl SimWorld {
     /// `!questreset` fix of 2026-12-30 took the quest away and left its giver hidden
     /// (Discord thread 1584192305479286834).
     pub(crate) fn reset_quest(&mut self, number: u64, objective: &str) -> Result<(), QuestRefusal> {
+        self.reset_quest_with(number, objective, ResetJournal::Drop)
+    }
+
+    /// [`Self::reset_quest`], with the journal step `journal`: a GM reset drops the quest from
+    /// the journal, a journal reset (5600) stops its tasks there until its restart
+    /// ([`Self::reset_journal_quest`]).
+    fn reset_quest_with(
+        &mut self,
+        number: u64,
+        objective: &str,
+        journal: ResetJournal,
+    ) -> Result<(), QuestRefusal> {
         let entity = self
             .player_by_number(number)
             .ok_or(QuestRefusal::NoPlayer)?;
@@ -4452,9 +4494,12 @@ impl SimWorld {
                 .flow
                 .set_achievement(&self.achievement_rules, achievement);
         }
-        if let Some(journal) = player.quest.as_mut() {
-            journal.abandon(&def.id);
-            journal.forget(&def.id);
+        if let Some(tracker) = player.quest.as_mut() {
+            match journal {
+                ResetJournal::Drop => tracker.abandon(&def.id),
+                ResetJournal::StopTasks => tracker.stop_tasks(&def.id),
+            }
+            tracker.forget(&def.id);
         }
         player.quests_unsaved = true;
         tracing::info!(player = number, objective = %def.id, "quest reset");
@@ -4587,7 +4632,7 @@ impl SimWorld {
             .into_iter()
             .flatten()
             .filter(|quest| quest.def.resets_on_faction_change)
-            .map(|quest| instance_of(&quest.def.id, number))
+            .map(|quest| self.quest_instance(number, &quest.def.id))
             .collect();
         for instance in ended {
             self.abandon_quest(number, instance);
@@ -4611,7 +4656,7 @@ impl SimWorld {
                         .as_deref()
                         .is_some_and(|schedule| !self.schedule_admits(schedule, unix_ms))
             })
-            .map(|(number, quest)| (number, instance_of(&quest.def.id, number)))
+            .map(|(number, quest)| (number, self.quest_instance(number, &quest.def.id)))
             .collect();
         for (number, instance) in closed {
             self.abandon_quest(number, instance);
@@ -4621,6 +4666,7 @@ impl SimWorld {
     /// Runs the quests: their timers and the players' places.
     fn tick_quests(&mut self, now_ms: u64) {
         self.reset_quests_of_closed_schedules();
+        self.restart_due_reset_quests(now_ms);
         let numbers: Vec<u64> = self.quests.keys().copied().collect();
         let unix_ms = self.unix_ms();
         for number in numbers {
@@ -7004,6 +7050,10 @@ fn quests_of(
             .map(|quest| {
                 let run = QuestRun {
                     mission: quest.take,
+                    instance: player
+                        .quest
+                        .as_ref()
+                        .and_then(|journal| journal.renewed_instance(&quest.def.id)),
                     ..quest.run.export(now_ms)
                 };
                 (quest.def.id.clone(), run)
@@ -17691,6 +17741,266 @@ pub(crate) mod tests {
         assert_eq!(world.reset_quest(1, QUEST), Ok(()));
         assert!(player_has(&world, entity, PAYNE_A), "its giver shows again");
         world.start_quest(1, QUEST, NOW).expect("taken again");
+    }
+
+    /// The reset button of the journal (5600) resets a running quest as retail: at once its run
+    /// ends as at a GM reset (the achievement of its unlock step is cleared) and the journal gets
+    /// one task list with its running step `Inactive`; 2,080 ms later the quest starts again from
+    /// its first step (Observed, the 3 retail resets: `Hive_join_yellow_faction_quest`
+    /// 1782053712409 ms, `12a_side_17_marketboard` 1790872319013 ms,
+    /// `1624_0901_secretindesert` 1792082232175 ms), at a new instance (all 3), which a second
+    /// reset names. The periodic save leaves the quests as they were saved before the reset until
+    /// the restart. An instance the player does not run changes nothing (Discord thread
+    /// 1587681390302986251, item 2).
+    #[test]
+    fn a_journal_reset_starts_the_quest_again_from_its_first_step() {
+        use crate::player_content::ObjectiveRow;
+        use quest_reset::RESTART_AFTER_MS;
+        const QUEST: &str = "Q_JournalReset";
+        const STEP_MARK: &str = "Q_JournalReset_Step";
+        const ROOT: &str = "jr_root";
+        const UNLOCK: &str = "jr_unlock";
+        const WAIT: &str = "jr_wait";
+        const RESET_MS: u64 = NOW + 10;
+        let mut world = reset_world(
+            ObjectiveRow {
+                id: QUEST.to_owned(),
+                root: ROOT.to_owned(),
+                ..ObjectiveRow::default()
+            },
+            vec![
+                crate::objectives::TaskRow {
+                    sub_tasks: [UNLOCK, WAIT].map(str::to_owned).to_vec(),
+                    ..reset_task(ROOT, "ConsecutiveTaskContainer")
+                },
+                reset_mark_task(UNLOCK, "TaskUnlockAchievement", STEP_MARK),
+                crate::objectives::TaskRow {
+                    duration: Some(QUEST_SECONDS),
+                    ..reset_task(WAIT, "TaskTimer")
+                },
+            ],
+            &[STEP_MARK],
+        );
+        let entity = world.player_by_number(1).expect("player");
+        let instance = instance_of(QUEST, 1);
+        let journal_change = |world: &mut SimWorld| {
+            world
+                .world
+                .get_mut::<Player>(entity)
+                .and_then(|mut player| player.quest.as_mut()?.take_change())
+        };
+        world.start_quest(1, QUEST, NOW).expect("start");
+        while journal_change(&mut world).is_some() {}
+        world.reset_journal_quest(1, instance.wrapping_add(1), RESET_MS);
+        assert_eq!(world.quests_of_player(1).len(), 1, "another instance");
+        assert!(journal_change(&mut world).is_none());
+
+        world.reset_journal_quest(1, instance, RESET_MS);
+        assert!(world.quests_of_player(1).is_empty(), "the run ends");
+        assert!(!player_has(&world, entity, STEP_MARK), "as at a GM reset");
+        let stopped = journal_change(&mut world).expect("the stopped tasks");
+        assert!(stopped.active.is_none(), "it stays in the journal");
+        let tasks = stopped.tasks.expect("a task list").elements;
+        assert!(tasks.iter().all(|task| task.instance == instance));
+        assert!(
+            tasks
+                .iter()
+                .any(|task| task.state == nw_messages::TaskWireState::Inactive),
+            "its running step stops"
+        );
+        assert!(
+            tasks
+                .iter()
+                .all(|task| task.state != nw_messages::TaskWireState::Active)
+        );
+        assert!(journal_change(&mut world).is_none(), "one state");
+        assert!(
+            world.positions()[0].quests.is_none(),
+            "the save before the reset holds until the restart"
+        );
+
+        world.tick_quests(RESET_MS + RESTART_AFTER_MS - 1);
+        assert!(world.quests_of_player(1).is_empty(), "not yet");
+        world.tick_quests(RESET_MS + RESTART_AFTER_MS);
+        assert_eq!(
+            world
+                .quests_of_player(1)
+                .iter()
+                .map(|quest| quest.def.id.as_str())
+                .collect::<Vec<_>>(),
+            [QUEST],
+            "it starts again"
+        );
+        assert!(player_has(&world, entity, STEP_MARK), "from its first step");
+        let renewed = world.quest_instance(1, QUEST);
+        assert_ne!(renewed, instance, "a new instance");
+        let restarted = journal_change(&mut world).expect("the restart");
+        assert!(
+            restarted.active.is_some_and(|active| active
+                .elements
+                .iter()
+                .any(|record| record.instance == renewed)),
+            "the journal shows it again"
+        );
+        assert!(
+            restarted
+                .tasks
+                .expect("a task list")
+                .elements
+                .iter()
+                .any(|task| task.state == nw_messages::TaskWireState::Active),
+            "its step runs again"
+        );
+        assert!(world.quest_restarts.is_empty());
+        let saved = world.positions()[0]
+            .quests
+            .clone()
+            .expect("the restart saves");
+        assert_eq!(
+            saved
+                .active
+                .iter()
+                .find(|(id, _)| id == QUEST)
+                .and_then(|(_, run)| run.instance),
+            Some(renewed),
+            "the save keeps the new instance"
+        );
+        world.reset_journal_quest(1, instance, RESET_MS + RESTART_AFTER_MS);
+        assert_eq!(
+            world.quests_of_player(1).len(),
+            1,
+            "the old instance runs no more"
+        );
+        world.reset_journal_quest(1, renewed, RESET_MS + RESTART_AFTER_MS);
+        assert!(
+            world.quests_of_player(1).is_empty(),
+            "the new one resets it"
+        );
+    }
+
+    /// A journal reset takes back from the bag the items the quest's gather-and-return steps had
+    /// the player bring, the count each step asks for (Observed: retail
+    /// `1624_0901_secretindesert` 1792082232208 ms, 33 ms after the 5600, emptied the bag slot of
+    /// the quest item its done `TaskGatherAndReturnItems` step had gathered; the restart gathered
+    /// it again). Other items stay.
+    #[test]
+    fn a_journal_reset_takes_back_the_items_its_gather_steps_had_the_player_bring() {
+        use crate::player_content::ObjectiveRow;
+        const QUEST: &str = "Q_ResetItems";
+        const ROOT: &str = "ri_root";
+        const GATHER: &str = "ri_gather";
+        const WAIT: &str = "ri_wait";
+        const ASKED: u32 = 2;
+        const HELD: u32 = 3;
+        const RESET_MS: u64 = NOW + 10;
+        let mut world = reset_world(
+            ObjectiveRow {
+                id: QUEST.to_owned(),
+                root: ROOT.to_owned(),
+                ..ObjectiveRow::default()
+            },
+            vec![
+                crate::objectives::TaskRow {
+                    sub_tasks: [GATHER, WAIT].map(str::to_owned).to_vec(),
+                    ..reset_task(ROOT, "ConsecutiveTaskContainer")
+                },
+                crate::objectives::TaskRow {
+                    target_qty: Some(i64::from(ASKED)),
+                    ..reset_mark_task(GATHER, "TaskGatherAndReturnItems", gear::tests::FLINT)
+                },
+                crate::objectives::TaskRow {
+                    duration: Some(QUEST_SECONDS),
+                    ..reset_task(WAIT, "TaskTimer")
+                },
+            ],
+            &[],
+        );
+        let entity = world.player_by_number(1).expect("player");
+        let bag = |world: &SimWorld, item: &str| {
+            world
+                .world
+                .get::<Player>(entity)
+                .and_then(|player| player.gear.as_ref().map(|gear| gear.bag_count(item)))
+                .expect("gear")
+        };
+        let before = bag(&world, gear::tests::FLINT);
+        if let Some(mut player) = world.world.get_mut::<Player>(entity)
+            && let Some(gear) = player.gear.as_mut()
+        {
+            let flint = gear::tests::kits()
+                .item(gear::tests::FLINT)
+                .expect("flint")
+                .clone();
+            assert!(gear.add(&flint, HELD, ItemReason::GmGive));
+        }
+        let potions = bag(&world, gear::tests::POTION);
+        world.start_quest(1, QUEST, NOW).expect("start");
+        world.reset_journal_quest(1, instance_of(QUEST, 1), RESET_MS);
+        assert_eq!(
+            bag(&world, gear::tests::FLINT),
+            before + HELD - ASKED,
+            "the count its step asks for"
+        );
+        assert_eq!(
+            bag(&world, gear::tests::POTION),
+            potions,
+            "other items stay"
+        );
+    }
+
+    /// A player who leaves before the restart of a journal reset keeps the quest: the leave
+    /// starts it again at once and the departure saves it at its new instance; until the restart
+    /// the player stays on this sim.
+    #[test]
+    fn a_journal_reset_quest_survives_a_leave_before_its_restart() {
+        use crate::player_content::ObjectiveRow;
+        use quest_reset::RESTART_AFTER_MS;
+        const QUEST: &str = "Q_ResetLeave";
+        const ROOT: &str = "rl_root";
+        const WAIT: &str = "rl_wait";
+        const RESET_MS: u64 = NOW + 10;
+        let mut world = reset_world(
+            ObjectiveRow {
+                id: QUEST.to_owned(),
+                root: ROOT.to_owned(),
+                ..ObjectiveRow::default()
+            },
+            vec![
+                crate::objectives::TaskRow {
+                    sub_tasks: vec![WAIT.to_owned()],
+                    ..reset_task(ROOT, "ConsecutiveTaskContainer")
+                },
+                crate::objectives::TaskRow {
+                    duration: Some(QUEST_SECONDS),
+                    ..reset_task(WAIT, "TaskTimer")
+                },
+            ],
+            &[],
+        );
+        let entity = world.player_by_number(1).expect("player");
+        world.start_quest(1, QUEST, NOW).expect("start");
+        world.reset_journal_quest(1, instance_of(QUEST, 1), RESET_MS);
+        assert_eq!(
+            world
+                .world
+                .get::<Player>(entity)
+                .map(|player| player.no_handoff_before_ms),
+            Some(RESET_MS + RESTART_AFTER_MS),
+            "no handoff before the restart"
+        );
+        let departure = world.leave(&connection(1)).expect("left");
+        let saved = departure.quests.expect("the leave saves the quests");
+        let instance = saved
+            .active
+            .iter()
+            .find(|(id, _)| id == QUEST)
+            .map(|(_, run)| run.instance)
+            .expect("the quest is saved");
+        assert!(
+            instance.is_some_and(|instance| instance != instance_of(QUEST, 1)),
+            "at its new instance"
+        );
+        assert!(world.quest_restarts.is_empty(), "no restart waits");
     }
 
     #[test]

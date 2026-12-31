@@ -2110,6 +2110,7 @@ impl ObjectiveRun {
                 .filter_map(|index| u32::try_from(*index).ok())
                 .collect(),
             mission: None,
+            instance: None,
         }
     }
 
@@ -3721,6 +3722,7 @@ pub(crate) mod tests {
             tasks: vec![waiting; ROOT_AND_TWO_TASKS],
             listed: Vec::new(),
             mission: None,
+            instance: None,
         };
         let mut run = ObjectiveRun::resume(Arc::clone(&tree), &saved, 0).expect("fits");
         let effects = run.start_waiting_starts(0);
@@ -4067,6 +4069,7 @@ pub(crate) mod tests {
             tasks: vec![QuestTask::Done; 7],
             listed: vec![2, 1, 3, 4, 5, 0, 6],
             mission: None,
+            instance: None,
         };
         let run = ObjectiveRun::resume(Arc::new(tree), &save, 1).expect("resume");
         assert!(run.finished());

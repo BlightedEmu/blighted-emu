@@ -1418,6 +1418,7 @@ mod tests {
             tasks: vec![nw_bus::QuestTask::Done],
             listed: vec![0],
             mission: None,
+            instance: None,
         };
         let good = player_quests(SavedQuests {
             active: vec![(

@@ -66,6 +66,7 @@ use nw_messages::EconomyCall;
 use nw_messages::TransmogClientMsg;
 use nw_messages::facet::TIME_SYNC_REQUEST_TYPE_INDEX;
 use nw_messages::guild_lookup::REQUEST_GET_GUILDS_TYPE_INDEX;
+use nw_messages::quest_calls::QuestCall;
 use nw_messages::social::group_calls::START_ABANDON_VOTE_TYPE_INDEX;
 use nw_messages::social::{PlayerCall, SocialCall};
 use nw_messages::titles::TITLES_UNLOCK_TYPE_INDEX;
@@ -2955,6 +2956,8 @@ impl Loop {
         if answered.is_err() {
             tracing::error!("store requests not answered at shutdown");
         }
+        // A quest that waits for its journal restart starts again now, so the save holds it.
+        self.world.restart_all_reset_quests();
         let departures = self.world.departures();
         self.flush();
         self.save_round(&departures);
@@ -3159,6 +3162,19 @@ pub fn client_message(
                 Err(error) => bad_call(index, &error, &envelope.body),
             }
         }
+        Some(index) if let Some(call) = QuestCall::decode(index, &envelope.body) => match call {
+            Ok(QuestCall::Reset { instance, .. }) => {
+                world.reset_objective_call(connection, instance, now_ms());
+            }
+            // A quest from a recipe (1814: the crafting panel's recipe pin,
+            // `craftingstatspanel.lua` `OnPinRecipe`; not the journal) is not built: ignored, as
+            // every unread type.
+            Ok(QuestCall::FromRecipe { .. }) => {
+                ignore_message(&envelope);
+                ignored = true;
+            }
+            Err(error) => bad_call(index, &error, &envelope.body),
+        },
         Some(index)
             if let Some(call) = ObjectiveInteractorClientMsg::decode(index, &envelope.body) =>
         {
@@ -3334,12 +3350,7 @@ pub fn client_message(
             }
         }
         _ => {
-            tracing::debug!(
-                type_id = ?envelope.type_id,
-                body = %hex_of(&envelope.body),
-                "ignored client message"
-            );
-            metrics::counter!(METRIC_IGNORED_MESSAGES).increment(1);
+            ignore_message(&envelope);
             ignored = true;
         }
     }
@@ -3885,6 +3896,16 @@ fn unread_here() -> u64 {
 fn unread_message() {
     metrics::counter!(METRIC_BAD_MESSAGES).increment(1);
     UNREAD_HERE.set(UNREAD_HERE.get() + 1);
+}
+
+/// Counts and logs a client message that the server does not handle.
+fn ignore_message(envelope: &Envelope) {
+    tracing::debug!(
+        type_id = ?envelope.type_id,
+        body = %hex_of(&envelope.body),
+        "ignored client message"
+    );
+    metrics::counter!(METRIC_IGNORED_MESSAGES).increment(1);
 }
 
 /// Counts and logs a client call of type `index` whose body does not read.

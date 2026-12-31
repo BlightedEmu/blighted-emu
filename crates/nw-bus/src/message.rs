@@ -1453,6 +1453,10 @@ pub struct QuestRun {
     /// A mission's take; `None` for a quest.
     #[serde(default)]
     pub mission: Option<MissionTake>,
+    /// The journal instance a journal reset gave the quest (5600: retail gives the restart a new
+    /// one); `None` for the one its objective id names.
+    #[serde(default)]
+    pub instance: Option<u64>,
 }
 
 /// Where and when a player took a mission: what its journal record names (finding "mission
@@ -3150,6 +3154,7 @@ mod tests {
                             territory: 300,
                             community_goal: true,
                         }),
+                        instance: Some(0x784f_ec77_3ff7_b55a),
                     },
                 )],
                 done: vec!["01_SoleSurvivor2".to_owned(), "C10A_Q5R_Souls".to_owned()],

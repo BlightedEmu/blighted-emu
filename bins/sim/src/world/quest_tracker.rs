@@ -57,6 +57,20 @@ pub(super) fn instance_of(objective: &str, player: u64) -> u64 {
     high.max(1)
 }
 
+/// A new instance id for an objective that a journal reset starts again: the first 8 bytes of a
+/// random version-4 UUID, read little-endian, so its byte 6 (the version nibble 4) is bits 48 to
+/// 55 and it is never 0. Observed: 19 of 19 retail instance ids of the 3 reset ledgers have 4 as
+/// their third hex digit (`084244430ca2f885`, `784fec773ff7b55a`, ...), and each of the 3 resets
+/// gave its quest a new one (`084244430ca2f885` to `784fec773ff7b55a`, `da44b25848d7edd3` to
+/// `f3474322f0657300`, `c64ce649a5e0ee1a` to `654ae03e63c5598c`). The client addresses its
+/// objective by it (`ObjectiveRequestBus` takes an `ObjectiveInstanceId`, client script calls).
+fn new_instance() -> u64 {
+    let bytes = Uuid::new_v4().into_bytes();
+    let mut low = [0; 8];
+    low.copy_from_slice(&bytes[..8]);
+    u64::from_le_bytes(low)
+}
+
 /// What the journal record of an objective names besides its instance: the objective (a
 /// mission's template), and a mission's id and take.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -88,7 +102,8 @@ struct Entry {
     key: u32,
     /// What its record names.
     record: JournalRecord,
-    /// The player's instance of the objective: the same on every call for a player, never 0.
+    /// The player's instance of the objective, never 0: the one its id names ([`instance_of`]),
+    /// or a new one after a journal reset ([`QuestTracker::renew`]).
     instance: u64,
     /// Its task list of the newest state.
     tasks: Vec<TaskProgress>,
@@ -165,9 +180,24 @@ impl QuestTracker {
         self.entries.iter().any(|entry| entry.key == crc)
     }
 
-    /// The instance of quest or mission `objective` (its id) for this player.
+    /// The instance of quest or mission `objective` (its id) for this player: its entry's, or
+    /// the one its id names ([`instance_of`]) when it is not in the journal.
     pub(super) fn instance(&self, objective: &str) -> u64 {
-        instance_of(objective, self.player)
+        let crc = lowercase_crc32(objective);
+        self.entries
+            .iter()
+            .find(|entry| entry.key == crc)
+            .map_or_else(
+                || instance_of(objective, self.player),
+                |entry| entry.instance,
+            )
+    }
+
+    /// The instance a journal reset gave objective `objective` (its id), for its save and its
+    /// handoff; `None` when it has the one its id names, or is not in the journal.
+    pub(super) fn renewed_instance(&self, objective: &str) -> Option<u64> {
+        Some(self.instance(objective))
+            .filter(|instance| *instance != instance_of(objective, self.player))
     }
 
     fn list<T>(&self, elements: Vec<T>) -> Option<FullList<T>> {
@@ -342,12 +372,13 @@ impl QuestTracker {
     }
 
     /// Objective `objective` (its id), with record `record`, goes on from another sim or a save
-    /// with the task list `tasks`, tracked when the client's pin rule lets it ([`Self::pin`]);
-    /// the first own card sends it.
+    /// with the task list `tasks` and the instance `renewed` a journal reset gave it (`None`: the
+    /// one its id names), tracked when the client's pin rule lets it ([`Self::pin`]); the first
+    /// own card sends it.
     pub(super) fn resume(
         &mut self,
         objective: &str,
-        record: JournalRecord,
+        (record, renewed): (JournalRecord, Option<u64>),
         tasks: Vec<TaskProgress>,
     ) {
         if self.has(objective) {
@@ -356,7 +387,7 @@ impl QuestTracker {
         self.entries.push(Entry {
             key: lowercase_crc32(objective),
             record,
-            instance: instance_of(objective, self.player),
+            instance: renewed.unwrap_or_else(|| instance_of(objective, self.player)),
             tasks,
             tracked: false,
         });
@@ -477,6 +508,48 @@ impl QuestTracker {
             .extend(std::iter::repeat_n(without, ABANDON_REPEATS));
     }
 
+    /// The running tasks of objective `objective` (its id) stop at a journal reset (5600): the
+    /// task list goes out once with them `Inactive` and the done ones as they were, and the
+    /// objective stays in the journal until its restart (Observed, retail
+    /// `Hive_join_yellow_faction_quest` 1782053712443 ms, 34 ms after the 5600 of
+    /// `FactionIntro_Covenant_02`: its two `Active` tasks `Inactive`, its seven `Complete` ones
+    /// kept). An objective not in the journal, or with no running task, changes nothing.
+    pub(super) fn stop_tasks(&mut self, objective: &str) {
+        let crc = lowercase_crc32(objective);
+        let Some(entry) = self.entries.iter_mut().find(|entry| entry.key == crc) else {
+            return;
+        };
+        let mut stopped = false;
+        for task in &mut entry.tasks {
+            if task.status == TaskStatus::Running {
+                task.status = TaskStatus::Stopped;
+                stopped = true;
+            }
+        }
+        if !stopped {
+            return;
+        }
+        self.version += 1;
+        self.pending.push_back(ObjectivesState {
+            tasks: self.list(self.task_entries()),
+            ..ObjectivesState::default()
+        });
+    }
+
+    /// Objective `objective` (its id) goes to the end of the journal for its restart after a
+    /// journal reset, at a new instance ([`new_instance`]), with no state of its own: the accept
+    /// of the restart sends it there with its new task list, in one state (Observed, the 3 retail
+    /// resets: the active list 2.07 s after the 5600 holds the quest again as its last record, at
+    /// a new instance, with no list in between).
+    pub(super) fn renew(&mut self, objective: &str) {
+        let crc = lowercase_crc32(objective);
+        if let Some(position) = self.entries.iter().position(|entry| entry.key == crc) {
+            let mut entry = self.entries.remove(position);
+            entry.instance = new_instance();
+            self.entries.push(entry);
+        }
+    }
+
     /// Takes objective `objective` (its id) off the finished list, for a GM reset: the lists sent
     /// from now on do not name it as finished. The client keeps the finished entry it had until
     /// its next login.
@@ -560,11 +633,11 @@ mod tests {
         let mut tracker = QuestTracker::new(PLAYER);
         for number in 0..SIDE_QUESTS {
             let id = side_quest(number);
-            tracker.resume(&id, JournalRecord::of(&id), vec![task(0, 0, false)]);
+            tracker.resume(&id, (JournalRecord::of(&id), None), vec![task(0, 0, false)]);
         }
         for number in 0..MAIN_STORY {
             let id = main_story(number);
-            tracker.resume(&id, story_record(&id), vec![task(0, 0, false)]);
+            tracker.resume(&id, (story_record(&id), None), vec![task(0, 0, false)]);
         }
         let tracked = tracker.first_state().tracked.expect("tracked").elements;
         assert_eq!(tracked.len(), MAX_TRACKED);
@@ -611,7 +684,7 @@ mod tests {
         let mut tracker = QuestTracker::new(PLAYER);
         for number in 0..=MAX_TRACKED {
             let id = main_story(number);
-            tracker.resume(&id, story_record(&id), vec![task(0, 0, false)]);
+            tracker.resume(&id, (story_record(&id), None), vec![task(0, 0, false)]);
         }
         let id = side_quest(0);
         tracker.accept(&id, JournalRecord::of(&id), vec![task(0, 0, false)]);
@@ -851,6 +924,75 @@ mod tests {
         assert_eq!(added(&completed), [(0, instance(SKINNING_KNIFE))]);
     }
 
+    /// A journal reset stops the quest's running tasks in one task list and keeps its done ones
+    /// (retail `Hive_join_yellow_faction_quest` 1782053712443 ms: `FactionIntro_Covenant_02`'s
+    /// two `Active` tasks `Inactive`, its `Complete` ones kept); its restart puts it at the end of
+    /// the active list at a new instance with its new tasks, in the accept's states and no list
+    /// in between (retail 1782053714493 ms: the quest again as the last record, instance
+    /// `084244430ca2f885` became `784fec773ff7b55a`).
+    #[test]
+    fn a_reset_quest_stops_its_tasks_then_comes_back_last_with_new_tasks() {
+        let mut tracker = QuestTracker::new(PLAYER);
+        let started = vec![task(0, 1, true), task(1, 0, false)];
+        tracker.accept(SKINNING_KNIFE, JournalRecord::of(SKINNING_KNIFE), started);
+        tracker.accept(
+            TRUFFLES,
+            JournalRecord::of(TRUFFLES),
+            vec![task(3, 0, false)],
+        );
+        while tracker.take_change().is_some() {}
+        tracker.stop_tasks(SKINNING_KNIFE);
+        let stopped = tracker.take_change().expect("the stopped tasks");
+        assert_eq!((&stopped.active, &stopped.tracked), (&None, &None));
+        let states: Vec<(u64, u8, TaskWireState)> = stopped
+            .tasks
+            .expect("a task list")
+            .elements
+            .iter()
+            .map(|entry| (entry.instance, entry.index, entry.state))
+            .collect();
+        assert_eq!(
+            states,
+            [
+                (instance(SKINNING_KNIFE), 0, TaskWireState::Complete),
+                (instance(SKINNING_KNIFE), 1, TaskWireState::Inactive),
+                (instance(TRUFFLES), 3, TaskWireState::Active),
+            ]
+        );
+        assert_eq!(tracker.take_change(), None, "one state");
+        tracker.stop_tasks(SKINNING_KNIFE);
+        assert_eq!(tracker.take_change(), None, "nothing runs any more");
+        tracker.renew(SKINNING_KNIFE);
+        assert_eq!(tracker.take_change(), None, "no list in between");
+        let renewed = tracker.instance(SKINNING_KNIFE);
+        assert_ne!(renewed, instance(SKINNING_KNIFE), "a new instance");
+        assert_eq!(tracker.renewed_instance(SKINNING_KNIFE), Some(renewed));
+        assert_eq!(tracker.renewed_instance(TRUFFLES), None);
+        tracker.accept(
+            SKINNING_KNIFE,
+            JournalRecord::of(SKINNING_KNIFE),
+            vec![task(0, 0, false)],
+        );
+        for _ in 0..ACCEPT_REPEATS {
+            let restarted = tracker.take_change().expect("the restart");
+            let records: Vec<u64> = restarted
+                .active
+                .expect("an active list")
+                .elements
+                .iter()
+                .map(|record| record.instance)
+                .collect();
+            assert_eq!(records, [instance(TRUFFLES), renewed]);
+            let tasks = restarted.tasks.expect("a task list").elements;
+            assert!(
+                tasks.iter().any(|entry| entry.instance == renewed
+                    && entry.index == 0
+                    && entry.state == TaskWireState::Active),
+                "its first step runs again"
+            );
+        }
+    }
+
     #[test]
     fn a_dropped_quest_leaves_the_lists_without_joining_the_completed_list() {
         let mut tracker = QuestTracker::new(PLAYER);
@@ -944,12 +1086,12 @@ mod tests {
         let mut tracker = QuestTracker::new(PLAYER);
         tracker.resume(
             TRUFFLES,
-            JournalRecord::of(TRUFFLES),
+            (JournalRecord::of(TRUFFLES), None),
             vec![task(0, 1, false)],
         );
         tracker.resume(
             TRUFFLES,
-            JournalRecord::of(TRUFFLES),
+            (JournalRecord::of(TRUFFLES), None),
             vec![task(0, 1, false)],
         );
         assert_eq!(tracker.take_change(), None, "nothing queued");
