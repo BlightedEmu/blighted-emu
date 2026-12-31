@@ -174,19 +174,16 @@ pub fn level_doors(
         .collect()
 }
 
-/// Builds the level doors file of level `level` (world file `world`) from the paks of `index`
-/// into `layout`.
+/// The pak path of the slice of each capital asset of `world`, by the asset catalog of `index`
+/// (the world builder's way).
 ///
 /// # Errors
 ///
-/// Returns [`LevelDoorsBuildError`] when the catalog or a slice cannot be read or parsed, or the
-/// file cannot be written or reads back other.
-pub fn build_level_doors(
+/// Returns [`LevelDoorsBuildError`] when the paks have no catalog or it cannot be read.
+pub(crate) fn capital_slices(
     index: &PakIndex,
     world: &WorldFile,
-    level: &str,
-    layout: &ContentLayout,
-) -> Result<LevelDoorsReport, LevelDoorsBuildError> {
+) -> Result<HashMap<AssetKey, String>, LevelDoorsBuildError> {
     let wanted: HashSet<AssetKey> = world
         .capitals
         .iter()
@@ -201,7 +198,11 @@ pub fn build_level_doors(
         path: catalog_path,
         source,
     })?;
-    let slices = paths_of(&catalog, &wanted)?;
+    Ok(paths_of(&catalog, &wanted)?)
+}
+
+/// The distinct slice paths of `slices`, sorted.
+pub(crate) fn slice_paths(slices: &HashMap<AssetKey, String>) -> Vec<String> {
     let mut paths: Vec<String> = slices
         .values()
         .cloned()
@@ -209,6 +210,24 @@ pub fn build_level_doors(
         .into_iter()
         .collect();
     paths.sort();
+    paths
+}
+
+/// Builds the level doors file of level `level` (world file `world`) from the paks of `index`
+/// into `layout`.
+///
+/// # Errors
+///
+/// Returns [`LevelDoorsBuildError`] when the catalog or a slice cannot be read or parsed, or the
+/// file cannot be written or reads back other.
+pub fn build_level_doors(
+    index: &PakIndex,
+    world: &WorldFile,
+    level: &str,
+    layout: &ContentLayout,
+) -> Result<LevelDoorsReport, LevelDoorsBuildError> {
+    let slices = capital_slices(index, world)?;
+    let paths = slice_paths(&slices);
     let mut components = HashMap::new();
     for (path, read) in index.read_each(&paths, |path, bytes| {
         stream_of(path, &bytes).map(|root| door_components(&root))

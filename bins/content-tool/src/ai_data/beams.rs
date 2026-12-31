@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The beams of the creatures: the `m_beamData` of the slice's `BeamAttackComponent`, which the
-//! trees switch by name (`SetBeamAttackActive`).
+//! The beams of the creatures and of the level's beam objects: the `m_beamData` of each
+//! `BeamAttackComponent` of the slice, which the trees switch by name (`SetBeamAttackActive`).
+//!
+//! Observed (capture `99a_msq_09_gethaft`, 167.137 to 231.676 s): the Canis laser capital
+//! `ecf16132dc15ea33` holds 11 `BeamAttackComponent`s (components 5 to 15), each with the beams
+//! `ChargeUp`, `Damage` and `Idle`; each change of its tree switched the beam of that name on all
+//! 11 in one server tick. So every component of the slice gives its beams, each with its
+//! component number (`m_replicationIndex`) and its place in that component's list.
 //!
 //! Observed (client, `FUN_14682ff80`): a beam with a bone starts at the joint, moved and turned
 //! by its offsets, on the entity it names (the creature itself in every slice); one without a
@@ -14,6 +20,7 @@ use nw_formats::mannequin::ProcClip;
 use nw_formats::objectstream::Element;
 use nw_formats::rigid::rotate;
 use nw_world::level_script::SPARES_DOWNED;
+use nw_world::slice_components::replicated_components;
 
 use super::hit_shapes::HitBody;
 use super::{TreeDecoder, child, components_of, first, text_leaf};
@@ -55,6 +62,10 @@ const WALLS: [&str; 2] = ["Static", "Terrain"];
 /// A beam as its slice stores it.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct SliceBeam {
+    /// The component number of its `BeamAttackComponent`.
+    component: u64,
+    /// Its place in that component's list.
+    index: u32,
     name: String,
     length_m: f32,
     radius_m: f32,
@@ -80,8 +91,13 @@ struct SliceBeamHit {
 }
 
 impl SliceBeam {
-    /// The beam `data` of the slice `entities`; `None` when a field is missing.
-    fn read(data: &Element, entities: &SliceEntities) -> Option<Self> {
+    /// The beam `data` at place `index` of component `component` of the slice `entities`; `None`
+    /// when a field is missing.
+    fn read(
+        data: &Element,
+        entities: &SliceEntities,
+        (component, index): (u64, u32),
+    ) -> Option<Self> {
         let float = |name: &str| child(data, name)?.as_f32().ok();
         let flag = |name: &str| first(data, name)?.as_bool().ok();
         let text = |name: &str| text_leaf(first(data, name)?);
@@ -126,6 +142,8 @@ impl SliceBeam {
             None
         };
         Some(Self {
+            component,
+            index,
             name,
             length_m: float(field::LENGTH)?,
             radius_m: float(field::RADIUS)?,
@@ -139,12 +157,11 @@ impl SliceBeam {
         })
     }
 
-    /// The beam at place `index` of its component, on the creature `body`. Its bone is where the
-    /// creature stands at rest: the entries of the actions hold its path in them. A beam that
-    /// touches no player by its collision filter hurts none.
+    /// The beam on the creature `body`. Its bone is where the creature stands at rest: the
+    /// entries of the actions hold its path in them. A beam that touches no player by its
+    /// collision filter hurts none.
     pub(super) fn beam(
         &self,
-        index: u32,
         body: Option<&HitBody<'_>>,
         filters: &CollisionFilters,
         decoder: &mut TreeDecoder,
@@ -164,7 +181,8 @@ impl SliceBeam {
             });
         Beam {
             name: decoder.intern(&self.name),
-            index,
+            index: self.index,
+            component: self.component,
             source: at_rest.unwrap_or(self.source),
             length_m: self.length_m,
             radius_m: self.radius_m,
@@ -187,24 +205,32 @@ impl SliceBeam {
     }
 }
 
-/// The beams of the creature slice `root`, in the order of its component.
+/// The beams of the slice `root`: those of each replicated `BeamAttackComponent`, lowest
+/// component number first, each in the order of its component's list.
 ///
 /// # Errors
 ///
 /// Returns which beam does not read.
 pub(super) fn slice_beams(root: &Element) -> Result<Vec<SliceBeam>, String> {
-    let components = components_of(root, &BEAM_ATTACK_TYPE);
-    let Some(component) = components.first() else {
+    let components = replicated_components(root);
+    let beam_components: Vec<_> = components
+        .iter()
+        .filter(|component| component.class == BEAM_ATTACK_TYPE)
+        .collect();
+    if beam_components.is_empty() {
         return Ok(Vec::new());
-    };
+    }
     let entities = SliceEntities::of(root.clone());
-    components_of(component, &BEAM_DATA_TYPE)
-        .into_iter()
-        .enumerate()
-        .map(|(index, data)| {
-            SliceBeam::read(data, &entities).ok_or_else(|| format!("beam {index} does not read"))
-        })
-        .collect()
+    let mut beams = Vec::new();
+    for component in beam_components {
+        let number = u64::from(component.index);
+        for (index, data) in (0..).zip(components_of(component.element, &BEAM_DATA_TYPE)) {
+            let beam = SliceBeam::read(data, &entities, (number, index))
+                .ok_or_else(|| format!("beam {index} of component {number} does not read"))?;
+            beams.push(beam);
+        }
+    }
+    Ok(beams)
 }
 
 #[cfg(test)]
@@ -213,14 +239,34 @@ mod tests {
 
     use super::*;
     use crate::collision::filter_file;
+    use crate::slice_states::tests::{component, slice};
+
+    /// The component number of the beams of a test slice.
+    const BEAM_COMPONENT: u32 = 10;
 
     fn field_of(name: &str, value: Vec<u8>) -> Element {
         Element::with_value(lowercase_crc32(name), value)
     }
 
+    /// A slice of one entity whose `BeamAttackComponent`s have the numbers and the beams `lists`.
+    fn beam_slice(lists: Vec<(u32, Vec<Element>)>) -> Element {
+        slice(
+            true,
+            lists
+                .into_iter()
+                .map(|(number, beams)| component(BEAM_ATTACK_TYPE, number, beams))
+                .collect(),
+        )
+    }
+
+    /// The `EyeBeam` of `corruptedlegion_cyclops.dynamicslice` in a slice of its own.
+    fn eye_beam(filter: &str) -> Element {
+        beam_slice(vec![(BEAM_COMPONENT, vec![eye_beam_data(filter)])])
+    }
+
     /// The `EyeBeam` of `corruptedlegion_cyclops.dynamicslice`, with the filter `filter` and the
     /// line of the scarab's razing beam.
-    fn eye_beam(filter: &str) -> Element {
+    fn eye_beam_data(filter: &str) -> Element {
         let float = |name: &str, value: f32| field_of(name, value.to_be_bytes().to_vec());
         let pair =
             |name: &str, value: [f32; 2]| field_of(name, value.map(f32::to_be_bytes).concat());
@@ -249,9 +295,7 @@ mod tests {
             ],
         );
         data.type_id = BEAM_DATA_TYPE;
-        let mut component = Element::with_children(0, vec![data]);
-        component.type_id = BEAM_ATTACK_TYPE;
-        Element::with_children(0, vec![component])
+        data
     }
 
     /// The filters are those of `default.collisionfilters` (build 25810808).
@@ -292,9 +336,13 @@ mod tests {
             assert_eq!(beams.len(), 1);
             let bone = beams[0].bone.as_ref().expect("a bone");
             assert_eq!(bone.kind, BEAM_BONE_CLIP);
-            beams[0].beam(0, None, &filters, &mut decoder)
+            beams[0].beam(None, &filters, &mut decoder)
         };
         let cyclops = read("AIProjectileCast");
+        assert_eq!(
+            (cyclops.component, cyclops.index),
+            (u64::from(BEAM_COMPONENT), 0)
+        );
         assert!(cyclops.stopped_by_walls);
         assert_eq!((cyclops.length_m, cyclops.speed_mps), (100.0, 4.0));
         assert_eq!(cyclops.line_m, [[0.0, 5.0], [0.0, 23.0]]);
@@ -311,8 +359,29 @@ mod tests {
     fn a_slice_without_beams_has_none_and_a_broken_one_is_named() {
         let empty = Element::with_children(0, Vec::new());
         assert_eq!(slice_beams(&empty), Ok(Vec::new()));
-        let mut broken = eye_beam("");
-        broken.children[0].children[0].children.truncate(3);
+        let mut broken = eye_beam_data("");
+        broken.children.truncate(3);
+        let broken = beam_slice(vec![(BEAM_COMPONENT, vec![broken])]);
         assert!(slice_beams(&broken).is_err());
+    }
+
+    /// The Canis laser capital `ecf16132dc15ea33` of capture `99a_msq_09_gethaft` (167.137 s):
+    /// components 5 to 15 each hold the beams `ChargeUp`, `Damage` and `Idle`. Here two
+    /// components of two beams each.
+    #[test]
+    fn every_beam_attack_component_gives_its_beams_with_its_number_and_their_places() {
+        const FIRST: u32 = 5;
+        const SECOND: u32 = 6;
+        let lists = vec![
+            (SECOND, vec![eye_beam_data(""), eye_beam_data("")]),
+            (FIRST, vec![eye_beam_data(""), eye_beam_data("")]),
+        ];
+        let beams = slice_beams(&beam_slice(lists)).expect("it reads");
+        let places: Vec<(u64, u32)> = beams
+            .iter()
+            .map(|beam| (beam.component, beam.index))
+            .collect();
+        let (first, second) = (u64::from(FIRST), u64::from(SECOND));
+        assert_eq!(places, [(first, 0), (first, 1), (second, 0), (second, 1)]);
     }
 }

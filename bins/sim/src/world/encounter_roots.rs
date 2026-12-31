@@ -33,11 +33,16 @@
 //! table also holds objects a stage spawns that no player gathers (the holdout's solid door and
 //! door animation; their checks are in `world_event_doors.rs`): they stand until a stage or the
 //! encounter's end takes them away.
+//!
+//! The world lasers stand as start objects too ([`EncounterObjects::stand_level_beams`], the
+//! level beams file [`nw_content::level_beams`]): a level card of the capital's id, the states
+//! retail sends, and a tree of their own ([`super::mob_beams`]).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use nw_content::dungeon_gates::EntityComponent;
+use nw_content::level_beams::LevelBeams;
 use nw_content::mob_prefabs::PrefabPlace;
 use nw_content::slice_signals::{SliceSignals, StageSignals};
 use nw_content::spell_slices::SliceMark;
@@ -47,7 +52,7 @@ use nw_messages::encounter_state::{
     History, MANAGER_CLASS, SPAWN_TAG_CLASS, STAGE_CLASS, STATUS_NOT_STARTED, manager_body,
     spawn_tag_body,
 };
-use nw_messages::entity_ids::gde_ref_of;
+use nw_messages::entity_ids::{gde_ref_of, phased_gde_ref};
 use nw_messages::keyed_list::KeyedList;
 use nw_messages::position::{PositionInTheWorldReplicatedState, Rotation, Scale, WorldPosition};
 use nw_messages::timeline_state::{TIMELINE_TYPE_INDEX, TimelineState};
@@ -63,7 +68,8 @@ use nw_world::capitals::capital_of_facet;
 use nw_world::cocoons::{LARGE_COCOON, SCORPION_NEST, SMALL_COCOON};
 use nw_world::dungeon_scripts::{Arena, Encounter, EncounterTasks, TargetSlice};
 
-use crate::mobs::{Capsule, SpawnMark, UPRIGHT, turned_off};
+use crate::login::OPEN_WORLD_PHASE_ID;
+use crate::mobs::{Capsule, PlacedObject, SpawnMark, UPRIGHT, turned_off};
 use crate::player_content::{MobLook, lore_title_key};
 
 use super::camps::put_member;
@@ -620,6 +626,17 @@ impl Root {
 }
 
 /// The card of slice `asset` with id `gde_ref`.
+/// The card of a level entity: no asset, the `GdeRef` `gde_ref` of its capital.
+fn level_card(gde_ref: [u8; nw_messages::RAW_ID_LEN]) -> BundleMember {
+    BundleMember {
+        component: CARD_COMPONENT,
+        state: MemberState::GdeMetadata(GdeMetadataReplicatedState {
+            asset: None,
+            gde_ref: Some(gde_ref),
+        }),
+    }
+}
+
 pub(super) fn card(asset: [u8; 16], gde_ref: [u8; nw_messages::RAW_ID_LEN]) -> BundleMember {
     BundleMember {
         component: CARD_COMPONENT,
@@ -1959,6 +1976,8 @@ pub(super) struct EncounterObjects {
     awake_scenes: HashSet<usize>,
     /// The lore reads of the objects' notes: (object number, player number, interaction id).
     reads: Vec<(u64, u64, u64)>,
+    /// The numbers of the world lasers ([`Self::stand_level_beams`]).
+    level_beams: Vec<u64>,
 }
 
 impl EncounterObjects {
@@ -2156,6 +2175,78 @@ impl EncounterObjects {
                     Some(gone_ms.map_or(until_ms, |gone_ms| gone_ms.min(until_ms)));
             }
         }
+    }
+
+    /// Stands each beam object capital of `beams` (the world lasers): a level card of the
+    /// capital's id in the shared open world's phase, then the file's states. Returns each for the
+    /// trees: its number, slice asset and place. A capital whose asset or states do not read is
+    /// left out.
+    ///
+    /// Observed (capture `99a_msq_09_gethaft`, 159.096 and 167.137 s): the card of each laser
+    /// capital has no asset and the `GdeRef` of the capital's id and the phase of its sector, and
+    /// the card has no position member. Inferred: the phase is that of our one open-world phase
+    /// ([`OPEN_WORLD_PHASE_ID`]), with which the client names its own level entities.
+    pub(super) fn stand_level_beams(&mut self, beams: &LevelBeams) -> Vec<PlacedObject> {
+        let mut placed = Vec::new();
+        for beam in &beams.beams {
+            let read = beam.asset_id().zip(beam.member_bytes());
+            let Some((asset, members)) =
+                read.and_then(|(asset, bytes)| Some((asset, row_members(&bytes)?)))
+            else {
+                tracing::warn!(capital = beam.capital, "a level beam does not read");
+                continue;
+            };
+            let number = ENCOUNTER_OBJECT_ENTITY_BASE + self.spawned;
+            self.spawned += 1;
+            let gde_ref = phased_gde_ref(beam.capital, OPEN_WORLD_PHASE_ID);
+            let [x, y, z] = beam.position;
+            let [_, _, turn_z, turn_w] = beam.rotation;
+            let object = StartObject {
+                slice: beam.slice.clone(),
+                gde_ref,
+                position: Position { x, y, z },
+                yaw_rad: 2.0 * turn_z.atan2(turn_w),
+                members: std::iter::once(level_card(gde_ref))
+                    .chain(members)
+                    .collect(),
+                version: 0,
+                settled: None,
+                depleted: false,
+                vanish: None,
+                vanish_at_ms: None,
+                interact: None,
+                defended: None,
+                changed: Vec::new(),
+                script: None,
+                hangs: None,
+            };
+            placed.push(PlacedObject {
+                entity: number,
+                asset,
+                at: object.position,
+                yaw_rad: object.yaw_rad,
+                tags: Vec::new(),
+                owner: None,
+                marks: Vec::new(),
+            });
+            self.objects.insert(number, object);
+            self.level_beams.push(number);
+        }
+        placed
+    }
+
+    /// These objects, with the world lasers of `old` as they stand there, at their numbers: a
+    /// new build of the start objects keeps the level's own ([`Self::stand_level_beams`]).
+    pub(super) fn with_level_beams_of(mut self, old: &Self) -> Self {
+        for number in &old.level_beams {
+            if let Some(object) = old.objects.get(number) {
+                self.objects.insert(*number, object.clone());
+                let next = number - ENCOUNTER_OBJECT_ENTITY_BASE + 1;
+                self.spawned = self.spawned.max(next);
+            }
+        }
+        self.level_beams.clone_from(&old.level_beams);
+        self
     }
 
     /// [`Self::spawn`] with the quaternion `turn` (x, y, z, w).

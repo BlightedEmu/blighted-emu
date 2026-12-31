@@ -45,6 +45,7 @@ pub mod item_icons;
 pub mod judge;
 pub mod later_tree_changes;
 pub mod leaderboards;
+pub mod level_beams;
 pub mod level_doors;
 pub mod loot_locks;
 pub mod map_cut;

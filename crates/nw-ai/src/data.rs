@@ -26,8 +26,8 @@ pub const AI_DATA_SPEC: ContainerSpec = ContainerSpec {
     format_version: 1,
     schema_hash: SCHEMA_VERSION,
 };
-/// Raised when the body layout changes (29: [`RangedAttack::drop_after_m`]).
-const SCHEMA_VERSION: u32 = 29;
+/// Raised when the body layout changes (30: [`Beam::component`]).
+const SCHEMA_VERSION: u32 = 30;
 
 /// One `.behaviortree` file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -900,6 +900,11 @@ pub struct Beam {
     pub name: NameId,
     /// Its place in the component's list, by which its replicated state names it.
     pub index: u32,
+    /// The component number (`m_replicationIndex`) of the `BeamAttackComponent` that lists it. A
+    /// tree's `SetBeamAttackActive` switches the beam of its name on every one of them: Observed
+    /// (capture `99a_msq_09_gethaft`, 168.481 s), the 11 components of the Canis laser capital
+    /// `ecf16132dc15ea33` switched `Damage` on in one server tick.
+    pub component: u64,
     /// Where it starts while no action of the creature moves its bone.
     pub source: BeamSource,
     /// `m_maxLength`.

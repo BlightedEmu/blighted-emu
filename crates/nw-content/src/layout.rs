@@ -143,6 +143,9 @@ pub const ROADS_LEVELS: [&str; 1] = [OPEN_WORLD_LEVEL];
 /// [`COLLISION_LEVELS`] have no door slice (Observed: 0 in the 27 levels but for the
 /// player-versus-player ones); their gates are in the level scripts.
 pub const LEVEL_DOORS_LEVELS: [&str; 1] = [OPEN_WORLD_LEVEL];
+/// The levels whose beam objects file `level-beams` builds: the open world, whose capitals hold
+/// the world lasers (`SM_Laser_*`); the AI data reads the trees of their slices.
+pub const LEVEL_BEAMS_LEVELS: [&str; 1] = [OPEN_WORLD_LEVEL];
 /// The levels whose loot locks file `loot-locks` builds: the open world, whose capitals hold the
 /// chests that a server lock stands on.
 pub const LOOT_LOCKS_LEVELS: [&str; 1] = [OPEN_WORLD_LEVEL];
@@ -360,6 +363,8 @@ content_files! {
     ROADS: LevelFile = "roads", Levels, "roads.bin", Scope::Level, Install;
     /// The door capitals of a level.
     LEVEL_DOORS: LevelFile = "level-doors", Levels, "doors.json", Scope::Level, Install;
+    /// The beam object capitals of a level.
+    LEVEL_BEAMS: LevelFile = "level-beams", Levels, "beams.json", Scope::Level, Install;
     /// The loot locks of a level.
     LOOT_LOCKS: LevelFile = "loot-locks", Levels, "loot-locks.json", Scope::Level, Install;
     /// The quest trigger volumes of a level.
@@ -511,6 +516,8 @@ pub enum Step {
     Roads,
     /// `level-doors`.
     LevelDoors,
+    /// `level-beams`.
+    LevelBeams,
     /// `loot-locks`.
     LootLocks,
     /// `quest-volumes`.
@@ -674,7 +681,7 @@ const fn install_step(
 }
 
 /// Every step, in build order: each step's inputs come from steps before it or the pack.
-pub const STEPS: [StepSpec; 54] = [
+pub const STEPS: [StepSpec; 55] = [
     install_step(
         Step::RetailBundle,
         "build",
@@ -746,6 +753,13 @@ pub const STEPS: [StepSpec; 54] = [
         StepLevels::Named(&LEVEL_DOORS_LEVELS),
         &[StepFile::Level(LEVEL_DOORS)],
         &[StepFile::Level(WORLD)],
+    ),
+    install_step(
+        Step::LevelBeams,
+        "level-beams",
+        StepLevels::Named(&LEVEL_BEAMS_LEVELS),
+        &[StepFile::Level(LEVEL_BEAMS)],
+        &[StepFile::Level(WORLD), StepFile::Build(BUNDLE)],
     ),
     install_step(
         Step::LootLocks,
@@ -1115,12 +1129,13 @@ pub const STEPS: [StepSpec; 54] = [
     StepSpec {
         step: Step::AiData,
         command: "ai-data",
-        levels: StepLevels::None,
+        levels: StepLevels::Named(&LEVEL_BEAMS_LEVELS),
         outputs: &[StepFile::Build(AI_DATA)],
         inputs: &[
             StepFile::Build(CREATURE_ANIMATIONS),
             StepFile::Build(PLAYER_ABILITIES),
             StepFile::Build(BUNDLE),
+            StepFile::Level(LEVEL_BEAMS),
         ],
         needs_game_dir: true,
         needs_server_pak: true,

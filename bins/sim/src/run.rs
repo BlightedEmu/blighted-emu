@@ -741,6 +741,16 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
     };
     content.level_door_frames =
         nw_world::door_frames::DoorFrames::of_level(&content.level_doors, &world_file.capitals);
+    content.level_beams = match nw_content::level_beams::LevelBeams::load(&layout, &config.level) {
+        Ok(beams) => {
+            tracing::info!(beams = beams.beams.len(), "level beams");
+            beams
+        }
+        Err(error) => {
+            tracing::info!(%error, "no level beams: no world laser of this level stands");
+            nw_content::level_beams::LevelBeams::default()
+        }
+    };
     content.loot_locks = match nw_content::loot_locks::LootLocks::load(&layout, &config.level) {
         Ok(locks) => {
             tracing::info!(
@@ -1253,7 +1263,7 @@ pub(crate) fn level_spawn_looks(
         .collect();
     tracing::info!(
         dropped_spawns = lone_objects.len(),
-        "objects without a slice of their own: retail stands no such object"
+        "objects without a slice of their own: retail sends their vitals on their slice's entity"
     );
     spawn_looks.drop_spawns(lone_objects);
     spawn_looks

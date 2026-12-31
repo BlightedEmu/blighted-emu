@@ -46,6 +46,7 @@ use nw_ai::value::{CompareOp, Condition as FactTest, KeyId, NameId, Param, Value
 use nw_content::Tables;
 use nw_content::combat::CombatSource;
 use nw_content::creature_animations::CreatureRow;
+use nw_content::level_beams::LevelBeams;
 use nw_content::player_abilities::PlayerAbilities;
 use nw_content::player_attacks::{AttackMotion, ShapePath};
 use nw_content::tree_things::{
@@ -2159,8 +2160,9 @@ pub(crate) fn collision_filters(source: &GameSource) -> Result<CollisionFilters,
 }
 
 /// Builds the AI data from `source` (the install at `game_dir`), the Server.pak at
-/// `server_pak`, the creature animation table `creatures`, the data tables `content` and the spells
-/// of `abilities`.
+/// `server_pak`, the creature animation table `creatures`, the beam objects of the levels
+/// `level_beams` (whose slices think with their own trees), the data tables `content` and the
+/// spells of `abilities`.
 ///
 /// # Errors
 ///
@@ -2169,7 +2171,7 @@ pub fn build_ai_data(
     source: &GameSource,
     game_dir: &Path,
     server_pak: &Path,
-    creatures: &[CreatureRow],
+    (creatures, level_beams): (&[CreatureRow], &[LevelBeams]),
     (content, abilities): (&Tables, &PlayerAbilities),
 ) -> Result<(AiData, AiDataReport), ToolError> {
     let mut report = AiDataReport::default();
@@ -2196,6 +2198,7 @@ pub fn build_ai_data(
         .map(|row| row.slice.to_lowercase())
         .chain(LAUNCHER_SLICES.map(str::to_owned))
         .chain(thinking_things().map(|thing| thing.slice.to_owned()))
+        .chain(beam_objects(level_beams).map(|(slice, _)| slice.to_owned()))
         .collect();
     let mut brought: BTreeSet<String> = BROUGHT_THINGS.map(str::to_owned).into();
     brought.extend(LANDING_CREATURES.map(str::to_owned));
@@ -2556,10 +2559,9 @@ pub fn build_ai_data(
             beams: slice
                 .beams
                 .iter()
-                .zip(0..)
-                .map(|(beam, index)| {
+                .map(|beam| {
                     let body = hit_bodies.body(&body_key);
-                    beam.beam(index, body.as_ref(), &filters, &mut decoder)
+                    beam.beam(body.as_ref(), &filters, &mut decoder)
                 })
                 .collect(),
             launcher: None,
@@ -2722,6 +2724,14 @@ pub fn build_ai_data(
         if let Some(archetype) = archetype_of_slice.get(thing.slice) {
             creature_list.push(Creature {
                 asset: thing.asset,
+                archetype: *archetype,
+            });
+        }
+    }
+    for (slice, asset) in beam_objects(level_beams) {
+        if let Some(archetype) = archetype_of_slice.get(slice) {
+            creature_list.push(Creature {
+                asset,
                 archetype: *archetype,
             });
         }
@@ -3022,6 +3032,15 @@ fn projectile_impact(
     })
 }
 
+/// the slice and slice asset of each beam object capital of `level_beams`: a world laser thinks
+/// with the tree of its slice ([`nw_content::level_beams`])
+fn beam_objects(level_beams: &[LevelBeams]) -> impl Iterator<Item = (&str, [u8; 16])> {
+    level_beams
+        .iter()
+        .flat_map(|level| &level.beams)
+        .filter_map(|beam| Some((beam.slice.as_str(), beam.asset_id()?)))
+}
+
 /// the things that trees make and that have a tree of their own
 fn thinking_things() -> impl Iterator<Item = &'static TreeThing> {
     TREE_THINGS.iter().filter(|thing| thing.thinks)
@@ -3035,7 +3054,7 @@ fn things_of_spells(content: &Tables) -> impl Iterator<Item = String> {
 }
 
 /// whether the slice `root` names a behaviour tree
-fn names_a_tree(root: &Element) -> bool {
+pub(crate) fn names_a_tree(root: &Element) -> bool {
     first(root, TREE_ASSETS).is_some_and(|trees| !trees.children.is_empty())
 }
 
