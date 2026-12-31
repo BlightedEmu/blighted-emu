@@ -39,6 +39,13 @@ pub struct DirectorConfig {
     /// (the account probation of retail, 72 hours). 0, the default, turns the wait off.
     #[serde(default)]
     pub chat_probation_hours: u32,
+    /// The Discord role ids (of the `[discord] guild_id` server of `config/edge.toml`) whose
+    /// holders are testers: their own character may use the tester GM chat commands (the quest
+    /// commands and teleport, `nw_bus::Admit::tester`). A role counts from the player's next
+    /// Discord login, as edge-http saves the roles at each login. Empty, the default: no testers.
+    /// Needs [`Self::global_database`], which holds the saved roles.
+    #[serde(default)]
+    pub tester_role_ids: Vec<String>,
     /// The pinned client build file.
     pub client_build_config: PathBuf,
     /// The open map level.
@@ -498,6 +505,7 @@ mod tests {
             config.chat_probation_hours, 0,
             "the chat wait is off by default"
         );
+        assert!(config.tester_role_ids.is_empty(), "no testers by default");
     }
 
     /// A file from before the layers has the cell size and no `[layers]` section.

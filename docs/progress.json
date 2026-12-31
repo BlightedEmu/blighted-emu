@@ -940,6 +940,24 @@
           ]
         },
         {
+          "name": "Tester level",
+          "proof": "tests",
+          "checks": [
+            {
+              "check": "A player whose Discord account holds a tester role (the Wayfinder role, set in `tester_role_ids` of the world director) is a tester from the next Discord login (2026-12-31, tests only). No role set, the default: no testers.",
+              "proof": "tests"
+            },
+            {
+              "check": "A tester can use only the quest commands (`!quest`, `!unlock`, `!questreset`, `!queststate`, `!questplan`), `!where` and `!tp`, on its own character; every other command, and any command on another player, is refused and logged (2026-12-31, tests only).",
+              "proof": "tests"
+            },
+            {
+              "check": "Not proven: a tester tried it in the game.",
+              "proof": "none"
+            }
+          ]
+        },
+        {
           "name": "Anti-cheat and player reports",
           "proof": "tests",
           "checks": [

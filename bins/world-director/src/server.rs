@@ -101,6 +101,8 @@ pub struct DirectorSettings {
     pub takeover_timeout: Duration,
     /// Hours a new account waits for global and trade chat; 0 is no wait.
     pub chat_probation_hours: u32,
+    /// The Discord role ids of the testers ([`crate::config::DirectorConfig::tester_role_ids`]).
+    pub tester_role_ids: Vec<String>,
     /// Time between table publications and free-slot reports.
     pub heartbeat_interval: Duration,
     /// Missed sim heartbeats before its blocks move.
@@ -217,6 +219,7 @@ pub async fn serve<Q: QueueStore>(
             takeover_timeout: settings.takeover_timeout,
             switch_wait_ms: millis(settings.switch_wait),
             chat_probation_hours: settings.chat_probation_hours,
+            tester_role_ids: settings.tester_role_ids.clone(),
             db,
             ranks,
             bus: bus.clone(),
@@ -840,6 +843,7 @@ mod tests {
             admit_timeout: ADMIT_TIMEOUT,
             takeover_timeout: TAKEOVER_TIMEOUT,
             chat_probation_hours: 0,
+            tester_role_ids: Vec::new(),
             heartbeat_interval: HEARTBEAT,
             heartbeat_misses: MISSES,
             instances: None,
