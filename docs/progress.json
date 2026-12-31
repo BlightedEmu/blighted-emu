@@ -6511,6 +6511,10 @@
             {
               "check": "Other players see the horse under a rider for the whole ride: the ride flag is bit 0 of the remote mount flags, as the client reads it; before, the horse showed only during a dash (2026-12-30, tests, not played).",
               "proof": "tests"
+            },
+            {
+              "check": "A weapon in the hand goes away at the mount-up and stays away after the dismount, also when the mount-up and the put-away go out in one tick (2026-12-31, tests only). Before, the mount's paperdoll change took the place of the put-away in the same bundle: the client kept the staff drawn after the dismount and took over the moves the server sent without it.",
+              "proof": "tests"
             }
           ]
         },

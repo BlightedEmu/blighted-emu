@@ -1937,12 +1937,15 @@ mod tests {
 
         use super::super::super::Outgoing;
         use super::super::super::tests::{
-            NOW, SERVER_TIME, admit_at, connection, world_with_spawns,
+            NOW, SERVER_TIME, admit_at, connection, own_members, world_with_spawns,
         };
         use super::*;
         use crate::player_content::PlayerContent;
+        use crate::world::gear::HandMove;
+        use crate::world::gear::tests::gear_with_staff;
         use nw_db::{AccountEntitlement, Purchase, Wallet};
         use nw_login::config::ShopConfig;
+        use nw_messages::paperdoll::SlotBits;
         use nw_messages::store::StorePurchase;
         use nw_messages::store::WALLET_ENTITLEMENT_KIND;
         use nw_messages::{RAW_ID_LEN, ServerMessage};
@@ -2488,6 +2491,143 @@ mod tests {
             );
             let again = press(&mut world, off_ms + COOLDOWN_MS + TICK_MS);
             assert!(matches!(again[..], [MountServerMsg::SummonPending { .. }]));
+        }
+
+        /// The public paperdoll states of the own bundle of the tick at `now_ms`.
+        fn own_paperdolls(world: &mut SimWorld, now_ms: u64) -> Vec<PaperdollPublic> {
+            let messages = world.tick(now_ms, SERVER_TIME).expect("tick").messages;
+            own_members(&messages, &connection(PLAYER))
+                .into_iter()
+                .filter_map(|member| match member.state {
+                    MemberState::Paperdoll(state) => state.public,
+                    _ => None,
+                })
+                .collect()
+        }
+
+        /// The main-hand option of [`gear_with_staff`]'s staff.
+        const STAFF_OPTION: u32 = 1;
+        /// The active map of a rider with the staff's option: slots 25 and 27, and the mount's.
+        const RIDING_WITH_STAFF: SlotBits = SlotBits([0, 0, 0, 10, 0, 192, 3]);
+        /// The sheathed map with every weapon away: the gather hand and slots 24 to 29.
+        const ALL_PUT_AWAY: SlotBits = SlotBits([0, 2, 0, 63, 0, 0, 0]);
+        const NOTHING_ATTACHED: SlotBits = SlotBits([0; 7]);
+
+        /// The sim of [`world_with`] with its player's staff drawn and in the hand, the horse
+        /// summoned and its summon time over: the player of `entity` gets on at the returned
+        /// time ([`complete_summon`]).
+        fn world_with_staff_drawn_at_the_horse() -> (SimWorld, Entity, u64) {
+            const ATTACHED_MS: u64 = 10_000;
+            let mut world = world_with(vec![UNLOCK_BIT, GIFT_BIT]);
+            let entity = world.player_by_number(PLAYER).expect("player");
+            let mut gear = gear_with_staff();
+            assert!(gear.draw(STAFF_OPTION, NOW, unix_ns(SERVER_TIME)));
+            gear.tick_hands(NOW + ATTACHED_MS, unix_ns(SERVER_TIME));
+            world.world.get_mut::<Player>(entity).expect("player").gear = Some(gear);
+            ticked(&mut world, NOW);
+            ticked(&mut world, NOW + TICK_MS);
+            let start = NOW + 2 * TICK_MS;
+            press(&mut world, start);
+            let ready_ms = start + u64::from(SUMMON_MS);
+            ticked(&mut world, ready_ms);
+            (world, entity, ready_ms + TICK_MS)
+        }
+
+        /// The client's call that gets the player on its summoned mount at `now_ms`.
+        fn complete_summon(world: &mut SimWorld, now_ms: u64) {
+            world.mount_call(
+                &connection(PLAYER),
+                MountClientMsg::CompleteSummon {
+                    header: FacetHeader::of(MOUNT_FACET, PLAYER),
+                },
+                now_ms,
+            );
+        }
+
+        /// The script's put-away of the staff at `now_ms`, as `script_step` gives it to the gear.
+        fn put_the_staff_away(world: &mut SimWorld, entity: Entity, now_ms: u64) {
+            let moved = world
+                .world
+                .get_mut::<Player>(entity)
+                .expect("player")
+                .gear
+                .as_mut()
+                .expect("gear")
+                .take_hands((STAFF_OPTION, false), now_ms, unix_ns(SERVER_TIME));
+            assert_eq!(moved, HandMove::Sheathed);
+        }
+
+        /// The sheathed, attached and active maps of each public paperdoll state.
+        fn hand_maps(
+            publics: &[PaperdollPublic],
+        ) -> Vec<(Option<SlotBits>, Option<SlotBits>, Option<SlotBits>)> {
+            publics
+                .iter()
+                .map(|public| (public.sheathed, public.attached, public.active))
+                .collect()
+        }
+
+        /// A mount-up with a weapon in the hand: the active map with the mount's slots, then the
+        /// script puts the weapon away (all weapon slots and the gather hand sheathed, nothing
+        /// attached); the dismount sends the active map without the mount's slots and leaves the
+        /// weapon away. Retail (`retail-2026-11-19-towns-duels`, the own player, a flail of
+        /// option 2 in the hand): the mount-up at 1795121800241 sent active `00 00 00 0a 00 c0
+        /// 03`, 51 ms later sheathed `00 02 00 3f 00 00 00` and attached all 0; a life staff's
+        /// dismount at 1795123472045 sent active `00 00 00 09 00 00 00` alone, and the next own
+        /// states played `Sprint` with no weapon.
+        #[test]
+        fn a_mount_up_puts_the_weapon_away_and_the_dismount_leaves_it_away_as_retail() {
+            const ON_FOOT: SlotBits = SlotBits([0, 0, 0, 10, 0, 0, 0]);
+            const AFTER_TICKS: u64 = 10;
+            let (mut world, entity, up_ms) = world_with_staff_drawn_at_the_horse();
+            complete_summon(&mut world, up_ms);
+            let up = own_paperdolls(&mut world, up_ms);
+            assert_eq!(hand_maps(&up), [(None, None, Some(RIDING_WITH_STAFF))]);
+            let away_ms = up_ms + TICK_MS;
+            put_the_staff_away(&mut world, entity, away_ms);
+            let away = own_paperdolls(&mut world, away_ms);
+            assert_eq!(
+                hand_maps(&away),
+                [(Some(ALL_PUT_AWAY), Some(NOTHING_ATTACHED), None)]
+            );
+            let off_ms = away_ms + TICK_MS;
+            world.leave_mount(entity, DismountReason::Voluntary as u8, off_ms);
+            let off = own_paperdolls(&mut world, off_ms);
+            assert_eq!(hand_maps(&off), [(None, None, Some(ON_FOOT))]);
+            for tick in 1..=AFTER_TICKS {
+                let later = own_paperdolls(&mut world, off_ms + tick * TICK_MS);
+                assert!(
+                    later
+                        .iter()
+                        .all(|public| public.sheathed.is_none() && public.attached.is_none()),
+                    "the weapon stays away: {later:?}"
+                );
+            }
+        }
+
+        /// The mount-up and the script's put-away in one tick: the one paperdoll state of the
+        /// bundle holds both, the mount's active map and the put-away's sheathed and attached
+        /// maps. Bug before: the mount's state (its active map alone) took the place of the
+        /// put-away's. Live 2026-12-31: the server put the fire staff away at 19:10:13.488 UTC in
+        /// the tick of the mount-up; the patched client trace showed the own paperdoll at
+        /// 19:10:13.527 with the mount's slots and the staff still drawn (sheathed slots 9, 24 and
+        /// 26 to 29, slot 25 attached), the same at the dismount (19:11:02.598), and the client
+        /// played the staff's runs while the server sent runs with no weapon (79 take-overs in
+        /// 86 s).
+        #[test]
+        fn a_put_away_in_the_tick_of_the_mount_up_reaches_the_client() {
+            let (mut world, entity, up_ms) = world_with_staff_drawn_at_the_horse();
+            complete_summon(&mut world, up_ms);
+            put_the_staff_away(&mut world, entity, up_ms);
+            let up = own_paperdolls(&mut world, up_ms);
+            assert_eq!(
+                hand_maps(&up),
+                [(
+                    Some(ALL_PUT_AWAY),
+                    Some(NOTHING_ATTACHED),
+                    Some(RIDING_WITH_STAFF)
+                )]
+            );
         }
 
         #[test]
