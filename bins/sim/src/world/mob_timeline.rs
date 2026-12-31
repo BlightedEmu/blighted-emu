@@ -1332,8 +1332,11 @@ impl MobTimeline {
     /// here) plays the fragment of its power level, at the pace its stun gives
     /// ([`Animations::reaction_timing`]), and may start the reaction limiter; another hit makes a
     /// running limiter longer ([`REACTION_LIMIT_MS`]), and on a mob with its grit on it ends the
-    /// chain (`ResetReactionCount` of the additive action). How long the reaction plays, when one
-    /// plays.
+    /// chain (`ResetReactionCount` of the additive action). A hit that broke the guard ends the
+    /// reaction that plays and starts none: the tree shows the broken guard in its place
+    /// (Observed, retail: 65 of 65 guard breaks during a hit reaction showed `BrokenGuard` in the
+    /// state of the block's fall; [`crate::mob_ai::TreeMind`]'s `break_guard`). How long the
+    /// reaction plays, when one plays.
     fn hurt(
         &mut self,
         now_ms: u64,
@@ -1341,6 +1344,10 @@ impl MobTimeline {
         side: HitSide,
         hit: &MobHit,
     ) -> Option<u64> {
+        if hit.broke_guard {
+            self.reaction = None;
+            self.speed_switch = None;
+        }
         let reels = animations.reactions.as_ref()?;
         let limiter_ended = self
             .limited_until_ms
@@ -1710,7 +1717,11 @@ impl MobTrack {
             timeline.reaction = None;
             timeline.speed_switch = None;
         }
-        if let Some(hit) = self.hurt.take()
+        let hit = self.hurt.take();
+        if hit.is_some_and(|hit| hit.broke_guard) {
+            self.push = None;
+        }
+        if let Some(hit) = hit
             && let Some(animations) = animations
             && let Some(length_ms) = timeline.hurt(
                 now_ms,
@@ -2655,6 +2666,45 @@ mod tests {
         track.hurt(light_hit(at(0.0)));
         track.advance(START + SPAWN_MS, &fighting, Some(&plain));
         assert_eq!(track.take_reaction(), None);
+    }
+
+    /// A hit that breaks the guard ends the reaction that plays and starts none: the mob's tree
+    /// shows its `BrokenGuard` in its place. Observed (retail, 740 mob guard breaks of 1,399
+    /// ledgers): 65 of 65 breaks during a hit reaction showed `BrokenGuard` in the state of the
+    /// block's fall, and no break started a hit reaction (`Reaction` of
+    /// `baseai_reaction.actionlist`: `Not IfDamaged RequireDamageDepletedStamina`). Discord thread
+    /// 1587681390302986251, item 5.
+    #[test]
+    fn a_hit_that_breaks_the_guard_ends_the_reaction_and_starts_none() {
+        let sailor = sailor();
+        let table = table();
+        let row = table.get(&FTUE_SAILOR.asset).expect("a row");
+        let fighting = pose(1.0, true);
+        let mut track = MobTrack::default();
+        track.advance(START, &fighting, Some(&sailor));
+        track.hurt(light_hit(at(0.0)));
+        let reeled = START + SPAWN_MS;
+        let frame = track.advance(reeled, &fighting, Some(&sailor));
+        let entry = frame
+            .step
+            .as_ref()
+            .and_then(scope_entry)
+            .expect("a reaction");
+        assert_eq!(Some(entry.fragment), row.fragment("r_R2_F"));
+        assert!(track.take_reaction().is_some());
+        track.hurt(MobHit {
+            blocked: true,
+            broke_guard: true,
+            ..light_hit(at(0.0))
+        });
+        let frame = track.advance(reeled + TICK_MS, &fighting, Some(&sailor));
+        assert_eq!(track.take_reaction(), None, "it starts none");
+        let step = frame.step.expect("a new state");
+        assert_ne!(
+            scope_entry(&step).map(|entry| entry.fragment),
+            row.fragment("r_R2_F"),
+            "the reaction ended"
+        );
     }
 
     /// `m_exitReactionDelaySeconds` of most creature slices.

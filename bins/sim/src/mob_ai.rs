@@ -2396,7 +2396,8 @@ struct MindState {
     reaction_action: Option<u32>,
     /// The move the engine plays in place of the tree's, as its replicated animation shows it,
     /// with its fragment: the stagger (the fragment its `ChangeActionFragment` chose by the side
-    /// of the hit, [`TreeMind::stagger`]) or a move of its own ([`TreeMind::start_own_move`]).
+    /// of the hit, [`TreeMind::stagger`]), a broken guard ([`TreeMind::break_guard`]) or a move of
+    /// its own ([`TreeMind::start_own_move`]).
     engine_move: Option<(Shown, NameId)>,
     /// The move of its own, or that a hit started, that plays ([`CageAction::own_move`],
     /// [`CageAction::hit_move`]).
@@ -2898,6 +2899,21 @@ impl MindState {
             self.sight_m.unwrap_or(profile.distance_m)
         };
         (profile.angle_deg >= 0.0 && distance >= 0.0).then_some((profile.angle_deg, distance))
+    }
+
+    /// The engine plays `action` with `fragment` from `now_ms` on, in place of the tree's move
+    /// ([`Self::engine_move`]), as a new start.
+    fn play_engine_move(&mut self, action: u32, fragment: NameId, now_ms: u64) {
+        self.serial = self.serial.wrapping_add(1);
+        self.engine_move = Some((
+            Shown {
+                action,
+                started_ms: now_ms,
+                serial: self.serial,
+                turn_rad: None,
+            },
+            fragment,
+        ));
     }
 
     fn stop_moving(&mut self) {
@@ -5479,24 +5495,25 @@ impl TreeMind {
         self.state.blocking
     }
 
-    /// A blocked hit of block stamina `loss` takes its guard share ([`MobGuard::blocked_loss`])
-    /// from the mob at `at` at `now_ms`; the hit that takes the last breaks its guard: the
-    /// `BrokenGuard`
-    /// reaction plays and sets `BlockBroken`, whose engine action holds the regen and fills the
-    /// stamina at its end. `None` for a mob without a guard.
+    /// A blocked hit of block stamina `loss` from `from` (the attacker's position, when known)
+    /// takes its guard share ([`MobGuard::blocked_loss`]) from the mob at `at` at `now_ms`, while
+    /// it holds the effects `held`; the hit that takes the last breaks its guard
+    /// ([`Self::break_guard`]). `None` for a mob without a guard.
     pub fn guard_hit(
         &mut self,
         ai: &MobAi,
-        at: Position,
+        (at, from): (Position, Option<Position>),
         now_ms: u64,
         loss: f32,
+        held: Option<&HeldEffects>,
     ) -> Option<GuardHit> {
         let guard = self.state.guard.as_mut()?;
         guard.stamina = (guard.stamina - MobGuard::blocked_loss(loss)).max(0.0);
         if guard.stamina > 0.0 {
             return Some(GuardHit::Held);
         }
-        self.break_guard(ai, at, now_ms);
+        let side = from.map(|from| self.hit_angle_deg(at, from));
+        self.break_guard(ai, at, now_ms, (held, side));
         Some(GuardHit::Broken)
     }
 
@@ -5691,16 +5708,7 @@ impl TreeMind {
         self.state.reaction_until_ms =
             Some(now_ms + length_ms.saturating_sub(STAGGER_EXIT_OFFSET_MS));
         self.reaction(ai, at, now_ms, action, Some(HitFacts::default()));
-        self.state.serial = self.state.serial.wrapping_add(1);
-        self.state.engine_move = Some((
-            Shown {
-                action,
-                started_ms: now_ms,
-                serial: self.state.serial,
-                turn_rad: None,
-            },
-            fragment,
-        ));
+        self.state.play_engine_move(action, fragment, now_ms);
         self.state.stop_moving();
         self.state.end_attack(now_ms);
         // a mammoth sinks to the ground in it, 1.5 s to 5.1 s
@@ -5708,17 +5716,49 @@ impl TreeMind {
         true
     }
 
-    /// The guard of the mob at `at` breaks at `now_ms`: its `BrokenGuard` reaction plays.
-    fn break_guard(&mut self, ai: &MobAi, at: Position, now_ms: u64) {
+    /// The guard of the mob at `at` breaks at `now_ms`, by a hit from `side` degrees of its
+    /// facing (`None`: Unknown) while it holds the effects `held`: its `BrokenGuard` reaction
+    /// plays and shows its fragment in place of the tree's move, until the fragment is done less
+    /// the action's `ExitOffsetSeconds` ([`CageAction::end_offset_s`]); it sets `BlockBroken`,
+    /// whose engine action holds the regen and fills the stamina at its end. A grid without a
+    /// `BrokenGuard` action starts its stagger instead when the stagger's own test holds
+    /// ([`Self::stagger`]): the hit left no stamina, which is what `Reaction_Staggered` of
+    /// `baseai_stagger.actionlist` tests (`IfStaminaValue` 0 or less and a hit,
+    /// `IfDamagedByPowerLevel` 0 or more, with `AI_Enable_Stagger`). Observed: the inquisitor
+    /// warden's grid has `BaseAI_Stagger.actionlist` and no `BaseAI_Reaction.actionlist`, and 11
+    /// of its 11 retail guard breaks started `Reaction_Staggered` (`r_Stagger_F`), 9 of them in
+    /// the state of the fall.
+    ///
+    /// Observed (retail, the 740 mob guard breaks of 1,399 ledgers, the mixed pirate-camp ledger
+    /// left out: a block fall within 0.15 s after a `Resisted` hit that stays down 7 s or more):
+    /// in 735 the state of the fall starts the FullBody entry of action `BrokenGuard` (fragment
+    /// `BrokenGuard`, the ancient guardians' `r_BlockBroken`; the inquisitor warden staggers and
+    /// the gravedigger plays its siphon instead), also over a hit reaction that played (65 of
+    /// them). With no hit and no death in it, it played 2.755 to 2.902 s (the sailors' 89-tick
+    /// fragment, 2.967 s, less `ExitOffsetSeconds="0.2"` of `baseai_reaction.actionlist`: 2.767
+    /// s; retail 2.766 to 2.834 s).
+    fn break_guard(
+        &mut self,
+        ai: &MobAi,
+        at: Position,
+        now_ms: u64,
+        (held, side): (Option<&HeldEffects>, Option<f32>),
+    ) {
         self.state.blocking = false;
-        let Some(action) = ai.named(self.state.archetype, ai.names.broken_guard) else {
+        let Some((action, cage)) = ai
+            .named(self.state.archetype, ai.names.broken_guard)
+            .and_then(|action| Some((action, ai.cage_action(action)?)))
+        else {
+            self.stagger(ai, at, now_ms, held, side);
             return;
         };
         let length_ms = self
             .reaction_length_ms(ai, action)
             .unwrap_or(BROKEN_GUARD_MS);
-        self.state.reaction_until_ms = Some(now_ms + length_ms);
+        let offset_s = cage.end_offset_s.unwrap_or_default();
+        self.state.reaction_until_ms = Some(ends_after(now_ms, length_ms, offset_s));
         self.reaction(ai, at, now_ms, action, Some(HitFacts::default()));
+        self.state.play_engine_move(action, cage.fragment, now_ms);
         self.state.stop_moving();
         self.state.end_attack(now_ms);
     }
@@ -6206,16 +6246,7 @@ impl TreeMind {
         self.reaction(ai, at, now_ms, action, Some(HitFacts::default()));
         self.state.reaction_until_ms = ends_ms;
         self.state.own_move = Some(action);
-        self.state.serial = self.state.serial.wrapping_add(1);
-        self.state.engine_move = Some((
-            Shown {
-                action,
-                started_ms: now_ms,
-                serial: self.state.serial,
-                turn_rad: None,
-            },
-            cage.fragment,
-        ));
+        self.state.play_engine_move(action, cage.fragment, now_ms);
         self.state.stop_moving();
         self.state.end_attack(now_ms);
         self.state.turn = None;
@@ -9215,6 +9246,9 @@ pub mod test_support {
     pub const TEST_BLOCK_BROKEN_S: f32 = 8.0;
     /// How long the test `BrokenGuard` reaction plays.
     pub const TEST_BROKEN_GUARD_S: f32 = 1.0;
+    /// The `ExitOffsetSeconds` of the test `BrokenGuard` (retail `baseai_reaction.actionlist`:
+    /// `IfFragmentDone ExitOffsetSeconds="0.2"`).
+    pub const TEST_BROKEN_GUARD_EXIT_S: f32 = 0.2;
 
     /// The block actions of the retail `damned_block.actionlist`, trimmed: the engine runs
     /// `Block` (raises the block and sets `Block` while `BlockBroken` is off; a mob without a
@@ -9311,6 +9345,7 @@ pub mod test_support {
                 broken_guard,
                 CageAction {
                     tags: vec![tag(broken, TagEffect::Set, TagEffect::NoEffect, 0.0)],
+                    end_offset_s: Some(TEST_BROKEN_GUARD_EXIT_S),
                     ..action(broken_guard, FragmentLength::Seconds(TEST_BROKEN_GUARD_S))
                 },
             ),
@@ -14022,13 +14057,19 @@ mod tests {
             Some(GUARD.stamina_max),
             "a fresh guard is full"
         );
-        assert_eq!(mind.guard_hit(&ai, at, 0, 20.0), Some(GuardHit::Held));
+        assert_eq!(
+            mind.guard_hit(&ai, (at, None), 0, 20.0, None),
+            Some(GuardHit::Held)
+        );
         assert_eq!(
             mind.guard_stamina(),
             Some(GUARD.stamina_max - MobGuard::blocked_loss(20.0)),
             "a blocked hit lowers it"
         );
-        assert_eq!(mind.guard_hit(&ai, at, 0, 50.0), Some(GuardHit::Broken));
+        assert_eq!(
+            mind.guard_hit(&ai, (at, None), 0, 50.0, None),
+            Some(GuardHit::Broken)
+        );
         assert!(!mind.blocking());
         assert_eq!(
             mind.guard_stamina(),
@@ -14057,12 +14098,131 @@ mod tests {
         assert_eq!(
             mind.guard_hit(
                 &ai,
-                at,
+                (at, None),
                 broken_ms * 2,
-                GUARD.stamina_max / nw_content::combat::MOB_GUARD_STAMINA_SHARE - 1.0
+                GUARD.stamina_max / nw_content::combat::MOB_GUARD_STAMINA_SHARE - 1.0,
+                None,
             ),
             Some(GuardHit::Held),
             "the stamina is full again"
+        );
+    }
+
+    /// The hit that breaks a guard shows the `BrokenGuard` reaction at once in place of the
+    /// tree's move, as a new start, until its fragment is done less its `ExitOffsetSeconds`; then
+    /// the tree's move shows again. Observed (retail, 740 mob guard breaks of 1,399 ledgers): 735
+    /// showed the `BrokenGuard` action in the state of the block's fall, the sailors' for 2.766 to
+    /// 2.834 s (their fragment, 2.967 s, less 0.2 s). Discord thread 1587681390302986251, item 5:
+    /// a shield mob whose guard broke did not stagger.
+    #[test]
+    fn a_broken_guard_shows_its_reaction_until_its_fragment_is_done_less_its_exit_offset() {
+        use super::test_support::{TEST_BROKEN_GUARD_EXIT_S, TEST_BROKEN_GUARD_S};
+        const STEP_MS: u64 = 50;
+        const BREAK_MS: u64 = 1_000;
+        let ai = test_ai(&[]);
+        let ground = FlatGround(GROUND_Z);
+        let around = |now_ms| Surroundings {
+            now_ms,
+            seen: &[],
+            ground: &ground,
+            health_share: 1.0,
+            entity: 1,
+            mobs: &[],
+            held: None,
+            paths: None,
+        };
+        let broken_guard = ai.named(0, ai.names.broken_guard).expect("a BrokenGuard");
+        let fragment = ai.cage_action(broken_guard).expect("its data").fragment;
+        let mut at = START;
+        let mut mind = TreeMind::new(&ai, 0, START, 0.0, 1, None).expect("a tree");
+        mind.set_guard(GUARD);
+        mind.step(&ai, &mut at, &around(0));
+        let before = mind.shown();
+        assert_eq!(
+            mind.guard_hit(
+                &ai,
+                (at, None),
+                BREAK_MS,
+                2.0 * GUARD.stamina_max / nw_content::combat::MOB_GUARD_STAMINA_SHARE,
+                None,
+            ),
+            Some(GuardHit::Broken)
+        );
+        let shown = mind.shown().expect("it shows a move");
+        assert_eq!(shown.action, broken_guard);
+        assert_eq!(shown.started_ms, BREAK_MS);
+        assert_ne!(
+            Some(shown.serial),
+            before.map(|before| before.serial),
+            "a new start"
+        );
+        assert_eq!(mind.engine_fragment(), Some(fragment));
+        let end_ms = BREAK_MS
+            + ((TEST_BROKEN_GUARD_S - TEST_BROKEN_GUARD_EXIT_S) * MS_PER_SECOND_F32).round() as u64;
+        for now_ms in (BREAK_MS + STEP_MS..end_ms).step_by(STEP_MS as usize) {
+            mind.step(&ai, &mut at, &around(now_ms));
+            assert_eq!(mind.engine_fragment(), Some(fragment), "at {now_ms}");
+        }
+        mind.step(&ai, &mut at, &around(end_ms));
+        assert_eq!(mind.engine_fragment(), None, "its end");
+        assert_ne!(mind.shown().map(|shown| shown.action), Some(broken_guard));
+    }
+
+    /// The hit that breaks the guard of a mob whose grid has no `BrokenGuard` action starts its
+    /// stagger, as its `Reaction_Staggered` tests a hit that leaves no stamina; a grid with a
+    /// `BrokenGuard` plays that, also with the stagger. Observed (retail guard breaks of 1,399
+    /// ledgers): the inquisitor warden (`BaseAI_Stagger.actionlist`, no
+    /// `BaseAI_Reaction.actionlist`) started `Reaction_Staggered` at 11 of its 11 breaks; 735 of
+    /// 740 breaks of the other grids played `BrokenGuard`.
+    #[test]
+    fn a_guard_break_staggers_a_mob_whose_grid_has_no_broken_guard() {
+        const BREAK_MS: u64 = 1_000;
+        let break_loss = 2.0 * GUARD.stamina_max / nw_content::combat::MOB_GUARD_STAMINA_SHARE;
+        let ground = FlatGround(GROUND_Z);
+        let around = |now_ms| Surroundings {
+            now_ms,
+            seen: &[],
+            ground: &ground,
+            health_share: 1.0,
+            entity: 1,
+            mobs: &[],
+            held: None,
+            paths: None,
+        };
+        let shown_at_break = |ai: &MobAi| {
+            let mut at = START;
+            let mut mind = TreeMind::new(ai, 0, START, 0.0, 1, None).expect("a tree");
+            mind.set_guard(GUARD);
+            mind.step(ai, &mut at, &around(0));
+            assert_eq!(
+                mind.guard_hit(ai, (at, None), BREAK_MS, break_loss, None),
+                Some(GuardHit::Broken)
+            );
+            assert!(!mind.blocking(), "the block is down");
+            mind.shown().map(|shown| (shown.action, shown.started_ms))
+        };
+        let with_both = test_ai_with(test_stagger_ai_data(), &[]);
+        let broken_guard = with_both.named(0, with_both.names.broken_guard);
+        assert!(broken_guard.is_some(), "the test grid has a BrokenGuard");
+        assert_eq!(
+            shown_at_break(&with_both),
+            broken_guard.map(|action| (action, BREAK_MS)),
+            "a BrokenGuard plays before the stagger"
+        );
+        let mut warden = test_stagger_ai_data();
+        let broken_guard_name = warden
+            .name_id(super::BROKEN_GUARD_ACTION)
+            .expect("BrokenGuard name");
+        warden.grids[0]
+            .actions
+            .retain(|(name, _)| *name != broken_guard_name);
+        let warden = test_ai_with(warden, &[]);
+        assert_eq!(warden.named(0, warden.names.broken_guard), None);
+        let stagger = warden.named(0, warden.names.stagger).expect("a stagger");
+        assert_eq!(
+            shown_at_break(&warden),
+            Some((stagger, BREAK_MS)),
+            "the stagger plays at the break"
         );
     }
 
@@ -15385,7 +15545,7 @@ mod tests {
                     now_ms += STEP_MS;
                     mind.step(&ai, &mut at, &around(now_ms));
                 }
-                if mind.guard_hit(&ai, at, hit_ms, *loss) == Some(GuardHit::Broken) {
+                if mind.guard_hit(&ai, (at, None), hit_ms, *loss, None) == Some(GuardHit::Broken) {
                     broken = Some(index);
                     break;
                 }
@@ -15433,7 +15593,10 @@ mod tests {
                 paths: None,
             };
             mind.step(&ai, &mut at, &around(0));
-            assert_eq!(mind.guard_hit(&ai, at, 0, SPENT), Some(GuardHit::Held));
+            assert_eq!(
+                mind.guard_hit(&ai, (at, None), 0, SPENT, None),
+                Some(GuardHit::Held)
+            );
             let after_hit = mind.guard_stamina().expect("a guard");
             for step in 1..=STEPS {
                 mind.step(&ai, &mut at, &around(step * STEP_MS));

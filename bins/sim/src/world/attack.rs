@@ -1892,7 +1892,8 @@ impl SimWorld {
             // A few dozen stamina points.
             let loss = (row.block_stamina(&weapon, NO_BLOCK_STABILITY) * mods.block_stamina_scale())
                 as f32;
-            self.mobs.guard_hit(target, loss, now_ms)
+            let from = self.attacker_at(number);
+            self.mobs.guard_hit(target, (loss, from), now_ms)
         });
         if let Some(blocked) = block {
             tracing::debug!(
@@ -1982,7 +1983,13 @@ impl SimWorld {
             .get::<Body>(entity)
             .map(|body| body.motion.position())
         {
-            let blow = self.mob_hit((target, from), row, (block.is_some(), hit.crit), now_ms);
+            let broke_guard = guard == Some(GuardHit::Broken);
+            let blow = self.mob_hit(
+                (target, from),
+                row,
+                (block.is_some(), broke_guard, hit.crit),
+                now_ms,
+            );
             self.mob_timelines.hurt(target, blow);
         }
         if matches!(outcome, AttackOutcome::Hit { .. }) {

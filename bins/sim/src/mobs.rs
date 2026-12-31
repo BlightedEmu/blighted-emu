@@ -4380,15 +4380,22 @@ impl Mobs {
         }
     }
 
-    /// A blocked hit takes `loss` stamina from mob `entity` at `now_ms`
+    /// A blocked hit from `from` (the attacker's position, when known) takes `loss` stamina from
+    /// mob `entity` at `now_ms`, with the status effects the sim holds on it
     /// ([`TreeMind::guard_hit`]).
-    pub fn guard_hit(&mut self, entity: u64, loss: f32, now_ms: u64) -> Option<GuardHit> {
+    pub fn guard_hit(
+        &mut self,
+        entity: u64,
+        (loss, from): (f32, Option<Position>),
+        now_ms: u64,
+    ) -> Option<GuardHit> {
         let ai = Arc::clone(&self.ai);
+        let held = self.held.get(&entity);
         let mob = spawn_index(entity).and_then(|index| self.live.get_mut(&index))?;
         let Mind::Tree(mind) = &mut mob.mind else {
             return None;
         };
-        mind.guard_hit(&ai, mob.position, now_ms, loss)
+        mind.guard_hit(&ai, (mob.position, from), now_ms, loss, held)
     }
 
     /// An unblocked hit of stagger `stagger` from `from` (the attacker's position, when known)

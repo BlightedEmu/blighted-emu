@@ -115,6 +115,7 @@ fn land(track: &mut MobTrack, chain: &Chain, row: &AttackRow, blocked: bool) {
         blocked,
         ranged: false,
         no_reaction: row.creature.no_reaction,
+        broke_guard: false,
         staggers: chain.staggers,
         stunned: false,
         promoted_elite: false,

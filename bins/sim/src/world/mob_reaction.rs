@@ -97,6 +97,10 @@ pub(super) struct MobHit {
     pub(super) ranged: bool,
     /// The row says that it starts no full-body reaction (`NoReaction`).
     pub(super) no_reaction: bool,
+    /// It took the last stamina of the mob's block: its `BrokenGuard` plays in place of a
+    /// reaction (`IfDamaged RequireDamageWasBlocked RequireDamageDepletedStamina`, which the
+    /// `Reaction` and `Reaction_Additive` of `baseai_reaction.actionlist` refuse).
+    pub(super) broke_guard: bool,
     /// The mob holds `AI_Enable_Stagger`: it staggers, it does not reel.
     pub(super) staggers: bool,
     /// The mob is stunned: neither its grit, a mini boss's limiter nor the ground holds it.
@@ -126,7 +130,7 @@ impl MobHit {
     ) -> bool {
         let steady =
             self.staggers || gritty || (knocked_down && self.power_level < KNOCKDOWN_LEVEL);
-        if self.no_reaction || (steady && !self.stunned) {
+        if self.no_reaction || self.broke_guard || (steady && !self.stunned) {
             return false;
         }
         let strong = self.power_level >= LEAST_REELING_LEVEL;
@@ -158,7 +162,10 @@ impl MobHit {
     /// Whether it makes a running limiter longer when it starts no full-body reaction (the
     /// `Reaction_Additive` action of the lists).
     pub(super) fn refreshes_limiter(&self) -> bool {
-        !self.ranged && !self.no_reaction && self.class != CreatureClass::MiniBoss
+        !self.ranged
+            && !self.no_reaction
+            && !self.broke_guard
+            && self.class != CreatureClass::MiniBoss
     }
 
     /// The place of its power level among the levels a creature's reactions are kept for.
@@ -169,12 +176,13 @@ impl MobHit {
 
 impl SimWorld {
     /// The hit of damage row `row` on mob `target` at `now_ms`, from a player at `from`, as the
-    /// mob's reaction reads it: `blocked` by the mob's guard or not, a `crit` or not.
+    /// mob's reaction reads it: `blocked` by the mob's guard or not, whether it `broke_guard`, a
+    /// `crit` or not.
     pub(super) fn mob_hit(
         &self,
         (target, from): (u64, Position),
         row: &AttackRow,
-        (blocked, crit): (bool, bool),
+        (blocked, broke_guard, crit): (bool, bool, bool),
         now_ms: u64,
     ) -> MobHit {
         let content = &self.content;
@@ -202,6 +210,7 @@ impl SimWorld {
                 .hit(RowKey::of(&row.table, &row.damage_id))
                 .is_some_and(|hit| hit.ranged),
             no_reaction: row.creature.no_reaction,
+            broke_guard,
             staggers: self.mobs.holds_stagger(target, now_ms),
             stunned: effects
                 .is_some_and(|effects| effects.control(&content.status_effects).stunned),
@@ -284,6 +293,7 @@ pub(super) mod test_support {
             blocked: false,
             ranged: false,
             no_reaction: false,
+            broke_guard: false,
             staggers: false,
             stunned: false,
             promoted_elite: false,
