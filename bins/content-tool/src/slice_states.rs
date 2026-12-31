@@ -297,8 +297,14 @@ fn recorded(class: u64, body: Vec<u8>) -> MemberState {
     MemberState::Recorded { class, body }
 }
 
+/// Whether the delayed event `component` starts at its entity's spawn: it has
+/// `m_startDelayOnInit` and its entity is active.
+pub fn delay_starts_on_spawn(component: &ReplicatedComponent) -> bool {
+    component.active && component.flag("m_startDelayOnInit")
+}
+
 fn delayed_event(component: &ReplicatedComponent) -> DelayedEventState {
-    let starts = component.active && component.flag("m_startDelayOnInit");
+    let starts = delay_starts_on_spawn(component);
     let delay_s = starts
         .then(|| component.float("m_timeDelaySeconds"))
         .flatten()

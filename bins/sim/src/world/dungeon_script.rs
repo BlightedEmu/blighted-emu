@@ -4723,9 +4723,10 @@ impl SimWorld {
         self.world_events = Some(run);
     }
 
-    /// The start objects of the open world's encounters table.
+    /// The start objects of the open world's encounters table, and the world lasers that stand.
     pub(super) fn open_world_objects(&self) -> EncounterObjects {
         EncounterObjects::build(&self.content.encounter_objects)
+            .with_level_beams_of(&self.encounter_objects)
     }
 
     /// Which open world encounters of `run` this sim runs at `unix_ms`, by index: those of its

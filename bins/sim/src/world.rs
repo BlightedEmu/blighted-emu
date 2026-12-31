@@ -2222,6 +2222,10 @@ impl SimWorld {
             content.mob_looks.bodies(&content.creature_animations),
         ));
         mobs.add_placed_marks(settings.level.folder);
+        let mut encounter_objects = encounter_roots::EncounterObjects::default();
+        for object in encounter_objects.stand_level_beams(&content.level_beams) {
+            mobs.add_object(&object);
+        }
         level_boards::add_to(&mut stations, &content.war_boards, &content.town_boards);
         // Only an instance sim names the levels of the game modes.
         let (instance_levels, war_levels) = if settings.instance_role {
@@ -2349,7 +2353,7 @@ impl SimWorld {
             enemy_spawns: quest_walk::EnemySpawns::default(),
             item_tables: quest_walk::ItemTables::default(),
             encounter_roots: encounter_roots::EncounterRoots::default(),
-            encounter_objects: encounter_roots::EncounterObjects::default(),
+            encounter_objects,
             loot_locks,
             entrance_runs: dungeon_entrances::EntranceRuns::default(),
             instance_requests: Vec::new(),

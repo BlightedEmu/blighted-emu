@@ -46,6 +46,7 @@ use content_tool::invasion_forts::build_invasion_forts;
 use content_tool::item_icons::{ItemIconsReport, run_item_icons};
 use content_tool::judge::judge;
 use content_tool::leaderboards::write_leaderboard_table;
+use content_tool::level_beams::{LevelBeamsReport, build_level_beams};
 use content_tool::level_doors::{LevelDoorsReport, build_level_doors};
 use content_tool::loot_locks::{LootLocksReport, build_loot_locks};
 use content_tool::map_cut::line_objects::{AtLine, LineObjects};
@@ -101,16 +102,17 @@ use nw_content::layout::{
     CLAIM_PLOTS, COLLISION, COLLISION_LEVELS, CONTENT_DIR_ENV, CREATURE_ANIMATIONS, CREATURE_POSES,
     ContentLayout, DEFAULT_CONTENT_DIR, DUNGEON_ENTRANCES, DUNGEON_GATES, DUNGEON_SCRIPTS,
     EFFECT_AREAS, ENCOUNTER_OBJECTS, ENCOUNTER_ROOTS, FTUE_ENTITIES, FileRef, HIT_VOLUMES,
-    INTERACTION_ANIMATIONS, INVASION_FORTS, LEADERBOARDS, LEVEL_DOORS, LEVEL_DOORS_LEVELS,
-    LEVEL_SCRIPTS, LOOT_LOCKS, LOOT_LOCKS_LEVELS, LevelFile, MAP_CUT, MOB_PREFABS, MUSIC_CHARTS,
-    OPEN_WORLD_LEVEL, OUTPOST_STRUCTURES, PLAYER_ABILITIES, PLAYER_ATTACKS, PLAYER_BUILDS,
-    PLAYER_SCRIPT, PLAYER_SLAYER, QUEST_GUIDE, QUEST_VOLUMES, QUEST_VOLUMES_LEVELS, QUICK_COURSES,
-    RANDOM_ENCOUNTERS, RETAIL_BUNDLE, RETAIL_WORLD, ROADS, ROADS_LEVELS, SEASONAL_SPAWNS,
-    SHOT_ENTITIES, SLAYER_RECIPES, SPAWNER_BUCKETS, SPELL_SLICES, STATION_BUILDINGS, STEPS, STORE,
-    STRUCTURE_BOXES, Step, StepLevels, StepSpec, TERRITORY_AREAS, TERRITORY_NAMES, TERRITORY_PLOTS,
-    TOWN_PROPS, TOWN_STATIONS, TUTORIAL_LEVEL, WAR_FORTS, WATER, WATER_LEVELS, WAY_MAP,
-    write_atomic,
+    INTERACTION_ANIMATIONS, INVASION_FORTS, LEADERBOARDS, LEVEL_BEAMS, LEVEL_BEAMS_LEVELS,
+    LEVEL_DOORS, LEVEL_DOORS_LEVELS, LEVEL_SCRIPTS, LOOT_LOCKS, LOOT_LOCKS_LEVELS, LevelFile,
+    MAP_CUT, MOB_PREFABS, MUSIC_CHARTS, OPEN_WORLD_LEVEL, OUTPOST_STRUCTURES, PLAYER_ABILITIES,
+    PLAYER_ATTACKS, PLAYER_BUILDS, PLAYER_SCRIPT, PLAYER_SLAYER, QUEST_GUIDE, QUEST_VOLUMES,
+    QUEST_VOLUMES_LEVELS, QUICK_COURSES, RANDOM_ENCOUNTERS, RETAIL_BUNDLE, RETAIL_WORLD, ROADS,
+    ROADS_LEVELS, SEASONAL_SPAWNS, SHOT_ENTITIES, SLAYER_RECIPES, SPAWNER_BUCKETS, SPELL_SLICES,
+    STATION_BUILDINGS, STEPS, STORE, STRUCTURE_BOXES, Step, StepLevels, StepSpec, TERRITORY_AREAS,
+    TERRITORY_NAMES, TERRITORY_PLOTS, TOWN_PROPS, TOWN_STATIONS, TUTORIAL_LEVEL, WAR_FORTS, WATER,
+    WATER_LEVELS, WAY_MAP, write_atomic,
 };
+use nw_content::level_beams::LevelBeams;
 use nw_content::level_scripts::LevelScripts;
 use nw_content::manifest::{record, record_made_from};
 use nw_content::mob_prefabs::MobPrefabs;
@@ -380,6 +382,15 @@ enum Command {
     LevelDoors {
         /// Levels to build.
         #[arg(default_values = LEVEL_DOORS_LEVELS)]
+        levels: Vec<String>,
+    },
+    /// Writes the beams file of each level: every capital of the level whose slice has a beam
+    /// attack and a behavior tree (the world lasers), with the states retail sends at its spawn,
+    /// from the level's merged world file, the game paks and the data tables. Reads the world and
+    /// bundle files.
+    LevelBeams {
+        /// Levels to build.
+        #[arg(default_values = LEVEL_BEAMS_LEVELS)]
         levels: Vec<String>,
     },
     /// Writes the loot locks file of each level: the lids that the server spawns on the glyph
@@ -796,6 +807,15 @@ fn run_step(
                 print_level_doors(&build_level_doors(&index, &world, level, layout)?);
             }
             at_levels(LEVEL_DOORS)
+        }
+        Step::LevelBeams => {
+            let index = paks()?;
+            let tables = ContentBundle::load(layout)?.tables;
+            for level in levels {
+                let world = WorldFile::load(layout, level)?;
+                print_level_beams(&build_level_beams(&index, &tables, &world, level, layout)?);
+            }
+            at_levels(LEVEL_BEAMS)
         }
         Step::LootLocks => {
             let index = paks()?;
@@ -1291,11 +1311,15 @@ fn run_step(
             let creatures = read_creatures(&layout.file(CREATURE_ANIMATIONS))?;
             let dir = context.install.dir()?;
             let tables = ContentBundle::load(layout)?.tables;
+            let level_beams = levels
+                .iter()
+                .map(|level| LevelBeams::load(layout, level))
+                .collect::<Result<Vec<_>, _>>()?;
             let (data, report) = build_ai_data(
                 &GameSource::open(dir)?,
                 dir,
                 context.server_pak,
-                &creatures,
+                (&creatures, &level_beams),
                 (&tables, &PlayerAbilities::load(layout)?),
             )?;
             let path = data.save(layout)?;
@@ -1379,6 +1403,7 @@ fn run(cli: Cli) -> Result<(), ToolError> {
         Command::Roads { levels } => at_levels(Step::Roads, &levels)?,
         Command::Water { levels } => at_levels(Step::Water, &levels)?,
         Command::LevelDoors { levels } => at_levels(Step::LevelDoors, &levels)?,
+        Command::LevelBeams { levels } => at_levels(Step::LevelBeams, &levels)?,
         Command::LootLocks { levels } => at_levels(Step::LootLocks, &levels)?,
         Command::QuestVolumes { levels } => at_levels(Step::QuestVolumes, &levels)?,
         Command::TerritoryAreas => with_build_levels(Step::TerritoryAreas)?,
@@ -1841,6 +1866,18 @@ fn print_level_doors(report: &LevelDoorsReport) {
         report.slices,
         report.door_slices,
         report.doors
+    );
+}
+
+fn print_level_beams(report: &LevelBeamsReport) {
+    println!(
+        "{}: {} capitals, {} slices read, {} beam object slices, {} beam object capitals, vitals rows not in the tables: {:?}",
+        report.path.display(),
+        report.capitals,
+        report.slices,
+        report.beam_slices,
+        report.beams,
+        report.missing_rows
     );
 }
 

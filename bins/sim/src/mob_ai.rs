@@ -13267,6 +13267,7 @@ mod tests {
         let eye = nw_ai::data::Beam {
             name: beam,
             index: 0,
+            component: 0,
             source: at_rest,
             length_m: 100.0,
             radius_m: 0.25,

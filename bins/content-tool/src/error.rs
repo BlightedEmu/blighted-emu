@@ -107,6 +107,9 @@ pub enum ToolError {
     /// The level doors file cannot be built.
     #[error(transparent)]
     LevelDoors(#[from] LevelDoorsBuildError),
+    /// The level beams file cannot be written or read back.
+    #[error(transparent)]
+    LevelBeams(#[from] nw_content::level_beams::LevelBeamsError),
     /// The loot locks file cannot be written.
     #[error(transparent)]
     LootLocks(#[from] nw_content::loot_locks::LootLocksError),

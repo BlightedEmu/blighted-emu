@@ -21,7 +21,7 @@
 //! Inferred: a beam whose collision filter meets the walls ends at the first solid on its way;
 //! one clock times the hits of all who stand in it, and it waits while nobody does.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use nw_ai::data::{Beam, BeamSource};
 use nw_content::player_attacks::ShapeKind;
@@ -41,6 +41,10 @@ use crate::player_content::MobLook;
 
 /// `AimMode`: the target.
 const AT_TARGET: u32 = 1;
+/// `AimMode`: straight ahead of the thing it starts from. Observed: the beams of the world lasers
+/// (capture `99a_msq_09_gethaft`, 168.481 s, aim 2) and the laser trees' `SetBeamAttackActive`.
+#[cfg(test)]
+const STRAIGHT_AHEAD: u32 = 2;
 /// `AimMode`: a walk along a line on the ground.
 const ALONG_LINE: u32 = 3;
 /// `AimMode`: a walk after the target.
@@ -73,6 +77,8 @@ struct LiveBeam {
 /// A beam as the clients of its mob have it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct ShownBeam {
+    /// The component of its list ([`Beam::component`]).
+    component: u64,
     /// Its place in the list.
     index: u32,
     /// The list version of its last change.
@@ -90,8 +96,8 @@ pub(super) struct ShownBeams {
 /// What the clients of a mob got of its beams, and how many bundles still carry it.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(super) struct ToldBeams {
-    /// The place and the version of each beam.
-    beams: Vec<(u32, u64, u8)>,
+    /// The component and place, the version and the sends left of each beam.
+    beams: Vec<((u64, u32), u64, u8)>,
     target: Option<u64>,
     target_sends: u8,
 }
@@ -100,8 +106,8 @@ pub(super) struct ToldBeams {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(super) struct CardBeams {
     shown: ShownBeams,
-    /// The places of the beams that changed.
-    changed: Vec<u32>,
+    /// The components and places of the beams that changed.
+    changed: Vec<(u64, u32)>,
     target_changed: bool,
 }
 
@@ -112,8 +118,8 @@ struct OneMob {
     shown: ShownBeams,
     /// what the clients of a thing of a spell got
     told: ShownBeams,
-    /// how many places the list of a thing has
-    places: usize,
+    /// how many places each list of a thing has, by its component
+    places: BTreeMap<u64, usize>,
 }
 
 /// The line of a beam on the ground.
@@ -139,19 +145,38 @@ impl MobBeams {
     }
 }
 
+impl ShownBeam {
+    /// Whether it is the beam at place `index` of the list on `component`.
+    const fn is_at(&self, (component, index): (u64, u32)) -> bool {
+        self.component == component && self.index == index
+    }
+}
+
 impl ShownBeams {
-    /// The beam at place `index` changed to `element`.
-    fn change(&mut self, index: u32, element: BeamElement) {
-        let last = self.beams.iter().map(|beam| beam.version).max();
+    /// The beam at place `index` of the list on `component` changed to `element`; the list's
+    /// version goes up by one.
+    fn change(&mut self, (component, index): (u64, u32), element: BeamElement) {
+        let on_list = self.beams.iter().filter(|beam| beam.component == component);
+        let last = on_list.map(|beam| beam.version).max();
         let now = ShownBeam {
+            component,
             index,
             version: last.unwrap_or(CARD_LIST_VERSION) + 1,
             element,
         };
-        match self.beams.iter_mut().find(|beam| beam.index == index) {
+        match self
+            .beams
+            .iter_mut()
+            .find(|beam| beam.is_at((component, index)))
+        {
             Some(beam) => *beam = now,
             None => self.beams.push(now),
         }
+    }
+
+    /// The components of its lists, lowest first.
+    fn components(&self) -> BTreeSet<u64> {
+        self.beams.iter().map(|beam| beam.component).collect()
     }
 
     /// Whether a beam is on.
@@ -159,16 +184,17 @@ impl ShownBeams {
         self.beams.iter().any(|beam| beam.element.active)
     }
 
-    /// the state of all `places` beams on `component`
+    /// the state of all `places` beams of the list on `component`
     fn whole(&self, component: u64, places: usize) -> Result<BundleMember, MessageError> {
         let mut all = vec![BeamElement::default(); places];
-        for beam in &self.beams {
+        let on_list = || self.beams.iter().filter(|beam| beam.component == component);
+        for beam in on_list() {
             let place = usize::try_from(beam.index).ok();
             if let Some(element) = place.and_then(|place| all.get_mut(place)) {
                 *element = beam.element;
             }
         }
-        let version = self.beams.iter().map(|beam| beam.version).max();
+        let version = on_list().map(|beam| beam.version).max();
         let version = version.unwrap_or(CARD_LIST_VERSION);
         let body = beam_list(version, all, self.target.map(raw_id_of_entity))?;
         Ok(beams_on(component, body))
@@ -186,23 +212,30 @@ const fn beams_on(component: u64, body: Vec<u8>) -> BundleMember {
     }
 }
 
-/// The component of the beams among the `members` of a card.
-fn beam_component(members: &[BundleMember]) -> Option<u64> {
+/// The components of the beam lists among the `members` of a card.
+fn beam_components(members: &[BundleMember]) -> BTreeSet<u64> {
     members
         .iter()
-        .find(|member| member.state.type_index() == BEAM_ATTACK_TYPE_INDEX)
+        .filter(|member| member.state.type_index() == BEAM_ATTACK_TYPE_INDEX)
         .map(|member| member.component)
+        .collect()
+}
+
+/// The component and the place of `beam`.
+const fn place_of(beam: &Beam) -> (u64, u32) {
+    (beam.component, beam.index)
 }
 
 impl OneMob {
-    /// The beam at place `index` goes off at `clock_ns`. Observed: retail keeps its places.
-    fn end(&mut self, index: u32, clock_ns: u64) {
-        self.live.retain(|live| live.beam.index != index);
+    /// The beam at place `at` (component and place) goes off at `clock_ns`. Observed: retail
+    /// keeps its places.
+    fn end(&mut self, at: (u64, u32), clock_ns: u64) {
+        self.live.retain(|live| place_of(&live.beam) != at);
         let on = self
             .shown
             .beams
             .iter()
-            .find(|beam| beam.index == index && beam.element.active);
+            .find(|beam| beam.is_at(at) && beam.element.active);
         if let Some(element) = on.map(|beam| beam.element) {
             let off = BeamElement {
                 active: false,
@@ -210,7 +243,7 @@ impl OneMob {
                 clock_ns,
                 ..element
             };
-            self.shown.change(index, off);
+            self.shown.change(at, off);
         }
         if !self.shown.any_on() {
             self.shown.target = None;
@@ -219,9 +252,9 @@ impl OneMob {
 
     /// All its beams go off at `clock_ns`.
     fn end_all(&mut self, clock_ns: u64) {
-        let on: Vec<u32> = self.live.iter().map(|live| live.beam.index).collect();
-        for index in on {
-            self.end(index, clock_ns);
+        let on: Vec<(u64, u32)> = self.live.iter().map(|live| place_of(&live.beam)).collect();
+        for at in on {
+            self.end(at, clock_ns);
         }
     }
 }
@@ -231,7 +264,8 @@ impl ToldBeams {
     pub(super) fn tell(&mut self, shown: ShownBeams) -> CardBeams {
         let mut changed = Vec::new();
         for beam in &shown.beams {
-            let told = self.beams.iter_mut().find(|told| told.0 == beam.index);
+            let at = (beam.component, beam.index);
+            let told = self.beams.iter_mut().find(|told| told.0 == at);
             let sends = match told {
                 Some(told) => {
                     if told.1 != beam.version {
@@ -242,7 +276,7 @@ impl ToldBeams {
                 // a beam that was off before anyone looked is no news
                 None if !beam.element.active => continue,
                 None => {
-                    self.beams.push((beam.index, beam.version, CHANGE_SENDS));
+                    self.beams.push((at, beam.version, CHANGE_SENDS));
                     let Some(told) = self.beams.last_mut() else {
                         continue;
                     };
@@ -251,7 +285,7 @@ impl ToldBeams {
             };
             if *sends > 0 {
                 *sends -= 1;
-                changed.push(beam.index);
+                changed.push(at);
             }
         }
         if self.target != shown.target {
@@ -281,36 +315,36 @@ impl CardBeams {
         }
     }
 
-    /// The state of the beams for the clients of a mob that looks like `look`, on the component
-    /// of its prefab: those that are on for a client that gets its card (`carded`), else what
-    /// changed. `None`: there is nothing to tell.
+    /// The states of the beams for the clients of a mob that looks like `look`, one for each
+    /// beam list of its prefab: those that are on for a client that gets its card (`carded`),
+    /// else what changed. Empty: there is nothing to tell.
     pub(super) fn member(
         &self,
         look: &MobLook,
         carded: bool,
-    ) -> Result<Option<BundleMember>, MessageError> {
-        let Some(component) = beam_component(&look.first) else {
-            return Ok(None);
-        };
-        let tells = |beam: &&ShownBeam| {
-            (carded && beam.element.active) || self.changed.contains(&beam.index)
-        };
-        let mut told: Vec<&ShownBeam> = self.shown.beams.iter().filter(tells).collect();
-        told.sort_by_key(|beam| beam.index);
+    ) -> Result<Vec<BundleMember>, MessageError> {
         let target = self
             .shown
             .target
             .filter(|_| carded || self.target_changed)
             .map(raw_id_of_entity);
-        if told.is_empty() && target.is_none() {
-            return Ok(None);
+        let mut members = Vec::new();
+        for component in beam_components(&look.first) {
+            let tells = |beam: &&ShownBeam| {
+                beam.component == component
+                    && ((carded && beam.element.active)
+                        || self.changed.contains(&(beam.component, beam.index)))
+            };
+            let mut told: Vec<&ShownBeam> = self.shown.beams.iter().filter(tells).collect();
+            told.sort_by_key(|beam| beam.index);
+            if told.is_empty() && target.is_none() {
+                continue;
+            }
+            let version = told.iter().map(|beam| beam.version).max().unwrap_or(0);
+            let changes: Vec<_> = told.iter().map(|beam| (beam.index, beam.element)).collect();
+            members.push(beams_on(component, beam_change(version, &changes, target)?));
         }
-        let version = told.iter().map(|beam| beam.version).max().unwrap_or(0);
-        let changes: Vec<_> = told.iter().map(|beam| (beam.index, beam.element)).collect();
-        Ok(Some(beams_on(
-            component,
-            beam_change(version, &changes, target)?,
-        )))
+        Ok(members)
     }
 }
 
@@ -400,45 +434,75 @@ impl SimWorld {
 
     /// A stun takes the attack of `mob` and a leash reset ends its fight: its tree may never
     /// come to the node that switches the beam off. A thing loses its beams as its mob goes home or
-    /// is gone.
+    /// is gone; an object of the level that no mob brought (a world laser) has no mob to lose.
     fn beam_is_lost(&self, mob: u64) -> bool {
         let stunned = self
             .mob_effects
             .get(&mob)
             .is_some_and(|effects| !effects.control(&self.content.status_effects).may_fight());
-        let master = self.mobs.get(self.mobs.master_of(mob));
-        stunned || master.is_none_or(|found| found.returning(self.mobs.ai()))
+        let master = self.mobs.master_of(mob);
+        let gone_home = match self.mobs.get(master) {
+            Some(found) => found.returning(self.mobs.ai()),
+            None => master != mob,
+        };
+        stunned || gone_home
     }
 
-    /// The clients of the thing `thing` of a spell get its beams `one` when they changed. Observed:
-    /// retail sends all of its list, off or on
+    /// The clients of the thing `thing` of a spell, or of an object of the level, get its beams
+    /// `one` when they changed: each list that its card holds, whole. Observed: retail sends all
+    /// of a thing's list, off or on. A world laser's lists went out as their changes on retail
+    /// (capture `99a_msq_09_gethaft`, 168.481 s); the whole list is our choice for every object,
+    /// and the client reads both forms (`FUN_146576290`) to the same list.
     fn tell_thing_beams(&mut self, thing: u64, one: &mut OneMob) {
-        // a broken one has no tree any more, but its clients still have its list
-        one.places = one.places.max(self.mobs.beams(thing).len());
+        // a broken one has no tree any more, but its clients still have its lists
+        for beam in self.mobs.beams(thing) {
+            let places = one.places.entry(beam.component).or_default();
+            *places = (*places).max(beam.index as usize + 1);
+        }
         if one.shown == one.told {
             return;
         }
         one.told = one.shown.clone();
-        let Some(component) = beam_component(self.members_of_thing(thing)) else {
-            return;
-        };
-        match one.shown.whole(component, one.places) {
-            Ok(whole) => self.show_states(thing, vec![whole]),
+        let carded = beam_components(self.members_of_thing(thing));
+        let wholes: Result<Vec<_>, _> = one
+            .shown
+            .components()
+            .into_iter()
+            .filter(|component| carded.contains(component))
+            .map(|component| {
+                let places = one.places.get(&component).copied().unwrap_or_default();
+                one.shown.whole(component, places)
+            })
+            .collect();
+        match wholes {
+            Ok(wholes) => self.show_states(thing, wholes),
             Err(error) => {
                 tracing::warn!(thing, %error, "the beams of a thing cannot be written");
             }
         }
     }
 
-    /// The tree of `mob`, or of a thing of its spell, gave `order` at `now_ms`.
+    /// The tree of `mob`, or of a thing of its spell, gave `order` at `now_ms`: the beam of its
+    /// name on each of the lists ([`Beam::component`]).
     fn switch_beam(&mut self, mob: u64, order: BeamOrder, now_ms: u64) {
-        let Some(beam) = self.mobs.beam(mob, order.beam).cloned() else {
-            return;
-        };
+        let named: Vec<Beam> = self
+            .mobs
+            .beams(mob)
+            .iter()
+            .filter(|beam| beam.name == order.beam)
+            .cloned()
+            .collect();
+        for beam in named {
+            self.switch_one_beam(mob, beam, order, now_ms);
+        }
+    }
+
+    /// `beam` of `mob` goes as `order` says at `now_ms`.
+    fn switch_one_beam(&mut self, mob: u64, beam: Beam, order: BeamOrder, now_ms: u64) {
         let clock_ns = self.beam_clock_ns(now_ms);
         let Some(mut aim) = order.aim else {
             if let Some(one) = self.mob_beams.0.get_mut(&mob) {
-                one.end(beam.index, clock_ns);
+                one.end(place_of(&beam), clock_ns);
             }
             return;
         };
@@ -475,8 +539,9 @@ impl SimWorld {
             "mob beam on"
         );
         let one = self.mob_beams.0.entry(mob).or_default();
-        one.live.retain(|live| live.beam.index != beam.index);
-        one.shown.change(beam.index, element);
+        one.live
+            .retain(|live| place_of(&live.beam) != place_of(&beam));
+        one.shown.change(place_of(&beam), element);
         one.shown.target = aim.target;
         one.live.push(LiveBeam {
             next_hit_ms: now_ms + u64::from(beam.delay_ms),
@@ -505,7 +570,10 @@ impl SimWorld {
         Some([at.x, at.y, at.z + TARGET_MIDDLE_M])
     }
 
-    /// The beam `live` of `mob` steps to `now_ms`: its hits on the players in it.
+    /// The beam `live` of `mob` steps to `now_ms`: its hits on the players in it. A hit of a
+    /// thing (of a spell, or a world laser) names the thing by its card, as retail's hits of the
+    /// suns named the sun (module doc). Inferred for a world laser: no retail capture holds a
+    /// laser's hit (the one 3601 of capture `99a_msq_09_gethaft`, 159.154 s, is a fall).
     fn step_beam(&mut self, mob: u64, live: &mut LiveBeam, now_ms: u64) -> Vec<AttackOutcome> {
         // A tick is some tens of milliseconds.
         #[allow(clippy::cast_precision_loss, reason = "a few milliseconds")]
@@ -552,7 +620,7 @@ impl SimWorld {
                 let blow = RowHit {
                     beam_block: Some(hit.block_stamina),
                     spares_downed: hit.spares_downed,
-                    thing: (master != mob).then_some(mob),
+                    thing: self.mobs.get(mob).is_none().then_some(mob),
                     ..RowHit::of(&table, &row)
                 };
                 self.mob_row_hit(master, player, blow, now_ms)
@@ -623,22 +691,27 @@ mod tests {
     use nw_ai::node::{Children, Node, NodeId, NodeKind};
     use nw_ai::value::{Param, Value};
     use nw_content::combat::{MobSpell, SpellPlace};
+    use nw_content::level_beams::{LevelBeam, LevelBeams};
     use nw_content::player_abilities::SpellRow;
     use nw_content::spell_slices::SpellSlices;
     use nw_content::status_effects::{
         Control, EffectSourceRow, StatusEffectRules, StatusEffectSource,
     };
     use nw_formats::objectstream::lowercase_crc32;
-    use nw_messages::ServerMessage;
+    use nw_messages::entity_ids::phased_gde_ref;
+    use nw_messages::{GdeMetadataReplicatedState, ServerMessage, VitalsSlot0, VitalsState};
     use nw_sim_core::Motion;
 
     use super::*;
     use crate::combat::test_support::{TEST_MOB, test_source};
     use crate::config::TICK_MS;
+    use crate::login::OPEN_WORLD_PHASE_ID;
     use crate::mob_ai::test_support::{
         TEST_LEASH_M, TEST_MOB_ROW, TEST_MOB_TABLE, test_ai_data, test_ai_with,
     };
     use crate::mobs::mob_entity;
+    use crate::world::crafting::CARD_COMPONENT;
+    use crate::world::encounter_roots::EncounterObjects;
     use crate::world::passives::tests::effect_row;
     use crate::world::spell_areas::tests::{bomb, world_with_ai};
     use crate::world::tests::{
@@ -653,6 +726,10 @@ mod tests {
     const EVERY_S: f32 = 0.25;
     const EYE_M: f32 = 3.7;
     const CLOCK_NS: u64 = 7;
+    /// The component of the beam list of the test slices (the sun's card holds it there).
+    const BEAM_COMPONENT: u64 = 9;
+    /// The place of the `EyeBeam` on that list.
+    const EYE_AT: (u64, u32) = (BEAM_COMPONENT, 0);
 
     fn mob() -> u64 {
         mob_entity(0)
@@ -682,6 +759,7 @@ mod tests {
         Beam {
             name: 0,
             index: 0,
+            component: BEAM_COMPONENT,
             source: BeamSource {
                 at: [0.0, 0.0, EYE_M],
                 ahead: [0.0, 1.0, 0.0],
@@ -706,7 +784,7 @@ mod tests {
     fn switch_on(world: &mut SimWorld, mode: u32) {
         let beam = eye_beam(world.mobs.ai().data());
         let mut one = OneMob::default();
-        one.shown.change(0, on());
+        one.shown.change(EYE_AT, on());
         one.live.push(LiveBeam {
             beam,
             aim: BeamAim {
@@ -893,7 +971,7 @@ mod tests {
         assert!(shown.any_on());
         assert_eq!(shown.target, Some(1));
         let card = world.stations.members(sun).expect("its card");
-        let whole = shown.whole(9, 1).expect("a state");
+        let whole = shown.whole(BEAM_COMPONENT, 1).expect("a state");
         assert!(card.contains(&whole), "who comes later sees it on");
 
         let end_ms = world.last_now_ms + SUN_MS.unsigned_abs();
@@ -916,7 +994,9 @@ mod tests {
         let list = card
             .iter()
             .find(|own| own.state.type_index() == BEAM_ATTACK_TYPE_INDEX);
-        let off = ShownBeams::default().whole(9, 1).expect("a state");
+        let off = ShownBeams::default()
+            .whole(BEAM_COMPONENT, 1)
+            .expect("a state");
         let (list, off) = (list.expect("its beams"), off);
         assert_eq!(list.component, off.component);
         // the place, the mode and the clock of the end stay in the list
@@ -1049,9 +1129,8 @@ mod tests {
 
     #[test]
     fn a_beam_ahead_hits_who_stands_in_its_way_only() {
-        const AHEAD: u32 = 2;
         let mut world = pair();
-        switch_on(&mut world, AHEAD);
+        switch_on(&mut world, STRAIGHT_AHEAD);
         let live = &world.mob_beams.0[&mob()].live[0];
         let (start, ahead) = world.beam_start(mob(), &live.beam, NOW).expect("a start");
         let way = |along_m: f32| {
@@ -1130,12 +1209,174 @@ mod tests {
         assert!(!world.beams_of(mob()).any_on());
     }
 
+    /// The slice asset of the world laser of [`laser_world`].
+    const LASER: [u8; 16] = [0x1a; 16];
+    /// Observed (capture `99a_msq_09_gethaft`, 167.137 s): the Canis laser capital
+    /// `ecf16132dc15ea33`, whose beam lists are on components 5 to 15; the test laser has the
+    /// first two.
+    const LASER_CAPITAL: u64 = 0x33ea_15dc_3261_f1ec;
+    const LASER_LISTS: [u64; 2] = [5, 6];
+    /// Its vitals component (Observed: component 2 of that capital).
+    const LASER_VITALS: u64 = 2;
+    /// It stands this far west of player 1.
+    const LASER_WEST_M: f32 = 3.0;
+
+    /// A world with player 1 and a world laser [`LASER_WEST_M`] west of it, with the test mob's
+    /// vitals, whose tree switches its `EyeBeam` on straight ahead; the beam is on each list of
+    /// [`LASER_LISTS`]. Returns the laser's number too.
+    fn laser_world() -> (SimWorld, u64) {
+        let mut data = test_ai_data();
+        let mut laser = data.archetypes[0].clone();
+        laser.trees = vec![add_beam_tree(&mut data, STRAIGHT_AHEAD)];
+        laser.beams = LASER_LISTS
+            .iter()
+            .map(|component| Beam {
+                component: *component,
+                ..eye_beam(&data)
+            })
+            .collect();
+        data.archetypes.push(laser);
+        data.creatures.push(Creature {
+            asset: LASER,
+            archetype: u32::try_from(data.archetypes.len() - 1).expect("few"),
+        });
+        data.creatures.sort_by_key(|creature| creature.asset);
+        let ai = Arc::new(test_ai_with(data, &[TEST_MOB]));
+        let spawn = test_spawn(MOB_X);
+        let mut world = world_with_ai(test_source(), spawn.clone(), ai);
+        join(&mut world, 1, MOB_X + AWAY_M);
+        let at = place(&mut world);
+        let vitals = BundleMember {
+            component: LASER_VITALS,
+            state: MemberState::Vitals(VitalsState {
+                slot_0: Some(VitalsSlot0 {
+                    vitals_id: Some(spawn.vitals_id),
+                    vitals_level: Some(spawn.level),
+                    ..VitalsSlot0::default()
+                }),
+                slot_1: None,
+            }),
+        };
+        let lists = LASER_LISTS
+            .iter()
+            .map(|component| ShownBeams::default().whole(*component, 1).expect("a list"));
+        let members = std::iter::once(vitals)
+            .chain(lists)
+            .map(|member| hex::encode(member.encode().expect("a member")))
+            .collect();
+        let beams = LevelBeams {
+            source: String::new(),
+            level: String::new(),
+            beams: vec![LevelBeam {
+                capital: LASER_CAPITAL,
+                position: [at.x - LASER_WEST_M, at.y, at.z],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+                slice: "slices/test/sm_laser_turnon_off.dynamicslice".to_owned(),
+                asset: hex::encode(LASER),
+                members,
+            }],
+        };
+        let placed = world.encounter_objects.stand_level_beams(&beams);
+        for object in &placed {
+            world.mobs.add_object(object);
+        }
+        let laser = placed.first().expect("a laser").entity;
+        (world, laser)
+    }
+
+    /// Observed (capture `99a_msq_09_gethaft`, 159.096 and 167.137 s): a laser capital comes as
+    /// a level card (no asset, the capital's id) with the states of its slice and no position.
+    #[test]
+    fn a_world_laser_comes_as_a_level_card_of_its_capital_with_its_states() {
+        let (world, laser) = laser_world();
+        let members = world.encounter_objects.members(laser).expect("it stands");
+        assert_eq!(
+            members[0].state,
+            MemberState::GdeMetadata(GdeMetadataReplicatedState {
+                asset: None,
+                gde_ref: Some(phased_gde_ref(LASER_CAPITAL, OPEN_WORLD_PHASE_ID)),
+            })
+        );
+        let numbers: Vec<u64> = members.iter().map(|member| member.component).collect();
+        let [first, second] = LASER_LISTS;
+        assert_eq!(numbers, [CARD_COMPONENT, LASER_VITALS, first, second]);
+    }
+
+    /// Observed (capture `99a_msq_09_gethaft`, 168.481 s): the beam of one name goes on in all
+    /// 11 lists of the Canis laser in one server tick, straight ahead, and a player in it is hit
+    /// in the laser's name.
+    #[test]
+    fn a_world_laser_s_tree_switches_its_beam_on_every_list_and_it_hurts() {
+        let (mut world, laser) = laser_world();
+        go_on(&mut world, FIRST_TICKS);
+        let shown = world.beams_of(laser);
+        assert!(shown.any_on(), "its tree switched it on");
+        assert_eq!(shown.components(), BTreeSet::from(LASER_LISTS));
+        let card = world.encounter_objects.members(laser).expect("it stands");
+        for component in LASER_LISTS {
+            let whole = shown.whole(component, 1).expect("a state");
+            assert!(card.contains(&whole), "list {component} is on its card");
+        }
+        let live = &world.mob_beams.0[&laser].live[0];
+        let (start, ahead) = world
+            .beam_start(laser, &live.beam, world.last_now_ms)
+            .expect("a start");
+        let [x, y, z] = add(start, scale(ahead, LASER_WEST_M));
+        put(
+            &mut world,
+            Position {
+                x,
+                y,
+                z: z - TARGET_MIDDLE_M,
+            },
+        );
+        let attackers = go_on(&mut world, FIRST_TICKS);
+        let named = world.facet_of(laser);
+        assert!(
+            attackers.iter().any(|(attacker, _)| *attacker == named),
+            "the laser hurts: {attackers:?}"
+        );
+        assert!(world.beams_of(laser).any_on(), "a laser of no mob keeps it");
+    }
+
+    #[test]
+    fn a_new_build_of_the_start_objects_keeps_the_world_lasers() {
+        let (world, laser) = laser_world();
+        let rebuilt = EncounterObjects::build(&world.content.encounter_objects)
+            .with_level_beams_of(&world.encounter_objects);
+        assert_eq!(
+            rebuilt.members(laser),
+            world.encounter_objects.members(laser)
+        );
+    }
+
+    /// Observed (capture `99a_msq_09_gethaft`, 167.137 s): each beam list of the Canis laser
+    /// has a version of its own.
+    #[test]
+    fn each_beam_list_counts_its_own_versions() {
+        let mut shown = ShownBeams::default();
+        let [first, second] = LASER_LISTS;
+        shown.change((first, 0), on());
+        shown.change((first, 1), on());
+        shown.change((second, 0), on());
+        let version = |component| {
+            shown
+                .beams
+                .iter()
+                .filter(|beam| beam.component == component)
+                .map(|beam| beam.version)
+                .max()
+        };
+        assert_eq!(version(first), Some(CARD_LIST_VERSION + 2));
+        assert_eq!(version(second), Some(CARD_LIST_VERSION + 1));
+    }
+
     /// Retail sends a change three times.
     #[test]
     fn a_change_goes_out_three_times_and_a_beam_off_before_is_no_news() {
         let mut told = ToldBeams::default();
         let mut one = OneMob::default();
-        one.shown.change(0, on());
+        one.shown.change(EYE_AT, on());
         one.shown.target = Some(1);
         let mut news = |shown: &ShownBeams| {
             (0..5)
@@ -1144,12 +1385,12 @@ mod tests {
                 .count()
         };
         assert_eq!(news(&one.shown), usize::from(CHANGE_SENDS));
-        one.end(0, CLOCK_NS + 1);
+        one.end(EYE_AT, CLOCK_NS + 1);
         let off = one.shown.beams[0].element;
         assert_eq!((off.active, off.aim_mode), (false, 0));
         assert_eq!(news(&one.shown), usize::from(CHANGE_SENDS));
         let card = ToldBeams::default().tell(one.shown.clone());
-        assert_eq!(card.changed, [0_u32; 0], "who comes later never saw it");
+        assert!(card.changed.is_empty(), "who comes later never saw it");
         assert!(!card.target_changed);
     }
 }

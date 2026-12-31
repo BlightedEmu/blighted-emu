@@ -1206,12 +1206,15 @@ impl MobLooks {
 
     /// Whether `spawn` is an object (a vitals id whose prefabs are all objects) that no slice of
     /// its own shows ([`MobLooks::shows_spawn`]). An object is its slice: the level lists the
-    /// slice's vitals entity as a spawn, and retail sends that slice as its card. Observed
-    /// (data and captures, build 25810808): the open world lists 60 `Structure_LaserBeam`
-    /// spawns in flat copies (`SM_Laser_*`, `FrozenWind_S4_3` to `_5`) whose source slice no pak
-    /// holds; at 47 of their places the captures hold 237 player visits within 20 m and no beam
-    /// card, while at the 32 `Holdout_Laser_Case` spawns, on `sm_laser_vis` slices the holdout
-    /// world event places, retail sent `sm_laser_vis` in 160 of 224 visits within 40 m.
+    /// slice's vitals entity as a spawn, and retail sends the vitals as a state of that slice's
+    /// entity, never as an entity of its own. Observed (data and captures, build 25810808): at
+    /// the 32 `Holdout_Laser_Case` spawns, on `sm_laser_vis` slices the holdout world event
+    /// places, retail sent `sm_laser_vis` in 160 of 224 visits within 40 m; the open world's
+    /// `Structure_LaserBeam` spawns of the laser capitals (`SM_Laser_*`) are the vitals of
+    /// those capitals, which retail sends as level cards with the vitals as their member
+    /// (capture `99a_msq_09_gethaft`, 159.096 s: the five `SM_Laser_NoMove` capitals, no other
+    /// entity at their places). The capitals stand from the level beams file
+    /// ([`nw_content::level_beams`]).
     pub fn is_lone_object(&self, spawn: &VitalsSpawn, looks: &SpawnLooks) -> bool {
         self.object_rows.contains(&spawn.vitals_id) && !self.shows_spawn(spawn, looks)
     }
@@ -1460,6 +1463,9 @@ pub struct PlayerContent {
     /// The door capitals of the level ([`nw_content::level_doors`]); empty until the sim loads
     /// their file.
     pub level_doors: nw_content::level_doors::LevelDoors,
+    /// The beam object capitals of the level, the world lasers ([`nw_content::level_beams`]);
+    /// empty until the sim loads their file.
+    pub level_beams: nw_content::level_beams::LevelBeams,
     /// The loot locks of the level ([`nw_content::loot_locks`]); empty until the sim loads their
     /// file.
     pub loot_locks: nw_content::loot_locks::LootLocks,
@@ -2479,6 +2485,7 @@ impl PlayerContent {
             waiting_scenes: Vec::new(),
             entrance_entities: Vec::new(),
             level_doors: nw_content::level_doors::LevelDoors::default(),
+            level_beams: nw_content::level_beams::LevelBeams::default(),
             loot_locks: nw_content::loot_locks::LootLocks::default(),
             level_door_frames: nw_world::door_frames::DoorFrames::default(),
             war_boards: Vec::new(),

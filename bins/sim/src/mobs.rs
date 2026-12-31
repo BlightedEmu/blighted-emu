@@ -31,7 +31,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
-use nw_ai::data::{Beam, Launcher, SliceTriggerRef};
+use nw_ai::data::{Launcher, SliceTriggerRef};
 use nw_ai::rng::Rng48;
 use nw_ai::value::NameId;
 use nw_bus::{MOB_ENTITY_BASE, MOB_STATES, MobGhost, SnapMob};
@@ -3680,11 +3680,6 @@ impl Mobs {
             .arch(self.mind(entity)?.archetype())?
             .launcher
             .as_ref()
-    }
-
-    /// The beam `name` of the slice of mob or object `entity`, when it runs a tree.
-    pub fn beam(&self, entity: u64, name: NameId) -> Option<&Beam> {
-        self.beams(entity).iter().find(|beam| beam.name == name)
     }
 
     /// Mob `entity` has no health left at `now_ms`: whether it goes to death's door and does not

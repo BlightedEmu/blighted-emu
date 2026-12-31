@@ -54,6 +54,7 @@ pub mod kill_types;
 pub mod layout;
 pub mod leaderboard_table;
 pub mod leaderboards;
+pub mod level_beams;
 pub mod level_doors;
 pub mod level_scripts;
 pub mod loot;
