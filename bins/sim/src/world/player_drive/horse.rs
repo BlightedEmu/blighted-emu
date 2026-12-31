@@ -133,9 +133,9 @@ fn a_horse_jumps_as_high_as_the_client_s() {
     assert_eq!(heights.last(), Some(&0.0), "on the floor again");
 }
 
-/// The places of a horse that starts at `start` and takes the steps `moves` (m on the ground
-/// plane), one a record.
-fn ridden(start: [f32; 3], moves: impl IntoIterator<Item = [f32; 2]>) -> Vec<Position> {
+/// A horse that starts at `start` and takes the steps `moves` (m on the ground plane), one a
+/// record, after each record.
+fn ridden(start: [f32; 3], moves: impl IntoIterator<Item = [f32; 2]>) -> Vec<Character> {
     let (_, level, _) = retail_config_and_world("horse-edges");
     let mounts = &installed().content.mounts;
     let kind = mounts
@@ -160,7 +160,7 @@ fn ridden(start: [f32; 3], moves: impl IntoIterator<Item = [f32; 2]>) -> Vec<Pos
                 dt_s: FRAME_S,
             };
             horse.step_scripted(input, step, &level.ground, f32::NEG_INFINITY);
-            horse.position()
+            horse
         })
         .collect()
 }
@@ -179,7 +179,7 @@ fn height_gaps(trace: &[[f32; 3]]) -> Vec<f32> {
     ridden(trace[0], moves)
         .iter()
         .zip(&trace[1..])
-        .map(|(ours, client)| ours.z - client[2])
+        .map(|(ours, client)| ours.position().z - client[2])
         .collect()
 }
 
@@ -212,6 +212,7 @@ fn a_horse_rides_up_a_stair_ramp_as_the_client_s() {
     const NEAR_M: f32 = 0.03;
     let places = ridden(RAMP[0], RAMP_STEPS);
     for (record, (ours, client)) in places.iter().zip(&RAMP[1..]).enumerate() {
+        let ours = ours.position();
         let gap_m = ours.distance(place(*client));
         assert!(gap_m < NEAR_M, "record {record}: {gap_m} m off, {ours:?}");
     }
@@ -254,4 +255,68 @@ fn a_horse_dashes_in_the_records_of_the_client_s() {
     let let_go = speeds(&rides, 2);
     assert!(let_go[0] > top - NEAR_MPS, "{let_go:?}");
     assert!(let_go[1] < top - NEAR_MPS, "{let_go:?}");
+}
+
+/// The server's horse after record 24045 of the VM sim log of 2026-12-31 (`input record`,
+/// 05:08:40.666 UTC), on a steep mountain path in its canter (state 20) with the forward and dash
+/// keys held.
+const DOWNHILL_START: [f32; 3] = [7548.2295, 4010.5217, 114.12319];
+/// Its script's speed in records 24046 to 24050 of the same log (`body_velocity`, m/s: the
+/// record's own step before the floor turned it). It kept its height in record 24050 and was in
+/// its fall (state 17) from record 24051. The client's horse went 0.20 and 0.34 m down in records
+/// 24050 and 24051 and stayed in its canter until record 24052 (client trace, layer 0 state 20
+/// from record 24041, pulled by at most 0.07 m in 24047 to 24051).
+const DOWNHILL_MPS: [[f32; 2]; 5] = [
+    [2.838_547_2, 7.686_257_4],
+    [2.808_502_2, 7.693_029],
+    [2.778_574, 7.708_141],
+    [2.748_918, 7.714_519_5],
+    [2.724_66, 7.727_361_7],
+];
+
+/// The horse stays on the floor down a steep path while the client's stays in its canter, fed the
+/// server's own records of the live burst. Ours kept its height for a record and fell: the client
+/// replayed each such record, and four of them on that path (24027, 24051, 24064 and 24083) gave
+/// the rollbacks. The floor under its middle after record 24050 lies 0.77 m under its kept height
+/// and 0.34 m under its feet before that record (`floorat`), so the walk took the drop for a fall.
+#[test]
+fn a_horse_rides_down_a_steep_path_as_the_client_s() {
+    // the frame time of those records (`frame_s`)
+    const RECORD_S: f32 = 1.0 / 30.0;
+    let moves = DOWNHILL_MPS.map(|[x, y]| [x * RECORD_S, y * RECORD_S]);
+    let horses = ridden(DOWNHILL_START, moves);
+    let heights: Vec<f32> = horses.iter().map(|horse| horse.position().z).collect();
+    for (record, horse) in horses.iter().enumerate() {
+        assert!(!horse.is_lifted(), "record {record}: {heights:.3?}");
+    }
+}
+
+/// Where the server's horse stood after its fall at the north end of the ridge (VM sim log
+/// 2026-12-31 05:08:42.771 UTC, record 24108: state 16, the landing, at no speed).
+const ON_THE_FACE: [f32; 3] = [7550.36, 4016.49, 105.91];
+/// The records from there until the client's horse stood on the floor of the hollow under the
+/// rock (client trace 2026-12-31: pulled there at 24108, its own fall from 24115, on that floor
+/// in state 16 at 24162, 05:08:44.533 UTC).
+const TO_THE_HOLLOW_RECORDS: usize = 54;
+/// The height of that floor, m (record 24162).
+const HOLLOW_M: f32 = 102.66;
+
+/// The horse does not stand on the steep rock face that its fall met: the client's left it after
+/// 7 records. Ours stood there for 31 records (24108 to 24138, 105.94 to 105.72 m) with the
+/// forward key held, inside the rock (the capsule does not fit there, `floorat`), and each pull
+/// put the client's horse back into the rock until both fell into the hollow under it
+/// (the player was stuck there until an unstuck).
+#[test]
+fn a_horse_does_not_stand_on_a_steep_face_the_client_s_leaves() {
+    const NEAR_M: f32 = 0.1;
+    let horses = ridden(ON_THE_FACE, [[0.0; 2]; TO_THE_HOLLOW_RECORDS]);
+    let end_m = horses.last().expect("records").position().z;
+    assert!(
+        (end_m - HOLLOW_M).abs() < NEAR_M,
+        "{:.3?}",
+        horses
+            .iter()
+            .map(|horse| horse.position().z)
+            .collect::<Vec<_>>()
+    );
 }

@@ -2040,8 +2040,18 @@ impl Character {
         self.update_mount_pace(ground, surface, dt_s);
         self.change_posture(intent, wading);
         let distance = self.driven_step(step.move_m, dt_s);
-        // in the air the script moves a mount as it moves any body
-        let height_step = (self.mount.is_none() || intent.jump || self.is_lifted()).then_some(step);
+        // in the air the script moves a mount as it moves any body, and on a rim with no floor
+        // near its middle too: the client's ground probe runs for every body, a mount's as well
+        // (`FUN_142a256a0` calls `FUN_141714b40` with no test of a mount, Observed in both
+        // sweeps), so the mount leaves the rim as a body on foot does ([`Self::script_height`]).
+        // Observed (client trace 2026-12-31, records 24108 to 24115): the client's horse left a
+        // steep rock face by its own fall (state 17 from 24115); ours took the walk there, which
+        // set its fall speed to 0 in each record on the face, and stood 31 records in the rock.
+        let height_step = (self.mount.is_none()
+            || intent.jump
+            || self.is_lifted()
+            || !self.script_floor_holds(ground))
+        .then_some(step);
         let (start, flew) = (self.position, self.is_lifted());
         let free = Position {
             x: start.x + self.heading[0] * distance,
@@ -2325,6 +2335,20 @@ impl Character {
             return;
         }
         if -rise > STEP_DOWN_M {
+            // A mount whose ground probe holds it at the start of the record goes along the floor
+            // under its middle there: the client's frame step runs the probe (`FUN_142a256a0`,
+            // `FUN_141714b40`, the same for a mount's body as for any body) before the integrate
+            // (`FUN_142a29f70`, `FUN_144838490`), which moves the body along that floor's plane
+            // (`FUN_142a2ac20`), all Observed. The probe of the next record lets it fall where no
+            // floor holds it any more. Observed (VM sim log and client trace 2026-12-31, records
+            // 24050 and 24051): the client's horse went 0.20 and 0.34 m down a steep path in its
+            // canter, while ours kept its height in 24050 and fell, and the client replayed it.
+            if self.mount.is_some() && self.script_floor_holds(ground) {
+                let rise_m = self.follow_floor(next, ground);
+                next.z =
+                    floor_at(next).map_or(start.z + rise_m, |floor| floor.max(start.z + rise_m));
+                return;
+            }
             self.vertical = Vertical::Falling(0.0);
             return;
         }
