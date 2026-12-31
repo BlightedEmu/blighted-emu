@@ -3909,7 +3909,11 @@
               "proof": "tests"
             },
             {
-              "check": "An object with no slice of its own does not stand (2026-12-20, tests and captures): the open world's 60 laser beams in baked copies whose source slice is in no game file. Retail showed no beam at their places in 237 player visits within 20 m. The Holdout chamber's 32 laser cases show the beam slice the holdout world event places there, as retail does.",
+              "check": "An object with no slice of its own does not stand as an entity of its own (2026-12-20, corrected 2026-12-31, tests and captures). The Holdout chamber's 32 laser cases show the beam slice the holdout world event places there, as retail does. The open world's laser spawns are the health of their laser capitals: retail sends them on the capital's own level entity, not alone.",
+              "proof": "tests"
+            },
+            {
+              "check": "The world lasers stand and fire (2026-12-31, tests, not played): every capital of the open world whose slice has a beam attack and a behavior tree (the Canis shaft pylons of `99A_MSQ_09` and the other laser capitals) comes as a level entity with the states retail sends, and its own tree switches its beams on and off on every beam list of the slice. Before, no laser showed a beam. A content rebuild (`level-beams`, then `ai-data`) is needed.",
               "proof": "tests"
             },
             {
@@ -6479,6 +6483,10 @@
               "proof": "tests"
             },
             {
+              "check": "A horse rides down a steep mountain path and off a steep rock face as the client's own horse (2026-12-31, tests against the client's records and the live log, not played again). The client holds a body on the ground while a floor is within 0.4 m under its middle, a mount's body too. Bug: on a steep path down the server's horse fell where the client's stayed in its canter, the rider was pulled back again and again, then the horse stood inside the rock and fell through it.",
+              "proof": "tests"
+            },
+            {
               "check": "Other players see the horse under a rider for the whole ride: the ride flag is bit 0 of the remote mount flags, as the client reads it; before, the horse showed only during a dash (2026-12-30, tests, not played).",
               "proof": "tests"
             }
@@ -8692,6 +8700,6 @@
     "Territory standing bonus caps and offers (2026-12-15, tests): the 14-point cap per bonus is gone (each bonus takes up to its `MaxLevel`, the pool up to 300), and the server refuses a bonus that the row of the next standing level does not offer."
   ],
   "clientBuild": "25810808",
-  "updated": "2026-12-30",
+  "updated": "2026-12-31",
   "lastCommit": "7e339ea7"
 }
