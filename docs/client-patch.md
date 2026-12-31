@@ -26,7 +26,7 @@ We never change the official `NewWorld.exe`. We make a separate patched copy,
 - Our launcher runs `BlightedNewWorld.exe` directly. `NewWorldLauncher.exe` starts Easy
   Anti-Cheat, so Easy Anti-Cheat never runs.
 
-The copy has six changes, and on Windows a seventh one. No change alters the file length. The
+The copy has seven changes, and on Windows an eighth one. No change alters the file length. The
 paks of the game are not changed (see [No pak patch](#no-pak-patch)).
 
 ## First change: certificate bypass
@@ -229,7 +229,37 @@ So the fourth and fifth changes alone keep the pop-up closed. The tool deletes t
 (about 1 GB) and the old marker files. It keeps the old backup `DataStrm-part3.pak.orig` and tells
 you that you can delete it.
 
-## Seventh change: AWS proxy (Windows)
+## Seventh change: Unicode sizecache fonts
+
+CryFont shaders configured with `sizebehavior="sizecache"` (subtitles, menus, tutorial banners and
+quest text) skip dynamic glyph rasterization whenever `m_sizeBehavior == 1` (`[FFont + 0xB4]`),
+leaving characters outside the 297 precached Latin glyphs invisible (for example Cyrillic or CJK
+text in chat or community translation packs; fonts without `sizecache`, such as nameplates, render
+them normally).
+
+In build 25810808 (Observed in `NewWorld.exe`):
+
+- Prepare (`FUN_146ffda60`, file offset `0x6FFD0B9`, VA `0x146FFDAB9`):
+  `CMP dword ptr [RDI+0xB4], 1` / `JE +0x54` (`83 BF B4 00 00 00 01 74 54`) skips calling
+  `FUN_147036450` and uploading updated glyph atlas pages (`FUN_147046C40`).
+- Measure (`FUN_147024de0`, file offset `0x70244B4`, VA `0x147024EB4`):
+  `CMP dword ptr [R14+0xB4], 1` / `JE +0x11` (`41 83 BE B4 00 00 00 01 74 11`) skips preparing
+  missing glyphs (`FUN_1470368C0`) before measuring text bounds.
+- Draw (`FUN_14700bdb0`, file offset `0x700B444`, VA `0x14700BE44`):
+  `CMP dword ptr [RCX+0xB4], 1` / `JE +0x1A` (`83 B9 B4 00 00 00 01 74 1A`) skips preparing
+  missing glyphs (`FUN_1470368C0`) before drawing.
+- Glyph atlas clock (`FUN_147036450`, file offset `0x7035A7D`, VA `0x14703647D`):
+  `MOVZX R15D, word ptr [RCX+0x148]` / `LEA EAX, [R15+1]` / `MOV word ptr [RCX+0x148], AX`
+  advances the 16-bit LRU slot clock (initialized to `1` at `0x1470407E3`). In the same function,
+  `TEST R8W, R8W / JE` at `0x147036587` treats `0` as a free slot, so wrapping through `0` every
+  65,536 calls stamps live glyphs with `0` and lets them be evicted immediately.
+
+The patch replaces the three `JE` instructions with two-byte NOPs (`66 90`) and changes the clock
+step in `LEA EAX, [R15+1]` from `1` to `2` (`41 8D 47 02`), keeping the odd clock from ever
+reaching `0`. Precached Latin glyphs already hit the cache and take no extra work; non-Latin
+scripts render on demand.
+
+## Eighth change: AWS proxy (Windows)
 
 This change is for Windows only, and the tool adds it there by itself. Windows has no `bwrap`
 sandbox to give the game process a private hosts file and trust file.
@@ -425,6 +455,12 @@ function whose only work is the Omni session check, then `CMP [RBX+<account type
 `Get ags account type result: %s`). If its shape changed, update `SHADOW_ACCOUNT_CHECK` in
 `scripts/patch-client.py`.
 
+For the Unicode sizecache font patch, find the three CryFont functions that test
+`CMP dword ptr [<reg>+0xB4], 1` before skipping glyph caching (`FUN_146ffda60`, `FUN_147024de0`
+and `FUN_14700bdb0` in build 25810808) and the `PreCacheString` routine that `FUN_146ffda60` calls
+(`FUN_147036450`), which loads and increments the 16-bit LRU clock at `[RCX+0x148]`. Update
+`FONTCACHE_SITES` in `scripts/patch-client.py`.
+
 For the AWS proxy patch, find the `ClientConfiguration` constructor again (`FUN_147467a40`: it
 writes the two 5,000 ms timeouts and `verifySSL = 1` into a fresh object). Also find the three
 builders that call it with the S3, Kinesis and STS regions, the news fetch that logs
@@ -542,7 +578,7 @@ When `public_https_port` is not 443:
 When `public_ping_port` is not 80, the launcher's proxy sends the region ping to it.
 
 The launcher runs the loopback proxy on Windows and on Linux, but only a Windows client can use
-it (seventh change). A Linux client uses the private hosts file, which leads to ports 443 and 80
+it (eighth change). A Linux client uses the private hosts file, which leads to ports 443 and 80
 only, so point 3 above is needed for Linux players.
 
 Unknown: the game client reads a link with a port (`game.example.org:8443/s/<session>`). The
