@@ -44,7 +44,7 @@
 
 mod bouncing;
 
-pub(super) use bouncing::BouncingShot;
+pub(super) use bouncing::{BouncingShot, falls_after_ms};
 
 use std::sync::PoisonError;
 

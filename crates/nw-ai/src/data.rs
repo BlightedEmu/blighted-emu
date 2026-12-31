@@ -26,8 +26,8 @@ pub const AI_DATA_SPEC: ContainerSpec = ContainerSpec {
     format_version: 1,
     schema_hash: SCHEMA_VERSION,
 };
-/// Raised when the body layout changes.
-const SCHEMA_VERSION: u32 = 28;
+/// Raised when the body layout changes (29: [`RangedAttack::drop_after_m`]).
+const SCHEMA_VERSION: u32 = 29;
 
 /// One `.behaviortree` file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1393,6 +1393,8 @@ pub struct RangedAttack {
     pub radius_m: f32,
     /// `m_isHitScan`.
     pub hit_scan: bool,
+    /// `m_projectileAccelDelayDist`: its projectile starts to fall once it flew so far, m.
+    pub drop_after_m: f32,
 }
 
 /// How the projectile of a slice a mob's `CAGE-RangedAttack` clip names (`SliceOverride`) flies.

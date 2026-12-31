@@ -2869,6 +2869,7 @@ fn database_attacks(
             range_m: shot.range_m,
             radius_m: shot.radius_m,
             hit_scan: shot.hit_scan,
+            drop_after_m: shot.drop_after_m,
         })
         .collect();
     let streams = ranged_attack_entries(root)

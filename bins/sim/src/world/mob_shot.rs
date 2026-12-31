@@ -30,16 +30,34 @@
 //! gravity). Before, the sim spawned none: a grenadier lit its bomb and threw nothing (live
 //! 2026-11-26 01:50, 17 of 17 throws).
 //!
-//! **Arc.** An attack with arc settings ([`nw_ai::data::ArcTrajectory`]) is lobbed: it rises its
-//! lob height under its gravity, both taken at the target's distance, and comes down on the
-//! aim point; the flight is that throw's time. Observed: 9 of 12 retail grenadier bombs rose at
+//! **Fall.** The time anchor of a shot's entity names when it starts to fall: on the first
+//! 30 Hz tick once it flew its attack's `m_projectileAccelDelayDist` at its speed
+//! ([`super::projectile::falls_after_ms`]), 0 for none; a shot that lands before then names
+//! no time. Observed (retail, the anchor updates of the mob shots without an arc in 1,471
+//! ledgers): 22,587 of the 23,308 shots of attacks with no delay sent `accelMs` 0 (the others
+//! ended before their anchor); with a delay, 5,185 of the 5,640 that fell in their flight sent
+//! it, within one tick of that time (`AI_Undead/POI_Bomb`, 0.2 m at 20 m/s: 33, 32 or 34 ms in
+//! 1,576 of 1,792; `AI_Broodmother/Barbs`, 0.9 m at 10 m/s: 99, 100 or 98; `AI_Undead/Hunter_Wisp`,
+//! 0.5 m at 3.5 m/s: 166, 167 or 165), and 380 of the 384 that landed first sent none. Before,
+//! no mob shot sent it.
+//!
+//! **Arc.** An attack with arc settings ([`nw_ai::data::ArcTrajectory`]) that its clip aims at a
+//! point of the target ([`RangedClip::aims`]) is lobbed: it rises its lob height under its
+//! gravity, both taken at the target's distance, and comes down on the aim point; the flight is
+//! that throw's time. A clip that does not aim lobs nothing: before, the razor lotus threw each
+//! petal of a cluster 30 to 45 m up under a gravity of up to 1000 m/s², and it fell straight
+//! down on the player. Observed: 9 of 12 retail grenadier bombs rose at
 //! 3.46 m/s under a gravity of 15 (the 0.4 m lob of `Grenadier_Bomb` beyond 4 m), each one's
 //! level speed its own; a bomb from 7.3 m and from 11.4 m hurt 1.16 s and 1.29 s after its
 //! card (`12a_msq_15` 167.864 s, newchar-retail 802.637 s), where the sim's straight 20 m/s
 //! flew 0.44 s. Inferred: a target above the thrower is cleared by the lob over its height (3
-//! retail bombs rose faster, toward targets whose height is not known); an arc of no lob height
-//! flies straight at the slice's speed (Observed: one retail bomb at 20 m/s down, with the
-//! gravity of 10 of the near end).
+//! retail bombs rose faster, toward targets whose height is not known). An arc of no lob height
+//! flies straight at the slice's speed with no `gravityOverride`. Observed (1,471 retail
+//! recordings): every rock chunk of the Hercyne (`Echidna_RockChunk`, lob 0 at every distance)
+//! at 40 m/s, and the shots at the slice's speed of the attacks whose lob starts at 0 (19
+//! grenadier bombs at 20 m/s, 12 fire champion lobs at 7 m/s, 20 blunderbuss grenades at
+//! 15 m/s), all without one. Before, the sim sent the arc's gravity with them. Unknown: one
+//! grenadier bomb of the near end went at 1 m/s with a gravity of 10 (`c10a_s6` 133.376 s).
 //!
 //! **Level.** a shot stops at the first solid or terrain before its target, and lands there.
 //! Observed (169 retail recordings): 49 mob shots ended 2 m and more short of a player on their
@@ -63,7 +81,9 @@
 //! Inferred: the impact entity stays until its last delayed event ends (the slice's `destroy`);
 //! an impact's hit needs its mob alive.
 
-use nw_ai::data::{DelayedEvent, Landing, ProjectileEntity, ProjectileImpact, RangedAttackStream};
+use nw_ai::data::{
+    ArcTrajectory, DelayedEvent, Landing, ProjectileEntity, ProjectileImpact, RangedAttackStream,
+};
 use nw_content::player_attacks::{Flight, ShapeKind};
 use nw_content::status_effects::RowKey;
 use nw_formats::mannequin::DeathActivity;
@@ -85,7 +105,7 @@ use super::attack::{Life, MobHitStyle};
 use super::crafting::unowned;
 use super::hit_shape::{PLAYER_CAPSULE, SweptShape, turn};
 use super::mob_timeline::yaw_toward;
-use super::projectile::{AimLine, line_meets_level, muzzle_of};
+use super::projectile::{AimLine, falls_after_ms, line_meets_level, muzzle_of};
 use super::shot_entity::{AFTER_END_MS, ProjectileSpawn, velocity};
 use super::slice_signals::Bringer;
 use super::spell_areas::{PERMISSION_RULE, yaw_rotation};
@@ -542,7 +562,12 @@ impl SimWorld {
             );
             return;
         };
-        let way = Self::shot_way(from, aim, flight, stream.as_ref(), flight_s);
+        // A clip that does not aim has no point to lob to.
+        let arc = stream
+            .as_ref()
+            .and_then(|stream| stream.arc)
+            .filter(|_| clip.aims);
+        let way = Self::shot_way(from, aim, flight, arc, flight_s);
         let reach_m = PLAYER_CAPSULE.radius_m + attack.radius_m;
         let stop = way.stop(self.ground.as_ref(), (intent.mob, from), aim, reach_m);
         let (lands_at, flight_s) = stop.unwrap_or((aim, way.flight_s));
@@ -562,6 +587,10 @@ impl SimWorld {
             }
             _ => None,
         };
+        let falls_ms = falls_after_ms(attack.drop_after_m, length(way.velocity));
+        if let Some(number) = spawned.filter(|_| falls_ms <= flight_ms) {
+            self.shot_entity_falls_after(number, falls_ms);
+        }
         let lands = entity.as_ref().and_then(|entity| entity.lands);
         let stuck_s = entity
             .as_ref()
@@ -588,25 +617,26 @@ impl SimWorld {
         });
     }
 
-    /// The way of a shot of `flight` (`None`: a hit scan) from a mob at `from` to `aim`, of the
-    /// attack placed by `stream`, which flies `flight_s` straight: lobbed when the attack arcs
-    /// (module doc **Arc**), else straight at the flight's speed along the line from the middle
-    /// of the mob's body to the middle of the target's. Observed: 150 straight mob shots of 62
-    /// retail recordings pass 1.18 m over the player's feet (median).
+    /// The way of a shot of `flight` (`None`: a hit scan) from a mob at `from` to `aim`, which
+    /// flies `flight_s` straight: lobbed by `arc` when it has a lob height there, with the arc's
+    /// gravity (module doc **Arc**), else straight at the flight's speed along the line from the
+    /// middle of the mob's body to the middle of the target's, with no gravity of its own.
+    /// Observed: 150 straight mob shots of 62 retail recordings pass 1.18 m over the player's
+    /// feet (median).
     fn shot_way(
         from: Position,
         aim: Position,
         flight: Option<Flight>,
-        stream: Option<&RangedAttackStream>,
+        arc: Option<ArcTrajectory>,
         flight_s: f32,
     ) -> ShotWay {
         let muzzle = muzzle_of(from);
-        let arc = stream
-            .and_then(|stream| stream.arc)
-            .map(|arc| arc.at(muzzle.horizontal_distance(aim)));
-        let lobbed = arc.and_then(|(lob_m, gravity_mps2)| lob(muzzle, aim, lob_m, gravity_mps2));
+        let lobbed = arc.and_then(|arc| {
+            let (lob_m, gravity_mps2) = arc.at(muzzle.horizontal_distance(aim));
+            lob(muzzle, aim, lob_m, gravity_mps2).map(|lob| (lob, gravity_mps2))
+        });
         let (velocity, flight_s) = match lobbed {
-            Some(lob) => {
+            Some((lob, _)) => {
                 let line = AimLine {
                     yaw: yaw_toward(muzzle, aim),
                     pitch: -lob.up_mps.atan2(lob.level_mps),
@@ -628,7 +658,7 @@ impl SimWorld {
         ShotWay {
             muzzle,
             velocity,
-            gravity_mps2: arc.map(|(_, gravity_mps2)| gravity_mps2),
+            gravity_mps2: lobbed.map(|(_, gravity_mps2)| gravity_mps2),
             flight_s,
             lifetime_s: flight.map_or(flight_s, |flight| flight.lifetime_s),
         }
@@ -1105,6 +1135,7 @@ pub(super) mod tests {
                     attack: TEST_RANGED_ATTACK.to_owned(),
                     slice: slice.map(str::to_owned),
                     ammo: None,
+                    aims: true,
                     lead: false,
                     lead_max_rad: 0.0,
                     speed_mps: Some(TEST_SHOT_SPEED_MPS),
@@ -1342,7 +1373,7 @@ pub(super) mod tests {
 
     use std::sync::Arc;
 
-    use nw_ai::data::{AiData, ArcTrajectory, DamageTableRows};
+    use nw_ai::data::{AiData, DamageTableRows};
     use nw_content::combat::{AttackRow, CombatData, CombatRows, DamageCategory, RuneChargeRow};
 
     use crate::combat::test_support::{TEST_MOB, test_player_attacks, test_source};
@@ -1746,6 +1777,86 @@ pub(super) mod tests {
         let members = members_of(&world, explosion);
         assert_eq!(members[1], (1, hex_bytes(RETAIL_OWNERSHIP)));
         assert_eq!(members[3], (3, hex_bytes(RETAIL_DELAYED_EVENT)));
+    }
+
+    /// The bomb entity of the first mob shot (its projectile on component 2) flies straight at
+    /// its slice's speed with no `gravityOverride`.
+    fn assert_flies_straight_without_a_gravity(world: &SimWorld) {
+        let number = world.mob_shots[0].entity.expect("an entity");
+        let MemberState::Projectile(state) =
+            &world.stations.members(number).expect("members")[2].state
+        else {
+            panic!("a projectile state");
+        };
+        assert_eq!(state.gravity_override, None);
+        let speed_mps = length(state.velocity.expect("a velocity"));
+        assert!(
+            (speed_mps - TEST_SHOT_SPEED_MPS).abs() < TOLERANCE,
+            "{speed_mps}"
+        );
+    }
+
+    /// A bomb whose clip does not aim lobs nothing: it flies straight at its slice's speed
+    /// with no `gravityOverride`. Observed (retail): every petal of the razor lotus
+    /// (`AI_MegaFlora_RazorLotus/PetalCluster`, an arc of 30 to 45 m under 60 to 1000 m/s², on
+    /// clips with `AIAimAtTarget` off; `09a_m14` 189.285 s on) flew at its slice's 7.5 m/s
+    /// without one.
+    #[test]
+    fn a_clip_that_does_not_aim_lobs_nothing() {
+        let mut world = range_with(data_with(bomb, Some(GRENADIER_ARC)));
+        let mut throw = bomb_throw();
+        if let Some(clip) = throw
+            .strike
+            .as_mut()
+            .and_then(|strike| strike.ranged.as_mut())
+        {
+            clip.aims = false;
+        }
+        world.mob_hits(vec![(throw, None)], NOW);
+        assert_flies_straight_without_a_gravity(&world);
+    }
+
+    /// A throw of no lob height, nearer than the arc's least lerp distance, flies straight at its
+    /// slice's speed with no `gravityOverride`. Observed (retail): every rock chunk of the Hercyne
+    /// (`AI_Hercyne/Echidna_RockChunk`, lob 0 at every distance; `Hive gorgon raid first boss`
+    /// 1559.467 s on) at 40 m/s, and 19 grenadier bombs at 20 m/s, all without one.
+    #[test]
+    fn a_throw_of_no_lob_height_flies_straight_without_a_gravity() {
+        const NEAR_M: f32 = 2.0;
+        let mut world = range_with(data_with(bomb, Some(GRENADIER_ARC)));
+        move_player(&mut world, MOB_X + NEAR_M, 10.0);
+        world.mob_hits(vec![(bomb_throw(), None)], NOW);
+        assert_flies_straight_without_a_gravity(&world);
+    }
+
+    /// The time anchor of a bomb's entity names when it starts to fall: 33 ms for 0.2 m at
+    /// 20 m/s, 0 for no delay, and no time for one past its landing. Observed (retail):
+    /// `AI_Undead/POI_Bomb` (`m_projectileAccelDelayDist` 0.2, 20 m/s) sent `accelMs` 33, 32 or
+    /// 34 in 1,576 of 1,792 shots; 22,587 shots of attacks with no delay sent 0; 380 of 384
+    /// that landed before their fall sent none (module doc **Fall**).
+    #[test]
+    fn a_shot_s_time_anchor_names_when_it_falls() {
+        const BOMB_DROP_AFTER_M: f32 = 0.2;
+        const BOMB_FALLS_MS: u16 = 33;
+        /// Past the 6 m to the player.
+        const PAST_LANDING_M: f32 = 100.0;
+        let anchor_of = |drop_after_m: f32| {
+            let mut data = data_with(bomb, None);
+            data.ranged_attacks[0].drop_after_m = drop_after_m;
+            let mut world = range_with(data);
+            world.mob_hits(vec![(bomb_throw(), None)], NOW);
+            let number = world.mob_shots[0].entity.expect("an entity");
+            world.tick_shot_entities(NOW + super::super::shot_entity::TIME_ANCHOR_MS);
+            let MemberState::Projectile(state) =
+                &world.stations.members(number).expect("members")[2].state
+            else {
+                panic!("a projectile state");
+            };
+            (state.time_anchor_us.is_some(), state.accel_ms)
+        };
+        assert_eq!(anchor_of(BOMB_DROP_AFTER_M), (true, Some(BOMB_FALLS_MS)));
+        assert_eq!(anchor_of(0.0), (true, Some(0)));
+        assert_eq!(anchor_of(PAST_LANDING_M), (true, None));
     }
 
     /// The first mate's anchor shows by its entity too: its slice's card and its projectile

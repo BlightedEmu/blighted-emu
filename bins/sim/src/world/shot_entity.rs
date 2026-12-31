@@ -46,7 +46,7 @@ use super::{Player, SimWorld};
 /// The namespace of the `GdeRef`s of shot entities ("shotenty").
 const SHOT_ENTITY_NAMESPACE: u64 = 0x7368_6f74_656e_7479;
 /// How long after the card the time anchor goes out (Observed: 65 to 85 ms; two ticks).
-const TIME_ANCHOR_MS: u64 = 66;
+pub(super) const TIME_ANCHOR_MS: u64 = 66;
 /// How long after its end (a hit, or the end of its flight) the entity leaves the views
 /// (Observed: the slice's lifetime plus 1.0 s in every slice).
 pub(super) const AFTER_END_MS: u64 = 1_000;

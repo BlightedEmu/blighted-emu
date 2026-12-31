@@ -68,8 +68,9 @@ fn seconds(ms: u64) -> f32 {
 
 /// When a shot of `speed_mps` starts to fall after it leaves, ms: on the first tick of the 30 Hz
 /// clock once it flew `drop_after_m` (whole ticks of 1/30 s, not of the rounded
-/// [`TICK_MS`]). Retail `8ff763d9bb3b605e`: 99 to 100 ms for 2 m at 25 m/s.
-fn falls_after_ms(drop_after_m: f32, speed_mps: f32) -> u64 {
+/// [`TICK_MS`]). Retail `8ff763d9bb3b605e`: 99 to 100 ms for 2 m at 25 m/s. A mob shot too
+/// ([`SimWorld::fire_mob_shot`]).
+pub(in crate::world) fn falls_after_ms(drop_after_m: f32, speed_mps: f32) -> u64 {
     let ticks = flight_ms(drop_after_m / speed_mps)
         .saturating_mul(TICKS_PER_SECOND)
         .div_ceil(MS_PER_S);

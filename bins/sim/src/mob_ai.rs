@@ -1853,6 +1853,7 @@ struct RangedWindow {
     attack: NameId,
     slice: Option<NameId>,
     ammo: Option<AmmoPlace>,
+    aims: bool,
     lead: bool,
     lead_max_rad: f32,
     speed_mps: Option<f32>,
@@ -1878,6 +1879,14 @@ pub struct RangedClip {
     /// the ammo item of the clip ([`ammo_place`]), whose damage factor the shot takes and whose
     /// number its projectile sends
     pub ammo: Option<String>,
+    /// `AIAimAtTarget`: the shot aims at a point of its target, so its attack's arc can lob it
+    /// there. Observed (client code): the clip's parameter reader (`FUN_14256ccc0`, both sweeps)
+    /// reads `AILeadTarget`, `ProjectileSpeed` and the other aim parameters only when the clip
+    /// aims; every `CAGE-RangedAttack` clip of the build names it (574 of 2,079 off). Observed
+    /// (retail): every petal of the razor lotus (`PetalCluster`, an arc of 30 to 45 m on clips
+    /// that do not aim; 1,004 cards in 16 recordings, one play recorded twice) flew at its
+    /// slice's 7.5 m/s with no `gravityOverride`.
+    pub aims: bool,
     /// `AILeadTarget`: it aims where the target will be when it gets there.
     pub lead: bool,
     /// `AILeadTargetMaxAngle`: how far from the target the lead may turn the aim (radians).
@@ -4182,6 +4191,7 @@ impl MindState {
                                 .or(ammo.map(|ammo| ammo.slice))
                                 .map(|slice| pak_path(ai.name(slice).trim())),
                             ammo: ammo.map(|ammo| ai.name(ammo.item).to_owned()),
+                            aims: ranged.aims,
                             lead: ranged.lead,
                             lead_max_rad: ranged.lead_max_rad,
                             speed_mps: ranged.speed_mps,
@@ -4543,6 +4553,7 @@ impl MindState {
                         attack,
                         slice,
                         ammo: ammo_place(ai, window),
+                        aims: text(ai.names.aim_at_target) == Some(PARAM_TRUE),
                         lead: text(ai.names.lead_target) == Some(PARAM_TRUE),
                         lead_max_rad: text(ai.names.lead_max_angle)
                             .and_then(|degrees| degrees.parse::<f32>().ok())
@@ -9098,6 +9109,7 @@ pub mod test_support {
             range_m: TEST_SHOT_RANGE_M,
             radius_m: TEST_SHOT_RADIUS_M,
             hit_scan: false,
+            drop_after_m: 0.0,
         }];
         let projectile_slices = vec![ProjectileSlice {
             slice: build.name(TEST_SHOT_SLICE),
@@ -16209,6 +16221,22 @@ mod tests {
             let clip = hit.strike.ranged.as_ref().expect("a ranged clip");
             assert_eq!(clip.slice.as_deref(), Some(slice), "{params:?}");
             assert_eq!(clip.ammo.as_deref(), ammo, "{params:?}");
+        }
+    }
+
+    /// A ranged clip aims at its target only with `AIAimAtTarget` on. Observed: the razor lotus's
+    /// `PetalCluster` clips (`megaflora_anims.adb`) have it off, its grenadier clips on.
+    #[test]
+    fn a_ranged_clip_aims_by_its_ai_aim_at_target() {
+        const PARAM_FALSE: &str = "false";
+        for (value, aims) in [(PARAM_TRUE, true), (PARAM_FALSE, false)] {
+            let (data, action) = with_ranged_clip(&[(super::AIM_AT_TARGET_PARAM, value)]);
+            let thought = thought_of(data, action);
+            let [hit] = &thought.hits[..] else {
+                panic!("one shot: {:?}", thought.hits);
+            };
+            let clip = hit.strike.ranged.as_ref().expect("a ranged clip");
+            assert_eq!(clip.aims, aims, "{value}");
         }
     }
 
