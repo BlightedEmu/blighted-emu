@@ -103,6 +103,7 @@ pub fn serve(config_path: &Path) -> Result<(), RunError> {
         admit_timeout: Duration::from_millis(config.admit_timeout_ms),
         takeover_timeout: Duration::from_millis(config.takeover_timeout_ms),
         chat_probation_hours: config.chat_probation_hours,
+        tester_role_ids: config.tester_role_ids.clone(),
         heartbeat_interval: Duration::from_millis(config.heartbeat_interval_ms),
         heartbeat_misses: config.heartbeat_misses,
         instances: config.instances.as_ref().map(|instances| {

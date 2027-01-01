@@ -67,6 +67,15 @@ log_filter = "info"
 # hours of that text from its own setting, not from this value.
 chat_probation_hours = 0
 
+# Testers. A player whose Discord login holds one of these Discord role ids (of the [discord]
+# guild_id server of config/edge.toml) is a tester: its own character may use the quest GM chat
+# commands and teleport (!help, !where, !quest, !unlock, !questreset, !queststate, !questplan,
+# !tp), and no other command. A role that you give or take counts from the player's next
+# Discord login. Find a role id in Discord: Server Settings, Roles, right-click the role, Copy
+# Role ID. This needs [global_database], which holds the saved roles. [] (the default): no
+# testers.
+tester_role_ids = []
+
 # The layers. A layer is a whole copy of the open world with its own players and mobs. All layers
 # share the characters, the companies and the territories. Which layers the world has is set in
 # config/sim.toml: each open-world sim names its layers there. This section may be left out; the

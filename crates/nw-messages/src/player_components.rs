@@ -1708,7 +1708,9 @@ fn has_own_reader(class: u64) -> bool {
 /// A second global storage state merges the same way ([`GlobalStorageState::merge`]): the
 /// answer to a storage request and the weight change of a deposit may go in one tick. So does a
 /// second vitals state ([`VitalsState::merge`]): the cutscene shield's invulnerability and a
-/// health change may go in one tick.
+/// health change may go in one tick. So does a second paperdoll state
+/// ([`crate::paperdoll::PaperdollState::merge`]): a mount-up's active map and the put-away of the
+/// weapon in the hand may go in one tick (live 2026-12-31 19:10:13 UTC).
 pub fn put_member(members: &mut Vec<BundleMember>, member: BundleMember) {
     match members
         .iter_mut()
@@ -1729,6 +1731,9 @@ pub fn put_member(members: &mut Vec<BundleMember>, member: BundleMember) {
             }
             (MemberState::Vitals(earlier), MemberState::Vitals(later)) => {
                 earlier.merge(later);
+            }
+            (MemberState::Paperdoll(earlier), MemberState::Paperdoll(later)) => {
+                earlier.merge(*later);
             }
             (state, later) => *state = later,
         },

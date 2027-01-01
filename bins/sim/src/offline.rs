@@ -92,6 +92,7 @@ pub(crate) fn offline_admit(connection: ConnectionRef, entity: u64, at: Position
         quests: PlayerQuests::default(),
         progression: PlayerProgression::default(),
         game_master: true,
+        tester: false,
         account_in_probation: false,
         steam_id: None,
         entitlements: Vec::new(),

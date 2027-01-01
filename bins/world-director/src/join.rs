@@ -22,8 +22,8 @@ use nw_db::{
     SavedProgression, SavedQuests, SavedStatusEffect, SavedTravel, account_by_id,
     account_consumables, account_entitlements, account_holds, account_season, admin_rank,
     character_by_id, character_inventory, character_items, character_layer, character_position,
-    character_progression, character_quests, next_entity_number, save_character_layer,
-    shop_purchases_of, wallet,
+    character_progression, character_quests, discord_login, next_entity_number,
+    save_character_layer, shop_purchases_of, wallet,
 };
 use nw_login::look::{saved_backstory, saved_look};
 use nw_sim_core::{Position, TUTORIAL_FOLDER, TUTORIAL_START};
@@ -67,6 +67,8 @@ pub struct JoinContext {
     pub switch_wait_ms: u64,
     /// Hours a new account is in probation ([`in_probation`]); 0 is never.
     pub chat_probation_hours: u32,
+    /// The Discord role ids whose holders are testers ([`is_tester`]).
+    pub tester_role_ids: Vec<String>,
     /// The world database.
     pub db: PgPool,
     /// The global database with the admin ranks; `None` gives no account the GM flag.
@@ -501,6 +503,7 @@ pub async fn place_join(
         context.ranks.as_ref(),
         join.account,
         context.chat_probation_hours,
+        &context.tester_role_ids,
     )
     .await?;
     let game_master = standing.game_master;
@@ -574,6 +577,7 @@ pub async fn place_join(
         quests,
         progression,
         game_master,
+        tester: standing.tester,
         account_in_probation: standing.in_probation,
         steam_id: standing.steam_id,
         entitlements: standing.entitlements,
@@ -637,6 +641,8 @@ pub async fn admit_join(context: &JoinContext, placed: &Placed) -> Result<(), Jo
 struct Standing {
     /// It has the game master rank (or a higher one).
     game_master: bool,
+    /// It is a tester ([`is_tester`]).
+    tester: bool,
     /// It is in probation ([`in_probation`]).
     in_probation: bool,
     /// Its Steam id from its first checked Steam ticket.
@@ -650,8 +656,9 @@ struct Standing {
 }
 
 /// The standing of `account` from the global database `ranks`, with a probation of
-/// `probation_hours` ([`in_probation`]). No database gives no GM rights, no probation and no
-/// store entitlements (a world with no global database configured). A read that fails or is
+/// `probation_hours` ([`in_probation`]) and the tester roles `tester_role_ids` ([`is_tester`]).
+/// No database gives no GM rights, no tester, no probation and no store entitlements (a world
+/// with no global database configured). A read that fails or is
 /// slower than [`RANK_READ_TIMEOUT`] is tried again, [`ACCOUNT_READ_ATTEMPTS`] times in all.
 ///
 /// # Errors
@@ -662,6 +669,7 @@ async fn account_standing(
     ranks: Option<&PgPool>,
     account: Uuid,
     probation_hours: u32,
+    tester_role_ids: &[String],
 ) -> Result<Standing, JoinRefusal> {
     let Some(ranks) = ranks else {
         return Ok(Standing::default());
@@ -677,6 +685,7 @@ async fn account_standing(
                     consumables: account_consumables(ranks, account).await?,
                 },
                 account_holds(ranks, account).await?,
+                discord_login(ranks, account).await?,
             ))
         };
         match tokio::time::timeout(RANK_READ_TIMEOUT, read).await {
@@ -690,8 +699,24 @@ async fn account_standing(
         tracing::warn!(%error, %account, "account read failed; join refused");
         JoinRefusal::AccountUnavailable(error)
     })?;
-    let (rank, found, holdings, holds) = read;
-    standing_of(rank, found, holdings, holds, probation_hours, unix_now())
+    let (rank, found, holdings, holds, discord) = read;
+    let standing = standing_of(rank, found, holdings, holds, probation_hours, unix_now())?;
+    Ok(Standing {
+        tester: is_tester(discord.as_ref(), tester_role_ids),
+        ..standing
+    })
+}
+
+/// True when the Discord login `discord` held a role of `tester_role_ids` at its last login:
+/// the account is a tester, whose own character may use the tester GM chat commands
+/// (`nw_bus::Admit::tester`). No login or no tester role is no tester.
+fn is_tester(discord: Option<&nw_db::DiscordLogin>, tester_role_ids: &[String]) -> bool {
+    discord.is_some_and(|discord| {
+        discord
+            .guild_role_ids
+            .iter()
+            .any(|role| tester_role_ids.contains(role))
+    })
 }
 
 /// What an account holds in the store, as the global database has it.
@@ -721,6 +746,8 @@ fn standing_of(
     }
     Ok(Standing {
         game_master: rank.is_some_and(|rank| rank >= AdminRank::GameMaster),
+        // The Discord roles give it ([`account_standing`]).
+        tester: false,
         steam_id: found.as_ref().and_then(|found| found.steam_id),
         in_probation: in_probation(
             rank,
@@ -1252,9 +1279,16 @@ mod tests {
             JoinRefusal::AccountUnavailable("down".to_owned()).label(),
             "account_unavailable"
         );
-        // No global database configured: the join goes on with no rights.
+        // No global database configured: the join goes on with no rights, and no tester.
+        let tester_roles = vec!["1563267227120177334".to_owned()];
         assert_eq!(
-            account_standing(None, Uuid::from_u128(1), RETAIL_PROBATION_HOURS).await,
+            account_standing(
+                None,
+                Uuid::from_u128(1),
+                RETAIL_PROBATION_HOURS,
+                &tester_roles
+            )
+            .await,
             Ok(Standing::default())
         );
     }
@@ -1410,6 +1444,28 @@ mod tests {
         )
         .expect("not banned");
         assert!(!standing.in_probation);
+    }
+
+    #[test]
+    fn a_discord_login_with_a_tester_role_is_a_tester() {
+        const TESTER_ROLE: &str = "1563267227120177334";
+        const OTHER_ROLE: &str = "1563267224276304023";
+        let login = |roles: &[&str]| nw_db::DiscordLogin {
+            user_id: "42".to_owned(),
+            guild_role_ids: roles.iter().map(|role| (*role).to_owned()).collect(),
+        };
+        let tester_roles = vec![TESTER_ROLE.to_owned()];
+        assert!(is_tester(
+            Some(&login(&[OTHER_ROLE, TESTER_ROLE])),
+            &tester_roles
+        ));
+        assert!(!is_tester(Some(&login(&[OTHER_ROLE])), &tester_roles));
+        assert!(!is_tester(Some(&login(&[])), &tester_roles), "no roles");
+        assert!(!is_tester(None, &tester_roles), "no Discord login");
+        assert!(
+            !is_tester(Some(&login(&[TESTER_ROLE])), &[]),
+            "no tester roles set"
+        );
     }
 
     #[test]

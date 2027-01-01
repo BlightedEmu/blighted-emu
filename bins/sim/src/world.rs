@@ -1394,6 +1394,9 @@ struct Player {
     level_sent: Option<u32>,
     /// Whether its account has the game master rank: the sim takes its client's GM messages.
     game_master: bool,
+    /// Whether its account is a tester ([`nw_bus::Admit::tester`]): it may use the tester GM
+    /// chat commands on itself ([`gm_chat`]).
+    tester: bool,
     /// Whether its account is in probation: its client blocks global and trade chat.
     account_in_probation: bool,
     /// Its account's Steam id ([`nw_bus::Admit::steam_id`]).
@@ -2161,6 +2164,8 @@ struct Arrival {
     targeted_by: mob_targets::TargetedBy,
     /// Whether its account has the game master rank.
     game_master: bool,
+    /// Whether its account is a tester.
+    tester: bool,
     /// Whether a game master turned its god mode on (only a handoff carries it).
     god_mode: bool,
     /// Whether its account is in probation.
@@ -2546,6 +2551,7 @@ impl SimWorld {
             fishing_sequence: 0,
             targeted_by: mob_targets::TargetedBy::default(),
             game_master: admit.game_master,
+            tester: admit.tester,
             god_mode: false,
             account_in_probation: admit.account_in_probation,
             steam_id: admit.steam_id,
@@ -2715,6 +2721,7 @@ impl SimWorld {
             fishing_sequence: offer.fishing_sequence,
             targeted_by: mob_targets::TargetedBy::of(&offer.targeted_by),
             game_master: offer.game_master,
+            tester: offer.tester,
             god_mode: offer.god_mode,
             account_in_probation: offer.account_in_probation,
             steam_id: offer.steam_id,
@@ -6695,6 +6702,7 @@ impl SimWorld {
                     afk: afk::AfkWatch::default(),
                     level_sent: None,
                     game_master: arrival.game_master,
+                    tester: arrival.tester,
                     account_in_probation: arrival.account_in_probation,
                     steam_id: arrival.steam_id,
                     account: arrival.account,
@@ -8312,6 +8320,7 @@ fn handoff_offer(
         fishing_sequence: player.fishing.next_sequence(),
         targeted_by: player.targeted_by.carried(),
         game_master: player.game_master,
+        tester: player.tester,
         god_mode,
         account_in_probation: player.account_in_probation,
         steam_id: player.steam_id,
@@ -8854,6 +8863,7 @@ pub(crate) mod tests {
             quests: PlayerQuests::default(),
             progression: PlayerProgression::default(),
             game_master: false,
+            tester: false,
             account_in_probation: false,
             steam_id: None,
             entitlements: Vec::new(),

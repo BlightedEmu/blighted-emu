@@ -46,6 +46,7 @@ mod action_targets;
 mod aimed_shot;
 mod beams;
 mod called_beetle;
+mod invulnerability;
 mod walk_start;
 
 use std::cell::{Cell, RefCell};

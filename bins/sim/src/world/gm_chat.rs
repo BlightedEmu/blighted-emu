@@ -8,6 +8,13 @@
 //! for the player's flag score ([`super::anti_cheat`]). The one command of every player is the
 //! move to another layer ([`super::layer_switch`]).
 //!
+//! A tester ([`nw_bus::Admit::tester`]) may use the commands of [`TESTER_VERBS`] on its own
+//! character: the quest commands, `!where` and the teleports (`!tp <player>` moves the tester to
+//! that player). Any other command of a tester is refused with the list; each one gets an audit
+//! row as a game master's does. Our design (owner 2026-12-31): testers rush the main story and
+//! the side quests, so they need to start, reset and skip quests and to move, and nothing
+//! that changes other players, items, coins or the world.
+//!
 //! A command acts on its sender, or on the player named by one more word at its end: here, or on
 //! the sim that has it ([`super::gm_elsewhere`]). Levels and weapon mastery ranks are as the
 //! client shows them (1 is the first); the rank of any other categorical progression is its level
@@ -63,6 +70,23 @@ const COMPANY_NO_FACTION: &str = "Join a faction first: !faction <syndicate|mara
 const UNKNOWN: &str = "Unknown command. Type !help for the list.";
 /// The answer when no event runs.
 const NO_EVENTS: &str = "No events are running.";
+/// The command words a tester may use, in the order of its `!help` ([`tester_may`]).
+const TESTER_VERBS: [&str; 8] = [
+    "help",
+    "where",
+    "quest",
+    "unlock",
+    "questreset",
+    "queststate",
+    "questplan",
+    "tp",
+];
+/// The first line of a tester's `!help` and of the answer to a command it may not use.
+const TESTER_ONLY: &str = "Testers can use these commands, on their own character only:";
+/// The part of a usage line that names another player: a tester's usage lines leave it out.
+const PLAYER_WORD_USAGE: &str = " [player]";
+/// The audit result of a tester's command that it may not use.
+const NOT_FOR_TESTERS: &str = "refused: not a tester command";
 /// The first word of each `!queststate` line.
 pub(super) const QUEST_RUNNING: &str = "running";
 const QUEST_FINISHED: &str = "finished";
@@ -833,6 +857,33 @@ pub(super) fn read(line: &str) -> Option<Result<Command, String>> {
     Some((verb.read)(&words).ok_or_else(|| format!("Usage: {}", verb.usage)))
 }
 
+/// True when a tester may run `command`, read from the command word `word`: a word of
+/// [`TESTER_VERBS`] that acts on the tester itself; `!tp <player>` moves the tester only.
+fn tester_may(word: &str, command: &Command) -> bool {
+    is_tester_verb(word)
+        && (command.named().is_none() || matches!(command, Command::TeleportToPlayer { .. }))
+}
+
+/// True when `word` is a command word of [`TESTER_VERBS`].
+fn is_tester_verb(word: &str) -> bool {
+    TESTER_VERBS
+        .iter()
+        .any(|verb| verb.eq_ignore_ascii_case(word))
+}
+
+/// A tester's `!help`: [`TESTER_ONLY`], then the usage of each word of [`TESTER_VERBS`]
+/// without the other player.
+fn tester_help() -> Vec<String> {
+    std::iter::once(TESTER_ONLY.to_owned())
+        .chain(TESTER_VERBS.iter().filter_map(|name| {
+            VERBS
+                .iter()
+                .find(|verb| verb.name == *name)
+                .map(|verb| verb.usage.replace(PLAYER_WORD_USAGE, ""))
+        }))
+        .collect()
+}
+
 /// The command word of the GM chat command `line` and the words after it.
 fn command_words(line: &str) -> (&str, &str) {
     let rest = line
@@ -1145,8 +1196,8 @@ impl SimWorld {
                 "chat line with the GM command prefix"
             );
         }
-        let (number, game_master) = (player.number, player.game_master);
-        if !game_master {
+        let (number, game_master, tester) = (player.number, player.game_master, player.tester);
+        if !game_master && !tester {
             // The line stays chat; a command that reads is flagged.
             if let Some(Ok(_)) = read(&line) {
                 self.note_suspect(
@@ -1163,8 +1214,25 @@ impl SimWorld {
             return None;
         }
         let command = read(&line)?;
-        tracing::info!(entity = number, %line, "GM chat command");
+        tracing::info!(entity = number, tester, %line, "GM chat command");
         let (word, words) = command_words(&line);
+        // A tester's line that is no tester command is answered with the tester's list; a
+        // tester command that does not read gets its usage, as a game master's does.
+        let not_for_tester = match &command {
+            Ok(command) => !tester_may(word, command),
+            Err(_) => !is_tester_verb(word),
+        };
+        if !game_master && not_for_tester {
+            self.record_gm_command(
+                sender,
+                word,
+                words,
+                serde_json::json!({ "line": line }),
+                NOT_FOR_TESTERS,
+            );
+            self.answer_gm_chat(connection, tester_help());
+            return Some(GmChat::Answered);
+        }
         let result = if command.is_ok() { ACCEPTED } else { NOT_READ };
         self.record_gm_command(
             sender,
@@ -1184,6 +1252,7 @@ impl SimWorld {
         }
         let started = std::time::Instant::now();
         let outcome = match command {
+            Ok(Command::Help) if !game_master => Outcome::Lines(tester_help()),
             Ok(command) => self.run_gm_chat(sender, number, command, now_ms),
             Err(usage) => Outcome::Lines(vec![usage]),
         };
@@ -1917,6 +1986,172 @@ pub(super) mod tests {
         assert_eq!(rows[2].detail["seen"]["line"], "!level 65");
         assert_ne!(rows[0].character, rows[2].character);
         assert!(world.take_audit_rows(NOW).is_empty(), "taken once");
+    }
+
+    /// The entity number of a tester ([`nw_bus::Admit::tester`]).
+    const TESTER: u64 = 43;
+
+    /// [`world`] with a tester.
+    fn world_with_tester() -> SimWorld {
+        let mut world = world();
+        let tester = nw_bus::Admit {
+            tester: true,
+            ..admit_at(TESTER, 0.0, true)
+        };
+        world.admit(&tester, NOW, SERVER_TIME).expect("tester");
+        world.take_messages();
+        world
+    }
+
+    /// The texts of the system lines queued for the player `number`.
+    fn answer_texts(world: &mut SimWorld, number: u64) -> Vec<String> {
+        answers(world, number)
+            .into_iter()
+            .map(|line| line.body)
+            .collect()
+    }
+
+    /// The command words and results of the audit rows of the GM commands.
+    fn command_results(world: &mut SimWorld) -> Vec<(String, String)> {
+        world
+            .take_audit_rows(NOW)
+            .into_iter()
+            .map(|row| (row.command, row.result))
+            .collect()
+    }
+
+    #[test]
+    fn a_testers_help_lists_only_its_commands_on_itself() {
+        let mut world = world_with_tester();
+        assert_eq!(chat(&mut world, TESTER, "!help"), Some(GmChat::Answered));
+        let help = answer_texts(&mut world, TESTER);
+        assert_eq!(help[0], TESTER_ONLY);
+        assert_eq!(help.len(), TESTER_VERBS.len() + 1);
+        assert!(
+            help.iter().all(|line| !line.contains(PLAYER_WORD_USAGE)),
+            "{help:?}"
+        );
+        assert!(
+            help.contains(&"!questreset <objective id>".to_owned()),
+            "{help:?}"
+        );
+        assert!(
+            help.contains(&"!tp <x> <y> <z> | !tp <player>".to_owned()),
+            "{help:?}"
+        );
+        assert!(
+            help.iter().all(|line| !line.starts_with("!give")),
+            "{help:?}"
+        );
+    }
+
+    #[test]
+    fn every_tester_word_is_a_command() {
+        for name in TESTER_VERBS {
+            assert!(VERBS.iter().any(|verb| verb.name == name), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_tester_runs_the_quest_commands_and_teleports_on_itself() {
+        let mut world = world_with_tester();
+        for line in [
+            "!tp 10 20 30",
+            "!where",
+            "!queststate 12A_MSQ_20_CollectCrown",
+            "!questreset 12A_MSQ_20_CollectCrown",
+            &format!("!tp player{PLAYER}"),
+        ] {
+            assert_eq!(
+                chat(&mut world, TESTER, line),
+                Some(GmChat::Answered),
+                "{line}"
+            );
+            assert_ne!(answer_texts(&mut world, TESTER), tester_help(), "{line}");
+        }
+        let results = command_results(&mut world);
+        assert_eq!(results.len(), 5);
+        assert!(
+            results.iter().all(|(_, result)| result == ACCEPTED),
+            "{results:?}"
+        );
+    }
+
+    #[test]
+    fn a_tester_is_refused_other_commands_and_other_players() {
+        let mut world = world_with_tester();
+        for line in [
+            "!give IronIngotT2 5",
+            "!coins 9",
+            "!god on",
+            &format!("!kick player{PLAYER}"),
+            "!nosuchcommand",
+            &format!("!questreset 12A_MSQ_20_CollectCrown player{PLAYER}"),
+            &format!("!tp 10 20 30 player{PLAYER}"),
+            &format!("!where player{PLAYER}"),
+        ] {
+            assert_eq!(
+                chat(&mut world, TESTER, line),
+                Some(GmChat::Answered),
+                "{line}"
+            );
+            assert_eq!(answer_texts(&mut world, TESTER), tester_help(), "{line}");
+        }
+        let results = command_results(&mut world);
+        assert_eq!(results.len(), 8, "an audit row each, no flag: {results:?}");
+        assert!(
+            results.iter().all(|(_, result)| result == NOT_FOR_TESTERS),
+            "{results:?}"
+        );
+    }
+
+    #[test]
+    fn a_game_master_with_a_tester_role_keeps_every_command() {
+        const GM_TESTER: u64 = 44;
+        let mut world = world();
+        let gm_tester = nw_bus::Admit {
+            game_master: true,
+            tester: true,
+            ..admit_at(GM_TESTER, 0.0, true)
+        };
+        world
+            .admit(&gm_tester, NOW, SERVER_TIME)
+            .expect("gm tester");
+        world.take_messages();
+        assert_eq!(chat(&mut world, GM_TESTER, "!help"), Some(GmChat::Answered));
+        let help = answer_texts(&mut world, GM_TESTER);
+        assert_ne!(help, tester_help());
+        assert!(
+            help.iter().any(|line| line.starts_with("!give")),
+            "{help:?}"
+        );
+        for line in ["!coins 9", &format!("!where player{PLAYER}")] {
+            assert_eq!(
+                chat(&mut world, GM_TESTER, line),
+                Some(GmChat::Answered),
+                "{line}"
+            );
+            assert_ne!(answer_texts(&mut world, GM_TESTER), tester_help(), "{line}");
+        }
+        let results = command_results(&mut world);
+        assert_eq!(results.len(), 3);
+        assert!(
+            results.iter().all(|(_, result)| result == ACCEPTED),
+            "{results:?}"
+        );
+    }
+
+    #[test]
+    fn a_testers_command_that_does_not_read_gets_its_usage_and_plain_lines_are_chat() {
+        let mut world = world_with_tester();
+        assert_eq!(
+            chat(&mut world, TESTER, "!tp 10 20"),
+            Some(GmChat::Answered)
+        );
+        let usage = answer_texts(&mut world, TESTER);
+        assert_eq!(usage.len(), 1);
+        assert!(usage[0].starts_with("Usage: !tp"), "{usage:?}");
+        assert_eq!(chat(&mut world, TESTER, "hello all"), None, "chat");
     }
 
     #[test]

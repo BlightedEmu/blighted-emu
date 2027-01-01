@@ -796,6 +796,7 @@ impl SimWorld {
             quests: PlayerQuests::default(),
             progression: PlayerProgression::default(),
             game_master: false,
+            tester: false,
             account_in_probation: false,
             steam_id: None,
             entitlements: Vec::new(),

@@ -267,6 +267,11 @@ pub struct Admit {
     /// Whether the account has the game master rank: the sim takes its client's GM messages.
     #[serde(default)]
     pub game_master: bool,
+    /// Whether the account is a tester (a Discord tester role, world-director
+    /// `tester_role_ids`): its own character may use the tester GM chat commands, the quest
+    /// commands and teleport. A game master needs no tester flag.
+    #[serde(default)]
+    pub tester: bool,
     /// Whether the account is in probation: its client blocks global and trade chat
     /// (`accountInProbation`).
     #[serde(default)]
@@ -656,6 +661,9 @@ pub struct HandoffOffer {
     /// Whether the account has the game master rank, as in [`Admit::game_master`].
     #[serde(default)]
     pub game_master: bool,
+    /// Whether the account is a tester, as in [`Admit::tester`].
+    #[serde(default)]
+    pub tester: bool,
     /// Whether a game master turned the player's god mode on: it stays on over every sim
     /// change and ends only at a logout or when it is turned off.
     #[serde(default)]
@@ -3033,6 +3041,7 @@ mod tests {
             quests: PlayerQuests::default(),
             progression: progression(),
             game_master: false,
+            tester: true,
             account_in_probation: true,
             steam_id: Some(MADE_UP_STEAM_ID),
             entitlements: vec!["Ent_Mount_MTX_7_bear_Ronin".to_owned()],
@@ -3109,6 +3118,7 @@ mod tests {
             fishing_sequence: 4,
             targeted_by: vec![7, 9],
             game_master: true,
+            tester: true,
             god_mode: true,
             account_in_probation: true,
             steam_id: Some(MADE_UP_STEAM_ID),

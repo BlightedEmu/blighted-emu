@@ -9,13 +9,12 @@
 //! plays `Spawn` and takes no hits for 0.60 to 0.63 s, then charges, and is gone 2.6 s into the
 //! charge (the fourth recording ends before).
 
+use super::invulnerability::invulnerability_clip;
 use super::{MS_PER_S, MobAi, TreeMind};
 
 /// The `CAGE-Named` marker at the end of its charge.
 const SELF_KILL: &str = "Self_Kill";
 const SPAWN_ACTION: &str = "Spawn";
-/// The clip in which a mob takes no hits.
-const INVULNERABILITY_CLIP: &str = "Invulnerability";
 
 impl TreeMind {
     /// Whether what it plays at `now_ms` ends its life (the marker [`SELF_KILL`]).
@@ -35,15 +34,8 @@ impl TreeMind {
             .actions
             .iter()
             .find(|(name, _)| data.name(*name) == SPAWN_ACTION)?;
-        let tags = self.brain.tags();
-        let end_s = data
-            .cage_actions
-            .get(*action as usize)?
-            .variant(&|tag| tags.contains(&tag))?
-            .windows
-            .iter()
-            .find(|window| data.name(window.kind) == INVULNERABILITY_CLIP)?
-            .end_s?;
+        let cage = data.cage_actions.get(*action as usize)?;
+        let end_s = invulnerability_clip(ai, cage, self.brain.tags())?.end_s?;
         // Seconds of a clip.
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         Some((end_s * MS_PER_S).round() as u64)
