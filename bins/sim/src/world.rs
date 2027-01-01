@@ -7501,15 +7501,21 @@ impl Neighbourhood<'_> {
                 } else {
                     player.masteries.take_change(self.progression)
                 };
-                // The attribute points and the mapped abilities (progression note, section 6):
-                // whole with the first card, then after a change.
+                // The attribute points, the bonuses of the held effects and the mapped abilities
+                // (progression note, section 6): whole with the first card, then after a change.
                 let player_level = self.progression.level_of(player.experience);
+                let attribute_bonuses = player.effect_attribute_bonuses(self.status_effects);
                 let mapped = player.masteries.take_abilities(self.progression, first);
                 let counted = player.plays.with_hit_change(mapped, first);
                 let point_members = [
                     player
                         .attributes
-                        .take_state(&self.progression.points, player_level, first)
+                        .take_state(
+                            &self.progression.points,
+                            player_level,
+                            first,
+                            &attribute_bonuses,
+                        )
                         .map(|state| BundleMember {
                             component: ATTRIBUTE_COMPONENT,
                             state: MemberState::Attributes(state),
@@ -17272,8 +17278,9 @@ pub(crate) mod tests {
         const ONE_POINT: i64 = 1;
         const PLAIN_ATTRIBUTE: usize = 1;
         const TOP_LEVEL: i64 = 69;
-        /// 1 + 69 x 0.7385 = 51.96, rounded.
-        const SCALED_POINTS: u32 = 52;
+        /// 1 + 69 x 0.7385 = 51.96, the whole points below it (retail `CATACOMBS` 873.235 s: a
+        /// potency of 38.9375 gave a Strength bonus of 38).
+        const SCALED_POINTS: u32 = 51;
         const PLAIN_POINTS: u32 = 1;
         /// The food's `StatusEffectMod` (none: plain).
         const FOOD_POTENCY: f64 = 1.0;

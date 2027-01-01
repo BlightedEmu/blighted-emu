@@ -6,11 +6,13 @@
 //!
 //! The attribute points of a character are the `AttributePoints` of every level up to its own,
 //! less the spent ones. The client keeps them in its attribute state (type 129): whole at login
-//! and after a spend, the points alone at a level up (retail newchar 2026-09-18).
+//! and after a spend, the points alone at a level up (retail newchar 2026-09-18), the bonuses of
+//! the held effects alone when only they change (retail `CATACOMBS` 865.056 s: a food).
 
 use nw_bus::ConnectionRef;
 use nw_content::character_points::{ATTRIBUTE_COUNT, CONSTITUTION, CharacterPoints};
 use nw_content::progression::Progression;
+use nw_content::status_effects::StatusEffectRules;
 use nw_messages::items::FIRST_VERSION;
 use nw_messages::{
     AttributeState, AttributeValue, MasteryTreeRespecResponseMsg, PersistentAttributes,
@@ -65,6 +67,8 @@ pub(super) struct Attributes {
     level_sent: Option<u32>,
     /// Whether a spend changed the values since the last bundle.
     spent_changed: bool,
+    /// The effect bonuses the client has.
+    bonuses_sent: Vec<AttributeValue>,
 }
 
 impl Attributes {
@@ -147,20 +151,25 @@ impl Attributes {
         Ok(())
     }
 
-    /// The state for the client of a character of `level`: whole with the first card and
-    /// after a spend, the points alone after a level change; `None` without a change.
+    /// The state for the client of a character of `level` whose held effects add `bonuses`
+    /// ([`Player::effect_attribute_bonuses`]): whole with the first card and after a spend, the
+    /// points alone after a level change, the bonuses alone after a change of them; `None`
+    /// without a change.
     pub(super) fn take_state(
         &mut self,
         rules: &CharacterPoints,
         level: u32,
         first: bool,
+        bonuses: &[AttributeValue],
     ) -> Option<AttributeState> {
         // Before the first card the client has no state to change: the card sends it whole.
         if !first && self.level_sent.is_none() {
             return None;
         }
         let whole = first || std::mem::take(&mut self.spent_changed);
-        if !whole && self.level_sent == Some(level) {
+        let leveled = self.level_sent != Some(level);
+        let bonuses_changed = self.bonuses_sent != bonuses;
+        if !whole && !leveled && !bonuses_changed {
             return None;
         }
         self.version = if first && self.version < FIRST_VERSION {
@@ -169,7 +178,12 @@ impl Attributes {
             self.version.saturating_add(1)
         };
         self.level_sent = Some(level);
+        self.bonuses_sent = bonuses.to_vec();
+        let bonuses = self.bonuses_sent.clone();
         let placing = vec![RETAIL_PLACING_BONUS; ATTRIBUTE_COUNT];
+        if !whole && !leveled {
+            return Some(AttributeState::bonuses(self.version, bonuses, placing));
+        }
         let persistent = PersistentAttributes {
             unspent: self.unspent(rules, level),
             ignore_backstory_points: false,
@@ -178,9 +192,15 @@ impl Attributes {
             magnify_behavior: RETAIL_MAGNIFY_BEHAVIOR,
         };
         Some(if whole {
-            AttributeState::full(self.version, self.values(rules), placing, persistent)
+            AttributeState::full(
+                self.version,
+                self.values(rules),
+                bonuses,
+                placing,
+                persistent,
+            )
         } else {
-            AttributeState::points(self.version, placing, persistent)
+            AttributeState::points(self.version, bonuses, placing, persistent)
         })
     }
 
@@ -222,6 +242,23 @@ impl Attributes {
 }
 
 impl Player {
+    /// The points its held effects add to each attribute (food), as the client's attribute
+    /// state carries them: the attributes above 0 only, highest id first (Observed, retail
+    /// `CATACOMBS` 865.056 s: `(4, 9), (3, 57), (2, 9), (1, 9), (0, 9)`; `Watering-the-Seed`
+    /// 110.488 s: `FoodCONT5` alone, `(0, 48)`).
+    pub(super) fn effect_attribute_bonuses(
+        &self,
+        rules: &StatusEffectRules,
+    ) -> Vec<AttributeValue> {
+        (0..ATTRIBUTE_COUNT)
+            .rev()
+            .filter_map(|index| {
+                let bonus = self.status_effects.attribute_bonus(rules, index);
+                Some((u32::try_from(index).ok()?, bonus)).filter(|_| bonus > 0)
+            })
+            .collect()
+    }
+
     /// The value of each attribute, by its number, with the points its held effects add (food).
     pub(super) fn attribute_values(&self, content: &PlayerContent) -> [u32; ATTRIBUTE_COUNT] {
         let effects = &self.status_effects;
@@ -413,6 +450,11 @@ mod tests {
     const MAX: i64 = 500;
     /// The retail first level up: level 0 to 2.
     const LEVEL_TWO: u32 = 2;
+    const NO_BONUSES: &[AttributeValue] = &[];
+    /// Retail `CATACOMBS` 865.056 s: an artifact's 9 for each attribute and `FoodDEXT5`'s 48.
+    const RETAIL_FOOD_BONUSES: [AttributeValue; 5] = [(4, 9), (3, 57), (2, 9), (1, 9), (0, 9)];
+    /// Retail `CATACOMBS` 873.270 s: the food gone, the artifact's 9 left.
+    const RETAIL_ARTIFACT_BONUSES: [AttributeValue; 5] = [(4, 9), (3, 9), (2, 9), (1, 9), (0, 9)];
 
     fn rules() -> CharacterPoints {
         rules_with(&LEVEL_POINTS)
@@ -439,16 +481,19 @@ mod tests {
         let rules = rules();
         let mut attributes = Attributes::of(&[], 0);
         assert_eq!(
-            attributes.take_state(&rules, LEVEL_TWO, false),
+            attributes.take_state(&rules, LEVEL_TWO, false, NO_BONUSES),
             None,
             "nothing before the card"
         );
-        let login = attributes.take_state(&rules, 0, true).expect("login");
+        let login = attributes
+            .take_state(&rules, 0, true, NO_BONUSES)
+            .expect("login");
         assert_eq!(
             login,
             AttributeState::full(
                 FIRST_VERSION,
                 vec![(4, 5), (3, 5), (2, 5), (1, 5), (0, 5)],
+                Vec::new(),
                 vec![0; ATTRIBUTE_COUNT],
                 PersistentAttributes {
                     magnify_behavior: RETAIL_MAGNIFY_BEHAVIOR,
@@ -456,15 +501,16 @@ mod tests {
                 },
             )
         );
-        assert_eq!(attributes.take_state(&rules, 0, false), None);
+        assert_eq!(attributes.take_state(&rules, 0, false, NO_BONUSES), None);
         // Retail: 10 unspent points after the gain from level 0 to 2, children 1 to 3.
         let level_up = attributes
-            .take_state(&rules, LEVEL_TWO, false)
+            .take_state(&rules, LEVEL_TWO, false, NO_BONUSES)
             .expect("level up");
         assert_eq!(
             level_up,
             AttributeState::points(
                 FIRST_VERSION + 1,
+                Vec::new(),
                 vec![0; ATTRIBUTE_COUNT],
                 PersistentAttributes {
                     unspent: 10,
@@ -475,11 +521,59 @@ mod tests {
         );
     }
 
+    /// Retail `CATACOMBS` 865.056 s and 873.270 s: a change of the effect bonuses alone sends
+    /// children 1 and 2 with a new version; a login and a level up carry the bonuses held.
+    #[test]
+    fn a_food_sends_its_bonuses_alone_and_they_go_when_it_ends() {
+        let rules = rules();
+        let mut attributes = Attributes::of(&[], 0);
+        let login = attributes
+            .take_state(&rules, 0, true, &RETAIL_ARTIFACT_BONUSES)
+            .expect("login");
+        assert_eq!(
+            login.bonuses,
+            AttributeState::bonuses(FIRST_VERSION, RETAIL_ARTIFACT_BONUSES.to_vec(), Vec::new())
+                .bonuses
+        );
+        assert_eq!(
+            attributes.take_state(&rules, 0, false, &RETAIL_ARTIFACT_BONUSES),
+            None,
+            "no change"
+        );
+        let eaten = attributes.take_state(&rules, 0, false, &RETAIL_FOOD_BONUSES);
+        assert_eq!(
+            eaten,
+            Some(AttributeState::bonuses(
+                FIRST_VERSION + 1,
+                RETAIL_FOOD_BONUSES.to_vec(),
+                vec![0; ATTRIBUTE_COUNT],
+            ))
+        );
+        let level_up = attributes
+            .take_state(&rules, LEVEL_TWO, false, &RETAIL_FOOD_BONUSES)
+            .expect("level up");
+        assert_eq!(level_up.persistent.map(|points| points.unspent), Some(10));
+        assert_eq!(
+            level_up.bonuses,
+            AttributeState::bonuses(FIRST_VERSION + 2, RETAIL_FOOD_BONUSES.to_vec(), Vec::new())
+                .bonuses
+        );
+        let ended = attributes.take_state(&rules, LEVEL_TWO, false, NO_BONUSES);
+        assert_eq!(
+            ended,
+            Some(AttributeState::bonuses(
+                FIRST_VERSION + 3,
+                Vec::new(),
+                vec![0; ATTRIBUTE_COUNT],
+            ))
+        );
+    }
+
     #[test]
     fn a_spend_sends_the_whole_state_and_keeps_the_first_spent_order() {
         let rules = rules();
         let mut attributes = Attributes::of(&[], 0);
-        attributes.take_state(&rules, 3, true);
+        attributes.take_state(&rules, 3, true, NO_BONUSES);
         // Retail: Strength 10, then Constitution 5 with Strength 0.
         attributes
             .spend(&rules, 3, &[STRENGTH], &[10])
@@ -487,7 +581,9 @@ mod tests {
         attributes
             .spend(&rules, 3, &[CONSTITUTION, STRENGTH], &[5, 0])
             .expect("constitution");
-        let state = attributes.take_state(&rules, 3, false).expect("spent");
+        let state = attributes
+            .take_state(&rules, 3, false, NO_BONUSES)
+            .expect("spent");
         assert_eq!(
             state.attributes,
             Some(vec![(4, 5), (3, 5), (2, 15), (1, 5), (0, 10)])
@@ -540,7 +636,9 @@ mod tests {
         let mut attributes = Attributes::of(&[(STRENGTH, 10)], 7);
         assert_eq!(attributes.carried(), vec![(STRENGTH, 10)]);
         // A handed-off player's lists go on above the version it had.
-        let state = attributes.take_state(&rules, 3, true).expect("first");
+        let state = attributes
+            .take_state(&rules, 3, true, NO_BONUSES)
+            .expect("first");
         assert_eq!(attributes.version(), 8);
         assert_eq!(state.persistent.expect("points").unspent, 5);
     }
@@ -549,15 +647,17 @@ mod tests {
     fn a_refund_returns_every_spent_point_and_sends_the_whole_state() {
         let rules = rules();
         let mut attributes = Attributes::of(&[], 0);
-        attributes.take_state(&rules, 3, true);
+        attributes.take_state(&rules, 3, true, NO_BONUSES);
         assert_eq!(attributes.refund(), Err(RefundRefusal::NothingSpent));
         attributes
             .spend(&rules, 3, &[STRENGTH, CONSTITUTION], &[10, 5])
             .expect("spend");
-        attributes.take_state(&rules, 3, false);
+        attributes.take_state(&rules, 3, false, NO_BONUSES);
         assert_eq!(attributes.refund(), Ok(()));
         // Retail 2026-08-26: every attribute back to the base, no spent entry.
-        let state = attributes.take_state(&rules, 3, false).expect("refunded");
+        let state = attributes
+            .take_state(&rules, 3, false, NO_BONUSES)
+            .expect("refunded");
         assert_eq!(
             state.attributes,
             Some(vec![(4, 5), (3, 5), (2, 5), (1, 5), (0, 5)])
@@ -674,6 +774,25 @@ mod tests {
 
         /// The attribute and ability states the own groups of `ticks` ticks from `from` sent.
         fn point_states(world: &mut SimWorld, from: u64, ticks: u64) -> Vec<MemberState> {
+            own_states(world, from, ticks)
+                .into_iter()
+                .filter(|state| {
+                    matches!(
+                        state,
+                        MemberState::Attributes(AttributeState {
+                            persistent: Some(_),
+                            ..
+                        }) | MemberState::Abilities(AbilityState {
+                            persistent: Some(_),
+                            ..
+                        })
+                    )
+                })
+                .collect()
+        }
+
+        /// The member states the own groups of `ticks` ticks from `from` sent.
+        fn own_states(world: &mut SimWorld, from: u64, ticks: u64) -> Vec<MemberState> {
             (0..ticks)
                 .flat_map(|tick| {
                     world
@@ -696,19 +815,16 @@ mod tests {
                 .filter(|update| update.interest == LOCAL_PLAYER_INTEREST)
                 .flat_map(|update| update.members)
                 .map(|member| member.state)
-                .filter(|state| {
-                    matches!(
-                        state,
-                        MemberState::Attributes(AttributeState {
-                            persistent: Some(_),
-                            ..
-                        }) | MemberState::Abilities(AbilityState {
-                            persistent: Some(_),
-                            ..
-                        })
-                    )
-                })
                 .collect()
+        }
+
+        /// The effect bonuses of a whole bonus list in `state`.
+        fn bonus_elements(state: &AttributeState) -> Option<Vec<AttributeValue>> {
+            state
+                .bonuses
+                .as_ref()
+                .and_then(|list| list.full())
+                .map(|list| list.elements.clone())
         }
 
         fn progress(world: &mut SimWorld) -> Option<nw_bus::PlayerProgression> {
@@ -1158,6 +1274,87 @@ mod tests {
             held(&mut world, false);
             world.tick_max_health();
             assert_eq!(health(&mut world).1, at_level, "back when it ends");
+        }
+
+        /// Retail `CATACOMBS` 865.056 s: `FoodDEXT5` (`MODDexterity` 48) comes with a Dexterity
+        /// bonus of 48 in the attribute state's children 1 and 2; 873.270 s: it goes when the
+        /// food goes. The final values (child 0) stay the base and the spent points.
+        #[test]
+        fn a_food_that_adds_dexterity_sends_its_bonus_and_takes_it_back() {
+            use nw_content::status_effects::{
+                EffectSourceRow, StatusEffectRules, StatusEffectSource,
+            };
+            const FOOD: &str = "FoodDEXT5";
+            const DEXTERITY: u32 = 3;
+            const FOOD_DEXTERITY: u32 = 48;
+            let mut world = world();
+            let mut content = (*world.content).clone();
+            content.status_effects = StatusEffectRules::build(StatusEffectSource {
+                effects: vec![EffectSourceRow {
+                    status_id: FOOD.to_owned(),
+                    attribute_mods: [None, None, None, Some(i64::from(FOOD_DEXTERITY)), None],
+                    ..EffectSourceRow::default()
+                }],
+                damage_types: Vec::new(),
+                ..StatusEffectSource::default()
+            });
+            world.content = Arc::new(content);
+            let entity = world.player_by_number(PLAYER).expect("player");
+            let rules = world.content.status_effects.clone();
+            let crc = rules.by_id(FOOD).expect("food").crc;
+            let bonuses = |states: Vec<MemberState>| -> Vec<AttributeState> {
+                states
+                    .into_iter()
+                    .filter_map(|state| match state {
+                        MemberState::Attributes(attributes) => Some(attributes),
+                        _ => None,
+                    })
+                    .collect()
+            };
+            let card = bonuses(own_states(&mut world, NOW, CARD_TICKS));
+            let login = card.first().expect("the card's attributes");
+            assert_eq!(
+                bonus_elements(login),
+                Some(Vec::new()),
+                "no bonus before the food"
+            );
+            let later = NOW + CARD_TICKS * TICK_MS;
+            assert!(
+                world
+                    .world
+                    .get_mut::<Player>(entity)
+                    .expect("player")
+                    .status_effects
+                    .add_by_id(&rules, FOOD, 1.0, PLAYER, later)
+            );
+            let eaten = bonuses(own_states(&mut world, later, STATE_TICKS));
+            let [eaten] = eaten.as_slice() else {
+                panic!("one attribute state at the eat: {eaten:?}");
+            };
+            assert_eq!(eaten.attributes, None, "the final values stay");
+            assert_eq!(eaten.persistent, None, "the points stay");
+            assert_eq!(
+                bonus_elements(eaten),
+                Some(vec![(DEXTERITY, FOOD_DEXTERITY)]),
+                "the food's Dexterity"
+            );
+            let later = later + STATE_TICKS * TICK_MS;
+            assert!(
+                bonuses(own_states(&mut world, later, STATE_TICKS)).is_empty(),
+                "no change while it is held"
+            );
+            world
+                .world
+                .get_mut::<Player>(entity)
+                .expect("player")
+                .status_effects
+                .remove(crc);
+            let later = later + STATE_TICKS * TICK_MS;
+            let ended = bonuses(own_states(&mut world, later, STATE_TICKS));
+            let [ended] = ended.as_slice() else {
+                panic!("one attribute state at the end: {ended:?}");
+            };
+            assert_eq!(bonus_elements(ended), Some(Vec::new()), "no bonus left");
         }
     }
 }

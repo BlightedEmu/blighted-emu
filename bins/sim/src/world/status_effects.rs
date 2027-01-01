@@ -1551,14 +1551,16 @@ impl StatusEffects {
     }
 
     /// The points the held effects add to attribute `index` (`MOD*`, in
-    /// `ATTRIBUTE_NAMES` order: food), at least 0 in sum.
+    /// `ATTRIBUTE_NAMES` order: food), at least 0 in sum, the whole points below the sum
+    /// (Observed, retail `CATACOMBS` 873.235 s: `WCConsumable_ConvergenceCake`, `MODStrength` 1
+    /// at a potency of 38.9375, gave a Strength bonus of 38).
     pub(super) fn attribute_bonus(&self, rules: &StatusEffectRules, index: usize) -> u32 {
         let points = self.sum_of(rules, |rule| {
             // Attribute points: a few dozen.
             rule.attribute_mods.get(index).copied().unwrap_or(0) as f64
         });
         // A few dozen points.
-        points.max(0.0).round() as u32
+        points.max(0.0).floor() as u32
     }
 
     /// The chance and the damage share the held effects add to the holder's crits
