@@ -68,6 +68,15 @@ readonly AGID_BUTTON_IMM_OFFSET=$((AGID_BUTTON_SITE_OFFSET + 0x15))
 # The paste filter in .rdata, and the pattern the tool writes over it (NUL to the old length).
 readonly PASTE_FILTER_OFFSET=$((0xD40))
 readonly WIDE_PASTE_FILTER_HEX="$(printf '%s' '[^\x00-\x1f\x7f]+' | xxd -p)00000000000000"
+# The four CryFont sizecache / glyph-atlas clock sites in .text (0x800..0x880, past GetTicket).
+readonly FONTCACHE_PREPARE_HEX="83bfb4000000017454"
+readonly FONTCACHE_MEASURE_HEX="4183beb4000000017411"
+readonly FONTCACHE_DRAW_HEX="83b9b400000001741a"
+readonly FONTCACHE_TICK_HEX="440fb7b948010000418d470166898148010000"
+readonly FONTCACHE_PREPARE_OFFSET=$((0x800))
+readonly FONTCACHE_MEASURE_OFFSET=$((0x820))
+readonly FONTCACHE_DRAW_OFFSET=$((0x840))
+readonly FONTCACHE_TICK_OFFSET=$((0x860))
 # Fake PE layout: image base, .text at RVA 0x1000 / file 0x200 (0xA00 bytes, through 0xC00),
 # .rdata at RVA 0x2000 / file 0xC00 (0x200 bytes, through 0xE00).
 readonly SIG_OFFSET=$((0x200))
@@ -130,25 +139,31 @@ check_bytes() {
 # GetTicket function and its ticket handler (when $5 is yes, the default).
 make_bin64() {
   local dir="$1" with_sig="$2" with_steam="$3" with_proxy="$4" with_ticket="${5:-yes}" \
-    with_agid="${6:-yes}"
+    with_agid="${6:-yes}" with_font="${7:-yes}"
   mkdir -p "$dir"
   python3 -I - "$dir/NewWorld.exe" "$with_sig" "$with_steam" "$with_proxy" \
-    "$with_ticket" "$with_agid" "$GET_TICKET_HEX" "$HANDLER_HEX" "$SIGNATURE_HEX" "$SONIC_HEX" "$STEAM_HEX" "$STEAM_VA_HEX" "$CTOR_HEX" "$S3_LEAD_HEX" \
+    "$with_ticket" "$with_agid" "$with_font" "$GET_TICKET_HEX" "$HANDLER_HEX" "$SIGNATURE_HEX" "$SONIC_HEX" "$STEAM_HEX" "$STEAM_VA_HEX" "$CTOR_HEX" "$S3_LEAD_HEX" \
     "$S3_TAIL_HEX" "$KINESIS_LEAD_HEX" "$KINESIS_TAIL_HEX" "$STS_LEAD_HEX" "$STS_TAIL_HEX" \
     "$NEWS_LEAD_HEX" "$NEWS_TAIL_HEX" "$PING_LEAD_HEX" "$PING_TAIL_HEX" \
     "$S3_VERIFY_HEX" "$CHAT_NAME" "$CHAT_NAME_OFFSET" "$CHAT_SITE_OFFSET" \
     "$SHADOW_CHECK_HEX" "$SHADOW_CHECK_OFFSET" "$CORRECTION_DEFAULTS_OFFSET" \
     "$AGID_ENABLE_NAME" "$AGID_ENABLE_NAME_OFFSET" "$AGID_ENABLE_SITE_OFFSET" \
     "$AGID_SECS_NAME" "$AGID_SECS_NAME_OFFSET" "$AGID_SECS_SITE_OFFSET" \
-    "$AGID_BUTTON_NAME" "$AGID_BUTTON_NAME_OFFSET" "$AGID_BUTTON_SITE_OFFSET" <<'PY'
+    "$AGID_BUTTON_NAME" "$AGID_BUTTON_NAME_OFFSET" "$AGID_BUTTON_SITE_OFFSET" \
+    "$FONTCACHE_PREPARE_HEX" "$FONTCACHE_PREPARE_OFFSET" \
+    "$FONTCACHE_MEASURE_HEX" "$FONTCACHE_MEASURE_OFFSET" \
+    "$FONTCACHE_DRAW_HEX" "$FONTCACHE_DRAW_OFFSET" \
+    "$FONTCACHE_TICK_HEX" "$FONTCACHE_TICK_OFFSET" <<'PY'
 import struct, sys
-(path, with_sig, with_steam, with_proxy, with_ticket, with_agid, get_ticket, handler, sig, sonic,
+(path, with_sig, with_steam, with_proxy, with_ticket, with_agid, with_font, get_ticket, handler, sig, sonic,
  steam, steam_va, ctor, s3_lead, s3_tail, kinesis_lead, kinesis_tail, sts_lead, sts_tail,
  news_lead, news_tail, ping_lead, ping_tail, s3_verify, chat_name, chat_name_offset, chat_site,
  shadow_check, shadow_check_offset, correction_defaults_offset,
  agid_enable_name, agid_enable_name_offset, agid_enable_site,
  agid_secs_name, agid_secs_name_offset, agid_secs_site,
- agid_button_name, agid_button_name_offset, agid_button_site) = sys.argv[1:]
+ agid_button_name, agid_button_name_offset, agid_button_site,
+ font_prepare, font_prepare_offset, font_measure, font_measure_offset,
+ font_draw, font_draw_offset, font_tick, font_tick_offset) = sys.argv[1:]
 # Fake PE: .text at file 0x200 size 0xA00 (RVA 0x1000), .rdata at file 0xC00 size 0x200 (RVA 0x2000).
 TEXT_RAW = 0x200
 TEXT_SIZE = 0xA00
@@ -232,6 +247,11 @@ if with_agid == "yes":
     put_bool_creation(int(agid_enable_site), agid_enable_name, int(agid_enable_name_offset), 1)
     put_int32_creation(int(agid_secs_site), agid_secs_name, int(agid_secs_name_offset), 0x0002A300)
     put_int32_creation(int(agid_button_site), agid_button_name, int(agid_button_name_offset), 0x14)
+if with_font == "yes":
+    put(int(font_prepare_offset), font_prepare)
+    put(int(font_measure_offset), font_measure)
+    put(int(font_draw_offset), font_draw)
+    put(int(font_tick_offset), font_tick)
 # The paste filter of the text fields, NUL on each side.
 PASTE_FILTER = rb"[a-zA-Z0-9_ .+=()[\]~-]+"
 image[0xD3F : 0xD40 + len(PASTE_FILTER) + 1] = b"\0" + PASTE_FILTER + b"\0"
@@ -300,6 +320,14 @@ check_bytes "the AGID link button cooldown variable starts at 0x7FFFFFFF" \
   "$((AGID_BUTTON_IMM_OFFSET - 2))" "41b8ffffff7f488d9520100000"
 check_bytes "the paste filter takes any text without control characters" \
   "$PASTE_FILTER_OFFSET" "$WIDE_PASTE_FILTER_HEX"
+check_bytes "font cache prepare NOPs the sizecache skip" \
+  "$FONTCACHE_PREPARE_OFFSET" "83bfb4000000016690"
+check_bytes "font cache measure NOPs the sizecache skip" \
+  "$FONTCACHE_MEASURE_OFFSET" "4183beb4000000016690"
+check_bytes "font cache draw NOPs the sizecache skip" \
+  "$FONTCACHE_DRAW_OFFSET" "83b9b4000000016690"
+check_bytes "font cache tick increments the LRU clock by 2" \
+  "$FONTCACHE_TICK_OFFSET" "440fb7b948010000418d470266898148010000"
 check_bytes "the correction threshold keeps retail's 0.01 m" \
   "$CORRECTION_THRESHOLD_IMM_OFFSET" "0ad7233c"
 check_bytes "the idle horizontal correction threshold keeps retail's 0.3 m" \
@@ -360,6 +388,32 @@ else
   pass "--verify fails when the AGID button cooldown is tampered back to 20 seconds"
 fi
 
+
+# --verify must also fail when any of the four font-cache sites is tampered back.
+run_patch "$bin64" >/dev/null
+printf '\x74\x54' | dd of="$bin64/BlightedNewWorld.exe" bs=1 seek="$((FONTCACHE_PREPARE_OFFSET + 7))" count=2 conv=notrunc 2>/dev/null
+if run_patch "$bin64" --verify >/dev/null; then
+  fail "--verify fails when font cache prepare is tampered back"
+else
+  pass "--verify fails when font cache prepare is tampered back"
+fi
+run_patch "$bin64" >/dev/null
+printf '\x01' | dd of="$bin64/BlightedNewWorld.exe" bs=1 seek="$((FONTCACHE_TICK_OFFSET + 11))" count=1 conv=notrunc 2>/dev/null
+if run_patch "$bin64" --verify >/dev/null; then
+  fail "--verify fails when font cache tick is tampered back to +1"
+else
+  pass "--verify fails when font cache tick is tampered back to +1"
+fi
+
+# A build without the font-cache sites must be refused loudly.
+no_font="$work_dir/no-font/Bin64"
+make_bin64 "$no_font" yes yes yes yes yes no
+if run_patch "$no_font" >/dev/null 2>&1 \
+  || [[ -e "$no_font/BlightedNewWorld.exe" ]]; then
+  fail "missing font cache sites are refused"
+else
+  pass "missing font cache sites are refused"
+fi
 
 # A build without any AGID variable creation sites must be refused loudly.
 no_agid="$work_dir/no-agid/Bin64"
@@ -529,7 +583,7 @@ def facts(name):
 with open(os.path.join(folder, record_name), encoding="utf-8") as handle:
     record = json.load(handle)
 assert record == {
-    "patch_revision": 3, "aws_proxy": aws_proxy == "yes",
+    "patch_revision": 4, "aws_proxy": aws_proxy == "yes",
     "official": facts("NewWorld.exe"), "patched": facts("BlightedNewWorld.exe"),
 }, record
 PY

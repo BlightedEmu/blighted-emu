@@ -20,7 +20,7 @@ pub const PATCHED_EXE_NAME: &str = "BlightedNewWorld.exe";
 /// The record the patch script writes next to the copy (`RECORD_NAME` in the script).
 pub const PATCH_RECORD_NAME: &str = "BlightedNewWorld.patch.json";
 /// The edit set this launcher needs: `PATCH_REVISION` of `scripts/patch-client.py`.
-pub const PATCH_REVISION: u32 = 3;
+pub const PATCH_REVISION: u32 = 4;
 /// How the player starts the patch script, from the folder with the source code.
 pub const PATCH_COMMAND: &str = if cfg!(windows) {
     "py scripts\\patch-client.py"
@@ -378,7 +378,8 @@ mod tests {
     fn a_broken_record_counts_as_none() {
         let (_dir, patched) = game();
         let record = patched.with_file_name(PATCH_RECORD_NAME);
-        for text in ["", "{", "[]", "{\"patch_revision\": 3}"] {
+        let current_only = format!("{{\"patch_revision\": {PATCH_REVISION}}}");
+        for text in ["", "{", "[]", current_only.as_str()] {
             std::fs::write(&record, text).expect("record");
             assert_state(&patched, PatchState::NoRecord);
         }

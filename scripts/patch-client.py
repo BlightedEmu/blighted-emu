@@ -9,7 +9,7 @@ libraries. The launcher starts only a copy that this tool made: the tool writes 
 record next to the copy (``BlightedNewWorld.patch.json``), and the launcher
 compares the files with it.
 
-The copy has six changes, and on Windows a seventh one:
+The copy has seven changes, and on Windows an eighth one:
 
 1. Certificate bypass. The real client refuses the emulator's self-signed
    game-server certificate. The tool finds OpenSSL ``SSL_CTX_set_verify`` by a
@@ -60,7 +60,17 @@ The copy has six changes, and on Windows a seventh one:
    bytes with NUL. The site is the pattern's one copy, NUL on each side. The
    server's own chat text checks stay as they are.
 
-7. AWS proxy (on by default on Windows only: Wine's WinHTTP cannot use the
+7. Unicode sizecache fonts. Fonts configured with ``sizebehavior="sizecache"``
+   (subtitles, menus, tutorial banners and quests) skip dynamic glyph caching
+   when ``m_sizeBehavior == 1`` (three ``CMP [reg+0xB4], 1 / JE`` branches in
+   prepare, measure and draw), leaving characters outside the 297 precached
+   Latin glyphs blank (for example Cyrillic or CJK). Replacing those three
+   ``JE`` instructions with two-byte NOPs (``66 90``) lets ``sizecache`` fonts
+   rasterize glyphs on demand, and changing the 16-bit glyph atlas clock
+   increment from ``+1`` to ``+2`` keeps the odd clock from wrapping through
+   ``0`` (the free-slot sentinel) and evicting visible glyphs.
+
+8. AWS proxy (on by default on Windows only: Wine's WinHTTP cannot use the
    proxy, so a Linux client reaches these names through the launcher's private
    hosts file instead; docs/client-patch.md). The remote-config (S3), analytics
    (Kinesis), analytics-credentials (STS) and news (CMS) clients call fixed
@@ -98,7 +108,7 @@ from typing import NoReturn
 
 # The revision of the edit set. Raise it when an edit is added, removed or changed, together with
 # PATCH_REVISION in bins/launcher/src/patch_check.rs: the launcher then asks for a new copy.
-PATCH_REVISION = 3
+PATCH_REVISION = 4
 # The client build the emulator is made for, and the SHA-256 of its official NewWorld.exe.
 EXPECTED_BUILD = "25810808"
 EXPECTED_SHA256 = "30fe6461f929ba44178376a72f0765dc5da28ccba20e5006a60a229babd74033"
@@ -155,6 +165,35 @@ DEFAULT_OFF = b"\x00"
 # the pattern that takes its place: every character but the control characters.
 PASTE_FILTER = rb"[a-zA-Z0-9_ .+=()[\]~-]+"
 WIDE_PASTE_FILTER = rb"[^\x00-\x1f\x7f]+"
+
+# Unicode sizecache font patch (Observed in build 25810808). CryFont fonts with
+# sizebehavior="sizecache" (m_sizeBehavior == 1 at FFont+0xB4) skip dynamic glyph caching at three
+# sites, so glyphs outside the 297 precached Latin characters (such as Cyrillic or CJK) do not
+# render. Replacing each JE with a two-byte NOP (66 90) runs the dynamic cache path. In the glyph
+# cache routine (FUN_147036450), [rcx+0x148] is the 16-bit LRU clock initialized to 1
+# (FUN_1470407e3 area), while 0 marks a free atlas slot (TEST R8W,R8W / JE evict at 0x147036587).
+# Advancing the clock by +2 instead of +1 keeps it odd across 16-bit wraparound so visible glyphs
+# are never stamped 0 and immediately evicted.
+NOP2 = bytes.fromhex("6690")
+FONTCACHE_SITES = (
+    # FFont::Prepare (build 25810808: FUN_146ffda60, file offset 0x6FFD0B9, VA 0x146FFDAB9):
+    # CMP dword ptr [RDI+0xB4], 1 / JE +0x54
+    ("font cache prepare", bytes.fromhex("83bfb4000000017454"), 7, NOP2),
+    # FFont measure (build 25810808: FUN_147024de0, file offset 0x70244B4, VA 0x147024EB4):
+    # CMP dword ptr [R14+0xB4], 1 / JE +0x11
+    ("font cache measure", bytes.fromhex("4183beb4000000017411"), 8, NOP2),
+    # FFont draw (build 25810808: FUN_14700bdb0, file offset 0x700B444, VA 0x14700BE44):
+    # CMP dword ptr [RCX+0xB4], 1 / JE +0x1A
+    ("font cache draw", bytes.fromhex("83b9b400000001741a"), 7, NOP2),
+    # FFontTexture::PreCacheString (build 25810808: FUN_147036450, file offset 0x7035A7D,
+    # VA 0x14703647D): MOVZX R15D, word ptr [RCX+0x148] / LEA EAX, [R15+1] / MOV [RCX+0x148], AX
+    (
+        "font cache tick",
+        bytes.fromhex("440fb7b948010000" "418d4701" "66898148010000"),
+        11,
+        b"\x02",
+    ),
+)
 
 # Amazon account link patch. The Omni auth backend's shadow account check (build 25810808:
 # FUN_145a8ef00, vtable slot 0x90; GameRequestsBus GetIsShadowAccount) returns MOV AL,1 when the
@@ -474,6 +513,15 @@ def plan_paste_filter(data: bytes) -> "list[tuple[str, int, bytes]]":
     return [("paste filter", site, WIDE_PASTE_FILTER.ljust(len(PASTE_FILTER), NUL))]
 
 
+def plan_font_cache(data: bytes) -> "list[tuple[str, int, bytes]]":
+    """The edits that let ``sizecache`` fonts rasterize glyphs outside the 297 precached Latin
+    ones and keep the 16-bit glyph atlas LRU clock odd so it never wraps through 0."""
+    return [
+        (name, find_unique(data, signature, name) + delta, replacement)
+        for name, signature, delta, replacement in FONTCACHE_SITES
+    ]
+
+
 def plan_account_link(data: bytes) -> "list[tuple[str, int, bytes]]":
     """The edit that turns the Amazon account link pop-up off: the shadow account check
     answers 0."""
@@ -522,6 +570,7 @@ def plan_patches(data: bytes, aws_proxy: bool) -> "list[tuple[str, int, bytes]]"
         *plan_account_link(data),
         *plan_account_link_gates(data),
         *plan_paste_filter(data),
+        *plan_font_cache(data),
     ]
     return edits + plan_aws_proxy(data) if aws_proxy else edits
 
