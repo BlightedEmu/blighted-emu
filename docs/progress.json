@@ -5511,6 +5511,10 @@
             {
               "check": "Kill experience as retail (a level 2 boar gives 10) and a level up by kill experience alone, and an attribute point spend, by bots (2026-11-23).",
               "proof": "bots"
+            },
+            {
+              "check": "Attribute food shows on the character screen (2026-12-31, tests): the client's attribute state carries the points the held effects add, only the attributes above 0, and sends them again when a food comes or goes, as the retail bytes show. The bonus drops the fraction, as retail (a potency of 38.9375 gave 38). Live check by the owner still open.",
+              "proof": "tests"
             }
           ]
         },
@@ -8318,6 +8322,7 @@
     "**Target lock pick on retail:** our first lock takes the nearest mob inside a small circle around the crosshair, as the client code does (`FUN_142c8b350`). Check it on retail: stand near 2 mobs close together, aim at the farther one, lock."
   ],
   "done": [
+    "**Bug report fix (2026-12-31):** the attribute points of a food now show on the character screen and go away when the food ends. Tests only.",
     "**Bug report fixes (2026-12-30):** Oblivion opens at the caster's feet, mob shots that do not aim no longer fly high and fall straight down, a blocking mob staggers when its guard breaks, the journal's reset button resets a quest, the Windsward windmills need an interact, and every new group shows on the client. Tests only.",
     "**Play run fixes (2026-12-29):** Brimstone glyphs with the Azoth staff, the respawn screen after a second death, legendary drops, the horse on stair ramps, voice after a teleport, refused gathers and tunnel teleports without corrections, and new admin tools (time of day, unlock, close ids). Tests only.",
     "**Titles, rewards and fishing (2026-12-28):** a title earned in play now goes to the right player, a reward clear gets an empty reward list back as on retail, a done fishing step keeps its full count in the journal, and choosing a bait no longer opens the bait window again. Tests only.",
