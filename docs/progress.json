@@ -3596,6 +3596,14 @@
             {
               "check": "A burn, poison or bleed ticks after one beat, a new hit keeps the beat, an instant effect hits mobs, and passives count the stacks on the target (2026-12-27, tests, not played).",
               "proof": "tests"
+            },
+            {
+              "check": "A food's heals run only while its effect is held, to the effect's real end (2026-12-31, tests): a food that a newer one of its kind replaces heals no more, and a food whose effect lasts longer than its base time heals to the end, as retail health values show.",
+              "proof": "tests"
+            },
+            {
+              "check": "Open: the mana regen of mana food (retail gives 2.40 a second without it and about 2.6 with it; how the game combines the two is not known yet), damage taken from or dealt to mob families, the shorter damage over time food and the magnify attribute food.",
+              "proof": "none"
             }
           ]
         },
@@ -8322,7 +8330,7 @@
     "**Target lock pick on retail:** our first lock takes the nearest mob inside a small circle around the crosshair, as the client code does (`FUN_142c8b350`). Check it on retail: stand near 2 mobs close together, aim at the farther one, lock."
   ],
   "done": [
-    "**Bug report fix (2026-12-31):** the attribute points of a food now show on the character screen and go away when the food ends. Tests only.",
+    "**Bug report fix (2026-12-31):** the attribute points of a food now show on the character screen and go away when the food ends, and a food's heals stop when its effect ends. Tests only.",
     "**Bug report fixes (2026-12-30):** Oblivion opens at the caster's feet, mob shots that do not aim no longer fly high and fall straight down, a blocking mob staggers when its guard breaks, the journal's reset button resets a quest, the Windsward windmills need an interact, and every new group shows on the client. Tests only.",
     "**Play run fixes (2026-12-29):** Brimstone glyphs with the Azoth staff, the respawn screen after a second death, legendary drops, the horse on stair ramps, voice after a teleport, refused gathers and tunnel teleports without corrections, and new admin tools (time of day, unlock, close ids). Tests only.",
     "**Titles, rewards and fishing (2026-12-28):** a title earned in play now goes to the right player, a reward clear gets an empty reward list back as on retail, a done fishing step keeps its full count in the journal, and choosing a bait no longer opens the bait window again. Tests only.",
@@ -8736,5 +8744,5 @@
   ],
   "clientBuild": "25810808",
   "updated": "2026-12-31",
-  "lastCommit": "2cc08595"
+  "lastCommit": "772f21e7"
 }
