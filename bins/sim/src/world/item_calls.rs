@@ -137,6 +137,28 @@ impl ItemEffects {
             .map(|running| (running.next_ms, running.ends_ms))
     }
 
+    /// Ties the repeats at `now_ms` to the status effects that make them: `held` gives, for a
+    /// `StatusID`, `None` when the effect is not held, else its end (server ms; `None`: no
+    /// end). The repeats of a held effect run to its own end, which its held `EffectDurationMods`
+    /// can move past the consumable's duration; those of an effect that ended before the repeats'
+    /// end stop (a newer food of its category replaced it, a hit ended it). Observed, retail
+    /// `lazarus_capturing_arvaysa`: `FoodRecoveryT52` replaced `FoodRecoveryT5` (1416 s left) at
+    /// 59.315 s, and from 83.494 s to 87.496 s one food heal of 185.395 came every 2 s; retail
+    /// `20261002-184508-050`: `FoodRecoveryT5` eaten at 4968.641 s with 3142.6 s left healed
+    /// 170.062 every 2 s up to 7526.641 s, past its `BaseDuration` 2400 s.
+    fn follow_effects(&mut self, now_ms: u64, held: impl Fn(&str) -> Option<Option<u64>>) {
+        self.running
+            .retain_mut(|running| match held(&running.effect.status_id) {
+                Some(ends_ms) => {
+                    if let Some(ends_ms) = ends_ms {
+                        running.ends_ms = ends_ms;
+                    }
+                    true
+                }
+                None => running.ends_ms <= now_ms,
+            });
+    }
+
     /// The changes due at `now_ms`; the ended effects go. A dead player loses the effects that
     /// a death ends.
     fn due(&mut self, now_ms: u64, dead: bool) -> Vec<VitalsEffect> {
@@ -743,6 +765,11 @@ impl SimWorld {
         let mut query = self.world.query::<(&mut Player, &mut Vitals)>();
         for (mut player, mut vitals) in query.iter_mut(&mut self.world) {
             let player = &mut *player;
+            let held = &player.status_effects;
+            player.item_effects.follow_effects(now_ms, |status_id| {
+                let crc = lowercase_crc32(status_id);
+                held.holds(crc).then(|| held.ends_ms(crc))
+            });
             for effect in player.item_effects.due(now_ms, vitals.is_dead()) {
                 let scale = player
                     .status_effects
@@ -1364,6 +1391,48 @@ mod tests {
         );
     }
 
+    /// Retail `lazarus_capturing_arvaysa` 59.315 s to 87.496 s: a replaced food heals no more
+    /// (one food heal of 185.395 every 2 s after `FoodRecoveryT52` replaced `FoodRecoveryT5`).
+    /// Retail `20261002-184508-050` 4968.641 s to 7526.641 s: a food whose effect lasts longer
+    /// than its `BaseDuration` heals to the effect's end.
+    #[test]
+    fn a_repeat_runs_while_its_status_effect_is_held_and_to_its_end() {
+        const START: u64 = 10_000;
+        const EVERY_MS: u64 = 1_000;
+        /// The effect's end after a duration mod: 2 s past the repeats' own 3 s.
+        const LONGER_END: u64 = START + 5_000;
+        let not_held = |_: &str| None;
+
+        let mut replaced = ItemEffects::default();
+        replaced.start(&regen(true), START);
+        assert_eq!(replaced.due(START, false).len(), 1, "the first tick");
+        replaced.follow_effects(START + EVERY_MS, not_held);
+        assert!(
+            replaced.due(START + EVERY_MS, false).is_empty(),
+            "no heal after its effect ended early"
+        );
+        assert!(replaced.running.is_empty(), "its repeats stopped");
+
+        let mut longer = ItemEffects::default();
+        longer.start(&regen(true), START);
+        longer.follow_effects(START, |_: &str| Some(Some(LONGER_END)));
+        assert_eq!(
+            longer.due(LONGER_END, false).len(),
+            6,
+            "a tick each second from the start to the effect's end"
+        );
+        assert!(longer.running.is_empty(), "it ended with its effect");
+
+        let mut expired = ItemEffects::default();
+        expired.start(&regen(true), START);
+        expired.follow_effects(START + 3_000, not_held);
+        assert_eq!(
+            expired.due(START + 3_000, false).len(),
+            4,
+            "an effect that ended at the repeats' end keeps its last tick"
+        );
+    }
+
     mod in_world {
         use std::sync::Arc;
 
@@ -1531,6 +1600,8 @@ mod tests {
             /// The food's potency while the regen runs: 1 + `PassiveFoodRegen=2`.
             const WITH_REGEN: f64 = 3.0;
             const REGEN_POTENCY: f64 = 1.0;
+            /// The food's own potency (none: plain).
+            const FOOD_POTENCY: f64 = 1.0;
             let status_effects = StatusEffectRules::build(StatusEffectSource {
                 effects: vec![
                     EffectSourceRow {
@@ -1569,12 +1640,19 @@ mod tests {
                 vitals.health.take(HURT);
                 vitals.health.max()
             };
-            world
-                .world
-                .get_mut::<Player>(entity)
-                .expect("player")
-                .item_effects
-                .start(&food, NOW);
+            let rules = Arc::clone(&world.content);
+            {
+                // A used food holds its effect, and its heals run while it is held.
+                let mut player = world.world.get_mut::<Player>(entity).expect("player");
+                player.item_effects.start(&food, NOW);
+                assert!(player.status_effects.add_by_id(
+                    &rules.status_effects,
+                    FOOD,
+                    FOOD_POTENCY,
+                    1,
+                    NOW
+                ));
+            }
             let health = |world: &SimWorld| {
                 world
                     .world
@@ -1586,7 +1664,6 @@ mod tests {
             let before = health(&world);
             world.tick_item_effects(NOW);
             let alone = health(&world) - before;
-            let rules = Arc::clone(&world.content);
             assert!(
                 world
                     .world
