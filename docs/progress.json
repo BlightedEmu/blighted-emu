@@ -5521,8 +5521,8 @@
               "proof": "bots"
             },
             {
-              "check": "Attribute food shows on the character screen (2026-12-31, tests): the client's attribute state carries the points the held effects add, only the attributes above 0, and sends them again when a food comes or goes, as the retail bytes show. The bonus drops the fraction, as retail (a potency of 38.9375 gave 38). Live check by the owner still open.",
-              "proof": "tests"
+              "check": "Attribute food shows on the character screen (2026-12-31 tests, 2027-01-01 live): the client's attribute state carries the points the held effects add, only the attributes above 0, and sends them again when a food comes or goes, as the retail bytes show. The bonus drops the fraction, as retail (a potency of 38.9375 gave 38). Live: a Strength food and a Dexterity food each showed their bonus on the attributes screen.",
+              "proof": "live"
             }
           ]
         },
@@ -8743,6 +8743,6 @@
     "Territory standing bonus caps and offers (2026-12-15, tests): the 14-point cap per bonus is gone (each bonus takes up to its `MaxLevel`, the pool up to 300), and the server refuses a bonus that the row of the next standing level does not offer."
   ],
   "clientBuild": "25810808",
-  "updated": "2026-12-31",
+  "updated": "2027-01-01",
   "lastCommit": "772f21e7"
 }
