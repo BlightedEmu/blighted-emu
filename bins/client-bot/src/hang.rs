@@ -1,13 +1,20 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! A body that hangs: it falls, swims, runs or is over the floor at one place and cannot leave
-//! it. The bot stops there, for such a body can slow the whole layer down (live 2026-12-24
-//! 08:05:12 UTC: two bodies that ran against a ruin of the tutorial took 7 and 9 ms a record, 47
-//! and 63 ms after 85 s, then the gateway went silent).
+//! it. The bot first tries to get free ([`Recovery`]: it backs off, asks for the unstuck, then
+//! takes another way), and stops there only when those fail too, for such a body can slow the
+//! whole layer down (live 2026-12-24 08:05:12 UTC: two bodies that ran against a ruin of the
+//! tutorial took 7 and 9 ms a record, 47 and 63 ms after 85 s, then the gateway went silent). One
+//! stuck place must not end a run of hours. The watch counts only while the server talks to the
+//! bot and the bot looks often: an own state that no message renews is old news (live
+//! 2026-12-31 18:55:05 UTC: the server ran the body on at 6.3 m/s up to its last input record,
+//! the gateway dropped the bot 2 s later for unacked frames, and the bot took its last state for
+//! a run at one place for 10 s).
 
 use nw_messages::InputPosition;
 use nw_rep_client::own_state::KeptState;
 
 use crate::body_state::{self, FALL, IDLE, JUMP, LAND, RUN, SWIM, WALK};
+use crate::detour::DETOUR_FREE_M;
 
 /// From this height of the feet over the floor (`distGround`, a byte over 10 m) a body in any
 /// state hangs: 0.25 m, more than a rest on uneven ground (our choice).
@@ -27,6 +34,38 @@ pub(crate) const HOP_HANG_MS: u64 = 30_000;
 /// frame of the walk state between the landing and the next run).
 const HOP_WALK_MS: u64 = 500;
 const MS_PER_S: u64 = 1_000;
+/// How long the bot may hear no message, or look at its body no more, before the watch counts
+/// none of it, ms (our choice: the gateway pings each client every second, and the bot looks
+/// every frame).
+const QUIET_MS: u64 = 1_000;
+/// How far from the place of its last try a hang counts as a new one, m: as far as the detours
+/// must bring the bot ([`DETOUR_FREE_M`]).
+const RECOVERED_M: f32 = DETOUR_FREE_M;
+
+/// What a bot whose body hangs tries before it stops, in this order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Recovery {
+    /// It turns round and walks back for one detour.
+    BackOff,
+    /// It asks for the retail unstuck.
+    Unstuck,
+    /// It closes the place on its way and asks for a way round it.
+    NewWay,
+}
+
+/// The tries, in order ([`Recovery`]).
+pub const RECOVERIES: [Recovery; 3] = [Recovery::BackOff, Recovery::Unstuck, Recovery::NewWay];
+
+impl Recovery {
+    /// Its name in the try lines.
+    const fn name(self) -> &'static str {
+        match self {
+            Self::BackOff => "back off",
+            Self::Unstuck => "unstuck",
+            Self::NewWay => "new way",
+        }
+    }
+}
 
 /// Since when the body is at one place, and why the bot stopped.
 #[derive(Debug, Default)]
@@ -37,17 +76,34 @@ pub struct Hang {
     hops: Stay,
     /// Since when the body walks, ms.
     walks_ms: Option<u64>,
+    /// How many messages the bot had, and since when, ms.
+    heard: Option<(u64, u64)>,
+    /// When the bot last looked, ms.
+    looked_ms: Option<u64>,
+    /// Where the body hung when the bot last tried to get free, and how many tries it made there.
+    tried: Option<(InputPosition, usize)>,
+    /// The try the bot is to make now.
+    due: Option<Recovery>,
+    /// One line per try.
+    tries: Vec<String>,
     why: Option<String>,
 }
 
 impl Hang {
-    /// Looks at the own state `state`: why the bot stops, once it hangs.
-    pub fn look(&mut self, state: Option<&KeptState>, now_ms: u64) -> Option<&str> {
+    /// Looks at the own state `state`, after `messages` messages of the server in all: why the
+    /// bot stops, once it hangs and its tries ([`Self::take_due`]) failed.
+    pub fn look(&mut self, state: Option<&KeptState>, messages: u64, now_ms: u64) -> Option<&str> {
+        let quiet = self.quiet(messages, now_ms);
         let Some((state, place)) = state.and_then(|state| Some((state, state.place?))) else {
             self.held.end();
             self.hops.end();
             return self.why();
         };
+        if quiet {
+            self.held.end();
+            self.hops.end();
+            return self.why();
+        }
         let held_ms = if is_held(state) {
             self.held.at(place, room_of(state), now_ms)
         } else {
@@ -65,18 +121,59 @@ impl Hang {
         } else {
             return self.why();
         };
+        let line = format!(
+            "{does} in body state {:?} at ({:.2}, {:.2}, {:.2}), ground distance {:?}, for {} s",
+            body_state::of(state),
+            place.x,
+            place.y,
+            place.z(),
+            state.ground_distance,
+            limit_ms / MS_PER_S
+        );
+        let (at, made) = self
+            .tried
+            .filter(|(at, _)| stays(*at, place, RECOVERED_M))
+            .unwrap_or((place, 0));
+        if let Some(recovery) = RECOVERIES.get(made) {
+            self.tried = Some((at, made + 1));
+            self.due = Some(*recovery);
+            self.tries
+                .push(format!("try {} {}: {line}", made + 1, recovery.name()));
+            self.held.end();
+            self.hops.end();
+            return None;
+        }
         if self.why.is_none() {
-            self.why = Some(format!(
-                "{does} in body state {:?} at ({:.2}, {:.2}, {:.2}), ground distance {:?}, for {} s",
-                body_state::of(state),
-                place.x,
-                place.y,
-                place.z(),
-                state.ground_distance,
-                limit_ms / MS_PER_S
-            ));
+            self.why = Some(line);
         }
         self.why()
+    }
+
+    /// The try the bot is to make now, once.
+    pub fn take_due(&mut self) -> Option<Recovery> {
+        self.due.take()
+    }
+
+    /// One line per try the bot made to get free.
+    pub fn tries(&self) -> &[String] {
+        &self.tries
+    }
+
+    /// Whether the bot heard no new message of the server, or did not look, for [`QUIET_MS`]
+    /// before `now_ms`, with `messages` messages in all.
+    fn quiet(&mut self, messages: u64, now_ms: u64) -> bool {
+        let gap_ms = self
+            .looked_ms
+            .replace(now_ms)
+            .map_or(0, |looked_ms| now_ms.saturating_sub(looked_ms));
+        let heard_ms = match self.heard {
+            Some((count, since_ms)) if count == messages => now_ms.saturating_sub(since_ms),
+            _ => {
+                self.heard = Some((messages, now_ms));
+                0
+            }
+        };
+        gap_ms > QUIET_MS || heard_ms > QUIET_MS
     }
 
     /// Why the bot stopped, once it did.
@@ -167,28 +264,56 @@ mod tests {
         }
     }
 
+    /// The bot looks at `hang` every frame from `from_ms` to `to_ms`, with one new message a
+    /// frame, at the body `at` gives for the time: when it first stops, and the tries it makes.
+    fn watch(
+        hang: &mut Hang,
+        at: impl Fn(u64) -> KeptState,
+        from_ms: u64,
+        to_ms: u64,
+    ) -> (Option<u64>, Vec<(u64, Recovery)>) {
+        let mut tries = Vec::new();
+        for now_ms in (from_ms..=to_ms).step_by(usize::try_from(FRAME_MS).expect("small")) {
+            let stops = hang
+                .look(Some(&at(now_ms)), now_ms / FRAME_MS, now_ms)
+                .is_some();
+            tries.extend(hang.take_due().map(|recovery| (now_ms, recovery)));
+            if stops {
+                return (Some(now_ms), tries);
+            }
+        }
+        (None, tries)
+    }
+
     /// When a body that goes through `round`, each state for its time, again and again at one
     /// place first stops the bot, within `for_ms`.
     fn stops_after(round: &[(u64, u64)], for_ms: u64) -> Option<u64> {
-        let mut hang = Hang::default();
-        let states = round.iter().cycle().flat_map(|(state, time_ms)| {
-            let frames = usize::try_from(time_ms / FRAME_MS).expect("small");
-            std::iter::repeat_n(*state, frames)
-        });
-        (0..=for_ms)
-            .step_by(usize::try_from(FRAME_MS).expect("small"))
-            .zip(states)
-            .find(|(now_ms, state)| hang.look(Some(&body(*state, 0, 1.0)), *now_ms).is_some())
-            .map(|(now_ms, _)| now_ms)
+        let states: Vec<u64> = round
+            .iter()
+            .flat_map(|(state, time_ms)| {
+                let frames = usize::try_from(time_ms / FRAME_MS).expect("small");
+                std::iter::repeat_n(*state, frames)
+            })
+            .collect();
+        let state_at = |now_ms: u64| {
+            let frame = usize::try_from(now_ms / FRAME_MS).expect("small");
+            body(states[frame % states.len()], 0, 1.0)
+        };
+        watch(&mut Hang::default(), state_at, 0, for_ms).0
+    }
+
+    /// When a bot whose watch sees a hang after `limit_ms` at one place stops: after a try per
+    /// [`RECOVERIES`], each with a new watch from the frame after it.
+    fn stop_after_tries(limit_ms: u64) -> u64 {
+        let tries = u64::try_from(RECOVERIES.len()).expect("small");
+        tries * (limit_ms + 2 * FRAME_MS) + limit_ms + FRAME_MS
     }
 
     #[test]
-    fn a_body_that_hops_at_one_place_stops_after_its_detours() {
+    fn a_body_that_hops_at_one_place_stops_after_its_detours_and_its_tries() {
         let hop = [(RUN, 1_000), (JUMP, 500), (LAND, 150), (WALK, 50)];
-        assert_eq!(
-            stops_after(&hop, 2 * HOP_HANG_MS),
-            Some(HOP_HANG_MS + FRAME_MS)
-        );
+        let limit_ms = stop_after_tries(HOP_HANG_MS);
+        assert_eq!(stops_after(&hop, 2 * limit_ms), Some(limit_ms));
     }
 
     #[test]
@@ -200,23 +325,67 @@ mod tests {
     }
 
     #[test]
-    fn a_body_held_at_one_place_hangs() {
+    fn a_body_held_at_one_place_backs_off_asks_unstuck_takes_another_way_and_then_stops() {
         for (state, height) in [(SWIM, 0), (FALL, 0), (RUN, 0), (SWING, HANG_DISTANCE)] {
             let mut hang = Hang::default();
-            let mut look = |x, now_ms| hang.look(Some(&body(state, height, x)), now_ms).is_some();
-            assert!(!look(1.0, 0));
-            assert!(!look(1.1, HANG_MS));
-            assert!(look(1.1, HANG_MS + 1));
+            let limit_ms = stop_after_tries(HANG_MS);
+            let (stops, tries) = watch(&mut hang, |_| body(state, height, 1.0), 0, 2 * limit_ms);
+            assert_eq!(stops, Some(limit_ms));
+            let made: Vec<Recovery> = tries.iter().map(|(_, recovery)| *recovery).collect();
+            assert_eq!(made, RECOVERIES);
+            assert_eq!(
+                tries[0].0,
+                HANG_MS + FRAME_MS,
+                "the first try at the old stop"
+            );
+            assert_eq!(hang.tries().len(), RECOVERIES.len());
+            assert!(hang.tries()[0].starts_with("try 1 back off: hangs in body state"));
         }
     }
 
     #[test]
+    fn a_hang_far_from_the_last_try_starts_the_tries_again() {
+        let mut hang = Hang::default();
+        let first_ms = HANG_MS + FRAME_MS;
+        let (_, tries) = watch(&mut hang, |_| body(RUN, 0, 1.0), 0, first_ms);
+        assert_eq!(tries, [(first_ms, Recovery::BackOff)]);
+        let away = |_| body(RUN, 0, 1.0 + RECOVERED_M + 1.0);
+        let from_ms = first_ms + FRAME_MS;
+        let (stops, tries) = watch(&mut hang, away, from_ms, from_ms + HANG_MS + FRAME_MS);
+        assert_eq!(stops, None);
+        assert_eq!(tries, [(from_ms + HANG_MS + FRAME_MS, Recovery::BackOff)]);
+    }
+
+    #[test]
+    fn a_body_that_no_message_renews_or_that_the_bot_did_not_look_at_does_not_hang() {
+        let mut hang = Hang::default();
+        let state = body(RUN, 0, 1.0);
+        let mut stops_or_tries = |messages, now_ms| {
+            let stops = hang.look(Some(&state), messages, now_ms).is_some();
+            stops || hang.take_due().is_some()
+        };
+        for now_ms in (0..=4 * HANG_MS).step_by(usize::try_from(FRAME_MS).expect("small")) {
+            assert!(!stops_or_tries(1, now_ms), "no message after the first");
+        }
+        let mut hang = Hang::default();
+        let mut look = |now_ms| {
+            let stops = hang.look(Some(&state), now_ms, now_ms).is_some();
+            stops || hang.take_due().is_some()
+        };
+        assert!(!look(0));
+        assert!(!look(HANG_MS + 1), "the bot did not look between");
+    }
+
+    #[test]
     fn a_body_that_slides_along_a_wall_hangs() {
-        let slides = |state, room_m| {
+        let slides = |state, room_m: f32| {
             let mut hang = Hang::default();
-            hang.look(Some(&body(state, 0, 1.0)), 0);
-            hang.look(Some(&body(state, 0, 1.0 + room_m)), HANG_MS / 2);
-            hang.look(Some(&body(state, 0, 1.0)), HANG_MS + 1).is_some()
+            let to_and_fro = |now_ms: u64| {
+                let out = (now_ms / (HANG_MS / 2)) % 2 == 1;
+                body(state, 0, if out { 1.0 + room_m } else { 1.0 })
+            };
+            let (_, tries) = watch(&mut hang, to_and_fro, 0, HANG_MS + FRAME_MS);
+            !tries.is_empty()
         };
         assert!(slides(RUN, RUN_ROOM_M - 0.1));
         assert!(!slides(RUN, RUN_ROOM_M + 0.1));
@@ -226,20 +395,16 @@ mod tests {
     #[test]
     fn a_body_at_rest_on_the_edge_of_a_step_does_not_hang() {
         let mut hang = Hang::default();
-        let mut look = |now_ms| {
-            hang.look(Some(&body(IDLE, HANG_DISTANCE + 1, 1.0)), now_ms)
-                .is_some()
-        };
-        assert!(!look(0));
-        assert!(!look(HANG_MS * 2));
+        let rest = |_| body(IDLE, HANG_DISTANCE + 1, 1.0);
+        assert_eq!(watch(&mut hang, rest, 0, 2 * HANG_MS), (None, Vec::new()));
     }
 
     #[test]
     fn the_stop_line_names_the_ground_distance() {
         let mut hang = Hang::default();
-        let state = body(SWING, HANG_DISTANCE, 1.0);
-        hang.look(Some(&state), 0);
-        let why = hang.look(Some(&state), HANG_MS + 1).expect("it hangs");
+        let limit_ms = stop_after_tries(HANG_MS);
+        watch(&mut hang, |_| body(SWING, HANG_DISTANCE, 1.0), 0, limit_ms);
+        let why = hang.why().expect("it hangs");
         assert!(
             why.contains(&format!("ground distance Some({HANG_DISTANCE})")),
             "{why}"
@@ -249,10 +414,12 @@ mod tests {
     #[test]
     fn a_body_that_moves_or_stands_does_not_hang() {
         let mut hang = Hang::default();
-        let mut look = |state, x, now_ms| hang.look(Some(&body(state, 0, x)), now_ms).is_some();
-        assert!(!look(SWIM, 1.0, 0));
-        assert!(!look(SWIM, 2.0, HANG_MS + 1));
-        assert!(!look(SWING, 2.0, HANG_MS * 2));
-        assert!(!look(SWIM, 2.0, HANG_MS * 3));
+        // A metre a second.
+        let moves = |now_ms: u64| {
+            let state = if now_ms < HANG_MS { SWIM } else { SWING };
+            let metres = u16::try_from(now_ms / MS_PER_S).expect("small");
+            body(state, 0, 1.0 + f32::from(metres))
+        };
+        assert_eq!(watch(&mut hang, moves, 0, 3 * HANG_MS), (None, Vec::new()));
     }
 }

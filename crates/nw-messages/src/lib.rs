@@ -232,8 +232,9 @@ pub use gde::{
     GdeMetadataReplicatedState, PLAYER_SLICE_ASSET,
 };
 pub use gear::{
-    EquippedItem, GearExtras, GearItem, Hands, ItemLook, OpenContainer, PlayerGear,
-    STARTER_BAG_SLOTS, ShownItem, is_mount_attachment_slot, is_visible_slot, loadout_swaps_sent,
+    EquippedItem, GearExtras, GearItem, Hands, ItemLook, MAX_CONTAINER_SLOTS, OpenContainer,
+    PlayerGear, STARTER_BAG_SLOTS, ShownItem, is_mount_attachment_slot, is_visible_slot,
+    loadout_swaps_sent,
 };
 pub use gm_client::GmClientMsg;
 pub use guild_lookup::{GuildsRequest, OtherGuildData, SiegeWindow, UnorderedGuildsMsg};

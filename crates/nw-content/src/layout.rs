@@ -1161,6 +1161,7 @@ pub const STEPS: [StepSpec; 55] = [
             StepFile::Level(ROADS),
             StepFile::Level(LEVEL_DOORS),
             StepFile::Build(EFFECT_AREAS),
+            StepFile::Build(DUNGEON_GATES),
         ],
         needs_game_dir: false,
         needs_server_pak: false,

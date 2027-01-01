@@ -253,11 +253,27 @@ pub fn work_at(
     if let Some(at) = foe {
         return QuestNext::Fight { at };
     }
-    let left = world.whole_object_of(here, (place, EVENT_AREA_M), |asset, _| {
-        guide.event_objects.get(&hex(asset)).map(String::as_str)
-    });
-    left.and_then(|(at, gatherable)| errands.gather_at(scene, gatherable, at).ok())
-        .unwrap_or(QuestNext::Stand)
+    gather_event_object(guide, errands, scene, (place, EVENT_AREA_M)).unwrap_or(QuestNext::Stand)
+}
+
+/// The gather of the whole object in view within `within_m` of `centre`, the nearest to the bot,
+/// that a fight of a level script spawns ([`QuestGuide::event_objects`]): the core a breach
+/// leaves, the fires of the Heartforge trial (retail `99a_msq_15_ritual-The-Ritual`: four
+/// gathers at 137014 to 151797 ms light them before the first hit on its guardian at 154 s);
+/// `None` when none is in view or the bot cannot gather it.
+pub fn gather_event_object(
+    guide: &QuestGuide,
+    errands: &mut Errands,
+    scene: &Scene<'_>,
+    (centre, within_m): ([f32; 2], f32),
+) -> Option<QuestNext> {
+    let (at, gatherable) =
+        scene
+            .world
+            .whole_object_of(scene.here, (centre, within_m), |asset, _| {
+                guide.event_objects.get(&hex(asset)).map(String::as_str)
+            })?;
+    errands.gather_at(scene, gatherable, at).ok()
 }
 
 #[cfg(test)]
@@ -265,7 +281,13 @@ mod tests {
     use std::collections::BTreeMap;
     use std::sync::Arc;
 
+    use nw_formats::quest_guide::GuideGatherable;
+    use nw_messages::{DEPLETED_GATHERABLE, HEALTHY_GATHERABLE, RAW_ID_LEN};
+
     use super::*;
+    use crate::errand::USE_REACH_M;
+    use crate::matches::MatchView;
+    use crate::run_map::RunMap;
 
     const BREACH: u16 = 8001;
     const REWARD: &str = "Darkness_Minor_DT1_T1";
@@ -331,6 +353,47 @@ mod tests {
         let place = |reward: &str| place_of_reward(&guide(), &world, [0.0, 0.0], reward);
         assert_eq!(place(&REWARD.to_lowercase()), Some(PLACE));
         assert_eq!(place("Another_Reward"), None);
+    }
+
+    #[test]
+    fn a_whole_object_of_a_fight_near_its_place_is_gathered() {
+        const FIRE: &str = "Heartforge_Encounter_Battery";
+        const ASSET: [u8; RAW_ID_LEN] = [7; RAW_ID_LEN];
+        const FIGHT: [f32; 2] = [0.0, 0.0];
+        const NEAR: [f32; 2] = [8.0, 0.0];
+        const FAR: [f32; 2] = [KILL_AREA_M + 1.0, 0.0];
+        let guide = QuestGuide {
+            gatherables: vec![GuideGatherable {
+                id: FIRE.to_owned(),
+                ..GuideGatherable::default()
+            }],
+            event_objects: BTreeMap::from([(hex(&ASSET), FIRE.to_owned())]),
+            ..QuestGuide::default()
+        };
+        let mut errands = Errands::new(Arc::new(guide.clone()), 1);
+        let mut gather = |objects: &[([u8; RAW_ID_LEN], Option<u8>, [f32; 2])]| {
+            let world = World::in_made_run(RunMap::default(), MatchView::default(), objects);
+            let scene = Scene {
+                world: &world,
+                here: FIGHT,
+                now_ms: 0,
+                near: &[],
+            };
+            gather_event_object(&guide, &mut errands, &scene, (FIGHT, KILL_AREA_M))
+        };
+        let lit = (ASSET, Some(DEPLETED_GATHERABLE), [1.0, 0.0]);
+        let to_fire = gather(&[lit, (ASSET, Some(HEALTHY_GATHERABLE), NEAR)]);
+        assert!(
+            matches!(to_fire, Some(QuestNext::Walk { to, arrive_m })
+                if to.place == NEAR && arrive_m == USE_REACH_M),
+            "{to_fire:?}"
+        );
+        assert_eq!(gather(&[lit]), None, "a lit fire is no goal");
+        assert_eq!(
+            gather(&[(ASSET, Some(HEALTHY_GATHERABLE), FAR)]),
+            None,
+            "a fire of another fight"
+        );
     }
 
     #[test]

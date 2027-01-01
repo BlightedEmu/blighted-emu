@@ -782,6 +782,7 @@ pub(crate) mod tests {
             PATH.to_owned(),
             vec![TimelineLayer {
                 id: LAYER,
+                name: String::new(),
                 clips: vec![
                     clip(CLIP_S, CLIP_S, ClipAction::Trigger { to_children: false }),
                     clip(0.0, LAP_S, ClipAction::Other),

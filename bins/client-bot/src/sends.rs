@@ -24,7 +24,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::time::Instant;
 
-use nw_capture::{ConnectionId, connection_messages};
+use nw_capture::{CLIENT_TO_SERVER, ConnectionId, connection_messages_sent};
 use nw_messages::appearance::{self, PlayerLook};
 use nw_messages::arena::{ArenaClientMsg, REQUEST_REMOTE_INTERACT_TYPE_INDEX};
 use nw_messages::client_input::Bit8;
@@ -2656,7 +2656,8 @@ fn prepare_of(
         let (client, retail_entity) = match connections.entry(id) {
             Entry::Occupied(known) => known.into_mut(),
             Entry::Vacant(new) => {
-                let messages = connection_messages(&bytes, id)
+                // the client's sends alone: the server's messages are most of a connection
+                let messages = connection_messages_sent(&bytes, id, CLIENT_TO_SERVER)
                     .map_err(|error| format!("{ledger}: {error}"))?
                     .messages;
                 let entity = own_entity(&messages).map_err(|error| format!("{ledger}: {error}"))?;

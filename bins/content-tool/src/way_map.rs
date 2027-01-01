@@ -9,26 +9,32 @@
 //! wall in it, and a door that a player passes by its use joins its two sides ([`WayDoor`]): the
 //! bot opens both as a player does. A jump pad joins its place to its landings ([`pads_of`]), and
 //! a narrow opening joins two floors that no straight step joins ([`gaps_of`]).
+//!
+//! The gates of a level script are slices that a spawner places later ([`DeferredSlice`]), out
+//! of the level as it loads. The floors that a gate's slice gives once the gate is open, as a
+//! light bridge, are in the map as floors that the gate holds ([`HeldFloors`], [`hold_gates`]):
+//! the bot opens the gate before it walks on them.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use nw_content::container::write_file;
+use nw_content::dungeon_gates::DungeonGates;
 use nw_content::layout::{
     ContentLayout, LEVEL_DOORS_LEVELS, OPEN_WORLD_LEVEL, ROADS, WATER, WAY_MAP,
 };
 use nw_content::level_doors::LevelDoors;
 use nw_formats::rigid::Vec3;
 use nw_formats::way_map::{
-    AUTO_STEP_UP_M, CHUNK_SIDE, DoorName, Floor, GroundKind, MAX_FLOORS, STEPS, WayDoor, WayMap,
-    cells_of,
+    AUTO_STEP_UP_M, CHUNK_SIDE, Cell, DoorName, Floor, FloorRef, GroundKind, HeldFloors,
+    MAX_FLOORS, STEPS, WayDoor, WayMap, cells_of,
 };
 use nw_world::WorldFile;
 use nw_world::capitals::capital_id;
 use nw_world::collision::{
-    Affine, Geometry, LevelCollision, QueryFilter, SliceState, shape_contains,
+    Affine, Body, DeferredSlice, Geometry, LevelCollision, QueryFilter, SliceState, shape_contains,
 };
 use nw_world::collision_index::{
     CollisionIndex, FLOOR_SEARCH_ABOVE_M, MAX_WALKABLE_SLOPE_DEG, shape_bounds,
@@ -87,6 +93,10 @@ const CLIMB_SAMPLE_M: f32 = 0.25;
 const ROAD_SHARE: f32 = 0.5;
 /// The most threads the build uses.
 const MAX_WORKERS: usize = 8;
+/// Two places beside a gate that a walk on the map joins this near the gate's ground are one
+/// place, m (our choice: more than a room; the Amrine light bridge joins two ledges that no walk
+/// joins at all).
+const BRIDGE_AROUND_M: f32 = 30.0;
 
 /// What one way map holds.
 #[derive(Debug)]
@@ -109,6 +119,10 @@ pub struct WayMapReport {
     pub climbs: usize,
     /// The narrow openings.
     pub gaps: usize,
+    /// The gates that hold floors.
+    pub gates: usize,
+    /// The floors they hold.
+    pub held: usize,
     /// The doors.
     pub doors: usize,
     /// The jump pads.
@@ -137,30 +151,42 @@ pub(crate) trait Land {
 /// The land of a level from the client's level data.
 pub(crate) struct LevelLand {
     /// The terrain and the sea; a level made of tiles has none.
-    world: Option<WorldFile>,
+    world: Option<Arc<WorldFile>>,
     solids: Arc<CollisionIndex>,
-    water: Option<WaterMap>,
-    roads: Option<RoadMap>,
+    water: Option<Arc<WaterMap>>,
+    roads: Option<Arc<RoadMap>>,
 }
 
 impl LevelLand {
-    /// The land of `level` of `layout`, whose world file is `world`; a level with no water or road
-    /// file has none of it but the sea.
-    fn load(layout: &ContentLayout, level: &str, world: WorldFile) -> Result<Self, ToolError> {
+    /// The land of `level` of `layout`, whose world file is `world` and whose collision is
+    /// `collision`; a level with no water or road file has none of it but the sea.
+    fn load(
+        layout: &ContentLayout,
+        level: &str,
+        world: WorldFile,
+        collision: LevelCollision,
+    ) -> Result<Self, ToolError> {
         let has = |file| layout.level_file(file, level).is_file();
         let water = has(WATER)
             .then(|| WaterMap::load(layout, level))
-            .transpose()?;
+            .transpose()?
+            .map(Arc::new);
         let roads = has(ROADS)
             .then(|| RoadMap::load(layout, level))
-            .transpose()?;
-        let solids = standing_solids(LevelCollision::load(layout, level)?, &world);
+            .transpose()?
+            .map(Arc::new);
+        let solids = standing_solids(collision, &world);
         Ok(Self {
-            world: Some(world),
+            world: Some(Arc::new(world)),
             solids: Arc::new(CollisionIndex::new(solids)),
             water,
             roads,
         })
+    }
+
+    /// The solids `bodies` of this level's shapes alone, as a land.
+    fn of_bodies(&self, bodies: Vec<Body>) -> Self {
+        Self::of_solids(Arc::new(self.solids.with_bodies(bodies)))
     }
 
     /// A land of the solids `solids` alone.
@@ -362,8 +388,20 @@ pub fn write_way_map(layout: &ContentLayout, level: &str) -> Result<WayMapReport
         INSTANCE_CELL_M
     };
     let doors = doors_of(layout, level, &world)?;
-    let land = LevelLand::load(layout, level, world)?;
-    let map = way_map(&land, &regions, region_m, cell_m).with_doors(doors);
+    let collision = LevelCollision::load(layout, level)?;
+    let gate_bodies = gate_bodies(&DungeonGates::load(layout)?, level, &collision);
+    let land = LevelLand::load(layout, level, world, collision)?;
+    let gates: Vec<GateSolids<LevelLand>> = gate_bodies
+        .into_iter()
+        .map(|gate| GateSolids {
+            gate: gate.gate,
+            area: gate.area,
+            open: land.of_bodies(gate.open),
+            shut: land.of_bodies(gate.shut),
+        })
+        .collect();
+    let map = way_map(&land, &regions, region_m, cell_m);
+    let map = hold_gates(&land, map, &gates).with_doors(doors);
     let gaps = gaps_of(&land, &map);
     let map = map.with_gaps(gaps);
     let areas = EffectAreas::load(layout).map_err(EffectAreasBuildError::from)?;
@@ -373,6 +411,393 @@ pub fn write_way_map(layout: &ContentLayout, level: &str) -> Result<WayMapReport
     let bytes = map.to_bytes()?;
     write_file(&path, &bytes)?;
     Ok(report(path, bytes.len(), &map))
+}
+
+/// The solids of a gate of the level script while it is open and while it is shut, with the
+/// ground under the open ones.
+pub(crate) struct GateSolids<G> {
+    /// The level-script entity that spawns the gate.
+    pub(crate) gate: String,
+    /// The lowest and the highest corner of the ground under the open solids, east and north, m.
+    pub(crate) area: [[f32; 2]; 2],
+    /// The solids of the open gate: its bodies, or a land of them alone.
+    pub(crate) open: G,
+    /// The solids of the shut gate, the same way.
+    pub(crate) shut: G,
+}
+
+/// The gates of `level` in `gates` whose slice `collision` holds, each with the ground under the
+/// solids it has while open, and those solids and the ones it has while shut. An open gate is
+/// depleted (gatherable state 8) and a shut one healthy, as it spawns (Observed, level-collision
+/// note 5.2: the retail players stood on the Amrine light bridge only while it was depleted; its
+/// blocker is in its `Healthy` entity and its floor in none).
+fn gate_bodies(
+    gates: &DungeonGates,
+    level: &str,
+    collision: &LevelCollision,
+) -> Vec<GateSolids<Vec<Body>>> {
+    gates
+        .levels
+        .iter()
+        .filter(|script| script.level == level)
+        .flat_map(|script| &script.gates)
+        .filter_map(|gate| {
+            let slice: &DeferredSlice = collision.gate_slice(gate.asset, gate.position)?;
+            let [open, shut] = [SliceState::Depleted, SliceState::Healthy]
+                .map(|state| slice.bodies_in(state).copied().collect::<Vec<Body>>());
+            let bounds = open.iter().map(|body| {
+                shape_bounds(&collision.geometries[body.geometry as usize], &body.place)
+            });
+            let area = bounds.fold(
+                [[f32::INFINITY; 2], [f32::NEG_INFINITY; 2]],
+                |[low, high], bounds| {
+                    let (min, max) = (bounds.min(), bounds.max());
+                    [
+                        [low[0].min(min[0]), low[1].min(min[1])],
+                        [high[0].max(max[0]), high[1].max(max[1])],
+                    ]
+                },
+            );
+            (!open.is_empty()).then(|| GateSolids {
+                gate: gate.name.clone(),
+                area,
+                open,
+                shut,
+            })
+        })
+        .collect()
+}
+
+/// A land with the solids of an open gate in it.
+struct WithGate<'a, L, G> {
+    land: &'a L,
+    gate: &'a G,
+}
+
+impl<L: Land, G: Land> Land for WithGate<'_, L, G> {
+    fn floor_at(&self, x: f32, y: f32, z: f32) -> Option<f32> {
+        match [self.land.floor_at(x, y, z), self.gate.floor_at(x, y, z)] {
+            [Some(land), Some(gate)] => Some(land.max(gate)),
+            [one, other] => one.or(other),
+        }
+    }
+
+    fn walled(&self, from: Vec3, to: Vec3) -> bool {
+        self.land.walled(from, to) || self.gate.walled(from, to)
+    }
+
+    fn solid_between(&self, from: Vec3, to: Vec3) -> bool {
+        self.land.solid_between(from, to) || self.gate.solid_between(from, to)
+    }
+
+    fn inside_solid(&self, at: Vec3) -> bool {
+        self.land.inside_solid(at) || self.gate.inside_solid(at)
+    }
+
+    fn water_at(&self, feet: Vec3) -> Option<f32> {
+        self.land.water_at(feet)
+    }
+
+    fn road_share(&self, x: f32, y: f32) -> f32 {
+        self.land.road_share(x, y)
+    }
+}
+
+/// The cells of `map` whose middles lie in `area` (the lowest and the highest corner, east and
+/// north, m), and `around` more cells to each side.
+fn cells_in(map: &WayMap, area: [[f32; 2]; 2], around: i32) -> impl Iterator<Item = Cell> {
+    let [low, high] = area.map(|corner| map.cell_at(corner));
+    (low[0] - around..=high[0] + around)
+        .flat_map(move |column| (low[1] - around..=high[1] + around).map(move |row| [column, row]))
+}
+
+/// The chunk of `cell`; `None` for a cell outside every map.
+fn chunk_key(cell: Cell) -> Option<[u16; 2]> {
+    let side = u16::try_from(CHUNK_SIDE).ok()?;
+    Some([
+        u16::try_from(cell[0]).ok()? / side,
+        u16::try_from(cell[1]).ok()? / side,
+    ])
+}
+
+/// A floor that a gate's open land adds to a cell: the floor, the gate by its index, and whether
+/// the shut gate's land lacks it.
+#[derive(Debug, Clone, Copy)]
+struct AddedFloor {
+    floor: Floor,
+    gate: usize,
+    open_only: bool,
+}
+
+/// `map` of `land` with the floors that the open gates of `gates` add, held by their gate: the
+/// floors of the open gate's land with no floor of `map` in their cell at their height. A gate
+/// counts only when its open land adds a floor that its shut land lacks and from which a player
+/// walks onto floors of `map` in two places that `map` does not join near it: the deck of a light
+/// bridge, over the bases at its ends that stand in every state, joins the two sides of a gorge.
+/// The top of a wall that stands while its gate is open is no bridge: it joins nothing, or it
+/// closes a walk of `map` (the fog walls of a boss arena: `collision_cube_2x2x10_gatherable`
+/// boxes, one body each, in `Depleted`). The floors in and around the ground of a gate that
+/// counts step and climb as they do in its open land.
+pub(crate) fn hold_gates<L: Land + Sync, G: Land + Sync>(
+    land: &L,
+    map: WayMap,
+    gates: &[GateSolids<G>],
+) -> WayMap {
+    let mut added = added_floors(land, &map, gates);
+    let tried = with_added(land, &map, gates, &added);
+    let walked: BTreeSet<usize> = (0..gates.len())
+        .filter(|gate| {
+            let area = gates[*gate].area;
+            joins_apart(&map, area, &landings(&tried, &added, *gate))
+                && !closes_walk(land, &map, &tried, &gates[*gate])
+        })
+        .collect();
+    for floors in added.values_mut() {
+        floors.retain(|added| walked.contains(&added.gate));
+    }
+    added.retain(|_, floors| !floors.is_empty());
+    if added.is_empty() {
+        return map;
+    }
+    let map = with_added(land, &map, gates, &added);
+    let held = walked
+        .into_iter()
+        .map(|gate| HeldFloors {
+            gate: gates[gate].gate.clone(),
+            floors: gate_floors(&map, &added, gate, false),
+        })
+        .collect();
+    map.with_held(held)
+}
+
+/// The floors that the open land of each of `gates` adds to the cells of `map` under it.
+fn added_floors<L: Land, G: Land>(
+    land: &L,
+    map: &WayMap,
+    gates: &[GateSolids<G>],
+) -> BTreeMap<Cell, Vec<AddedFloor>> {
+    let mut added: BTreeMap<Cell, Vec<AddedFloor>> = BTreeMap::new();
+    let apart = |floors: &[Floor], floor: &Floor| {
+        floors
+            .iter()
+            .all(|old| (old.height_m() - floor.height_m()).abs() > SAME_FLOOR_M)
+    };
+    for (gate_index, gate) in gates.iter().enumerate() {
+        let [open, shut] = [&gate.open, &gate.shut].map(|gate| WithGate { land, gate });
+        for cell in cells_in(map, gate.area, 0) {
+            let middle = map.middle(cell);
+            let shut_floors = floors_at(&shut, middle);
+            let fresh = floors_at(&open, middle)
+                .into_iter()
+                .filter(|floor| apart(map.floors(cell), floor))
+                .map(|floor| AddedFloor {
+                    floor,
+                    gate: gate_index,
+                    open_only: apart(&shut_floors, &floor),
+                })
+                .collect::<Vec<_>>();
+            if !fresh.is_empty() {
+                added.entry(cell).or_default().extend(fresh);
+            }
+        }
+    }
+    added
+}
+
+/// `map` with the floors `added`, and the floors in and around the ground of their gates of
+/// `gates` stepped and climbed again in the gate's open land.
+fn with_added<L: Land + Sync, G: Land + Sync>(
+    land: &L,
+    map: &WayMap,
+    gates: &[GateSolids<G>],
+    added: &BTreeMap<Cell, Vec<AddedFloor>>,
+) -> WayMap {
+    let mut floored = map.clone();
+    let keys: BTreeSet<[u16; 2]> = added.keys().filter_map(|cell| chunk_key(*cell)).collect();
+    for key in &keys {
+        let cells: Vec<Vec<Floor>> = cells_of(*key)
+            .map(|cell| {
+                let mut floors = map.floors(cell).to_vec();
+                floors.extend(
+                    added
+                        .get(&cell)
+                        .into_iter()
+                        .flatten()
+                        .map(|added| added.floor),
+                );
+                floors.sort_by(|a, b| a.height_m().total_cmp(&b.height_m()));
+                floors
+            })
+            .collect();
+        floored.put_chunk(*key, &cells);
+    }
+    let held_gates: BTreeSet<usize> = added.values().flatten().map(|added| added.gate).collect();
+    // The cells that step as the open gate's land lets them, by the gate.
+    let mut stepped_by: BTreeMap<Cell, usize> = BTreeMap::new();
+    for gate in &held_gates {
+        for cell in cells_in(&floored, gates[*gate].area, 1) {
+            stepped_by.entry(cell).or_insert(*gate);
+        }
+    }
+    let keys: Vec<[u16; 2]> = stepped_by
+        .keys()
+        .filter_map(|cell| chunk_key(*cell))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let stepped = on_threads(&keys, |key| {
+        cells_of(key)
+            .map(|cell| {
+                let floors = floored.floors(cell);
+                let Some(gate) = stepped_by.get(&cell) else {
+                    return floors.to_vec();
+                };
+                let open = WithGate {
+                    land,
+                    gate: &gates[*gate].open,
+                };
+                floors
+                    .iter()
+                    .map(|floor| {
+                        let floor = floor.with_steps(steps_from(&open, &floored, cell, *floor));
+                        floor.with_climbs(climbs_from(&open, &floored, cell, floor))
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>()
+    });
+    for (key, cells) in stepped {
+        floored.put_chunk(key, &cells);
+    }
+    floored
+}
+
+/// The floors of `map` that `added` gives the gate `gate`, in order; with `open_only`, only
+/// those that its shut land lacks.
+fn gate_floors(
+    map: &WayMap,
+    added: &BTreeMap<Cell, Vec<AddedFloor>>,
+    gate: usize,
+    open_only: bool,
+) -> Vec<FloorRef> {
+    let mut floors: Vec<FloorRef> = added
+        .iter()
+        .flat_map(|(cell, floors)| {
+            floors
+                .iter()
+                .filter(move |added| added.gate == gate && (added.open_only || !open_only))
+                .map(move |added| (*cell, added.floor.height_m()))
+        })
+        .filter_map(|(cell, height_m)| {
+            map.nearest_floor(cell, height_m).filter(|at| {
+                map.floor(*at)
+                    .is_some_and(|floor| floor.height_m() == height_m)
+            })
+        })
+        .collect();
+    floors.sort_unstable();
+    floors.dedup();
+    floors
+}
+
+/// The floors of `map` that no gate added and onto which a player walks from a floor that only
+/// the open gate `gate` has, over the floors that `added` gives it, each as its cell and height.
+fn landings(
+    map: &WayMap,
+    added: &BTreeMap<Cell, Vec<AddedFloor>>,
+    gate: usize,
+) -> Vec<(Cell, f32)> {
+    let own: BTreeSet<FloorRef> = gate_floors(map, added, gate, false).into_iter().collect();
+    let any_added = |at: FloorRef| {
+        map.floor(at).is_some_and(|floor| {
+            added.get(&at.cell).is_some_and(|floors| {
+                floors
+                    .iter()
+                    .any(|added| added.floor.height_m() == floor.height_m())
+            })
+        })
+    };
+    let mut seen: BTreeSet<FloorRef> = BTreeSet::new();
+    let mut landings = Vec::new();
+    let mut next: Vec<FloorRef> = gate_floors(map, added, gate, true);
+    while let Some(at) = next.pop() {
+        if !seen.insert(at) {
+            continue;
+        }
+        for step in 0..STEPS.len() {
+            let Some(there) = map.next(at, step) else {
+                continue;
+            };
+            if own.contains(&there) {
+                next.push(there);
+            } else if !any_added(there)
+                && let Some(floor) = map.floor(there)
+            {
+                landings.push((there.cell, floor.height_m()));
+            }
+        }
+    }
+    landings
+}
+
+/// Whether a floor of `map` in or beside the ground of `gate` steps where the shut gate lets it
+/// and `open` (the map with the open gate) does not: what stands there while the gate is open
+/// is a wall (a fog wall's box cuts into the slope under it), and no bridge.
+fn closes_walk<L: Land + Sync, G: Land + Sync>(
+    land: &L,
+    map: &WayMap,
+    open: &WayMap,
+    gate: &GateSolids<G>,
+) -> bool {
+    let shut = WithGate {
+        land,
+        gate: &gate.shut,
+    };
+    cells_in(map, gate.area, 1).any(|cell| {
+        map.floors(cell).iter().any(|floor| {
+            let open_steps = open
+                .nearest_floor(cell, floor.height_m())
+                .and_then(|at| open.floor(at))
+                .filter(|kept| kept.height_m() == floor.height_m())
+                .map_or(0, |kept| kept.steps);
+            steps_from(&shut, map, cell, *floor) & !open_steps != 0
+        })
+    })
+}
+
+/// Whether the floors `landings` (each a cell and a height) of `map` lie in two places that no
+/// walk on `map` joins within [`BRIDGE_AROUND_M`] of `area`: what the gate adds there is a bridge
+/// between them, and no top of a wall that a player reaches from one side only.
+fn joins_apart(map: &WayMap, area: [[f32; 2]; 2], landings: &[(Cell, f32)]) -> bool {
+    let floor_of = |(cell, height_m): (Cell, f32)| {
+        map.nearest_floor(cell, height_m).filter(|at| {
+            map.floor(*at)
+                .is_some_and(|floor| floor.height_m() == height_m)
+        })
+    };
+    let ends: BTreeSet<FloorRef> = landings.iter().copied().filter_map(floor_of).collect();
+    let Some(first) = ends.first().copied() else {
+        return false;
+    };
+    let around = (BRIDGE_AROUND_M / map.cell_m()).ceil() as i32;
+    let [low, high] = area.map(|corner| map.cell_at(corner));
+    let near = |cell: Cell| {
+        (low[0] - around..=high[0] + around).contains(&cell[0])
+            && (low[1] - around..=high[1] + around).contains(&cell[1])
+    };
+    let mut seen: BTreeSet<FloorRef> = BTreeSet::new();
+    let mut next = vec![first];
+    while let Some(at) = next.pop() {
+        if !seen.insert(at) {
+            continue;
+        }
+        next.extend(
+            (0..STEPS.len())
+                .filter_map(|step| map.next(at, step))
+                .filter(|there| near(there.cell)),
+        );
+    }
+    !ends.is_subset(&seen)
 }
 
 /// Counts what `map` holds.
@@ -386,7 +811,9 @@ pub(crate) fn report(path: PathBuf, bytes: usize, map: &WayMap) -> WayMapReport 
         roads: 0,
         water: 0,
         climbs: 0,
-        gaps: map.gaps().values().map(Vec::len).sum(),
+        gaps: map.gap_count(),
+        gates: map.held().len(),
+        held: map.held().iter().map(|held| held.floors.len()).sum(),
         doors: map.doors().len(),
         pads: map.pads().len(),
         landings: map.pads().iter().map(|pad| pad.landings.len()).sum(),
@@ -852,6 +1279,289 @@ mod tests {
         let on_slab = (FOOT_X - 1.5) / (FOOT_X - EDGE_X) * EDGE_M;
         assert!(walks(&land, ([3.0, 0.0], 0.0), ([1.5, 0.0], on_slab)));
         assert!(!walks(&land, ([0.0, 0.0], 0.0), ([3.0, 0.0], 0.0)));
+    }
+
+    /// The ground of [`Gorge`] ends east of this, m, and starts again at [`GORGE_X`]'s end.
+    const GORGE_X: std::ops::Range<f32> = 20.0..30.0;
+    /// The rows of the bridge over the gorge, m.
+    const BRIDGE_Y: std::ops::Range<f32> = 30.0..34.0;
+    /// The gate that holds the bridge.
+    const BRIDGE_GATE: &str = "LightBridge";
+
+    /// Flat land with a gorge that has no floor.
+    struct Gorge;
+
+    impl Land for Gorge {
+        fn floor_at(&self, x: f32, _: f32, _: f32) -> Option<f32> {
+            (!GORGE_X.contains(&x)).then_some(FLOOR_M)
+        }
+
+        fn walled(&self, _: Vec3, _: Vec3) -> bool {
+            false
+        }
+
+        fn solid_between(&self, _: Vec3, _: Vec3) -> bool {
+            false
+        }
+
+        fn inside_solid(&self, _: Vec3) -> bool {
+            false
+        }
+
+        fn water_at(&self, _: Vec3) -> Option<f32> {
+            None
+        }
+
+        fn road_share(&self, _: f32, _: f32) -> f32 {
+            0.0
+        }
+    }
+
+    /// The bases of the light bridge of [`Bridge`] at both ends of the gorge, m: they stand in
+    /// every state (Amrine: `bridge_base_A` and `bridge_base_B`, 5.5 m each).
+    const BRIDGE_BASE_M: f32 = 2.0;
+
+    /// The solids of a light bridge over the gorge of [`Gorge`]: its bases, and its deck or none.
+    struct Bridge(bool);
+
+    impl Land for Bridge {
+        fn floor_at(&self, x: f32, y: f32, _: f32) -> Option<f32> {
+            let base = !(GORGE_X.start + BRIDGE_BASE_M..GORGE_X.end - BRIDGE_BASE_M).contains(&x);
+            ((self.0 || base) && GORGE_X.contains(&x) && BRIDGE_Y.contains(&y)).then_some(FLOOR_M)
+        }
+
+        fn walled(&self, _: Vec3, _: Vec3) -> bool {
+            false
+        }
+
+        fn solid_between(&self, _: Vec3, _: Vec3) -> bool {
+            false
+        }
+
+        fn inside_solid(&self, _: Vec3) -> bool {
+            false
+        }
+
+        fn water_at(&self, _: Vec3) -> Option<f32> {
+            None
+        }
+
+        fn road_share(&self, _: f32, _: f32) -> f32 {
+            0.0
+        }
+    }
+
+    /// The columns of the fog wall of [`FogWall`], m, and how high it is.
+    const FOG_WALL_X: std::ops::Range<f32> = 4.0..8.0;
+    const FOG_WALL_M: f32 = 4.0;
+
+    /// The box of a boss arena's fog wall, which stands while its gate is depleted
+    /// (`collision_cube_2x2x10_gatherable`: one body, in `Depleted`): standing, or gone.
+    struct FogWall(bool);
+
+    impl FogWall {
+        fn holds(&self, x: f32, z: f32) -> bool {
+            self.0 && FOG_WALL_X.contains(&x) && z < FLOOR_M + FOG_WALL_M
+        }
+    }
+
+    impl Land for FogWall {
+        fn floor_at(&self, x: f32, _: f32, z: f32) -> Option<f32> {
+            let top = FLOOR_M + FOG_WALL_M;
+            (self.0 && FOG_WALL_X.contains(&x) && top <= z + FLOOR_SEARCH_ABOVE_M).then_some(top)
+        }
+
+        fn walled(&self, from: Vec3, to: Vec3) -> bool {
+            self.solid_between(from, to)
+        }
+
+        fn solid_between(&self, from: Vec3, to: Vec3) -> bool {
+            self.holds(from[0], from[2])
+                || self.holds(to[0], to[2])
+                || (self.0
+                    && (from[0] < FOG_WALL_X.start) != (to[0] < FOG_WALL_X.start)
+                    && from[2].min(to[2]) < FLOOR_M + FOG_WALL_M)
+        }
+
+        fn inside_solid(&self, at: Vec3) -> bool {
+            self.holds(at[0], at[2])
+        }
+
+        fn water_at(&self, _: Vec3) -> Option<f32> {
+            None
+        }
+
+        fn road_share(&self, _: f32, _: f32) -> f32 {
+            0.0
+        }
+    }
+
+    #[test]
+    fn a_wall_that_stands_while_its_gate_is_open_holds_no_floor_and_closes_no_step() {
+        const ROW_Y: f32 = 5.0;
+        let map = way_map(&Gorge, &[[0.0, 0.0]], REGION_M, OPEN_WORLD_CELL_M);
+        let walled = hold_gates(
+            &Gorge,
+            map,
+            &[GateSolids {
+                gate: "BossFogwall_1".to_owned(),
+                area: [[FOG_WALL_X.start, 0.0], [FOG_WALL_X.end, REGION_M]],
+                open: FogWall(true),
+                shut: FogWall(false),
+            }],
+        );
+        assert!(walled.held().is_empty());
+        assert!(goes_east(&walled, [3.0, ROW_Y]), "the map keeps its step");
+    }
+
+    /// A pier into the gorge of [`Gorge`] from its west side, or none.
+    struct Pier(bool);
+
+    impl Pier {
+        /// How far it reaches into the gorge, m.
+        const LONG_M: f32 = 4.0;
+    }
+
+    impl Land for Pier {
+        fn floor_at(&self, x: f32, y: f32, _: f32) -> Option<f32> {
+            let on = (GORGE_X.start..GORGE_X.start + Self::LONG_M).contains(&x);
+            (self.0 && on && BRIDGE_Y.contains(&y)).then_some(FLOOR_M)
+        }
+
+        fn walled(&self, _: Vec3, _: Vec3) -> bool {
+            false
+        }
+
+        fn solid_between(&self, _: Vec3, _: Vec3) -> bool {
+            false
+        }
+
+        fn inside_solid(&self, _: Vec3) -> bool {
+            false
+        }
+
+        fn water_at(&self, _: Vec3) -> Option<f32> {
+            None
+        }
+
+        fn road_share(&self, _: f32, _: f32) -> f32 {
+            0.0
+        }
+    }
+
+    #[test]
+    fn a_floor_that_a_player_reaches_from_one_side_only_is_no_bridge() {
+        let map = way_map(&Gorge, &[[0.0, 0.0]], REGION_M, OPEN_WORLD_CELL_M);
+        let pier = hold_gates(
+            &Gorge,
+            map,
+            &[GateSolids {
+                gate: "BossFogwall_2".to_owned(),
+                area: [
+                    [GORGE_X.start, BRIDGE_Y.start],
+                    [GORGE_X.start + Pier::LONG_M, BRIDGE_Y.end],
+                ],
+                open: Pier(true),
+                shut: Pier(false),
+            }],
+        );
+        assert!(pier.held().is_empty());
+    }
+
+    /// [`Bridge`] with its deck and a wall beside its west end that cuts the walk along the edge
+    /// of the gorge at [`WALLED_Y`], or with neither.
+    struct WalledBridge(bool);
+
+    /// The row of the wall of [`WalledBridge`], m.
+    const WALLED_Y: f32 = 29.0;
+
+    impl Land for WalledBridge {
+        fn floor_at(&self, x: f32, y: f32, z: f32) -> Option<f32> {
+            Bridge(self.0).floor_at(x, y, z)
+        }
+
+        fn walled(&self, from: Vec3, to: Vec3) -> bool {
+            self.solid_between(from, to)
+        }
+
+        fn solid_between(&self, from: Vec3, to: Vec3) -> bool {
+            self.0 && (from[1] < WALLED_Y) != (to[1] < WALLED_Y) && from[0] < GORGE_X.start
+        }
+
+        fn inside_solid(&self, _: Vec3) -> bool {
+            false
+        }
+
+        fn water_at(&self, _: Vec3) -> Option<f32> {
+            None
+        }
+
+        fn road_share(&self, _: f32, _: f32) -> f32 {
+            0.0
+        }
+    }
+
+    #[test]
+    fn a_gate_whose_open_state_closes_a_walk_holds_no_floor() {
+        let map = way_map(&Gorge, &[[0.0, 0.0]], REGION_M, OPEN_WORLD_CELL_M);
+        let walled = hold_gates(
+            &Gorge,
+            map,
+            &[GateSolids {
+                gate: "BossFogwall_2".to_owned(),
+                area: [[GORGE_X.start, BRIDGE_Y.start], [GORGE_X.end, BRIDGE_Y.end]],
+                open: WalledBridge(true),
+                shut: WalledBridge(false),
+            }],
+        );
+        assert!(walled.held().is_empty());
+    }
+
+    #[test]
+    fn a_hole_that_a_gate_bridges_has_the_gate_s_floors_and_a_hole_with_no_gate_has_none() {
+        const BRIDGE_ROW_Y: f32 = 31.0;
+        let gorge = |gates: &[GateSolids<Bridge>]| {
+            let map = way_map(&Gorge, &[[0.0, 0.0]], REGION_M, OPEN_WORLD_CELL_M);
+            hold_gates(&Gorge, map, gates)
+        };
+        let gate = |shut| GateSolids {
+            gate: BRIDGE_GATE.to_owned(),
+            area: [[GORGE_X.start, BRIDGE_Y.start], [GORGE_X.end, BRIDGE_Y.end]],
+            open: Bridge(true),
+            shut: Bridge(shut),
+        };
+        let bridged = gorge(&[gate(false)]);
+        let over = bridged.cell_at([25.0, BRIDGE_ROW_Y]);
+        let floor = bridged
+            .nearest_floor(over, FLOOR_M)
+            .expect("a bridge floor");
+        assert_eq!(bridged.held_by(floor), Some(BRIDGE_GATE));
+        let base = bridged
+            .nearest_floor(bridged.cell_at([21.0, BRIDGE_ROW_Y]), FLOOR_M)
+            .expect("a base floor");
+        assert_eq!(
+            bridged.held_by(base),
+            Some(BRIDGE_GATE),
+            "the base of every state"
+        );
+        assert!(goes_east(&bridged, [19.0, BRIDGE_ROW_Y]), "onto the bridge");
+        assert!(goes_east(&bridged, [25.0, BRIDGE_ROW_Y]), "over it");
+        assert!(!goes_east(&bridged, [19.0, 5.0]), "the gorge beside it");
+        let start = bridged
+            .nearest_floor(bridged.cell_at([5.0, 5.0]), FLOOR_M)
+            .expect("the land");
+        assert_eq!(bridged.held_by(start), None, "the land stands for good");
+        let report = report(PathBuf::new(), 0, &bridged);
+        assert_eq!(report.gates, 1);
+        assert!(report.held > 0);
+
+        let open = gorge(&[]);
+        assert!(open.floors(over).is_empty(), "no gate, no floor");
+        assert!(!goes_east(&open, [19.0, BRIDGE_ROW_Y]));
+        assert!(open.held().is_empty());
+
+        let both = gorge(&[gate(true)]);
+        assert!(both.held().is_empty(), "a floor of the shut gate too");
     }
 
     #[test]

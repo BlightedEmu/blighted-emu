@@ -4,7 +4,7 @@
 //! the turns take sides in turn and grow. When the detours also fail, the player asks for the
 //! retail unstuck. A dungeon walk keeps its path and uses the short sidestep alone.
 
-use std::f32::consts::{FRAC_PI_2, FRAC_PI_3};
+use std::f32::consts::{FRAC_PI_2, FRAC_PI_3, PI};
 
 use crate::brain::{WALK_BREAK_MS, distance};
 use crate::dungeon::unstuck_allowed;
@@ -114,6 +114,19 @@ impl Detour {
         }
     }
 
+    /// The body hung at `now_ms` ([`crate::hang::Recovery::BackOff`]): the bot turns round and
+    /// walks back for one detour, and jumps as it turns.
+    pub fn back_off(&mut self, now_ms: u64) {
+        self.turn = Some((PI, now_ms + DETOUR_MS));
+        self.hop = true;
+    }
+
+    /// The body hung again after the back-off ([`crate::hang::Recovery::Unstuck`]): the bot asks
+    /// for the unstuck as soon as it may, as after its last detour.
+    pub fn give_up(&mut self) {
+        self.failed = self.failed.max(DETOURS_BEFORE_UNSTUCK);
+    }
+
     /// Whether the bot jumps where it faces now: once as it turns off its goal and once as it
     /// turns back, for the lip of a hollow that no walk passes.
     pub fn hops(&mut self) -> bool {
@@ -188,6 +201,22 @@ mod tests {
             !detour.asks_unstuck(now_ms + UNSTUCK_PAUSE_MS - 1),
             "not again before the pause"
         );
+    }
+
+    #[test]
+    fn a_bot_that_backs_off_turns_round_for_one_detour_and_one_that_gives_up_asks_unstuck() {
+        let mut detour = Detour::default();
+        detour.back_off(0);
+        assert!(detour.hops());
+        assert_eq!(detour.turn(AT, FRAME_MS), PI);
+        assert_eq!(
+            detour.turn(AT, DETOUR_MS + FRAME_MS),
+            0.0,
+            "it faces its goal again"
+        );
+        assert!(!detour.asks_unstuck(DETOUR_MS + FRAME_MS));
+        detour.give_up();
+        assert!(detour.asks_unstuck(DETOUR_MS + 2 * FRAME_MS));
     }
 
     #[test]

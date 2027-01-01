@@ -446,6 +446,31 @@ pub struct GuideGate {
     /// What opens it, as retail captures of the level show it; empty when no capture does.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub opened_by: Vec<GateOpener>,
+    /// The solids of its slice in each gatherable state in which some stand (the level's
+    /// collision file); empty when its slice has none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub solids: Vec<GateSolids>,
+}
+
+/// The solids of a gate's slice that stand while it is in one gatherable state.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GateSolids {
+    /// The state.
+    pub state: GateState,
+    /// The lowest corner of the box around them, east, north and height, m.
+    pub low: [f32; 3],
+    /// The highest corner of that box, m.
+    pub high: [f32; 3],
+}
+
+/// The gatherable state of a gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GateState {
+    /// As it spawns (gatherable state 4): a closed gate, an unused lever.
+    Healthy,
+    /// Spent (gatherable state 8): an open gate.
+    Depleted,
 }
 
 /// How a player works a gate-like object.
@@ -514,6 +539,10 @@ pub struct GuideGatherable {
     /// `MarkerCreatureTypeOverride` is `DamageableGatherable`).
     #[serde(default)]
     pub strike: bool,
+    /// Whether a player gathers it by walking onto it, with no interaction (the gatherable
+    /// controller of its slice has `m_isProximityGatherable`).
+    #[serde(default)]
+    pub touch: bool,
     /// Its objects. A gatherable with many has only some of them, spread over the level.
     pub objects: Vec<GuideObject>,
 }
@@ -603,6 +632,20 @@ pub enum GuideSource {
     },
     /// Build the own camp near the task's places ([`QuestGuide::camps`]).
     Camp,
+    /// Wait: task `task` of the same objective, which the server works, gives the item
+    /// (`TaskGiveItem` or `TaskGiveAndTakeItem` gives it, the event of a `TaskTriggerGameEvent`
+    /// rewards it, or a fishing task catches it before).
+    Given {
+        /// `TaskID`.
+        task: String,
+    },
+    /// Salvage item `item`: its `SalvageGameEventID` grants the achievement (the box of
+    /// `9401_BefriendHorse` grants `AwardAchievement_Mount_Horse_1`, which the mount food recipe
+    /// needs).
+    Salvage {
+        /// `ItemID`.
+        item: String,
+    },
     /// Finish objective `objective`: its end gives the item (its `ItemRewardName`, or the
     /// `ItemReward` of its `SuccessGameEventId`; `99A_MSQ_11_ForgeStaff` gives the first azoth
     /// staff after its cut scene). The objective can be one of another level.
@@ -649,6 +692,12 @@ pub struct GuideRecipe {
     /// 0 for an item that is not worn.
     #[serde(default)]
     pub gear_score: u16,
+    /// `RequiredAchievementID`: the server refuses the craft without it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_achievement: Option<String>,
+    /// What sets [`Self::required_achievement`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unlocked_by: Vec<GuideSource>,
 }
 
 /// One ingredient of a recipe.
@@ -979,6 +1028,10 @@ pub enum TaskKind {
     Cutscene {
         /// `ItemName`.
         name: String,
+        /// How long it shows, s: its timeline's camera time
+        /// (`nw_world::level_script::cutscene_seconds`); `None` when no timeline gives it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seconds: Option<f32>,
     },
     /// Start the cinematic `name`.
     CinematicStart {
@@ -1238,6 +1291,57 @@ mod tests {
         assert_eq!(id(0), None);
         assert_eq!(id(1), Some("CampT1"));
         assert_eq!(id(5), Some("CampT2"));
+    }
+
+    #[test]
+    fn a_gate_names_the_state_and_box_of_its_solids_and_reads_without_them() {
+        let gate = GuideGate {
+            name: "BossFogwallTemp".to_owned(),
+            solids: vec![GateSolids {
+                state: GateState::Depleted,
+                low: [1.0, 2.0, 3.0],
+                high: [4.0, 5.0, 6.0],
+            }],
+            ..GuideGate::default()
+        };
+        let text = serde_json::to_string(&gate).expect("writes");
+        assert!(
+            text.contains(
+                r#""solids":[{"state":"depleted","low":[1.0,2.0,3.0],"high":[4.0,5.0,6.0]}]"#
+            ),
+            "{text}"
+        );
+        assert_eq!(
+            serde_json::from_str::<GuideGate>(&text).expect("reads"),
+            gate
+        );
+        let old: GuideGate =
+            serde_json::from_str(r#"{"name":"a","place":[0.0,0.0,0.0],"work":"none"}"#)
+                .expect("reads");
+        assert!(old.solids.is_empty());
+    }
+
+    #[test]
+    fn a_cutscene_names_its_length_and_reads_without_it() {
+        let kind = TaskKind::Cutscene {
+            name: "99a_msq_15_yonasthealtarritual_igc".to_owned(),
+            seconds: Some(22.3),
+        };
+        let text = serde_json::to_string(&kind).expect("writes");
+        assert!(text.contains(r#""seconds":22.3"#), "{text}");
+        assert_eq!(
+            serde_json::from_str::<TaskKind>(&text).expect("reads"),
+            kind
+        );
+        let old: TaskKind =
+            serde_json::from_str(r#"{"kind":"cutscene","name":"a"}"#).expect("reads");
+        assert_eq!(
+            old,
+            TaskKind::Cutscene {
+                name: "a".to_owned(),
+                seconds: None,
+            }
+        );
     }
 
     #[test]

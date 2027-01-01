@@ -105,6 +105,12 @@ mod tests {
     }
 
     #[test]
+    fn a_bot_leaves_a_creature_at_death_s_door_alone() {
+        let boss = World::with_downed_creature(FRIEND, [1.0, 0.0]);
+        assert!(Rescue::new(1).next(&boss, [0.0, 0.0], 0).is_none());
+    }
+
+    #[test]
     fn a_bot_leaves_a_living_or_far_player_alone() {
         let mut rescue = Rescue::new(1);
         let far = World::with_downed_fellow(FRIEND, [RESCUE_M + 1.0, 0.0]);

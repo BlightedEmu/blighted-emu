@@ -259,6 +259,8 @@ impl SimWorld {
                 .unwrap_or(drop_start);
         // without it the client falls through the level it has not loaded yet
         self.send_loading_screen(target, entity);
+        // live 2026-12-31: an unstuck after a !tp went back to the place before it
+        self.forget_trail(target);
         self.place_player(target, position, None, Placement::Drop, now_ms);
         AdminReply::Done
     }

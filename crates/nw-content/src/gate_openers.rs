@@ -180,8 +180,22 @@ const GATE_OPENERS: &[(&str, &[OpenedGate])] = &[
     (
         "slices/dungeon/levelscripts/ebonscale00dungeon.dynamicslice",
         &[
-            ("Interact_Gate1", &[Opener::Gate("Interact_Gate1")]),
-            ("Interact_Gate2", &[Opener::Gate("Interact_Gate2")]),
+            // locked up to the barracks fight (`EXP-The-Dynasty-Shipyard` 605314 ms), used at
+            // 608466 and 614479 ms
+            (
+                "Interact_Gate1",
+                &[
+                    Opener::Gate("Interact_Gate1"),
+                    Opener::Fight("EncounterBarracks"),
+                ],
+            ),
+            (
+                "Interact_Gate2",
+                &[
+                    Opener::Gate("Interact_Gate2"),
+                    Opener::Fight("EncounterBarracks"),
+                ],
+            ),
             (
                 "Interact_Gate3",
                 &[
@@ -216,9 +230,14 @@ const GATE_OPENERS: &[(&str, &[OpenedGate])] = &[
                     Opener::Gate("Interact_PowderKeg1"),
                 ],
             ),
+            // its blast brings the rockets (183667, 183699 ms), whose use blows the door (200363,
+            // 203535 ms)
             (
                 "Interact_PowderKeg3",
-                &[Opener::Gate("Interact_PowderKeg3")],
+                &[
+                    Opener::Gate("Interact_PowderKeg3"),
+                    Opener::Gate("Interact_Rockets"),
+                ],
             ),
             ("Interact_PowderKeg4", &[Opener::Fight("EncounterDock1")]),
             ("Interact_PowderKeg5", &[Opener::Fight("EncounterDock2")]),

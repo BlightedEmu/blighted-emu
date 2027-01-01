@@ -60,8 +60,6 @@ pub enum Sign {
     HiddenSkins,
     /// The start of a travel to a house.
     HomeTravel,
-    /// The flag of the matchmaking that the group's activity is made ready.
-    GroupActivity,
     /// An interaction of the character that the server took.
     Interaction,
     /// A state of an encounter in view.
@@ -299,9 +297,6 @@ impl Holdings {
             MemberState::GameModeParticipant(participant) => {
                 if let Some(queuing) = &participant.queuing {
                     self.queues = queuing.elements.iter().map(|entry| entry.mode).collect();
-                }
-                if participant.service.replicating_group.is_some() {
-                    self.came(Sign::GroupActivity);
                 }
             }
             MemberState::GlobalStorage(storage) => {
@@ -900,7 +895,6 @@ mod tests {
         }
         assert_eq!(held.signs(Sign::HomeTravel), 1);
         assert_eq!(held.signs(Sign::State(PLAYER_HOUSING_TYPE_INDEX)), 2);
-        assert_eq!(held.signs(Sign::GroupActivity), 0);
     }
 
     #[test]

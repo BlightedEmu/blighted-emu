@@ -66,9 +66,10 @@ pub struct FleetConfig {
     pub backstory: String,
     /// Seconds each bot stays in the world; 0: until the standard input closes.
     pub duration_seconds: u64,
-    /// Whether a bot that the server closed logs in again while its time lasts (the client's
-    /// retry loop, [`crate::fleet::RECONNECT_PAUSE`]).
-    #[serde(default)]
+    /// Whether a bot that the server closed, or whose connection failed after its first login,
+    /// logs in again while its time lasts, as the game client's retry loop does through a
+    /// restart or a maintenance ([`crate::fleet::reconnect_pause`]). Left out: true.
+    #[serde(default = "reconnects")]
     pub reconnect: bool,
     /// How long each bot stays in the game before it logs out and in again and checks that it
     /// has what it had, minutes (with a run of a set length). Left out: it stays.
@@ -169,6 +170,25 @@ pub struct FleetConfig {
     /// teleport line before the measured part (the account needs the game master rank).
     #[serde(default)]
     pub start_at: Option<[f32; 3]>,
+    /// The character level each bot gets before its course, for a test start: a game master
+    /// line `!level <level>` after the start teleport, left out for a character at that level
+    /// or over it (the account needs the game master rank). A grown bot grows on from it. Left
+    /// out: none.
+    #[serde(default)]
+    pub start_level: Option<u32>,
+    /// Whether each bot with a given build gets the top gear before its course, for a test of
+    /// the content: a game master line `!gearup` after the bot wears its build, which puts on
+    /// the best item of each worn kind at its highest gear score (the account needs the game
+    /// master rank). Only with `build_source = "given"`: a grown bot finds its own gear.
+    #[serde(default)]
+    pub top_gear: bool,
+    /// The quest ids whose requirement each bot gets met before its course, for a test start: a
+    /// game master line `!unlock <quest id>` each, before the `open_quests` lines, which ends
+    /// each quest before it and sets its achievements, with their rewards; left out for a
+    /// character that meets the requirement (the account needs the game master rank). Never
+    /// part of the quest path. Left out: none.
+    #[serde(default)]
+    pub unlock_quests: Vec<String>,
     /// The objective ids each bot gets open before its course, for a test start: a game master
     /// line `!quest <objective id>` each, after the start teleport and the build (the account
     /// needs the game master rank). Never part of the quest path. Left out: none.
@@ -266,6 +286,12 @@ const fn one_run() -> u32 {
     1
 }
 
+/// The default reconnect: on, as the game client never ends its retry loop (live 2026-12-31:
+/// a stack restart left 2 quest bots stopped by 10 s of silence).
+const fn reconnects() -> bool {
+    true
+}
+
 /// The default group: a duel pair.
 const fn pair_size() -> usize {
     crate::pairs::PAIR_SIZE
@@ -288,6 +314,45 @@ impl FleetConfig {
             );
         }
         Ok(self.start_at)
+    }
+
+    /// The character level each bot gets before its course ([`Self::start_level`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns the config fault when `start_level` comes with a given build (`builds_file` and
+    /// `build_source = "given"`): the build sets the highest level already.
+    pub fn level_boost(&self) -> Result<Option<u32>, String> {
+        if self.start_level.is_some() && self.gives_builds() {
+            return Err(
+                "config fault: [fleet] start_level needs build_source = \"grown\": a given \
+                 build sets the highest level already"
+                    .to_owned(),
+            );
+        }
+        Ok(self.start_level)
+    }
+
+    /// Whether each bot gets the top gear before its course ([`Self::top_gear`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns the config fault when `top_gear` comes without a given build (`builds_file` and
+    /// `build_source = "given"`): a grown bot finds its own gear.
+    pub fn gear_up(&self) -> Result<bool, String> {
+        if self.top_gear && !self.gives_builds() {
+            return Err(
+                "config fault: [fleet] top_gear needs builds_file and build_source = \"given\": \
+                 a grown bot finds its own gear"
+                    .to_owned(),
+            );
+        }
+        Ok(self.top_gear)
+    }
+
+    /// Whether each bot gets a build picked from the build table.
+    fn gives_builds(&self) -> bool {
+        self.builds_file.is_some() && self.build_source == BuildSource::Given
     }
 
     /// What each bot does after its course.
@@ -454,6 +519,61 @@ mod tests {
         );
         fleet.skip_tutorial = true;
         assert_eq!(fleet.start(), Ok(Some(place)));
+    }
+
+    #[test]
+    fn a_start_level_goes_with_a_grown_build_only() {
+        const BOOST: u32 = 17;
+        let mut fleet = load_bot_config(Path::new(COMMITTED_CONFIG))
+            .expect("the example loads")
+            .fleet;
+        fleet.start_level = Some(BOOST);
+        fleet.builds_file = Some(PathBuf::from("player-builds.json"));
+        fleet.build_source = BuildSource::Given;
+        assert!(
+            fleet
+                .level_boost()
+                .is_err_and(|why| why.starts_with("config fault"))
+        );
+        fleet.build_source = BuildSource::Grown;
+        assert_eq!(fleet.level_boost(), Ok(Some(BOOST)));
+        fleet.builds_file = None;
+        fleet.build_source = BuildSource::Given;
+        assert_eq!(fleet.level_boost(), Ok(Some(BOOST)), "no build is given");
+    }
+
+    #[test]
+    fn a_bot_reconnects_unless_the_config_says_no() {
+        let fleet = load_bot_config(Path::new(COMMITTED_CONFIG))
+            .expect("the example loads")
+            .fleet;
+        assert!(fleet.reconnect, "left out: the client's own retry loop");
+    }
+
+    #[test]
+    fn top_gear_goes_with_a_given_build_only() {
+        let mut fleet = load_bot_config(Path::new(COMMITTED_CONFIG))
+            .expect("the example loads")
+            .fleet;
+        assert_eq!(fleet.gear_up(), Ok(false), "left out: none");
+        fleet.top_gear = true;
+        fleet.builds_file = Some(PathBuf::from("player-builds.json"));
+        fleet.build_source = BuildSource::Grown;
+        assert!(
+            fleet
+                .gear_up()
+                .is_err_and(|why| why.starts_with("config fault"))
+        );
+        fleet.builds_file = None;
+        fleet.build_source = BuildSource::Given;
+        assert!(
+            fleet
+                .gear_up()
+                .is_err_and(|why| why.starts_with("config fault")),
+            "no build table"
+        );
+        fleet.builds_file = Some(PathBuf::from("player-builds.json"));
+        assert_eq!(fleet.gear_up(), Ok(true));
     }
 
     #[test]

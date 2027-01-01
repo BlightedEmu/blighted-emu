@@ -101,11 +101,11 @@ impl Pick {
     }
 }
 
-/// The place, nearest to `here`, of the enemies of a quest a little under the own level; with
-/// none in those levels, of a quest of the highest level under it that has enemies with a place.
-/// A quest's level is its `RequiredLevel`, else the level it is made for (`DifficultyLevel`): most
-/// quests of the first levels and of the main story name only the second.
-pub fn hunting_place(guide: &QuestGuide, world: &World, here: [f32; 2]) -> Option<[f32; 2]> {
+/// The places of the enemies of the quests a little under the own level; with none in those
+/// levels, of the quests of the highest level under it that have enemies with a place. A quest's
+/// level is its `RequiredLevel`, else the level it is made for (`DifficultyLevel`): most quests of
+/// the first levels and of the main story name only the second.
+pub fn hunting_places(guide: &QuestGuide, world: &World) -> Vec<[f32; 2]> {
     let level = world.level();
     let hunts: Vec<(u32, [f32; 2])> = guide
         .objectives
@@ -121,13 +121,15 @@ pub fn hunting_place(guide: &QuestGuide, world: &World, here: [f32; 2]) -> Optio
                 .map(move |place| (made_for, place))
         })
         .collect();
-    let highest = hunts.iter().map(|(made_for, _)| *made_for).max()?;
+    let Some(highest) = hunts.iter().map(|(made_for, _)| *made_for).max() else {
+        return Vec::new();
+    };
     let lowest = level.saturating_sub(HUNT_LEVELS).min(highest);
     hunts
         .into_iter()
         .filter(|(made_for, _)| *made_for >= lowest)
         .map(|(_, place)| place)
-        .min_by(|a, b| distance(here, *a).total_cmp(&distance(here, *b)))
+        .collect()
 }
 
 /// The level of `objective`: its `RequiredLevel`, else the level it is made for; `None` when it
@@ -344,9 +346,9 @@ mod tests {
             objectives: vec![kill(1, 5.0), kill(10, 50.0), kill(11, 20.0)],
             ..QuestGuide::default()
         };
-        let place = |level| hunting_place(&guide, &World::with_progress(level, &[]), HERE);
-        assert_eq!(place(1), Some([5.0, 0.0]));
-        assert_eq!(place(10), Some([50.0, 0.0]));
+        let places = |level| hunting_places(&guide, &World::with_progress(level, &[]));
+        assert_eq!(places(1), [[5.0, 0.0]]);
+        assert_eq!(places(10), [[50.0, 0.0]]);
     }
 
     #[test]
@@ -375,10 +377,10 @@ mod tests {
             ],
             ..QuestGuide::default()
         };
-        let place = |level| hunting_place(&guide, &World::with_progress(level, &[]), HERE);
-        assert_eq!(place(1), None, "a quest with no level is no hunt");
-        assert_eq!(place(MADE_FOR), Some([5.0, 0.0]));
-        assert_eq!(place(OVER_THE_GAP), Some([50.0, 0.0]));
+        let places = |level| hunting_places(&guide, &World::with_progress(level, &[]));
+        assert!(places(1).is_empty(), "a quest with no level is no hunt");
+        assert_eq!(places(MADE_FOR), [[5.0, 0.0]]);
+        assert_eq!(places(OVER_THE_GAP), [[50.0, 0.0]]);
     }
 
     #[test]

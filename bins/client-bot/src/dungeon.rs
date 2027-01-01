@@ -7,7 +7,8 @@
 //! 2. [`DUNGEON_ASK`]: the remote ask (5039) with the bot's game mode (CRC-32 of its lowercase
 //!    id); the answer 5038 says whether the player may use it.
 //! 3. [`DUNGEON_ACTIVATE`]: the activation (5037); the answer 6776 and the own arena state
-//!    (`isQueuedForDungeon`) say the instance waits.
+//!    (`isQueuedForDungeon`) say the instance waits. A bot at the door ([`WayIn::Door`]) asked
+//!    with the Enter press of the door's menu instead, and waits for the same answers.
 //! 4. [`DUNGEON_TELEPORT`]: the retail 5037 and 946; the own arena state says `isInArena` once
 //!    the bot stands in the instance.
 //! 5. Inside, the brain hunts the enemies in view ([`crate::brain::GoalSource::Dungeon`]) and
@@ -24,6 +25,7 @@ use std::path::Path;
 
 use nw_capture::{SERVER_TO_CLIENT, connection_messages, connections, is_retail_capture_path};
 use nw_formats::objectstream::lowercase_crc32;
+use nw_formats::quest_guide::{GuideMode, QuestGuide};
 use nw_messages::arena::{
     ActivateResponse, ArenaServerMsg, REQUEST_REMOTE_ENTER_DUNGEON_TYPE_INDEX,
 };
@@ -37,6 +39,7 @@ use crate::brain::{
     distance, no_recipe_for_device,
 };
 use crate::leave_vote::{LeaveVote, VoteNext};
+use crate::matches::EXPEDITION_PREFIX;
 use crate::quest::flat;
 use crate::recipe::Recipe;
 use crate::sends::{Choices, Fill, Known, ObjectRef, OwnSend, PreparedSends};
@@ -96,14 +99,24 @@ pub const FALL_DROP_M: f32 = 4.0;
 /// A bot that stays under its walk this long asks to be unstuck, as a player does from the
 /// escape menu, ms: a short drop it walks back up from first.
 pub const FALL_WAIT_MS: u64 = 15_000;
-/// The least time between two unstucks of a bot, ms (Inferred: the server's own unstuck
-/// cooldown is Unknown; a second ask before the first one moved the bot is no use).
-pub const UNSTUCK_PAUSE_MS: u64 = 120_000;
+/// The server's cooldown of an unstuck, ms (Observed: 120 s, counted from the server's accept;
+/// retail denies an ask in it with 2774, 12 of the 24 asks of `autorunner - brightwood-part2`).
+const UNSTUCK_COOLDOWN_MS: u64 = 120_000;
+/// How much later than the cooldown the bot asks again, ms (our choice: over the trip of the
+/// ask to the server and of its accept back; live 2026-12-31 09:34:10, 09:38:09 and 09:41:02
+/// UTC: three asks 120 s after the last one came 12 to 41 ms early and were denied
+/// `OnCooldown`).
+const UNSTUCK_MARGIN_MS: u64 = 5_000;
+/// The least time between two unstucks of a bot, ms: a second ask in the cooldown is denied.
+pub const UNSTUCK_PAUSE_MS: u64 = UNSTUCK_COOLDOWN_MS + UNSTUCK_MARGIN_MS;
 /// Whether a bot that last asked for the unstuck at `asked_ms` may ask again at `now_ms`
 /// ([`UNSTUCK_PAUSE_MS`]).
 pub fn unstuck_allowed(asked_ms: Option<u64>, now_ms: u64) -> bool {
     asked_ms.is_none_or(|asked| now_ms.saturating_sub(asked) >= UNSTUCK_PAUSE_MS)
 }
+
+/// The phase of the world outside a private instance ([`World::instance_phase`]).
+const NO_INSTANCE_PHASE: u64 = 0;
 
 /// A bot that runs again and again stops after this many refused runs in a row: a refusal that
 /// repeats is a fault to report, not a run to try once more.
@@ -390,7 +403,8 @@ pub enum WayIn {
     /// It asks for the run from afar.
     #[default]
     Afar,
-    /// It used the door and stands at the entry screen.
+    /// It pressed Enter on the menu of the door: that press asked for the instance (retail
+    /// `99a_msq_15` 1790416406074 ms: interaction kind 72, then 6776, and no 5037 before it).
     Door,
     /// The matchmaker put it in.
     Matched,
@@ -402,6 +416,57 @@ pub fn matched_leave(run: ObjectRef) -> (&'static str, Vec<(u64, Fill)>) {
         EXPEDITION_LEAVE,
         vec![(LEAVE_GAME_MODE_TYPE_INDEX, Fill::Object(run))],
     )
+}
+
+/// The game mode of `guide` that the character of `world` plays: the one its own game mode
+/// state names (`GameModeParticipant.active`; Observed: retail `99a_msq_15` 122.120 s names
+/// `QuestHeartforge`, a door trial in a private instance of the open world, after its 5037 and
+/// 946). `None` outside a game mode.
+pub fn running_mode<'g>(guide: &'g QuestGuide, world: &World) -> Option<&'g GuideMode> {
+    let running = world.running_mode()?;
+    guide
+        .modes
+        .iter()
+        .find(|mode| lowercase_crc32(&mode.id) == running)
+}
+
+/// Whether the character of `world` plays the game mode `id` now ([`World::running_mode`]).
+pub fn plays(world: &World, id: &str) -> bool {
+    world.running_mode() == Some(lowercase_crc32(id))
+}
+
+/// Where the enemies of the instance that the character of `world` stands in spawn, east and
+/// north, m: those of the level of `guide` when it is the level of a game mode, else those of
+/// the mode that the bot plays in a private instance of the guide's level
+/// ([`GuideMode::enemies`]: `DungeonEbonscale00` and the trials of the open world). Empty
+/// outside an instance, and in an instance whose enemies the guide does not know.
+pub fn instance_enemies<'g>(guide: &'g QuestGuide, world: &World) -> &'g [[f32; 2]] {
+    if !guide.enemies.is_empty() {
+        return &guide.enemies;
+    }
+    if world.instance_phase() == NO_INSTANCE_PHASE {
+        return &[];
+    }
+    running_mode(guide, world).map_or(&[], |mode| mode.enemies.as_slice())
+}
+
+/// The expedition (`GameModeID`) that the character of `world` plays in the level of `guide`,
+/// when the guide knows the places of its enemies ([`instance_enemies`]): the one its own game
+/// mode state names, else the expedition of the level's script.
+pub fn expedition<'g>(guide: &'g QuestGuide, world: &World) -> Option<&'g str> {
+    if instance_enemies(guide, world).is_empty() {
+        return None;
+    }
+    let is_expedition = |id: &&'g str| id.starts_with(EXPEDITION_PREFIX);
+    match running_mode(guide, world) {
+        Some(mode) => Some(mode.id.as_str()).filter(is_expedition),
+        None => guide
+            .gates
+            .iter()
+            .flat_map(|script| &script.modes)
+            .map(String::as_str)
+            .find(is_expedition),
+    }
 }
 
 /// Where a run stands.
@@ -763,8 +828,6 @@ impl Run {
                     return Ok(RunNext::Wait);
                 }
                 if self.way_in == WayIn::Door {
-                    let recipe = recipe_of(recipes, DUNGEON_ACTIVATE, body)?;
-                    body.play(recipe, sends, known, None, &self.entry_choices())?;
                     self.next(Stage::Activating, now_ms);
                     return Ok(RunNext::Wait);
                 }
@@ -939,6 +1002,25 @@ mod tests {
     }
 
     #[test]
+    fn a_run_through_the_door_sends_no_activation_and_waits_for_its_answer() {
+        let mut run = Run::new(GAME_MODE, ALONE, Route::default()).by(WayIn::Door);
+        let mut body = body();
+        let known = Known::default();
+        let sends = PreparedSends::default();
+        let next = run
+            .step(&mut body, &[], &sends, &known, 0)
+            .expect("the door's press asked already: no recipe is looked up");
+        assert_eq!(next, RunNext::Wait);
+        assert_eq!(run.stage(), Stage::Activating);
+        run.step(&mut body, &[], &sends, &known, ANSWER_TIMEOUT_MS)
+            .expect("the wait ends");
+        assert_eq!(
+            run.refusal(),
+            Some("the own arena state never queued the instance")
+        );
+    }
+
+    #[test]
     fn a_bot_that_runs_again_and_again_stops_after_repeated_refusals() {
         let mut run = Run::new(GAME_MODE, PAIR_SIZE, Route::default()).times(0);
         let mut body = body();
@@ -982,6 +1064,17 @@ mod tests {
         assert!(!run.asks_unstuck(fallen, later), "the pause holds");
         assert!(run.asks_unstuck(fallen, 1 + FALL_WAIT_MS + UNSTUCK_PAUSE_MS + FALL_WAIT_MS));
         assert!(run.line().ends_with("unstuck 2 times"), "{}", run.line());
+    }
+
+    #[test]
+    fn a_second_unstuck_waits_past_the_server_cooldown() {
+        const ASKED_MS: u64 = 1_000;
+        assert!(unstuck_allowed(None, 0));
+        assert!(
+            !unstuck_allowed(Some(ASKED_MS), ASKED_MS + UNSTUCK_COOLDOWN_MS),
+            "the server counts its cooldown from its accept, after the ask"
+        );
+        assert!(unstuck_allowed(Some(ASKED_MS), ASKED_MS + UNSTUCK_PAUSE_MS));
     }
 
     #[test]
@@ -1204,6 +1297,106 @@ mod tests {
             None,
             "no route before the instance"
         );
+    }
+
+    /// The open world of the guide with the private dungeon `EBONSCALE` and the trial `TRIAL`,
+    /// whose enemies spawn in the level itself, and the level `AMRINE` of its own.
+    mod instances {
+        use nw_formats::quest_guide::GuideGates;
+
+        use super::*;
+        use crate::matches::MatchView;
+
+        const OPEN_WORLD: &str = "newworld_vitaeeterna";
+        const EBONSCALE: &str = "DungeonEbonscale00";
+        const TRIAL: &str = "QuestHeartforge";
+        const AMRINE: &str = "DungeonAmrine";
+        const EBONSCALE_ENEMY: [f32; 2] = [4_700.0, 4_400.0];
+        const TRIAL_ENEMY: [f32; 2] = [8_000.0, 2_000.0];
+        const AMRINE_ENEMY: [f32; 2] = [800.0, 700.0];
+        const PHASE: u64 = 9;
+        const PLACE: [f32; 3] = [4_700.0, 4_390.0, 100.0];
+
+        fn mode(id: &str, enemies: Vec<[f32; 2]>) -> GuideMode {
+            GuideMode {
+                id: id.to_owned(),
+                enemies,
+                ..GuideMode::default()
+            }
+        }
+
+        fn open_world() -> QuestGuide {
+            QuestGuide {
+                level: OPEN_WORLD.to_owned(),
+                modes: vec![
+                    mode(AMRINE, Vec::new()),
+                    mode(EBONSCALE, vec![EBONSCALE_ENEMY]),
+                    mode(TRIAL, vec![TRIAL_ENEMY]),
+                ],
+                gates: vec![GuideGates {
+                    modes: vec![EBONSCALE.to_owned(), TRIAL.to_owned()],
+                    ..GuideGates::default()
+                }],
+                ..QuestGuide::default()
+            }
+        }
+
+        /// A world in `phase` of the open world, in the game mode `running`.
+        fn world(running: Option<&str>, phase: u64) -> World {
+            World::with_match(None, running.map(lowercase_crc32), MatchView::default())
+                .in_instance(OPEN_WORLD, phase, PLACE)
+        }
+
+        #[test]
+        fn a_private_instance_has_the_enemies_and_the_expedition_of_its_game_mode() {
+            let guide = open_world();
+            let inside = world(Some(EBONSCALE), PHASE);
+            assert!(plays(&inside, EBONSCALE) && !plays(&inside, TRIAL));
+            assert_eq!(
+                running_mode(&guide, &inside).map(|mode| mode.id.as_str()),
+                Some(EBONSCALE)
+            );
+            assert_eq!(instance_enemies(&guide, &inside), [EBONSCALE_ENEMY]);
+            assert_eq!(expedition(&guide, &inside), Some(EBONSCALE));
+            let trial = world(Some(TRIAL), PHASE);
+            assert_eq!(instance_enemies(&guide, &trial), [TRIAL_ENEMY]);
+            assert_eq!(
+                expedition(&guide, &trial),
+                None,
+                "a trial is no expedition, though the level's script has one"
+            );
+        }
+
+        #[test]
+        fn the_open_world_outside_an_instance_has_no_instance_enemies() {
+            let guide = open_world();
+            for outside in [
+                world(None, PHASE),
+                world(Some(EBONSCALE), NO_INSTANCE_PHASE),
+            ] {
+                assert!(instance_enemies(&guide, &outside).is_empty());
+                assert_eq!(expedition(&guide, &outside), None);
+            }
+            assert!(
+                instance_enemies(&guide, &world(Some(AMRINE), PHASE)).is_empty(),
+                "a mode whose enemies the open world does not know"
+            );
+        }
+
+        #[test]
+        fn a_level_of_its_own_has_its_enemies_and_the_expedition_of_its_script() {
+            let level = QuestGuide {
+                enemies: vec![AMRINE_ENEMY],
+                gates: vec![GuideGates {
+                    modes: vec![AMRINE.to_owned()],
+                    ..GuideGates::default()
+                }],
+                ..QuestGuide::default()
+            };
+            let inside = World::default().in_instance(OPEN_WORLD, NO_INSTANCE_PHASE, PLACE);
+            assert_eq!(instance_enemies(&level, &inside), [AMRINE_ENEMY]);
+            assert_eq!(expedition(&level, &inside), Some(AMRINE));
+        }
     }
 
     #[test]

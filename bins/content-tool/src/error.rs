@@ -107,6 +107,9 @@ pub enum ToolError {
     /// The level doors file cannot be built.
     #[error(transparent)]
     LevelDoors(#[from] LevelDoorsBuildError),
+    /// The dungeon gates file cannot be read.
+    #[error(transparent)]
+    DungeonGateFile(#[from] nw_content::dungeon_gates::DungeonGatesError),
     /// The level beams file cannot be written or read back.
     #[error(transparent)]
     LevelBeams(#[from] nw_content::level_beams::LevelBeamsError),

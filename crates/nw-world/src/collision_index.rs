@@ -2407,6 +2407,22 @@ fn convex_hits(
     }
 }
 
+/// The world box around the placed shapes `bodies`, whose geometries are in `geometries`; `None`
+/// when there are none.
+#[must_use]
+pub fn bodies_bounds<'b>(
+    geometries: &[Geometry],
+    bodies: impl IntoIterator<Item = &'b Body>,
+) -> Option<Bounds> {
+    let mut any = false;
+    let bounds = Bounds::around(bodies.into_iter().flat_map(|body| {
+        any = true;
+        let bounds = shape_bounds(&geometries[body.geometry as usize], &body.place);
+        [bounds.min(), bounds.max()]
+    }));
+    any.then_some(bounds)
+}
+
 /// The world box around `geometry` placed by `place`: a point outside it is outside the shape.
 #[must_use]
 pub fn shape_bounds(geometry: &Geometry, place: &Affine) -> Bounds {
@@ -3066,6 +3082,27 @@ mod tests {
         place[1][3] = y;
         place[2][3] = z;
         place
+    }
+
+    #[test]
+    fn the_bounds_of_bodies_hold_each_placed_shape() {
+        let geometries = [Geometry::Box {
+            half_extents: [1.0, 2.0, 3.0],
+        }];
+        let bodies = [
+            Body {
+                geometry: 0,
+                place: moved(10.0, 20.0, 30.0),
+            },
+            Body {
+                geometry: 0,
+                place: moved(-10.0, 0.0, 0.0),
+            },
+        ];
+        let bounds = bodies_bounds(&geometries, &bodies).expect("two bodies");
+        assert_eq!(bounds.min(), [-11.0, -2.0, -3.0]);
+        assert_eq!(bounds.max(), [11.0, 22.0, 33.0]);
+        assert_eq!(bodies_bounds(&geometries, &[]), None, "no body");
     }
 
     #[test]

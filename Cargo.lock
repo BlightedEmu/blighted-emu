@@ -910,6 +910,7 @@ name = "client-bot"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "mimalloc",
  "nw-capture",
  "nw-carrier",
  "nw-common",

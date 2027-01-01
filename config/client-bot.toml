@@ -119,6 +119,18 @@ course = ["stand", "walk_forward", "stand"]
 # Where each bot is set before its course, east, north and height in metres: a game master
 # teleport line before the measured part (the account needs the game master rank).
 # start_at = [east, north, height]
+# The character level each bot gets before its course: a game master line !level <level> after
+# the start teleport, left out for a character at that level or over it. Only with
+# build_source = "grown" (a given build sets the highest level); the bot grows on from it.
+# start_level = 17
+# Whether each bot with a given build gets the top gear before its course: a game master line
+# !gearup after the bot wears its build, which puts on the best item of each worn kind at its
+# highest gear score with its perks rolled. Only with builds_file and build_source = "given".
+# top_gear = true
+# The quest ids whose requirement each bot gets met before its course: a game master line
+# !unlock <quest id> each, before the open_quests lines. It ends each quest before it and sets
+# its achievements, with their rewards; a character that meets the requirement skips it.
+# unlock_quests = ["<quest id>"]
 # Or the goals each bot goes after once its course is played, again and again: quest_places,
 # gatherables (spawned gather nodes), opponent (the players of another team), enemies (mobs
 # and those players) or dungeon (the enemies, and with none the run's next objective place).
@@ -127,8 +139,10 @@ course = ["stand", "walk_forward", "stand"]
 # How near the place of walk_to or a goal counts as there, in metres.
 arrive_m = 2.0
 # Whether a bot that the server closed, or whose connection failed after its first login, logs
-# in again 10 s later while its time lasts (the client's own retry). Left out: false.
-# reconnect = true
+# in again while its time lasts (the client's own retry, through a restart or a maintenance):
+# 10 s after the first loss, then twice as long after each login that did not get in, at most
+# 60 s. Left out: true.
+# reconnect = false
 # How many minutes each bot stays before it logs out and in again; it then checks that its
 # items, coins, level, faction and quests are the same. It needs a run of a set length. Left
 # out: the bot stays.

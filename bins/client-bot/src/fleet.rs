@@ -94,7 +94,7 @@ pub struct FleetSettings {
     /// Receive and send buffer of each bot socket, in bytes.
     pub udp_buffer_bytes: usize,
     /// Whether a bot that the server closed, or whose run failed, logs in again while its time
-    /// in the world lasts ([`RECONNECT_PAUSE`]).
+    /// in the world lasts ([`reconnect_pause`]).
     pub reconnect: bool,
     /// How long a bot stays in the game before it logs out and in again; `None`: to the end.
     pub relog_after: Option<Duration>,
@@ -104,6 +104,17 @@ pub struct FleetSettings {
 /// reconnects (Inferred: the owner saw the client come back into the game by itself after a
 /// server stop, 2026-12-11; the client's own retry pause is Unknown).
 pub const RECONNECT_PAUSE: Duration = Duration::from_secs(10);
+/// The longest pause between two logins of a bot that reconnects while the stack is down or
+/// refuses logins (our own cap: the client's own backoff is Unknown).
+pub const RECONNECT_PAUSE_MAX: Duration = Duration::from_secs(60);
+
+/// The pause before the next login after `missed` logins in a row that did not get into the
+/// game: [`RECONNECT_PAUSE`], twice as long after each miss, at most [`RECONNECT_PAUSE_MAX`].
+pub fn reconnect_pause(missed: u32) -> Duration {
+    RECONNECT_PAUSE
+        .checked_mul(1 << missed.min(u32::BITS - 1))
+        .map_or(RECONNECT_PAUSE_MAX, |pause| pause.min(RECONNECT_PAUSE_MAX))
+}
 
 /// The logic of one bot of a run.
 pub trait FleetBot: Send + 'static {
@@ -423,16 +434,13 @@ impl Stay {
         *self.stop.borrow()
     }
 
-    /// Whether no time is left for one more login.
-    fn is_over(&self) -> bool {
-        self.is_stopped()
-            || self
-                .ends
-                .is_some_and(|ends| Instant::now() + RECONNECT_PAUSE >= ends)
+    /// Whether no time is left for one more login after `pause`.
+    fn is_over(&self, pause: Duration) -> bool {
+        self.is_stopped() || self.ends.is_some_and(|ends| Instant::now() + pause >= ends)
     }
 
-    /// Waits [`RECONNECT_PAUSE`], or until the run is told to stop.
-    async fn pause(&mut self) {
+    /// Waits `pause`, or until the run is told to stop.
+    async fn pause(&mut self, pause: Duration) {
         let stopped = async {
             let nobody_can_stop = self.stop.wait_for(|stop| *stop).await.is_err();
             if nobody_can_stop {
@@ -440,7 +448,7 @@ impl Stay {
             }
         };
         tokio::select! {
-            () = tokio::time::sleep(RECONNECT_PAUSE) => {}
+            () = tokio::time::sleep(pause) => {}
             () = stopped => {}
         }
     }
@@ -455,9 +463,14 @@ async fn run_bot<B: FleetBot>(
     mut stay: Stay,
 ) -> B::Report {
     let mut got_in = false;
+    // logins in a row that did not get into the game: the pause grows while the stack is down
+    let mut missed = 0;
     loop {
         let (hold, relogs) = stay.hold(fleet.relog_after);
-        let ran = connect_and_run(http, fleet, n, new_client, &mut bot, hold, &mut got_in).await;
+        let mut this_in = false;
+        let ran = connect_and_run(http, fleet, n, new_client, &mut bot, hold, &mut this_in).await;
+        missed = if this_in { 0 } else { missed + 1 };
+        got_in |= this_in;
         if bot.stopped() {
             return bot.report(&ran.unwrap_or_default());
         }
@@ -471,10 +484,11 @@ async fn run_bot<B: FleetBot>(
             AfterRun::Fail(error) => return B::failed(error),
             AfterRun::Again(why) => why,
         };
-        if stay.is_over() {
+        let pause = reconnect_pause(missed);
+        if stay.is_over(pause) {
             return B::failed(why);
         }
-        stay.pause().await;
+        stay.pause(pause).await;
         if stay.is_stopped() {
             // Out of the game when the run ends: what it did until then still counts.
             return bot.report(&RepOutcome::default());
@@ -795,9 +809,13 @@ mod tests {
         assert!(relog_hold.is_over(Some(RELOG)));
         let (hold, relogs) = stay.hold(None);
         assert!(!relogs);
-        assert!(!hold.is_over(Some(RELOG)) && !stay.is_over());
+        assert!(!hold.is_over(Some(RELOG)) && !stay.is_over(RECONNECT_PAUSE));
+        assert!(
+            stay.is_over(PLAYS),
+            "no time is left after a pause as long as the stay"
+        );
         stop.send(true).expect("a receiver is left");
-        assert!(hold.is_over(Some(RELOG)) && stay.is_over());
+        assert!(hold.is_over(Some(RELOG)) && stay.is_over(RECONNECT_PAUSE));
         let (_, relogs) = stay.hold(Some(PLAYS));
         assert!(!relogs, "no time is left for a second login");
     }
@@ -811,7 +829,7 @@ mod tests {
             stop: stopped,
         };
         let waits = tokio::spawn(async move {
-            stay.pause().await;
+            stay.pause(RECONNECT_PAUSE_MAX).await;
             stay.is_stopped()
         });
         stop.send(true).expect("a receiver is left");
@@ -819,6 +837,17 @@ mod tests {
             .await
             .expect("the pause ends");
         assert!(stopped.expect("joined"));
+    }
+
+    #[test]
+    fn the_pause_before_a_login_grows_with_each_miss_up_to_its_cap() {
+        let pauses: Vec<Duration> = (0..5).map(reconnect_pause).collect();
+        assert_eq!(
+            pauses,
+            [10, 20, 40, 60, 60].map(Duration::from_secs),
+            "a loss after the game: 10 s; then twice as long after each login that did not get in"
+        );
+        assert_eq!(reconnect_pause(u32::MAX), RECONNECT_PAUSE_MAX);
     }
 
     #[test]

@@ -24,9 +24,7 @@ use uuid::Uuid;
 
 use super::{Gear, ItemReason, MAX_STACK_QUANTITY, Stack, fits, instance_id, stack};
 
-/// Most slots of a container: the bag and a storage list a fixed array of 500 (paperdoll-
-/// inventory note, section 7; retail bags of 190 to 406 slots grew one slot per new stack).
-pub(in crate::world) const MAX_CONTAINER_SLOTS: usize = 500;
+pub(in crate::world) use nw_messages::MAX_CONTAINER_SLOTS;
 /// The sync reason of the items of a storage the player stands at (retail 6 at the open).
 const SYNC_STORAGE_NEAR: u8 = 6;
 /// The sync reason of the items of a storage seen from afar (retail 47 after 1512).

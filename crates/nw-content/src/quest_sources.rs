@@ -11,7 +11,10 @@
 //!   rolls almost never give, so a source counts only when [`SOURCE_ROLLS`] rolls give the item.
 //! - A game event: the placed gatherables whose gather fires it, and the recipes whose craft does.
 //!   The event of a built camp: the own camp.
-//! - An achievement: the lore notes of the level that set it, and what else grants it.
+//! - An achievement: the lore notes of the level that set it, the items whose salvage grants it
+//!   (`SalvageGameEventID`), and what else grants it.
+//! - A recipe with a `RequiredAchievementID` counts as a source only when something of the data
+//!   sets that achievement; its guide entry names what does.
 //! - An enemy with no spawn in the level: the game modes whose levels spawn it.
 //! - The puzzle of a server script (`TaskSlayerScript`): the placed gatherables with a variant
 //!   whose `ScriptDiscoveryTag` is the task's `KillEnemyType` (the gongs of `PuzzleMSQGong`, the
@@ -32,7 +35,7 @@ use crate::gameplay_config::ITEM_CLASS_SEPARATOR;
 use crate::gathering::{CyclicGatherables, GatherRules, Gatherable, Gatherables};
 use crate::interact_tags::{damageable_quest_tags, gatherable_tags};
 use crate::kill_types::{KillTypes, categories_of};
-use crate::loot::{LootContext, LootTables, MobLoot};
+use crate::loot::{LootContext, LootTables, MobLoot, TABLE_PREFIX};
 use crate::lore;
 use crate::quest_guide::{
     GatherPoint, LevelObject, LevelRecords, LevelSpawn, STORAGE_TAG, place_cell,
@@ -118,6 +121,8 @@ pub(crate) struct SourceIndex<'a> {
     /// The objectives whose end gives each item, the lowest `DifficultyLevel` first, by lowercase
     /// item id.
     quest_rewards: HashMap<String, Vec<String>>,
+    /// The items whose salvage grants each achievement, by lowercase achievement id, in id order.
+    salvage_grants: HashMap<String, Vec<String>>,
     /// Where each item that is worn goes and its `Tier`, by lowercase id.
     worn: BTreeMap<String, (GearSlot, i64)>,
 }
@@ -230,6 +235,8 @@ impl<'a> SourceIndex<'a> {
             .collect();
         let rewards = Rewards::from_tables(tables);
         let quest_rewards = quest_rewards(tables, &rewards);
+        let grants = EventGrants::from_tables(tables);
+        let salvage_grants = salvage_grants(tables, &grants);
         Self {
             level,
             kill_types,
@@ -248,11 +255,12 @@ impl<'a> SourceIndex<'a> {
             loot: LootTables::from_tables(tables),
             mob_loot: MobLoot::from_tables(tables),
             rewards,
-            grants: EventGrants::from_tables(tables),
+            grants,
             shops: ShopCatalog::from_tables(tables),
             sellers,
             kits: StarterKits::from_tables(tables),
             quest_rewards,
+            salvage_grants,
             worn,
         }
     }
@@ -424,7 +432,9 @@ impl<'a> SourceIndex<'a> {
             }
             sources.extend(self.of_tag(name));
         }
-        if named.is_empty()
+        // the drop cell can name a variant (`99F_MSQ_05_Tea_Leaf_Bush02`, a variant of the
+        // gatherable `99F_MSQ_05_Tea_Leaf_Bush`): its objects carry the task's interact tag
+        if sources.is_empty()
             && let Some(tag) = cells.tag
         {
             sources.extend(self.of_tag(tag));
@@ -511,7 +521,13 @@ impl<'a> SourceIndex<'a> {
                     }
                 }
                 let notes = self.lore.get(&name.to_lowercase()).into_iter().flatten();
-                notes.cloned().chain(gathers).chain(craft)
+                let salvages = self
+                    .salvage_grants
+                    .get(&name.to_lowercase())
+                    .into_iter()
+                    .flatten()
+                    .map(|item| GuideSource::Salvage { item: item.clone() });
+                notes.cloned().chain(gathers).chain(salvages).chain(craft)
             })
             .collect()
     }
@@ -570,7 +586,7 @@ impl<'a> SourceIndex<'a> {
         self.recipes
             .details(lowercase_crc32(&recipe.id))
             .required_achievement
-            .is_none()
+            .is_none_or(|needed| !self.of_achievement(&needed).is_empty())
             && self
                 .level
                 .stations
@@ -650,7 +666,14 @@ impl<'a> SourceIndex<'a> {
             .recipes
             .iter()
             .filter(|recipe| recipe.item.eq_ignore_ascii_case(item) && self.makeable(recipe))
-            .min_by_key(|recipe| self.craft_order(recipe));
+            .min_by_key(|recipe| {
+                let locked = self
+                    .recipes
+                    .details(lowercase_crc32(&recipe.id))
+                    .required_achievement
+                    .is_some();
+                (locked, self.craft_order(recipe))
+            });
         sources.extend(recipe.map(|recipe| GuideSource::Craft {
             recipe: recipe.id.clone(),
         }));
@@ -667,6 +690,17 @@ impl<'a> SourceIndex<'a> {
                 }),
         );
         sources
+    }
+
+    /// Whether game event `event` gives `item`: as its `ItemReward`, or from the loot table that
+    /// its `ItemReward` names (`[LTID]C10A_Q1_WorkOrder_Table` of `10A_Q1_Lottery`).
+    pub(crate) fn event_gives(&self, event: &str, item: &str) -> bool {
+        self.rewards.item_of(event).is_some_and(|given| {
+            given.eq_ignore_ascii_case(item)
+                || given
+                    .strip_prefix(TABLE_PREFIX)
+                    .is_some_and(|table| self.loot.table_drops(table, item))
+        })
     }
 
     /// The cheapest purchase of `item` for coins alone from an NPC of the level.
@@ -747,6 +781,12 @@ impl<'a> SourceIndex<'a> {
                 })
                 .collect(),
             stations: recipe.stations.clone(),
+            unlocked_by: details
+                .required_achievement
+                .as_deref()
+                .map(|needed| self.of_achievement(needed))
+                .unwrap_or_default(),
+            required_achievement: details.required_achievement,
             tradeskill: details.tradeskill,
             level: details.recipe_level,
             fee: details.fee,
@@ -860,6 +900,7 @@ impl<'a> SourceIndex<'a> {
             gather_ms: gatherable.gather_ms,
             needs: rule.required_item,
             strike: self.struck.contains_key(&gatherable.id.to_lowercase()),
+            touch: self.level.touched.contains(&gatherable.id.to_lowercase()),
             objects,
         })
     }
@@ -1010,9 +1051,13 @@ impl<'a> SourceIndex<'a> {
                             .iter()
                             .filter_map(|ingredient| ingredient.items.first().cloned()),
                     );
+                    for unlock in &entry.unlocked_by {
+                        self.follow(unlock, recipes, gatherables, open);
+                    }
                     recipes.insert(key, entry);
                 }
             }
+            GuideSource::Salvage { item } => open.push(item.clone()),
             GuideSource::Kill { .. }
             | GuideSource::Use { .. }
             | GuideSource::Service { .. }
@@ -1022,6 +1067,7 @@ impl<'a> SourceIndex<'a> {
             | GuideSource::Play { .. }
             | GuideSource::Lore { .. }
             | GuideSource::Camp
+            | GuideSource::Given { .. }
             | GuideSource::Quest { .. } => {}
         }
     }
@@ -1060,6 +1106,35 @@ fn quest_rewards(tables: &Tables, rewards: &Rewards) -> HashMap<String, Vec<Stri
             (item, objectives.into_iter().map(|(_, id)| id).collect())
         })
         .collect()
+}
+
+/// The items of `tables` whose salvage (`SalvageGameEventID`) grants an achievement, by the
+/// lowercase achievement id, in item id order.
+fn salvage_grants(tables: &Tables, grants: &EventGrants) -> HashMap<String, Vec<String>> {
+    let mut granted: HashMap<String, Vec<String>> = HashMap::new();
+    for row in tables
+        .master_item_definitions
+        .iter()
+        .flat_map(|table| &table.rows)
+    {
+        let achievement = row
+            .salvage_game_event_id
+            .as_deref()
+            .and_then(|event| grants.get(event))
+            .and_then(|grant| grant.achievement.as_deref())
+            .filter(|achievement| !achievement.is_empty());
+        if let Some(achievement) = achievement {
+            granted
+                .entry(achievement.to_lowercase())
+                .or_default()
+                .push(row.item_id.clone());
+        }
+    }
+    for items in granted.values_mut() {
+        items.sort();
+        items.dedup();
+    }
+    granted
 }
 
 /// The guide entry of level object `object`.

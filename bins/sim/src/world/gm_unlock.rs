@@ -22,6 +22,7 @@
 use std::collections::{BTreeMap, HashSet};
 
 use nw_bus::AdminReply;
+use nw_protocol::gm_text::unlock_head;
 
 use super::close_ids::with_close_ids;
 use super::gm_chat::first_typed_rank;
@@ -198,10 +199,11 @@ impl Unlocked {
     /// The answer lines of the unlock of `id` with the changed progressions `progressions`.
     fn lines(&self, id: &str, progressions: &[String]) -> Vec<String> {
         let mut lines = vec![if self.quests.is_empty() && self.achievements.is_empty() {
-            format!("unlock {id}: nothing to give")
+            format!("{} nothing to give", unlock_head(id))
         } else {
             format!(
-                "unlock {id}: {} quests ended, {} achievements set",
+                "{} {} quests ended, {} achievements set",
+                unlock_head(id),
                 self.quests.len(),
                 self.achievements.len()
             )

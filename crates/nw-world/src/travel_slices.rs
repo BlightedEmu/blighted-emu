@@ -49,7 +49,7 @@ const TOWN_LANDMARK_TYPES: [u8; 3] = [
     OUTPOST_LANDMARK_TYPE,
 ];
 /// The first `TerritoryID` of an area within a region.
-const FIRST_AREA_ID: u16 = 10_000;
+pub const FIRST_AREA_ID: u16 = 10_000;
 /// How far from its slice's place a respawn point may be and still stand on it, metres.
 const ON_ITS_SLICE_M: f32 = 0.01;
 /// Most parents followed up a destination's chain (a slice is far shallower).
@@ -128,14 +128,12 @@ pub fn town_points(points: &[RespawnPoint], landmarks: &[Landmark]) -> Vec<TownP
                     .map(|(a, b)| (a - b).powi(2))
                     .sum()
             };
-            let territory = landmarks
-                .iter()
-                .filter(towns)
-                .min_by(|a, b| squared(a).total_cmp(&squared(b)))?
-                .territory_ids
-                .iter()
-                .copied()
-                .find(|id| *id >= FIRST_AREA_ID)?;
+            let territory = town_area(
+                landmarks
+                    .iter()
+                    .filter(towns)
+                    .min_by(|a, b| squared(a).total_cmp(&squared(b)))?,
+            )?;
             Some(TownPoint {
                 territory,
                 point: point.clone(),
@@ -144,6 +142,21 @@ pub fn town_points(points: &[RespawnPoint], landmarks: &[Landmark]) -> Vec<TownP
         .collect();
     found.sort_by_key(|town| town.territory);
     found
+}
+
+/// The area (`TerritoryID`) of the town or outpost of `landmark`: its first territory of
+/// [`FIRST_AREA_ID`] or more. A fast travel to the town names it (retail 3713 of
+/// `captures/own/travel-shrines-settlements-mount`: type 1, territory 50257). `None` for a
+/// landmark of no town or outpost, or of no area.
+pub fn town_area(landmark: &Landmark) -> Option<u16> {
+    if !TOWN_LANDMARK_TYPES.contains(&landmark.landmark_type) {
+        return None;
+    }
+    landmark
+        .territory_ids
+        .iter()
+        .copied()
+        .find(|id| *id >= FIRST_AREA_ID)
 }
 
 /// A teleporter of the level.
@@ -573,6 +586,7 @@ pub fn rotate(rotation: [f32; 4], vector: [f32; AXES]) -> [f32; AXES] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::metadata::SHRINE_LANDMARK_TYPE;
 
     const EPSILON: f32 = 1e-4;
 
@@ -732,6 +746,20 @@ mod tests {
         ));
         let placed = Element::with_children(0, vec![entity(POINT, vec![stands, part.clone()])]);
         assert_eq!(SliceRespawnPoint::of(&placed)[0].offset, [3.0, 0.0, 0.0]);
+    }
+
+    /// a town landmark lies in a region, a market area (9010) and its own area (30155, where the
+    /// live bot fell under the town on 2026-12-31 when it sent 9010); a shrine names no town area
+    #[test]
+    fn a_town_landmark_s_area_is_its_first_territory_of_an_area_id() {
+        let landmark = |landmark_type| Landmark {
+            landmark_type,
+            territory_ids: vec![3, 9_010, 30_155],
+            ..Landmark::default()
+        };
+        assert_eq!(town_area(&landmark(SETTLEMENT_LANDMARK_TYPE)), Some(30_155));
+        assert_eq!(town_area(&landmark(OUTPOST_LANDMARK_TYPE)), Some(30_155));
+        assert_eq!(town_area(&landmark(SHRINE_LANDMARK_TYPE)), None);
     }
 
     #[test]

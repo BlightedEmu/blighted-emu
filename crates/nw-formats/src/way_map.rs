@@ -11,7 +11,8 @@
 //!
 //! A door that a player passes by its use ([`WayDoor`]) joins two places that no step joins, and
 //! so does a jump pad ([`WayPad`]). A narrow opening that lies between the middles of the cells
-//! joins two floors as well ([`WayGap`]).
+//! joins two floors as well ([`WayGap`]). The floors that a gate of the level script gives a
+//! player once it is open, as the light bridges, are held by that gate ([`HeldFloors`]).
 //!
 //! The file is [`WAY_MAP_MAGIC`], [`WAY_MAP_VERSION`], then a zlib stream: the number of doors,
 //! and per door its id, its name ([`DoorName`]), its place and the places on its two sides; the
@@ -20,20 +21,25 @@
 //! each cell, row by row from the south, and the floors (height in decimetres, step bits, climb
 //! bits, [`GroundKind`]); then the number of floors with gaps, and per floor its cell, its index,
 //! the number of its gaps, and per gap the cell and the index of the floor it leads to, the
-//! number of its corners and each of them. All numbers are little-endian.
+//! number of its corners and each of them; then the number of gates that hold floors, and per
+//! gate the length of its name, its name (UTF-8), the number of its floors and each of them (cell
+//! and index). All numbers are little-endian.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-use flate2::Compression;
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
+use flate2::{Compress, Compression, Decompress, FlushCompress, FlushDecompress, Status};
 use thiserror::Error;
 
 /// The first 4 bytes of a way map file.
 pub const WAY_MAP_MAGIC: [u8; 4] = *b"NWWY";
 /// The version of the file format.
-pub const WAY_MAP_VERSION: u16 = 7;
+pub const WAY_MAP_VERSION: u16 = 8;
 /// Cells on a side of a chunk.
 pub const CHUNK_SIDE: usize = 32;
 /// Cells of a chunk.
@@ -80,6 +86,9 @@ pub enum WayMapError {
     /// A chunk comes twice.
     #[error("the chunk {0:?} comes twice")]
     ChunkTwice([u16; 2]),
+    /// The name of a gate is no UTF-8.
+    #[error("the name of a gate is no UTF-8")]
+    GateName,
 }
 
 /// A cell: its column (east) and row (north).
@@ -163,17 +172,274 @@ pub struct FloorRef {
     pub floor: u8,
 }
 
-/// The floors of [`CHUNK_SIDE`] times [`CHUNK_SIDE`] cells.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// The floors of [`CHUNK_SIDE`] times [`CHUNK_SIDE`] cells, and the gaps that start at them.
+#[derive(Debug, Clone, PartialEq)]
 struct Chunk {
     /// Where the floors of each cell start, and the end of the last.
     starts: Vec<u16>,
     floors: Vec<Floor>,
+    /// By the floor they start at.
+    gaps: BTreeMap<FloorRef, Vec<WayGap>>,
 }
 
 impl Chunk {
+    /// A chunk with no floor.
+    fn empty() -> Self {
+        Self {
+            starts: vec![0; CHUNK_CELLS + 1],
+            floors: Vec::new(),
+            gaps: BTreeMap::new(),
+        }
+    }
+
     fn range(&self, cell: usize) -> std::ops::Range<usize> {
         usize::from(self.starts[cell])..usize::from(self.starts[cell + 1])
+    }
+
+    /// The floor count of each cell.
+    fn counts(&self) -> impl Iterator<Item = u8> + '_ {
+        (0..CHUNK_CELLS).map(|cell| u8::try_from(self.range(cell).len()).unwrap_or(u8::MAX))
+    }
+
+    /// Writes the floors as the file holds them: the floor count of each cell, then the floors.
+    fn write(&self, out: &mut impl Write) -> io::Result<()> {
+        out.write_all(&self.counts().collect::<Vec<_>>())?;
+        for floor in &self.floors {
+            let [low, high] = floor.height.to_le_bytes();
+            out.write_all(&[low, high, floor.steps, floor.climbs, floor.kind as u8])?;
+        }
+        Ok(())
+    }
+
+    /// Reads the floors that [`Chunk::write`] wrote.
+    fn read(stream: &mut impl Read) -> Result<Self, WayMapError> {
+        let starts = starts_of(&array::<CHUNK_CELLS>(stream)?);
+        let count = starts.last().copied().unwrap_or_default();
+        let mut floors = Vec::with_capacity(usize::from(count));
+        for _ in 0..count {
+            let [low, high, steps, climbs, kind]: [u8; 5] = array(stream)?;
+            floors.push(Floor {
+                height: i16::from_le_bytes([low, high]),
+                steps,
+                climbs,
+                kind: GroundKind::of(kind).ok_or(WayMapError::GroundKind(kind))?,
+            });
+        }
+        Ok(Self {
+            starts,
+            floors,
+            gaps: BTreeMap::new(),
+        })
+    }
+
+    /// The floors in rows that compress well: the floor count of each cell, then each part of
+    /// the floors in a row of its own, the heights as the rise from the floor before.
+    fn write_rows(&self, out: &mut Vec<u8>) {
+        out.extend(self.counts());
+        let heights = self.floors.iter().map(|floor| floor.height);
+        let rises: Vec<[u8; 2]> = std::iter::once(0)
+            .chain(heights.clone())
+            .zip(heights)
+            .map(|(below, height)| height.wrapping_sub(below).to_le_bytes())
+            .collect();
+        out.extend(rises.iter().map(|rise| rise[0]));
+        out.extend(rises.iter().map(|rise| rise[1]));
+        out.extend(self.floors.iter().map(|floor| floor.steps));
+        out.extend(self.floors.iter().map(|floor| floor.climbs));
+        out.extend(self.floors.iter().map(|floor| floor.kind as u8));
+    }
+
+    /// The floors that [`Chunk::write_rows`] wrote; `None` when the rows do not fit.
+    fn read_rows(rows: &[u8]) -> Option<Self> {
+        let (counts, parts) = rows.split_at_checked(CHUNK_CELLS)?;
+        let starts = starts_of(counts);
+        let count = usize::from(starts.last().copied().unwrap_or_default());
+        if parts.len() != count * PACKED_FLOOR_PARTS {
+            return None;
+        }
+        let part = |row: usize, floor: usize| parts[row * count + floor];
+        let mut height = 0_i16;
+        let floors = (0..count)
+            .map(|floor| {
+                height = height.wrapping_add(i16::from_le_bytes([part(0, floor), part(1, floor)]));
+                Floor {
+                    height,
+                    steps: part(2, floor),
+                    climbs: part(3, floor),
+                    kind: GroundKind::of(part(4, floor)).unwrap_or_default(),
+                }
+            })
+            .collect();
+        Some(Self {
+            starts,
+            floors,
+            gaps: BTreeMap::new(),
+        })
+    }
+}
+
+/// Where the floors of each cell start, and the end of the last, from the floor count of each.
+fn starts_of(counts: &[u8]) -> Vec<u16> {
+    let mut starts = Vec::with_capacity(counts.len() + 1);
+    let mut end: u16 = 0;
+    starts.push(end);
+    for of_cell in counts {
+        end = end.saturating_add(u16::from(*of_cell));
+        starts.push(end);
+    }
+    starts
+}
+
+/// The rows of the floors of a packed chunk: the two bytes of the rise, the steps, the climbs,
+/// the kind.
+const PACKED_FLOOR_PARTS: usize = 5;
+
+/// A chunk in memory: open, or packed until a search reads it. The open world's floors and gaps
+/// take about 640 MiB open and 78 MB packed (measured on the PC 2026-12-31).
+#[derive(Debug, Clone)]
+enum Stored {
+    Open(Chunk),
+    Packed(Packed),
+}
+
+impl Stored {
+    /// The chunk, opened for this call alone when it is packed and closed.
+    fn chunk(&self) -> Cow<'_, Chunk> {
+        match self {
+            Self::Open(chunk) => Cow::Borrowed(chunk),
+            Self::Packed(packed) => packed
+                .open
+                .get()
+                .map_or_else(|| Cow::Owned(packed.chunk()), Cow::Borrowed),
+        }
+    }
+}
+
+/// A packed chunk: its floor rows ([`Chunk::write_rows`]) and its gaps (as the file holds them),
+/// each compressed, and the chunk itself once read.
+#[derive(Debug, Clone)]
+struct Packed {
+    floors: Pack,
+    gaps: Pack,
+    floor_count: usize,
+    open: OnceLock<Chunk>,
+    /// The round of [`WayMap::close_unread`] in which it was read last.
+    read_in: Counter,
+}
+
+impl Packed {
+    /// The chunk; the packs that [`Packer`] made always read, so a failure gives no floors.
+    fn chunk(&self) -> Chunk {
+        let Some(mut chunk) = self.floors.plain().as_deref().and_then(Chunk::read_rows) else {
+            return Chunk::empty();
+        };
+        if let Some(gaps) = self.gaps.plain() {
+            let mut stream = gaps.as_slice();
+            while !stream.is_empty() {
+                let Ok((from, gaps)) = read_gaps(&mut stream) else {
+                    return Chunk::empty();
+                };
+                chunk.gaps.insert(from, gaps);
+            }
+        }
+        chunk
+    }
+}
+
+/// Bytes compressed, with their length before.
+#[derive(Debug, Clone, Default)]
+struct Pack {
+    bytes: Box<[u8]>,
+    plain: usize,
+}
+
+impl Pack {
+    /// The bytes before the compression; `None` when they do not read.
+    fn plain(&self) -> Option<Vec<u8>> {
+        let mut plain = Vec::with_capacity(self.plain);
+        let read =
+            Decompress::new(false).decompress_vec(&self.bytes, &mut plain, FlushDecompress::Finish);
+        (matches!(read, Ok(Status::StreamEnd)) && plain.len() == self.plain).then_some(plain)
+    }
+}
+
+/// The compression level of a pack: 1 packs the open world in 2.8 s to 78 MB; 3 takes 4 s for
+/// 70 MB, 6 takes 6 s for 68 MB (on the PC 2026-12-31).
+const PACK_LEVEL: u32 = 1;
+/// A count that the readers of a shared map change: a map goes to the threads of
+/// `content-tool`, so it holds no `Cell`.
+#[derive(Debug, Default)]
+struct Counter(AtomicUsize);
+
+impl Counter {
+    const fn new(count: usize) -> Self {
+        Self(AtomicUsize::new(count))
+    }
+
+    fn get(&self) -> usize {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    fn set(&self, count: usize) {
+        self.0.store(count, Ordering::Relaxed);
+    }
+
+    fn add_one(&self) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+impl Clone for Counter {
+    fn clone(&self) -> Self {
+        Self::new(self.get())
+    }
+}
+
+/// The most bytes that the compression adds.
+const PACK_SLACK: usize = 64;
+
+/// What packs the chunks of a map: the compressor and its scratch.
+struct Packer {
+    compress: Compress,
+    plain: Vec<u8>,
+    packed: Vec<u8>,
+}
+
+impl Packer {
+    fn new() -> Self {
+        Self {
+            compress: Compress::new(Compression::new(PACK_LEVEL), false),
+            plain: Vec::new(),
+            packed: Vec::new(),
+        }
+    }
+
+    /// The bytes that `write` puts in the scratch, compressed; `None` when they do not.
+    fn pack(&mut self, write: impl FnOnce(&mut Vec<u8>)) -> Option<Pack> {
+        self.plain.clear();
+        write(&mut self.plain);
+        self.packed.clear();
+        self.packed.reserve(self.plain.len() + PACK_SLACK);
+        self.compress.reset();
+        let status =
+            self.compress
+                .compress_vec(&self.plain, &mut self.packed, FlushCompress::Finish);
+        // an exact copy: the scratch's room stays with the packer
+        matches!(status, Ok(Status::StreamEnd)).then(|| Pack {
+            bytes: self.packed.as_slice().into(),
+            plain: self.plain.len(),
+        })
+    }
+
+    /// `chunk` packed, with no gaps yet.
+    fn packed(&mut self, chunk: &Chunk) -> Option<Packed> {
+        Some(Packed {
+            floors: self.pack(|out| chunk.write_rows(out))?,
+            gaps: Pack::default(),
+            floor_count: chunk.floors.len(),
+            open: OnceLock::new(),
+            read_in: Counter::new(0),
+        })
     }
 }
 
@@ -240,16 +506,45 @@ pub struct WayGap {
     pub through: Vec<[f32; 2]>,
 }
 
+/// The floors that stand only while a gate of the level script is open: a player walks on them
+/// once a player opened the gate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldFloors {
+    /// The level-script entity that spawns the gate.
+    pub gate: String,
+    /// Its floors, in order.
+    pub floors: Vec<FloorRef>,
+}
+
 /// The way map of a level.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct WayMap {
     /// The side of a cell, m.
     cell_m: f32,
-    chunks: BTreeMap<[u16; 2], Chunk>,
+    chunks: BTreeMap<[u16; 2], Stored>,
     doors: Vec<WayDoor>,
     pads: Vec<WayPad>,
-    /// By the floor they start at.
-    gaps: BTreeMap<FloorRef, Vec<WayGap>>,
+    held: Vec<HeldFloors>,
+    /// The round of [`WayMap::close_unread`] now.
+    round: usize,
+    /// The packed chunks that are open.
+    open: Counter,
+}
+
+impl PartialEq for WayMap {
+    fn eq(&self, other: &Self) -> bool {
+        let same_chunks = self.chunks.len() == other.chunks.len()
+            && self.chunks.iter().zip(other.chunks.iter()).all(
+                |((key, stored), (other_key, other_stored))| {
+                    key == other_key && stored.chunk() == other_stored.chunk()
+                },
+            );
+        self.cell_m == other.cell_m
+            && same_chunks
+            && self.doors == other.doors
+            && self.pads == other.pads
+            && self.held == other.held
+    }
 }
 
 /// The chunk of `cell` and the cell's index in it; `None` for a cell outside every map.
@@ -280,8 +575,43 @@ impl WayMap {
             chunks: BTreeMap::new(),
             doors: Vec::new(),
             pads: Vec::new(),
-            gaps: BTreeMap::new(),
+            held: Vec::new(),
+            round: 0,
+            open: Counter::new(0),
         }
+    }
+
+    /// The chunk `key`, opened when it is packed.
+    fn chunk(&self, key: [u16; 2]) -> Option<&Chunk> {
+        match self.chunks.get(&key)? {
+            Stored::Open(chunk) => Some(chunk),
+            Stored::Packed(packed) => {
+                packed.read_in.set(self.round);
+                Some(packed.open.get_or_init(|| {
+                    self.open.add_one();
+                    packed.chunk()
+                }))
+            }
+        }
+    }
+
+    /// Closes the packed chunks not read since the last call once more than `keep` are open: a
+    /// map holds at most `keep` open chunks, or the ones of the last round when it read more.
+    pub fn close_unread(&mut self, keep: usize) {
+        if self.open.get() > keep {
+            let round = self.round;
+            let mut open = 0;
+            for stored in self.chunks.values_mut() {
+                if let Stored::Packed(packed) = stored {
+                    if packed.read_in.get() != round {
+                        packed.open.take();
+                    }
+                    open += usize::from(packed.open.get().is_some());
+                }
+            }
+            self.open.set(open);
+        }
+        self.round += 1;
     }
 
     /// The same map with the doors `doors`.
@@ -306,15 +636,63 @@ impl WayMap {
         &self.pads
     }
 
-    /// The same map with the gaps `gaps`, by the floor they start at.
+    /// The same map with the gaps `gaps`, by the floor they start at; a gap from no floor of
+    /// the map is left out.
     #[must_use]
-    pub fn with_gaps(self, gaps: BTreeMap<FloorRef, Vec<WayGap>>) -> Self {
-        Self { gaps, ..self }
+    pub fn with_gaps(mut self, gaps: BTreeMap<FloorRef, Vec<WayGap>>) -> Self {
+        for (from, gaps) in gaps {
+            if let Some(chunk) = chunk_of(from.cell).and_then(|(key, _)| self.open_chunk(key)) {
+                chunk.gaps.insert(from, gaps);
+            }
+        }
+        self
     }
 
-    /// The gaps, by the floor they start at.
-    pub const fn gaps(&self) -> &BTreeMap<FloorRef, Vec<WayGap>> {
-        &self.gaps
+    /// The chunk `key` open for good, to change it.
+    fn open_chunk(&mut self, key: [u16; 2]) -> Option<&mut Chunk> {
+        let stored = self.chunks.get_mut(&key)?;
+        if let Stored::Packed(packed) = stored {
+            let chunk = packed.open.take().unwrap_or_else(|| packed.chunk());
+            *stored = Stored::Open(chunk);
+        }
+        match stored {
+            Stored::Open(chunk) => Some(chunk),
+            Stored::Packed(_) => None,
+        }
+    }
+
+    /// The gaps that start at the floor `from`.
+    pub fn gaps_from(&self, from: FloorRef) -> &[WayGap] {
+        chunk_of(from.cell)
+            .and_then(|(key, _)| self.chunk(key)?.gaps.get(&from))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// The number of gaps.
+    pub fn gap_count(&self) -> usize {
+        self.chunks
+            .values()
+            .map(|stored| stored.chunk().gaps.values().map(Vec::len).sum::<usize>())
+            .sum()
+    }
+
+    /// The same map with the floors `held` that gates hold, each gate's floors in order.
+    #[must_use]
+    pub fn with_held(self, held: Vec<HeldFloors>) -> Self {
+        Self { held, ..self }
+    }
+
+    /// The floors that gates hold.
+    pub fn held(&self) -> &[HeldFloors] {
+        &self.held
+    }
+
+    /// The name of the gate that holds the floor `at`; `None` for a floor that stands for good.
+    pub fn held_by(&self, at: FloorRef) -> Option<&str> {
+        self.held
+            .iter()
+            .find(|held| held.floors.binary_search(&at).is_ok())
+            .map(|held| held.gate.as_str())
     }
 
     /// Sets the floors of the chunk `key`: those of each cell of [`cells_of`], lowest first, at
@@ -330,7 +708,12 @@ impl WayMap {
             starts.push(u16::try_from(floors.len()).unwrap_or(u16::MAX));
         }
         if !floors.is_empty() {
-            self.chunks.insert(key, Chunk { starts, floors });
+            let chunk = Chunk {
+                starts,
+                floors,
+                gaps: BTreeMap::new(),
+            };
+            self.chunks.insert(key, Stored::Open(chunk));
         }
     }
 
@@ -346,7 +729,13 @@ impl WayMap {
 
     /// The number of floors.
     pub fn floor_count(&self) -> usize {
-        self.chunks.values().map(|chunk| chunk.floors.len()).sum()
+        self.chunks
+            .values()
+            .map(|stored| match stored {
+                Stored::Open(chunk) => chunk.floors.len(),
+                Stored::Packed(packed) => packed.floor_count,
+            })
+            .sum()
     }
 
     /// The cell of the place `at` (east and north, m).
@@ -371,7 +760,7 @@ impl WayMap {
     pub fn floors(&self, cell: Cell) -> &[Floor] {
         chunk_of(cell)
             .and_then(|(key, index)| {
-                let chunk = self.chunks.get(&key)?;
+                let chunk = self.chunk(key)?;
                 chunk.floors.get(chunk.range(index))
             })
             .unwrap_or_default()
@@ -460,29 +849,27 @@ impl WayMap {
         }
         out.write_all(&self.cell_m.to_le_bytes())?;
         write_count(&mut out, self.chunks.len())?;
-        for (key, chunk) in &self.chunks {
+        for (key, stored) in &self.chunks {
             for part in key {
                 out.write_all(&part.to_le_bytes())?;
             }
-            let counts: Vec<u8> = (0..CHUNK_CELLS)
-                .map(|cell| u8::try_from(chunk.range(cell).len()).unwrap_or(u8::MAX))
-                .collect();
-            out.write_all(&counts)?;
-            for floor in &chunk.floors {
-                let [low, high] = floor.height.to_le_bytes();
-                out.write_all(&[low, high, floor.steps, floor.climbs, floor.kind as u8])?;
+            stored.chunk().write(&mut out)?;
+        }
+        let floors_with_gaps = self.chunks.values().map(|stored| stored.chunk().gaps.len());
+        write_count(&mut out, floors_with_gaps.sum())?;
+        for stored in self.chunks.values() {
+            for (from, gaps) in &stored.chunk().gaps {
+                write_gaps(&mut out, *from, gaps)?;
             }
         }
-        write_count(&mut out, self.gaps.len())?;
-        for (from, gaps) in &self.gaps {
-            write_floor_ref(&mut out, *from)?;
-            write_count(&mut out, gaps.len())?;
-            for gap in gaps {
-                write_floor_ref(&mut out, gap.to)?;
-                write_count(&mut out, gap.through.len())?;
-                for part in gap.through.as_flattened() {
-                    out.write_all(&part.to_le_bytes())?;
-                }
+        write_count(&mut out, self.held.len())?;
+        for held in &self.held {
+            let name = held.gate.as_bytes();
+            out.write_all(&u16::try_from(name.len()).unwrap_or(u16::MAX).to_le_bytes())?;
+            out.write_all(name)?;
+            write_count(&mut out, held.floors.len())?;
+            for floor in &held.floors {
+                write_floor_ref(&mut out, *floor)?;
             }
         }
         Ok(out.finish()?)
@@ -494,11 +881,30 @@ impl WayMap {
     ///
     /// Returns [`WayMapError`] when the bytes are no way map of this version or end early.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, WayMapError> {
-        let body = bytes
-            .strip_prefix(&WAY_MAP_MAGIC)
-            .and_then(|rest| rest.strip_prefix(&WAY_MAP_VERSION.to_le_bytes()))
-            .ok_or(WayMapError::NotAWayMap)?;
-        let mut stream = ZlibDecoder::new(body);
+        Self::read(bytes, false)
+    }
+
+    /// Reads a file from `file` with each chunk packed until a search reads it
+    /// ([`WayMap::close_unread`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WayMapError`] when the file is no way map of this version or ends early.
+    pub fn read_packed(file: impl Read) -> Result<Self, WayMapError> {
+        Self::read(file, true)
+    }
+
+    /// Reads a file from `file`, its chunks packed when `packs` says so.
+    fn read(mut file: impl Read, packs: bool) -> Result<Self, WayMapError> {
+        let head: [u8; WAY_MAP_MAGIC.len() + size_of::<u16>()] =
+            array(&mut file).map_err(|_| WayMapError::NotAWayMap)?;
+        if head[..WAY_MAP_MAGIC.len()] != WAY_MAP_MAGIC
+            || head[WAY_MAP_MAGIC.len()..] != WAY_MAP_VERSION.to_le_bytes()
+        {
+            return Err(WayMapError::NotAWayMap);
+        }
+        let mut stream = ZlibDecoder::new(file);
+        let mut packer = packs.then(Packer::new);
         let mut doors = Vec::new();
         for _ in 0..u32::from_le_bytes(array(&mut stream)?) {
             let id = u64::from_le_bytes(array(&mut stream)?);
@@ -529,40 +935,47 @@ impl WayMap {
                 u16::from_le_bytes(array(&mut stream)?),
                 u16::from_le_bytes(array(&mut stream)?),
             ];
-            let counts: [u8; CHUNK_CELLS] = array(&mut stream)?;
-            let mut starts = Vec::with_capacity(CHUNK_CELLS + 1);
-            let mut end: u16 = 0;
-            starts.push(end);
-            for of_cell in counts {
-                end = end.saturating_add(u16::from(of_cell));
-                starts.push(end);
-            }
-            let mut floors = Vec::with_capacity(usize::from(end));
-            for _ in 0..end {
-                let [low, high, steps, climbs, kind]: [u8; 5] = array(&mut stream)?;
-                floors.push(Floor {
-                    height: i16::from_le_bytes([low, high]),
-                    steps,
-                    climbs,
-                    kind: GroundKind::of(kind).ok_or(WayMapError::GroundKind(kind))?,
-                });
-            }
-            if map.chunks.insert(key, Chunk { starts, floors }).is_some() {
+            let chunk = Chunk::read(&mut stream)?;
+            let packed = packer.as_mut().and_then(|packer| packer.packed(&chunk));
+            let stored = packed.map_or(Stored::Open(chunk), Stored::Packed);
+            if map.chunks.insert(key, stored).is_some() {
                 return Err(WayMapError::ChunkTwice(key));
             }
         }
+        // the gaps of each packed chunk, as the file holds them, until they are packed
+        let mut unpacked: BTreeMap<[u16; 2], Vec<u8>> = BTreeMap::new();
         for _ in 0..u32::from_le_bytes(array(&mut stream)?) {
-            let from = floor_ref(&mut stream)?;
-            let gaps = (0..u32::from_le_bytes(array(&mut stream)?))
-                .map(|_| {
-                    let to = floor_ref(&mut stream)?;
-                    let through = (0..u32::from_le_bytes(array(&mut stream)?))
-                        .map(|_| floats(&mut stream))
-                        .collect::<io::Result<_>>()?;
-                    Ok(WayGap { to, through })
-                })
+            let (from, gaps) = read_gaps(&mut stream)?;
+            let Some((key, _)) = chunk_of(from.cell) else {
+                continue;
+            };
+            match map.chunks.get_mut(&key) {
+                Some(Stored::Open(chunk)) => {
+                    chunk.gaps.insert(from, gaps);
+                }
+                Some(Stored::Packed(_)) => {
+                    write_gaps(unpacked.entry(key).or_default(), from, &gaps)?;
+                }
+                None => {}
+            }
+        }
+        if let Some(packer) = packer.as_mut() {
+            for (key, gaps) in unpacked {
+                let pack = packer.pack(|out| out.extend(gaps));
+                if let (Some(Stored::Packed(packed)), Some(pack)) = (map.chunks.get_mut(&key), pack)
+                {
+                    packed.gaps = pack;
+                }
+            }
+        }
+        for _ in 0..u32::from_le_bytes(array(&mut stream)?) {
+            let mut name = vec![0; usize::from(u16::from_le_bytes(array(&mut stream)?))];
+            stream.read_exact(&mut name)?;
+            let gate = String::from_utf8(name).map_err(|_| WayMapError::GateName)?;
+            let floors = (0..u32::from_le_bytes(array(&mut stream)?))
+                .map(|_| floor_ref(&mut stream))
                 .collect::<io::Result<_>>()?;
-            map.gaps.insert(from, gaps);
+            map.held.push(HeldFloors { gate, floors });
         }
         Ok(map)
     }
@@ -571,6 +984,35 @@ impl WayMap {
 /// Writes the number of the parts that follow.
 fn write_count(out: &mut impl Write, count: usize) -> io::Result<()> {
     out.write_all(&u32::try_from(count).unwrap_or(u32::MAX).to_le_bytes())
+}
+
+/// Writes the gaps `gaps` that start at the floor `from` as the file holds them.
+fn write_gaps(out: &mut impl Write, from: FloorRef, gaps: &[WayGap]) -> io::Result<()> {
+    write_floor_ref(out, from)?;
+    write_count(out, gaps.len())?;
+    for gap in gaps {
+        write_floor_ref(out, gap.to)?;
+        write_count(out, gap.through.len())?;
+        for part in gap.through.as_flattened() {
+            out.write_all(&part.to_le_bytes())?;
+        }
+    }
+    Ok(())
+}
+
+/// Reads the gaps that [`write_gaps`] wrote, and the floor they start at.
+fn read_gaps(stream: &mut impl Read) -> io::Result<(FloorRef, Vec<WayGap>)> {
+    let from = floor_ref(stream)?;
+    let gaps = (0..u32::from_le_bytes(array(stream)?))
+        .map(|_| {
+            let to = floor_ref(stream)?;
+            let through = (0..u32::from_le_bytes(array(stream)?))
+                .map(|_| floats(stream))
+                .collect::<io::Result<_>>()?;
+            Ok(WayGap { to, through })
+        })
+        .collect::<io::Result<_>>()?;
+    Ok((from, gaps))
 }
 
 fn write_floor_ref(out: &mut impl Write, at: FloorRef) -> io::Result<()> {
@@ -653,6 +1095,27 @@ mod tests {
                 through: vec![[67.5, 1.5], [68.0, 1.5]],
             }],
         )]))
+        .with_held(vec![HeldFloors {
+            gate: GATE.to_owned(),
+            floors: vec![FloorRef {
+                cell: [34, 0],
+                floor: 2,
+            }],
+        }])
+    }
+
+    /// The gate of [`map`] that holds a floor.
+    const GATE: &str = "LightBridge";
+
+    #[test]
+    fn a_floor_is_held_by_its_gate_only() {
+        let map = map();
+        let held = FloorRef {
+            cell: [34, 0],
+            floor: 2,
+        };
+        assert_eq!(map.held_by(held), Some(GATE));
+        assert_eq!(map.held_by(FloorRef { floor: 1, ..held }), None);
     }
 
     #[test]
@@ -665,6 +1128,35 @@ mod tests {
             WayMap::from_bytes(&bytes[..bytes.len() / 2]).is_err(),
             "cut"
         );
+    }
+
+    #[test]
+    fn a_map_goes_to_other_threads() {
+        fn shared<T: Send + Sync>() {}
+        shared::<WayMap>();
+    }
+
+    #[test]
+    fn a_packed_map_reads_as_the_open_one_and_closes_what_no_search_read() {
+        let map = map();
+        let bytes = map.to_bytes().expect("it writes");
+        let mut packed = WayMap::read_packed(bytes.as_slice()).expect("it reads");
+        assert_eq!(packed, map);
+        assert_eq!(packed.to_bytes().expect("it writes"), bytes);
+        assert_eq!(packed.open.get(), 0, "a comparison opens nothing for good");
+        let gap = FloorRef {
+            cell: [33, 0],
+            floor: 1,
+        };
+        assert_eq!(packed.gaps_from(gap), map.gaps_from(gap));
+        assert_eq!(packed.gap_count(), 1);
+        packed.close_unread(0);
+        assert_eq!(packed.open.get(), 1, "read in this round");
+        packed.close_unread(0);
+        assert_eq!(packed.open.get(), 0, "not read in the last round");
+        assert_eq!(packed.floors([34, 0]).len(), 3, "it opens again");
+        assert_eq!(packed.open.get(), 1);
+        assert!(WayMap::read_packed(&bytes[1..]).is_err(), "no magic");
     }
 
     #[test]

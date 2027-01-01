@@ -21,6 +21,9 @@ use crate::wire::RAW_ID_LEN;
 
 /// Bag slots of a new character: the retail tutorial bag held 5 empty slots at entry.
 pub const STARTER_BAG_SLOTS: usize = 5;
+/// Most slots of a container: the bag and a storage list a fixed array of 500 (paperdoll-
+/// inventory note, section 7; retail bags of 190 to 406 slots grew one slot per new stack).
+pub const MAX_CONTAINER_SLOTS: usize = 500;
 /// The name of the first loadout, as retail sends it.
 const FIRST_LOADOUT_NAME: &[u8] = b"@lo_name 0";
 /// Sync reason of an item moved into a bag slot (paperdoll note, section 10.3).

@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The setup of a bot with a build, before its measured part (plan hard rule 5): it says the
 //! game master lines of its build ([`crate::build::Build::setup_lines`]) in area chat, one at a
-//! time, each after the sim answered the one before with [`DONE`]. The course starts once every
-//! line is done. A line that gets no [`DONE`] in [`ANSWER_TIMEOUT_MS`] is refused, with the last
+//! time, each after the sim answered the one before with [`DONE`] (or with the head of its own
+//! answer, [`SetupLine::answer`]). The course starts once every line is done. A line that gets
+//! no such answer in [`ANSWER_TIMEOUT_MS`] is refused, with the last
 //! other system line the bot got as its answer, and the bot plays no course. A line that gives
 //! an item the character already owns (in its bag or worn) is left out: a character that plays
 //! again keeps its items, and a copy for each run fills its bag past the weight that roots it
@@ -14,14 +15,18 @@
 //! refuses an open-world place as off the level. While the setup waits, the bot plays on (the
 //! tutorial skip or the tutorial) and the setup keeps the level it waited in for the report.
 
-use std::collections::VecDeque;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, VecDeque};
 
 use nw_formats::objectstream::lowercase_crc32;
+use nw_formats::quest_guide::QuestGuide;
 use nw_messages::level_info::OPEN_WORLD_LEVEL;
-use nw_protocol::gm_text::DONE;
+use nw_protocol::gm_text::{DONE, unlock_head};
 use nw_rep_client::rep::RepClient;
 
 use crate::body::{Body, BodyError};
+use crate::pick::requirement_met;
+use crate::world::World;
 
 /// Time from the bot's entry into the game to its first line, ms: the sim has the player by
 /// then (as the chat check of the old bot waits).
@@ -38,24 +43,40 @@ pub const START_LEVEL: &str = OPEN_WORLD_LEVEL.folder;
 const TELEPORT_COMMAND: &str = "!tp";
 /// The game master command that gives a quest (`!quest <objective id>`).
 const QUEST_COMMAND: &str = "!quest";
+/// The game master command that meets a quest's requirement (`!unlock <quest id>`).
+const UNLOCK_COMMAND: &str = "!unlock";
 
 /// The setup line that sets the bot at `at` (east, north, height, m).
 #[must_use]
 pub fn teleport_line(at: [f32; 3]) -> SetupLine {
     let [x, y, z] = at;
-    SetupLine {
-        text: format!("{TELEPORT_COMMAND} {x} {y} {z}"),
-        held: None,
-    }
+    SetupLine::new(format!("{TELEPORT_COMMAND} {x} {y} {z}"), None)
 }
 
 /// The setup line that gives the bot the objective `objective` open, for a test start; a
 /// character that has the objective already is left out (the sim refuses a quest it runs).
 #[must_use]
 pub fn quest_line(objective: &str) -> SetupLine {
+    SetupLine::new(
+        format!("{QUEST_COMMAND} {objective}"),
+        Some(Held::Objective(lowercase_crc32(objective))),
+    )
+}
+
+/// The setup line that meets the requirement of quest `quest` (its `RequiredAchievementId`: the
+/// sim ends each quest before it and sets its achievements, with their rewards), done by the
+/// answer of its own id ([`unlock_head`]); a character that meets the requirement by the
+/// achievements of `guide` is left out. A quest that `guide` does not know or that has no
+/// requirement: the bot cannot tell, and the line always goes out.
+#[must_use]
+pub fn unlock_line(quest: &str, guide: Option<&QuestGuide>) -> SetupLine {
+    let held = guide.and_then(|guide| {
+        let expression = guide.objective(quest)?.required_achievement.clone()?;
+        Some(Held::Requirement(Requirement::new(expression, guide)))
+    });
     SetupLine {
-        text: format!("{QUEST_COMMAND} {objective}"),
-        held: Some(Held::Objective(lowercase_crc32(objective))),
+        answer: Some(unlock_head(quest)),
+        ..SetupLine::new(format!("{UNLOCK_COMMAND} {quest}"), held)
     }
 }
 
@@ -66,15 +87,82 @@ pub struct SetupLine {
     pub text: String,
     /// What the character has when the line is needless; `None`: the line always goes out.
     pub held: Option<Held>,
+    /// The head of the answer that the line was carried out; `None`: [`DONE`].
+    pub answer: Option<String>,
+}
+
+impl SetupLine {
+    /// The line `text`, needless with `held` and done by [`DONE`].
+    #[must_use]
+    pub const fn new(text: String, held: Option<Held>) -> Self {
+        Self {
+            text,
+            held,
+            answer: None,
+        }
+    }
+}
+
+/// A quest requirement (a `RequiredAchievementId` expression) with the bit of each achievement
+/// it names that the quest guide knows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Requirement {
+    expression: String,
+    bits: BTreeMap<String, u32>,
+}
+
+impl Requirement {
+    /// `expression` with the bits of its achievements in `guide`.
+    fn new(expression: String, guide: &QuestGuide) -> Self {
+        let named = RefCell::new(Vec::new());
+        // the reading names every id of the expression: it does not stop at a known answer
+        requirement_met(&expression, &|id| {
+            named.borrow_mut().push(id.to_lowercase());
+            false
+        });
+        let bits = named
+            .into_inner()
+            .into_iter()
+            .filter_map(|id| Some((guide.achievement(&id)?, id)))
+            .map(|(bit, id)| (id, bit))
+            .collect();
+        Self { expression, bits }
+    }
+
+    /// Whether the achievements of `world` meet it; an achievement with no bit is not held.
+    fn met(&self, world: &World) -> bool {
+        requirement_met(&self.expression, &|id| {
+            self.bits
+                .get(&id.to_lowercase())
+                .is_some_and(|bit| world.has_achievement(*bit))
+        })
+    }
 }
 
 /// What a character has that makes a setup line needless.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Held {
     /// The item of this client item index, in the bag or worn: the line gives it.
     Item(u32),
     /// The objective of this CRC-32 of the lowercase id, in the journal: the line opens it.
     Objective(u32),
+    /// This character level or a higher one: the line sets it.
+    Level(u32),
+    /// This quest requirement met: the line meets it.
+    Requirement(Requirement),
+}
+
+/// Whether the character of `world` has `held`: its line is needless.
+fn holds(world: &World, held: &Held) -> bool {
+    match held {
+        Held::Item(item) => world.owns(*item),
+        Held::Objective(objective) => world
+            .own_objectives()
+            .iter()
+            .any(|record| record.objective == *objective),
+        Held::Level(level) => world.level() >= *level,
+        Held::Requirement(requirement) => requirement.met(world),
+    }
 }
 
 /// A setup line the sim did not carry out.
@@ -92,6 +180,17 @@ struct Waiting {
     line: String,
     said_ms: u64,
     other: Option<String>,
+    /// The head of the answer that it was carried out; `None`: [`DONE`].
+    answer: Option<String>,
+}
+
+impl Waiting {
+    /// Whether system line `line` says it was carried out.
+    fn done_by(&self, line: &str) -> bool {
+        self.answer
+            .as_deref()
+            .map_or(line == DONE, |head| line.starts_with(head))
+    }
 }
 
 /// One bot's setup.
@@ -172,14 +271,7 @@ impl Setup {
         let answers = body.world_mut().take_system_lines();
         let world = body.world();
         let in_game = self.look(world.in_game(), world.level_folder());
-        let has = |held| match held {
-            Held::Item(item) => world.owns(item),
-            Held::Objective(objective) => world
-                .own_objectives()
-                .iter()
-                .any(|record| record.objective == objective),
-        };
-        if let Some(line) = self.due(answers, in_game, now_ms, has)
+        if let Some(line) = self.due(answers, in_game, now_ms, |held| holds(world, held))
             && body.say(client, &line)?
         {
             self.said(line, now_ms);
@@ -195,13 +287,13 @@ impl Setup {
         answers: Vec<String>,
         in_game: bool,
         now_ms: u64,
-        owns: impl Fn(Held) -> bool,
+        owns: impl Fn(&Held) -> bool,
     ) -> Option<String> {
         if self.refusal.is_some() {
             return None;
         }
         if let Some(waiting) = &mut self.waiting {
-            if answers.iter().any(|answer| answer == DONE) {
+            if answers.iter().any(|answer| waiting.done_by(answer)) {
                 self.waiting = None;
             } else {
                 if let Some(answer) = answers.into_iter().last() {
@@ -227,7 +319,7 @@ impl Setup {
         while self
             .lines
             .front()
-            .is_some_and(|line| line.held.is_some_and(&owns))
+            .is_some_and(|line| line.held.as_ref().is_some_and(&owns))
         {
             self.lines.pop_front();
         }
@@ -236,11 +328,12 @@ impl Setup {
 
     /// The line `line` went out at `now_ms`.
     fn said(&mut self, line: String, now_ms: u64) {
-        self.lines.pop_front();
+        let answer = self.lines.pop_front().and_then(|said| said.answer);
         self.waiting = Some(Waiting {
             line,
             said_ms: now_ms,
             other: None,
+            answer,
         });
     }
 }
@@ -260,10 +353,7 @@ mod tests {
     fn a_start_place_is_one_teleport_line_that_gives_no_item() {
         assert_eq!(
             teleport_line([9914.5, 4820.25, 123.75]),
-            SetupLine {
-                text: "!tp 9914.5 4820.25 123.75".to_owned(),
-                held: None,
-            }
+            SetupLine::new("!tp 9914.5 4820.25 123.75".to_owned(), None)
         );
     }
 
@@ -308,17 +398,17 @@ mod tests {
     fn an_open_quest_is_one_quest_line_that_gives_no_item() {
         assert_eq!(
             quest_line(QUEST),
-            SetupLine {
-                text: format!("!quest {QUEST}"),
-                held: Some(Held::Objective(lowercase_crc32(QUEST))),
-            }
+            SetupLine::new(
+                format!("!quest {QUEST}"),
+                Some(Held::Objective(lowercase_crc32(QUEST)))
+            )
         );
     }
 
     #[test]
     fn a_quest_the_character_runs_already_is_left_out() {
         let mut setup = Setup::new(vec![quest_line(QUEST), teleport_line([1.0, 2.0, 3.0])]);
-        let runs = |held| held == Held::Objective(lowercase_crc32(QUEST));
+        let runs = |held: &Held| *held == Held::Objective(lowercase_crc32(QUEST));
         assert_eq!(setup.due(Vec::new(), true, 0, runs), None);
         assert_eq!(
             setup.due(Vec::new(), true, FIRST_LINE_DELAY_MS, runs),
@@ -327,20 +417,108 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_level_line_is_left_out_for_a_character_at_that_level_or_over_it() {
+        const BOOST: u32 = 17;
+        let line = crate::build::level_line(BOOST);
+        assert_eq!(line.text, format!("!level {BOOST}"));
+        let held = line.held.expect("a level line names its level");
+        assert!(!holds(&World::with_progress(BOOST - 1, &[]), &held));
+        assert!(holds(&World::with_progress(BOOST, &[]), &held));
+        assert!(holds(&World::with_progress(BOOST + 1, &[]), &held));
+    }
+
+    const STORY: &str = "99B_MSQ_01";
+    const STORY_BEFORE: &str = "99A_MSQ_Done";
+    const STORY_BEFORE_BIT: u32 = 12;
+    const SIDE_DONE: &str = "Side_Done";
+    const SIDE_DONE_BIT: u32 = 30;
+
+    fn story_guide(requirement: Option<&str>) -> QuestGuide {
+        QuestGuide {
+            objectives: vec![nw_formats::quest_guide::GuideObjective {
+                id: STORY.to_owned(),
+                required_achievement: requirement.map(str::to_owned),
+                ..nw_formats::quest_guide::GuideObjective::default()
+            }],
+            achievements: [
+                (STORY_BEFORE.to_lowercase(), STORY_BEFORE_BIT),
+                (SIDE_DONE.to_lowercase(), SIDE_DONE_BIT),
+            ]
+            .into(),
+            ..QuestGuide::default()
+        }
+    }
+
+    #[test]
+    fn an_unlock_line_is_left_out_once_the_quest_s_requirement_is_met() {
+        let requirement = format!("{STORY_BEFORE} && ({SIDE_DONE} || Unknown_Done)");
+        let guide = story_guide(Some(&requirement));
+        let line = unlock_line(STORY, Some(&guide));
+        assert_eq!(line.text, format!("!unlock {STORY}"));
+        assert_eq!(line.answer, Some(format!("unlock {STORY}:")));
+        let held = line.held.expect("the guide knows the requirement");
+        assert!(!holds(&World::with_progress(1, &[]), &held));
+        assert!(
+            !holds(&World::with_progress(1, &[STORY_BEFORE_BIT]), &held),
+            "one way of the or is not met"
+        );
+        assert!(holds(
+            &World::with_progress(1, &[STORY_BEFORE_BIT, SIDE_DONE_BIT]),
+            &held
+        ));
+    }
+
+    #[test]
+    fn an_unlock_line_the_bot_cannot_tell_always_goes_out() {
+        assert_eq!(unlock_line(STORY, None).held, None, "no guide");
+        assert_eq!(
+            unlock_line(STORY, Some(&story_guide(None))).held,
+            None,
+            "no requirement"
+        );
+        assert_eq!(
+            unlock_line("Other_Quest", Some(&story_guide(Some(STORY_BEFORE)))).held,
+            None,
+            "a quest the guide does not know"
+        );
+    }
+
+    #[test]
+    fn an_unlock_line_is_done_by_the_answer_of_its_own_id_only() {
+        let mut setup = Setup::new(vec![unlock_line(STORY, None), quest_line(QUEST)]);
+        let at = FIRST_LINE_DELAY_MS;
+        assert_eq!(setup.due(Vec::new(), true, 0, owns_nothing), None);
+        let line = setup.due(Vec::new(), true, at, owns_nothing).expect("due");
+        setup.said(line, at);
+        let other = format!("unlock {QUEST}: nothing to give");
+        assert_eq!(
+            setup.due(vec![other, DONE.to_owned()], true, at + 1, owns_nothing),
+            None,
+            "the answer of another id and a plain done do not count"
+        );
+        assert_eq!(
+            setup.due(
+                vec![
+                    format!("unlock {STORY}: 2 quests ended, 2 achievements set"),
+                    format!("quests: {STORY_BEFORE}"),
+                ],
+                true,
+                at + 2,
+                owns_nothing
+            ),
+            Some(format!("!quest {QUEST}"))
+        );
+    }
+
     fn setup() -> Setup {
         Setup::new(vec![
-            SetupLine {
-                text: LEVEL.to_owned(),
-                held: None,
-            },
-            SetupLine {
-                text: GIVE.to_owned(),
-                held: Some(Held::Item(SHIELD)),
-            },
+            SetupLine::new(LEVEL.to_owned(), None),
+            SetupLine::new(GIVE.to_owned(), Some(Held::Item(SHIELD))),
         ])
     }
 
-    const fn owns_nothing(_: Held) -> bool {
+    const fn owns_nothing(_: &Held) -> bool {
         false
     }
 
@@ -437,7 +615,7 @@ mod tests {
         let line = setup.due(Vec::new(), true, at, owns_nothing).expect("due");
         assert_eq!(line, LEVEL, "a line with no item always goes out");
         setup.said(line, at);
-        let owns_the_shield = |held| held == Held::Item(SHIELD);
+        let owns_the_shield = |held: &Held| *held == Held::Item(SHIELD);
         assert_eq!(
             setup.due(vec![DONE.to_owned()], true, at + 1, owns_the_shield),
             None

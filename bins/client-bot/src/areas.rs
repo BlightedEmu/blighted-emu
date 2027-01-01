@@ -113,7 +113,7 @@ impl Areas {
             self.load_chunks();
         }
         let (Some(guide), Some(place)) = (
-            loaded.and_then(|(level, _)| self.guides.get(level).cloned()),
+            loaded.and_then(|(level, _)| self.guides.get(level)),
             world.own_place(),
         ) else {
             return Vec::new();
@@ -171,7 +171,7 @@ impl Areas {
     /// Gives each chunk area of the loaded level a new id.
     fn load_chunks(&mut self) {
         let guide = self.loaded.and_then(|(level, _)| self.guides.get(level));
-        let areas = guide.map_or(&[][..], |guide| &guide.areas);
+        let areas = guide.as_ref().map_or(&[][..], |guide| &guide.areas);
         self.chunks = areas
             .iter()
             .filter(|area| area.id == NO_ID)

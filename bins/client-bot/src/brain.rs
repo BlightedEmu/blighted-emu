@@ -39,6 +39,7 @@ use crate::dungeon::{ROUTE_ARRIVE_M, Route, Run, RunNext, Stage, WayIn};
 use crate::errand::{ObjectUse, Scene};
 use crate::events::Events;
 use crate::fight::{Fight, Hands, Press};
+use crate::hang::Recovery;
 use crate::instance_chests::InstanceChests;
 use crate::leave_vote;
 use crate::loot::{self, LOOT_ASK_RECIPE, LOOT_REACH_M, LOOT_RECIPE, Looter};
@@ -57,7 +58,7 @@ use crate::ways::{Goal, Heading, Way, WayFinder};
 use crate::world::{Seen, World};
 
 /// The player actions of plan step 3, in plan order: the `action` of each recipe.
-pub const ACTIONS: [&str; 319] = [
+pub const ACTIONS: [&str; 320] = [
     STAND,
     "walk_forward",
     "walk_forward_left",
@@ -133,6 +134,7 @@ pub const ACTIONS: [&str; 319] = [
     "craft",
     "ctf_queue",
     "dismount",
+    "door_enter",
     "drop_class",
     "drop_items",
     "drop_worn",
@@ -806,7 +808,7 @@ impl Game {
             }),
             Self::Match(game) => {
                 if let Some(quester) = quester {
-                    game.check(quester.guide(), quester.expedition(world), world);
+                    game.check(quester.guide(), quester.expedition(world).as_deref(), world);
                 }
                 game.step(world, here, now_ms)
             }
@@ -1295,6 +1297,20 @@ impl Brain {
             ..Revival::default()
         };
         self.deaths_door = DeathsDoor::default();
+    }
+
+    /// The body hung at `feet` at `now_ms`, and the bot tries `recovery` to get free: the back-off
+    /// and the unstuck go through the detours of the walk, the new way through the way.
+    pub fn recover(&mut self, recovery: Recovery, feet: [f32; 3], now_ms: u64) {
+        match recovery {
+            Recovery::BackOff => self.detour.back_off(now_ms),
+            Recovery::Unstuck => self.detour.give_up(),
+            Recovery::NewWay => {
+                if let Some(way) = self.way.as_mut() {
+                    way.round_hang(feet);
+                }
+            }
+        }
     }
 
     /// Why each connection ended before the bot logged in again, in order.
@@ -2034,15 +2050,17 @@ impl Brain {
                 stop(body);
                 self.play(DISMOUNT, &Choices::default(), body, moment)?;
             }
-            Heading::Climb(top) => {
-                let climb = Climb::onto(moment.feet, top);
+            Heading::Climb(ledge) => {
+                let climb = Climb::onto(moment.feet, ledge);
+                let top = flat(ledge.top);
                 if climb.jumps() {
-                    face(here, flat(top), body);
+                    // Into the face, square to the edge of the cells: never from the side.
+                    face(ledge.face, top, body);
                     self.play(CLIMB, &Choices::default(), body, moment)?;
-                } else if let Some(steady) = steer(here, flat(top), 0.0, body) {
+                } else if let Some(steady) = steer(here, top, 0.0, body) {
                     body.steer(steady);
                 }
-                body.climb_to(top, climb.jumps());
+                body.climb_to(ledge, climb.jumps());
             }
             Heading::Leap(landing) => {
                 face(here, landing, body);
@@ -2087,7 +2105,15 @@ impl Brain {
             Some(way) if route.is_empty() || quester.gates().at_work() => way.ahead().collect(),
             _ => route,
         };
-        quester.open_gate(body.world(), moment.here, moment.now_ms, mode, &ahead)
+        let held = self.way.as_ref().map(Way::gates_ahead).unwrap_or_default();
+        quester.open_gate(
+            body.world(),
+            moment.here,
+            moment.now_ms,
+            mode,
+            &ahead,
+            &held,
+        )
     }
 
     /// The step that opens the wall the bot's way stopped at; `None` when it stopped at none.
@@ -2096,8 +2122,25 @@ impl Brain {
         quester.open_wall(body.world(), moment.here, moment.now_ms, way)
     }
 
-    /// Carries out what the quests ask (`next`), after the gate or the wall that bars the way to it; a
-    /// quest's fight is a step of `hunt` near the task's place.
+    /// The gather of an object that the fight of `next` in a game mode's instance waits for,
+    /// before the fight ([`Quester::gather_fight_object`]); `None` for another step.
+    fn gather_fight_object(
+        &mut self,
+        next: &QuestNext,
+        body: &Body,
+        moment: &Moment<'_>,
+    ) -> Option<QuestNext> {
+        let QuestNext::Fight { at } = *next else {
+            return None;
+        };
+        self.quester
+            .as_mut()?
+            .gather_fight_object(body.world(), moment.here, moment.now_ms, at)
+    }
+
+    /// Carries out what the quests ask (`next`), after the gate or the wall that bars the way to it
+    /// and the object its fight waits for; a quest's fight is a step of `hunt` near the task's
+    /// place.
     fn quest_move(
         &mut self,
         next: QuestNext,
@@ -2112,6 +2155,7 @@ impl Brain {
         let open = if moves {
             self.open_gate(body, moment)
                 .or_else(|| self.open_wall(body, moment))
+                .or_else(|| self.gather_fight_object(&next, body, moment))
         } else {
             None
         };
@@ -2184,8 +2228,11 @@ impl Brain {
                 group_size,
             } => {
                 stop(body);
-                self.run = Some(Run::new(&mode, group_size, Route::default()).by(way_in));
-                self.quest_run = true;
+                // a run in hand is played to its end: a new one in its place left it
+                if self.run.is_none() {
+                    self.run = Some(Run::new(&mode, group_size, Route::default()).by(way_in));
+                    self.quest_run = true;
+                }
             }
             QuestNext::Item {
                 act: ItemAct::Wear,
@@ -2547,5 +2594,46 @@ mod tests {
         assert!(!revival.due(true, 1, 0));
         assert!(!revival.due(false, 1, 1));
         assert_eq!(revival.respawns, 0);
+    }
+
+    #[test]
+    fn a_quest_step_into_a_game_mode_keeps_the_run_in_hand() {
+        const IN_HAND: &str = "DungeonShatteredObelisk";
+        const NEXT: &str = "DungeonShatterMtn00";
+        let mut body = Body::new(InputDevice::Keys, InputHead::default());
+        let mut brain = Brain::default();
+        let known = Known::default();
+        let sends = PreparedSends::default();
+        let moment = Moment {
+            recipes: &[],
+            sends: &sends,
+            known: &known,
+            here: [0.0, 0.0],
+            feet: [0.0, 0.0, 0.0],
+            now_ms: 0,
+        };
+        let hunt = Hunt {
+            goals: GoalSource::Enemies,
+            arrive_m: GAME_ARRIVE_M,
+        };
+        let enter = |mode: &str| QuestNext::Enter {
+            mode: mode.to_owned(),
+            way_in: WayIn::Afar,
+            group_size: 1,
+        };
+        let mode_of = |brain: &Brain| brain.dungeon().map(Run::line);
+        brain
+            .quest_step(enter(IN_HAND), hunt, &mut body, &moment)
+            .expect("an enter plays no recipe");
+        let in_hand = mode_of(&brain);
+        assert!(
+            in_hand
+                .as_deref()
+                .is_some_and(|line| line.contains(IN_HAND))
+        );
+        brain
+            .quest_step(enter(NEXT), hunt, &mut body, &moment)
+            .expect("an enter plays no recipe");
+        assert_eq!(mode_of(&brain), in_hand, "the run in hand stays");
     }
 }

@@ -21,8 +21,9 @@ use nw_formats::quest_guide::{
     QuestGuide, ServiceKind, station_type,
 };
 use nw_messages::client_input::{
-    ADD_TO_JOURNAL_KIND, Bit8, CRAFTING_STATION_KIND, GATHER_KIND, InteractionRequest, LOOT_KIND,
-    OPEN_DUNGEON_MENU_KIND, TALK_KIND, TOWN_BOARD_KIND, TRIGGER_KIND,
+    ADD_TO_JOURNAL_KIND, Bit8, CRAFTING_STATION_KIND, ENTER_DUNGEON_KIND, GATHER_KIND,
+    InteractionRequest, LOOT_KIND, OPEN_DUNGEON_MENU_KIND, TALK_KIND, TOWN_BOARD_KIND,
+    TRIGGER_KIND,
 };
 use nw_messages::contracts::SEARCH_CONTRACTS_TYPE_INDEX;
 use nw_messages::facet::{
@@ -39,11 +40,12 @@ use nw_messages::{RAW_ID_LEN, facet_of_raw_id};
 
 use crate::brain::distance;
 use crate::camp;
-use crate::dungeon::WayIn;
+use crate::dungeon::{self, WayIn};
 use crate::fellows::{Fellows, Grouping};
 use crate::growth::Progress;
 use crate::quest::{
-    CINEMATIC_MESSAGES, FIRST_DEPTH, KILL_AREA_M, KILL_WAIT_MS, QuestNext, TALK_RECIPE, flat,
+    CINEMATIC_MESSAGES, FIRST_DEPTH, ItemAct, KILL_AREA_M, KILL_WAIT_MS, QuestNext, TALK_RECIPE,
+    flat,
 };
 use crate::rng::Rng;
 use crate::sends::{Choices, Fill, ObjectRef};
@@ -66,6 +68,9 @@ const CRAFT_MESSAGES: [u64; 3] = [
 ];
 /// The recipe of the use of an instance's door.
 pub const USE_DOOR_RECIPE: &str = "use_door";
+/// The recipe of the Enter press of a door's menu: it asks for the instance (retail
+/// `99a_msq_15` 1790416406074 ms: interaction kind 72, then 6776 Success; no 5037 before it).
+pub const DOOR_ENTER_RECIPE: &str = "door_enter";
 /// The recipe of a screen the player opens with its key and closes again.
 pub const OPEN_SCREEN_RECIPE: &str = "open_screen";
 /// The recipe of an inn, from the use to the closed screen.
@@ -243,8 +248,52 @@ const GDE_ID_LEN: usize = 8;
 /// 2026-12-31 07:45:38 to 09:05 UTC: a bot ran 80 minutes at a cliff of the tutorial, 613 m short
 /// of an enemy place on the wreck that no way from there reaches).
 pub const ROUND_STALL_MS: u64 = 120_000;
+/// How near the middle of a touch object ([`GuideGatherable::touch`]) the bot walks, m. Inferred:
+/// the retail player stood 0.5-0.7 m from each talisman pile it took (`99f_msq_er_fightliang`);
+/// no client call takes one.
+pub const TOUCH_ARRIVE_M: f32 = 0.5;
+/// How long the bot fights with a touch pickup it took before it takes the next one, when no hit
+/// shows on its foe, ms (our choice: the retail player took a talisman pile every 3 to 4 s,
+/// `99f_msq_er_fightliang` 163.478, 166.579, 170.530 s).
+const CHARGE_HIT_MS: u64 = 10_000;
 /// How much nearer to a place of [`Rounds`] the bot must come to be on its way there, m.
 pub const ROUND_CLOSER_M: u32 = 5;
+
+/// A touch pickup the bot took for its fight.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Charge {
+    /// When, ms.
+    since_ms: u64,
+    /// The foe nearest the fight's place then, and its health.
+    foe: Option<(u64, Option<f32>)>,
+}
+
+impl Charge {
+    /// Whether a hit on its foe shows in `world`: the foe's health dropped, or it is dead or gone.
+    fn hit_shows(self, world: &World) -> bool {
+        self.foe.is_some_and(|(foe, before)| {
+            let seen = world.enemies().find(|(entity, _)| *entity == foe);
+            seen.is_none_or(|(_, seen)| {
+                seen.health
+                    .zip(before)
+                    .is_some_and(|(now, then)| now < then)
+            })
+        })
+    }
+}
+
+/// The living enemy in view nearest `at`, within [`KILL_AREA_M`], and its health.
+fn nearest_foe(world: &World, at: [f32; 2]) -> Option<(u64, Option<f32>)> {
+    world
+        .enemies()
+        .filter_map(|(entity, seen)| {
+            let place = seen.place?;
+            let away_m = distance([place.x, place.y], at);
+            (away_m <= KILL_AREA_M).then_some((entity, seen.health, away_m))
+        })
+        .min_by(|a, b| a.2.total_cmp(&b.2))
+        .map(|(entity, health, _)| (entity, health))
+}
 
 /// The places of one step, tried one after the other.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -259,6 +308,8 @@ pub struct Rounds {
     arrived_ms: Option<u64>,
     /// When the first place was tried with no progress, ms.
     missed_ms: Option<u64>,
+    /// The place the bot fights at, by its bits: it stood on its mark ([`Rounds::fight_at`]).
+    fights_at: Option<[u32; 2]>,
 }
 
 /// How [`Rounds`] goes through its places.
@@ -273,6 +324,9 @@ pub struct RoundRule {
     pub roam: bool,
 }
 
+/// The key of the rounds of an instance's enemies ([`Errands::clear_instance`]): no enemy id
+/// starts with `*`.
+const INSTANCE_ROUNDS: &str = "*instance";
 /// The rule of a place where enemies spawn.
 pub const KILL_ROUNDS: RoundRule = RoundRule {
     reach_m: KILL_AREA_M,
@@ -357,6 +411,16 @@ impl Rounds {
                 false
             }
         }
+    }
+
+    /// The bot fights at `place` from now on: it stood on its mark.
+    pub fn fight_at(&mut self, place: [f32; 2]) {
+        self.fights_at = Some(place.map(f32::to_bits));
+    }
+
+    /// Whether the bot fights at `place`, the last place it went to.
+    pub fn fights_at(&self, place: [f32; 2]) -> bool {
+        self.fights_at == Some(place.map(f32::to_bits))
     }
 
     /// How long ago the first place was tried with no progress, ms; `None` when none was yet.
@@ -461,6 +525,15 @@ impl Approach {
     }
 }
 
+/// How far the bot came at the door of a game mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DoorStep {
+    /// It opened the door's menu (interaction kind 71).
+    Menu,
+    /// It pressed the menu's Enter (interaction kind 72), which asks for the instance.
+    Entered,
+}
+
 /// What the bot tries for one item or step.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Attempt {
@@ -529,8 +602,8 @@ pub struct Errands {
     /// The sources that gave nothing, by lowercase item id and source index, and until when
     /// each stays out, ms.
     dry: BTreeMap<(String, usize), u64>,
-    /// The game mode whose door the bot used last.
-    door: Option<String>,
+    /// The game mode whose door the bot used last, and how far it came there.
+    door: Option<(String, DoorStep)>,
     /// The service whose keeper the bot talked with last.
     talked: Option<ServiceKind>,
     /// The mission board the bot has open.
@@ -554,6 +627,8 @@ pub struct Errands {
     struck: Option<[f32; 2]>,
     /// The object the bot stands at and strikes, and since when, ms.
     striking: Option<([f32; 2], u64)>,
+    /// The touch pickup the bot took for its fight ([`Errands::fight_with_pickups`]).
+    charge: Option<Charge>,
     /// The nodes and recipes the bot turned down, each with why.
     turned_down: BTreeMap<String, String>,
     /// The objective of the guide whose end gives an item that a step needs
@@ -588,6 +663,7 @@ impl Errands {
             bound: None,
             struck: None,
             striking: None,
+            charge: None,
             turned_down: BTreeMap::new(),
             wanted_objective: None,
             fellows: Fellows::new(),
@@ -961,9 +1037,62 @@ impl Errands {
             self.struck = Some(at);
             return Ok(QuestNext::Strike { at });
         }
+        if gatherable.touch {
+            return Ok(self.touch(scene, object).unwrap_or(QuestNext::Stand));
+        }
         let (how, films) =
             object_film(&gatherable.id).unwrap_or_else(|| (gather_use(gatherable), Vec::new()));
         self.use_object(scene, object, how, films)
+    }
+
+    /// The walk onto the touch object `object` ([`GuideGatherable::touch`]): the game gives it to
+    /// a player who stands on it, with no interaction. `None`: the bot stands on it, and leaves it
+    /// alone for [`OBJECT_AGAIN_MS`].
+    fn touch(&mut self, scene: &Scene<'_>, object: &GuideObject) -> Option<QuestNext> {
+        let place = flat(object.place);
+        if distance(scene.here, place) > TOUCH_ARRIVE_M {
+            return Some(QuestNext::Walk {
+                to: object.place.into(),
+                arrive_m: TOUCH_ARRIVE_M,
+            });
+        }
+        self.leave_alone(place, scene.now_ms);
+        None
+    }
+
+    /// The fight at `at` with the touch pickups near it: a hit by a player who holds a taken
+    /// talisman pile adds a stack to Liang, and only the stacks bring him down (a normal hit does
+    /// 0.16 % of its damage to him). The bot takes a pickup, fights until its foe's health drops (the hit that
+    /// spends it) or [`CHARGE_HIT_MS`] pass, and takes the next one. A taken pickup is spent in
+    /// view, and the bot leaves it alone for [`OBJECT_AGAIN_MS`]. With no pickup to take it
+    /// fights on.
+    pub fn fight_with_pickups(&mut self, scene: &Scene<'_>, at: [f32; 2]) -> QuestNext {
+        let fight = QuestNext::Fight { at };
+        if let Some(charge) = self.charge {
+            let timed_out = scene.now_ms.saturating_sub(charge.since_ms) >= CHARGE_HIT_MS;
+            if !timed_out && !charge.hit_shows(scene.world) {
+                return fight;
+            }
+            self.charge = None;
+        }
+        let guide = Arc::clone(&self.guide);
+        let pickups = guide
+            .gatherables
+            .iter()
+            .filter(|gatherable| gatherable.touch)
+            .flat_map(|gatherable| &gatherable.objects)
+            .filter(|object| distance(flat(object.place), at) <= KILL_AREA_M);
+        let Some(pickup) = self.pick(scene, pickups) else {
+            return fight;
+        };
+        if let Some(walk) = self.touch(scene, pickup) {
+            return walk;
+        }
+        self.charge = Some(Charge {
+            since_ms: scene.now_ms,
+            foe: nearest_foe(scene.world, at),
+        });
+        fight
     }
 
     /// Gets the tool of `tradeskill` that `gatherable` needs, while the bot wears none. The node is
@@ -1003,6 +1132,11 @@ impl Errands {
 
     /// The use of a loot container near the task's places.
     fn open_chest(&mut self, scene: &Scene<'_>) -> Result<QuestNext, String> {
+        // in a run the chests are those its bosses guard: the bot clears the instance, and the
+        // brain opens each chest near it (`InstanceChests`)
+        if let Some(next) = self.clear_instance(scene) {
+            return Ok(next);
+        }
         let guide = Arc::clone(&self.guide);
         let near = |object: &&GuideObject| {
             let place = flat(object.place);
@@ -1035,6 +1169,24 @@ impl Errands {
         self.use_object(scene, object, gather_use(container), Vec::new())
     }
 
+    /// The fight round the enemies of the instance of the bot's run
+    /// ([`dungeon::instance_enemies`]); `None` out of a run, or in one whose enemies the guide
+    /// does not know.
+    fn clear_instance(&mut self, scene: &Scene<'_>) -> Option<QuestNext> {
+        scene.world.running_mode()?;
+        let guide = Arc::clone(&self.guide);
+        self.rounds
+            .entry(INSTANCE_ROUNDS.to_owned())
+            .or_default()
+            .next(
+                dungeon::instance_enemies(&guide, scene.world),
+                KILL_ROUNDS,
+                scene.here,
+                scene.now_ms,
+            )
+            .map(|at| QuestNext::Fight { at })
+    }
+
     /// The fight with the enemies of kill type `enemy`, which spawn at `places`.
     fn kill(&mut self, scene: &Scene<'_>, enemy: &str) -> Result<QuestNext, String> {
         let guide = Arc::clone(&self.guide);
@@ -1053,8 +1205,14 @@ impl Errands {
 
     /// The way into game mode `id`: with its group of the fleet, when its team has more than
     /// one player ([`Fellows::group`]); through its door when the level has one, as a player
-    /// walks up to it, else from afar.
+    /// walks up to it, opens its menu and presses Enter, else from afar.
     pub fn enter(&mut self, scene: &Scene<'_>, id: &str) -> Result<QuestNext, String> {
+        // in the game mode already: what it gives comes from its enemies and their chests
+        if dungeon::plays(scene.world, id)
+            && let Some(next) = self.clear_instance(scene)
+        {
+            return Ok(next);
+        }
         let guide = Arc::clone(&self.guide);
         let mode = guide
             .mode(id)
@@ -1077,7 +1235,11 @@ impl Errands {
                 Err(format!("game mode {id} has no door in the level"))
             };
         };
-        if self.door.take_if(|used| used == &mode.id).is_some() {
+        let at_door = self
+            .door
+            .take_if(|(used, _)| used == &mode.id)
+            .map(|(_, step)| step);
+        if at_door == Some(DoorStep::Entered) {
             return Ok(QuestNext::Enter {
                 mode: mode.id.clone(),
                 way_in: WayIn::Door,
@@ -1089,12 +1251,17 @@ impl Errands {
         } else {
             DUNGEON_DOOR_NAME
         };
+        let (recipe, kind, step) = if at_door == Some(DoorStep::Menu) {
+            (DOOR_ENTER_RECIPE, ENTER_DUNGEON_KIND, DoorStep::Entered)
+        } else {
+            (USE_DOOR_RECIPE, OPEN_DUNGEON_MENU_KIND, DoorStep::Menu)
+        };
         let next = self.use_object(
             scene,
             door,
             ObjectUse {
-                recipe: USE_DOOR_RECIPE,
-                kind: OPEN_DUNGEON_MENU_KIND,
+                recipe,
+                kind,
                 name,
                 gatherable: None,
                 hold_ms: 0,
@@ -1102,7 +1269,7 @@ impl Errands {
             Vec::new(),
         )?;
         if matches!(next, QuestNext::Play { .. }) {
-            self.door = Some(mode.id.clone());
+            self.door = Some((mode.id.clone(), step));
         }
         Ok(next)
     }
@@ -1539,6 +1706,22 @@ impl Errands {
                 self.camp_ms = acted_ms;
                 next
             }
+            // the server gives it with another task of the objective: the bot waits for it
+            GuideSource::Given { .. } => Ok(QuestNext::Stand),
+            GuideSource::Salvage { item } => {
+                let index = self
+                    .guide
+                    .item_index(item)
+                    .ok_or_else(|| format!("item {item} has no client item index"))?;
+                if scene.world.count_of(index) > 0 {
+                    return Ok(QuestNext::Item {
+                        act: ItemAct::Salvage,
+                        index,
+                    });
+                }
+                self.obtain(scene, item, 1, &[], depth + 1)?
+                    .ok_or_else(|| format!("item {item} to salvage did not come"))
+            }
             GuideSource::Quest { objective } => {
                 let guide = Arc::clone(&self.guide);
                 let here = guide
@@ -1879,6 +2062,22 @@ impl Errands {
             recipe.tradeskill.as_deref(),
             recipe.level,
         )?;
+        // the server refuses the craft without the recipe's achievement: the bot gets it first
+        if let Some(needed) = &recipe.required_achievement
+            && self
+                .guide
+                .achievement(needed)
+                .is_some_and(|bit| !scene.world.has_achievement(bit))
+        {
+            return self.first_working(
+                scene,
+                &format!("{needed}{STEP_KEY}{}", recipe.id).to_lowercase(),
+                0,
+                recipe.unlocked_by.iter(),
+                1,
+                depth + 1,
+            );
+        }
         let crafts = count.div_ceil(recipe.quantity.max(1)).max(1);
         let guide = Arc::clone(&self.guide);
         let mut taken: Vec<CraftIngredient> = Vec::new();
@@ -2142,6 +2341,7 @@ mod tests {
     use nw_messages::ItemRecord;
 
     use super::*;
+    use crate::matches::MatchView;
     use crate::pairs::ALONE;
 
     const ORE: &str = "OreT1";
@@ -2568,6 +2768,60 @@ mod tests {
         );
     }
 
+    /// `9401_TutorialFood`, live 2026-12-31 08:34 to 08:44 UTC: the bot crafted the mount food
+    /// for 10 minutes and the server refused each craft, for the bot had not salvaged the box
+    /// that grants the recipe's achievement (retail salvages it before the food).
+    #[test]
+    fn a_recipe_that_needs_an_achievement_first_salvages_what_grants_it() {
+        const HORSE: &str = "AwardAchievement_Mount_Horse_1";
+        const HORSE_BIT: u32 = 12_005;
+        const BOX: &str = "MountItem_MountReward_Box_1";
+        const BOX_INDEX: u32 = 41;
+        let mut guide = Arc::unwrap_or_clone(guide());
+        guide.achievements.insert(HORSE.to_lowercase(), HORSE_BIT);
+        guide.items.push(GuideItem {
+            id: BOX.to_owned(),
+            index: Some(BOX_INDEX),
+            sources: Vec::new(),
+        });
+        // the guide keeps its items in id order, as the builder writes them
+        guide.items.sort_by_key(|item| item.id.to_lowercase());
+        let gruel = GuideRecipe {
+            id: "MountConsum_GruelT1".to_owned(),
+            item: "MountConsum_GruelT1".to_owned(),
+            quantity: 1,
+            stations: vec!["camp1".to_owned()],
+            required_achievement: Some(HORSE.to_owned()),
+            unlocked_by: vec![GuideSource::Salvage {
+                item: BOX.to_owned(),
+            }],
+            ..GuideRecipe::default()
+        };
+        let mut errands = Errands::new(Arc::new(guide), 1);
+        let with_box = World::with_items(
+            [],
+            vec![ItemRecord {
+                quantity: 1,
+                item_index: BOX_INDEX,
+                ..ItemRecord::EMPTY_SLOT
+            }],
+        );
+        assert_eq!(
+            errands.craft(&scene(&with_box, SMELTER_PLACE, 0), &gruel, 1, FIRST_DEPTH),
+            Ok(QuestNext::Item {
+                act: ItemAct::Salvage,
+                index: BOX_INDEX
+            })
+        );
+        let without = World::with_items([], Vec::new());
+        let next = errands.craft(&scene(&without, SMELTER_PLACE, 0), &gruel, 1, FIRST_DEPTH);
+        assert!(
+            next.as_ref()
+                .is_err_and(|why| why.contains(&BOX.to_lowercase())),
+            "{next:?}"
+        );
+    }
+
     /// The guide with a recipe of the forge that takes an ingot, which is a craft of its own.
     fn forge_guide() -> Arc<QuestGuide> {
         let mut guide = Arc::unwrap_or_clone(guide());
@@ -2763,6 +3017,87 @@ mod tests {
         );
     }
 
+    /// `PressurePlate_Ancient`, `MSQ_AbominableLiang_TalismanPile`: the game gives a touch object
+    /// to a player who stands on it.
+    #[test]
+    fn a_touch_object_is_walked_onto_with_no_interaction() {
+        const NEAR: [f32; 3] = [1.0, 0.0, 0.0];
+        const FAR: [f32; 3] = [9.0, 0.0, 0.0];
+        let plate = |place| GuideObject {
+            place,
+            ..GuideObject::default()
+        };
+        let plates = [plate(NEAR), plate(FAR)];
+        let gatherable = GuideGatherable {
+            id: "PressurePlate_Ancient".to_owned(),
+            touch: true,
+            objects: plates.to_vec(),
+            ..GuideGatherable::default()
+        };
+        let world = World::default();
+        let mut errands = Errands::new(guide(), 1);
+        let mut touch = |here, now_ms| {
+            let scene = scene(&world, here, now_ms);
+            errands.gather_of(&scene, &gatherable, plates.iter(), FIRST_DEPTH)
+        };
+        let walk = |to: [f32; 3]| {
+            Ok(QuestNext::Walk {
+                to: to.into(),
+                arrive_m: TOUCH_ARRIVE_M,
+            })
+        };
+        assert_eq!(touch([0.0; 3], 0), walk(NEAR));
+        assert_eq!(touch(NEAR, 1), Ok(QuestNext::Stand), "on it, with no use");
+        assert_eq!(touch(NEAR, 2), walk(FAR), "the taken one is left alone");
+    }
+
+    /// `99F_MSQ_ER_FightLiang_KillLiang`: only a hit with a taken talisman pile brings Liang
+    /// down, and a hit spends it.
+    #[test]
+    fn a_fight_with_touch_pickups_takes_one_before_each_hit() {
+        const LIANG: [f32; 3] = [1045.1462, 943.3515, 130.0];
+        const PILE: [f32; 3] = [1041.1462, 938.3515, 130.0];
+        const NEXT_PILE: [f32; 3] = [1034.1462, 938.3515, 130.0];
+        const DOOR: [f32; 3] = [1050.0, 930.0, 130.0];
+        let pile = |place| GuideObject {
+            place,
+            ..GuideObject::default()
+        };
+        let guide = Arc::new(QuestGuide {
+            gatherables: vec![GuideGatherable {
+                id: "MSQ_AbominableLiang_TalismanPile".to_owned(),
+                touch: true,
+                objects: vec![pile(PILE), pile(NEXT_PILE)],
+                ..GuideGatherable::default()
+            }],
+            ..QuestGuide::default()
+        });
+        let at = flat(LIANG);
+        let mut world = World::with_creature([1; RAW_ID_LEN], [2; RAW_ID_LEN], LIANG);
+        let mut errands = Errands::new(guide, 1);
+        let mut step = |world: &World, here, now_ms| {
+            errands.fight_with_pickups(&scene(world, here, now_ms), at)
+        };
+        let walk = |to: [f32; 3]| QuestNext::Walk {
+            to: to.into(),
+            arrive_m: TOUCH_ARRIVE_M,
+        };
+        let fight = QuestNext::Fight { at };
+        assert_eq!(step(&world, DOOR, 0), walk(PILE));
+        assert_eq!(step(&world, PILE, 1), fight, "the pile is taken");
+        assert_eq!(step(&world, LIANG, 2), fight, "no hit shows yet");
+        let next_ms = 1 + CHARGE_HIT_MS;
+        assert_eq!(step(&world, LIANG, next_ms), walk(NEXT_PILE));
+        assert_eq!(step(&world, NEXT_PILE, next_ms + 1), fight);
+        world.kill_all();
+        assert_eq!(
+            step(&world, LIANG, next_ms + 2),
+            fight,
+            "both piles were taken a moment ago"
+        );
+        assert_eq!(step(&world, LIANG, 2 + OBJECT_AGAIN_MS), walk(PILE));
+    }
+
     #[test]
     fn a_tool_that_does_not_go_on_ends_the_wait_for_it() {
         let mut errands = Errands::new(mining_guide(0), 1);
@@ -2815,13 +3150,53 @@ mod tests {
             panic!("the bot uses the door");
         };
         assert_eq!(recipe, USE_DOOR_RECIPE);
+        let Ok(QuestNext::Play {
+            recipe, choices, ..
+        }) = errands.enter(&scene(&world, DOOR_PLACE, 2), TRIAL)
+        else {
+            panic!("the bot presses Enter on the door's menu");
+        };
+        assert_eq!(recipe, DOOR_ENTER_RECIPE);
         assert_eq!(
-            errands.enter(&scene(&world, DOOR_PLACE, 2), TRIAL),
+            choices
+                .interaction
+                .and_then(|object| object.interaction())
+                .map(|request| request.kind),
+            Some(ENTER_DUNGEON_KIND)
+        );
+        assert_eq!(
+            errands.enter(&scene(&world, DOOR_PLACE, 3), TRIAL),
             Ok(QuestNext::Enter {
                 mode: TRIAL.to_owned(),
                 way_in: WayIn::Door,
                 group_size: ALONE,
             })
+        );
+    }
+
+    #[test]
+    fn in_its_run_a_game_mode_and_a_chest_are_played_round_its_enemies() {
+        const ENEMY: [f32; 2] = [40.0, 40.0];
+        let level = QuestGuide {
+            enemies: vec![ENEMY],
+            ..(*guide()).clone()
+        };
+        let mut errands = Errands::new(Arc::new(level), 1);
+        let inside = World::with_match(None, Some(lowercase_crc32(TRIAL)), MatchView::default());
+        let fight = Ok(QuestNext::Fight { at: ENEMY });
+        assert_eq!(errands.enter(&scene(&inside, DOOR_PLACE, 0), TRIAL), fight);
+        assert_eq!(errands.open_chest(&scene(&inside, DOOR_PLACE, 0)), fight);
+        let outside = World::default();
+        assert!(
+            matches!(
+                errands.enter(&scene(&outside, DOOR_PLACE, 0), TRIAL),
+                Ok(QuestNext::Play { .. })
+            ),
+            "out of the run the bot uses the door"
+        );
+        assert!(
+            errands.open_chest(&scene(&outside, DOOR_PLACE, 0)).is_err(),
+            "out of a run a chest is one of the guide"
         );
     }
 

@@ -66,8 +66,8 @@ use nw_messages::war_signup::{RESULT_DONE, WarSignupServerMsg};
 use nw_messages::war_states::{CAPTURE_POINT_LOCKED, TurretState};
 use nw_messages::{
     AbilityState, AttributeState, BAG_COMPONENT, CurrencyState, FacetHeader, ItemRecord,
-    LAND_CLAIM_MANAGER_TYPE_INDEX, LandClaimManagerState, MappedTable, PointEntry,
-    ProgressionPointState, StartWhisperMsg,
+    LAND_CLAIM_MANAGER_TYPE_INDEX, LandClaimManagerState, MAX_CONTAINER_SLOTS, MappedTable,
+    PointEntry, ProgressionPointState, StartWhisperMsg,
 };
 use nw_messages::{
     EntitySlots, HEALTHY_GATHERABLE, InputPosition, LOCAL_PLAYER_INTEREST, MemberState,
@@ -1308,11 +1308,25 @@ impl World {
     /// A world with one downed player `entity` at `place`.
     #[cfg(test)]
     pub(crate) fn with_downed_fellow(entity: u64, place: [f32; 2]) -> Self {
+        Self::with_downed(entity, place, false)
+    }
+
+    /// A world with one creature `entity` at death's door at `place`.
+    #[cfg(test)]
+    pub(crate) fn with_downed_creature(entity: u64, place: [f32; 2]) -> Self {
+        Self::with_downed(entity, place, true)
+    }
+
+    /// A world with one entity `entity` at death's door at `place`, a creature (`mob`) or a
+    /// player.
+    #[cfg(test)]
+    fn with_downed(entity: u64, place: [f32; 2], mob: bool) -> Self {
         let seen = Seen {
             place: WorldPosition::from_metres(place[0], place[1], 0.0),
             id: Some([1; RAW_ID_LEN]),
             dead: true,
             downed: true,
+            mob,
             ..Seen::default()
         };
         Self {
@@ -1768,6 +1782,15 @@ impl World {
         }
     }
 
+    /// This world with the own game mode state naming the game mode `id`.
+    #[cfg(test)]
+    pub(crate) fn in_mode(self, id: &str) -> Self {
+        Self {
+            running_mode: Some(lowercase_crc32(id)),
+            ..self
+        }
+    }
+
     /// A world of the entity `own_id` whose holdings read the own states `states`.
     #[cfg(test)]
     pub(crate) fn with_own_states(own_id: [u8; RAW_ID_LEN], states: &[MemberState]) -> Self {
@@ -1888,9 +1911,11 @@ impl World {
         self.mount_id.filter(|mount| *mount != NO_MOUNT)
     }
 
-    /// Whether the own bag is known and has no empty slot.
+    /// Whether the own bag is known, has no empty slot and has all [`MAX_CONTAINER_SLOTS`]: a
+    /// bag with fewer slots grows one for the next stack (live 2026-12-31: a bag of 5 full slots
+    /// left 3 quest bags of `FactionIntro_Covenant_01_Locket` behind).
     pub fn bag_full(&self) -> bool {
-        !self.bag.is_empty() && self.bag.iter().all(|item| item.quantity > 0)
+        self.bag.len() >= MAX_CONTAINER_SLOTS && self.bag.iter().all(|item| item.quantity > 0)
     }
 
     /// The bags of the own loot tracker that hold loot not taken yet.
@@ -2215,18 +2240,19 @@ impl World {
     /// and the opponent team 1, then the other way round); while the bot is in no team, the
     /// players its own flags make foes ([`PvpFlags::foes`]).
     pub fn opponents(&self) -> impl Iterator<Item = (u64, &Seen)> {
-        let own_team = self.own_team();
-        let own_flags = self.own_flags();
         self.entities
             .iter()
-            .filter(move |(_, seen)| {
-                let foe = match own_team {
-                    Some(own) => seen.team.is_some_and(|team| team != NO_TEAM && team != own),
-                    None => !seen.mob && own_flags.foes(seen.flags),
-                };
-                foe && !seen.dead && seen.place.is_some()
-            })
+            .filter(|(_, seen)| self.is_foe(seen) && !seen.dead && seen.place.is_some())
             .map(|(entity, seen)| (*entity, seen))
+    }
+
+    /// Whether `seen` is a foe: of another team in a game mode, else a player whose PvP flags
+    /// and the own ones make foes ([`PvpFlags::foes`]).
+    fn is_foe(&self, seen: &Seen) -> bool {
+        match self.own_team() {
+            Some(own) => seen.team.is_some_and(|team| team != NO_TEAM && team != own),
+            None => !seen.mob && self.own_flags().foes(seen.flags),
+        }
     }
 
     /// Whether the player or creature of the facet entity `facet` is in view and lives.
@@ -2254,19 +2280,19 @@ impl World {
         self.worn_visible_slots.iter().copied().zip(items).collect()
     }
 
-    /// The players in view at death's door, with a place, that are in no other team of the own
-    /// game mode.
+    /// The players in view at death's door, with a place, that are no foes: in no other team of
+    /// the own game mode, and with no PvP flags that make foes. The server refuses the revive of
+    /// a foe (live 2026-12-31 09:32:02 UTC: `revive refused refusal=Foe` for a flagged foe). A
+    /// creature at death's door has the same vitals head and is no player: live 2026-12-31
+    /// 20:01:21 UTC `revive refused refusal=NoTarget` for the trial boss `17197694977`, which
+    /// died at the end of its door 3.4 s later.
     pub fn downed_fellows(&self) -> impl Iterator<Item = (u64, &Seen)> {
-        let own_team = self.own_team();
         self.entities
             .iter()
-            .filter(move |(entity, seen)| {
-                let other_team = seen
-                    .team
-                    .zip(own_team)
-                    .is_some_and(|(team, own)| team != NO_TEAM && team != own);
+            .filter(|(entity, seen)| {
                 seen.downed
-                    && !other_team
+                    && !seen.mob
+                    && !self.is_foe(seen)
                     && seen.place.is_some()
                     && Some(**entity) != self.own_entity
             })
@@ -2420,10 +2446,15 @@ impl World {
             .min_by(|a, b| distance(here, flat(a.place)).total_cmp(&distance(here, flat(b.place))))
     }
 
-    /// Whether the gatherable in view at `place`, within `within_m`, is spent.
-    pub fn spent_at(&self, place: [f32; 3], within_m: f32) -> bool {
+    /// The gatherable state of the object in view at `place`, within `within_m`.
+    pub fn gatherable_at(&self, place: [f32; 3], within_m: f32) -> Option<u8> {
         self.nearest_object(place, within_m)
             .and_then(|seen| seen.gatherable)
+    }
+
+    /// Whether the gatherable in view at `place`, within `within_m`, is spent.
+    pub fn spent_at(&self, place: [f32; 3], within_m: f32) -> bool {
+        self.gatherable_at(place, within_m)
             .is_some_and(|state| state != HEALTHY_GATHERABLE)
     }
 
@@ -2443,8 +2474,7 @@ impl World {
     /// Whether the gatherable in view at `place`, within `within_m`, is whole: a plant to gather,
     /// a lever nobody used, a closed gate.
     pub fn whole_at(&self, place: [f32; 3], within_m: f32) -> bool {
-        self.nearest_object(place, within_m)
-            .and_then(|seen| seen.gatherable)
+        self.gatherable_at(place, within_m)
             .is_some_and(|state| state == HEALTHY_GATHERABLE)
     }
 
@@ -2842,6 +2872,11 @@ impl World {
     /// How many entries (`ClientAddEntryMsg`) came: one per level.
     pub const fn entries(&self) -> u32 {
         self.entries
+    }
+
+    /// How many messages of the server the client read in all.
+    pub const fn messages(&self) -> u64 {
+        self.received
     }
 
     /// The own player's last state, by the kept-value rule.
@@ -3839,5 +3874,26 @@ pub(crate) mod tests {
         assert_eq!(fellows, vec![2, 3], "the players of no other team, no mob");
         let enemies: Vec<u64> = world.enemies().map(|(entity, _)| entity).collect();
         assert_eq!(enemies, vec![4, 1]);
+    }
+
+    #[test]
+    fn a_downed_foe_of_the_pvp_flags_is_no_fellow_to_raise() {
+        const RED: u8 = 1;
+        const BLUE: u8 = 2;
+        let flagged = |faction| PvpFlags {
+            faction,
+            pvp: true,
+            ..PvpFlags::default()
+        };
+        let mut world = World::flagged_with(
+            flagged(RED),
+            0,
+            &[(flagged(BLUE), [1.0, 0.0]), (flagged(RED), [2.0, 0.0])],
+        );
+        for seen in world.entities.values_mut() {
+            seen.downed = true;
+        }
+        let fellows: Vec<u64> = world.downed_fellows().map(|(entity, _)| entity).collect();
+        assert_eq!(fellows, vec![2], "the server refuses the revive of a foe");
     }
 }

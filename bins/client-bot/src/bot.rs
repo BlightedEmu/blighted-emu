@@ -10,7 +10,6 @@ use std::time::Duration;
 
 use nw_formats::hit_volumes::HitVolumes;
 use nw_formats::player_builds::PlayerBuilds;
-use nw_formats::quest_guide::QuestGuide;
 use nw_formats::territory_plots::TerritoryPlots;
 use nw_messages::level_info::OPEN_WORLD_LEVEL;
 use nw_messages::war_signup::{SIDE_ATTACKER, SIDE_DEFENDER};
@@ -26,7 +25,7 @@ use crate::brain::{
     EQUIP_ITEM, Game, GoalSource, HEAVY_ATTACK, LIGHT_ATTACK, RESPAWN, SPEND_ATTRIBUTES,
     SPEND_WEAPON_POINTS, Then, USE_CONSUMABLE, Visit, WEAPON_SWAP, built_recipe,
 };
-use crate::build::{Build, give_line};
+use crate::build::{Build, gear_up_line, give_line, level_line};
 use crate::chests::ChestRun;
 use crate::config::{BuildSource, QuestPick, WarConfig, WarSide};
 use crate::dress::Dress;
@@ -41,7 +40,7 @@ use crate::pairs::{ALONE, Meetings, PAIR_SIZE, Pairs};
 use crate::quest::{LevelGuides, Quester, TALK_RECIPE, TOPIC_RECIPE};
 use crate::recipe::{Recipe, read_recipes, retail_head};
 use crate::sends::PreparedSends;
-use crate::setup::{Setup, quest_line, teleport_line};
+use crate::setup::{Setup, quest_line, teleport_line, unlock_line};
 use crate::sight::{Posts, Sight};
 use crate::store::Catalog;
 use crate::territories::Territories;
@@ -52,35 +51,12 @@ use crate::ways::WayFinder;
 
 /// Registration status of an accepted client.
 const REGISTERED: u32 = 0;
-/// The file name of the quest guide in a level's folder.
-const QUEST_GUIDE_FILE: &str = "quest-guide.json";
 
 /// The content table of the file `path`.
-fn read_table<T: DeserializeOwned>(path: &Path) -> Result<T, String> {
+pub(crate) fn read_table<T: DeserializeOwned>(path: &Path) -> Result<T, String> {
     let told = |error: &dyn std::fmt::Display| format!("{}: {error}", path.display());
     let bytes = std::fs::read(path).map_err(|error| told(&error))?;
     serde_json::from_slice(&bytes).map_err(|error| told(&error))
-}
-
-/// The quest guide of each level that has one in the levels folder `levels`.
-fn level_guides(levels: &Path) -> Result<LevelGuides, String> {
-    let told = |error: &dyn std::fmt::Display| format!("{}: {error}", levels.display());
-    let mut guides = LevelGuides::new();
-    for entry in std::fs::read_dir(levels).map_err(|error| told(&error))? {
-        let path = entry
-            .map_err(|error| told(&error))?
-            .path()
-            .join(QUEST_GUIDE_FILE);
-        if !path.is_file() {
-            continue;
-        }
-        let guide: QuestGuide = read_table(&path)?;
-        guides.insert(guide.level.clone(), Arc::new(guide));
-    }
-    if guides.is_empty() {
-        return Err(format!("{}: no level has a quest guide", levels.display()));
-    }
-    Ok(guides)
 }
 
 /// How many of each thing a bot goes out for in the open world.
@@ -136,6 +112,9 @@ pub struct Kit {
     /// The quest guide of each level and the objective ids each bot plays, when the fleet plays quests; no ids:
     /// each bot picks its quests itself.
     pub quests: Option<(Arc<LevelGuides>, Vec<String>)>,
+    /// Whether those ids are the story of a quest kind, played in story order
+    /// ([`Quester::in_story_order`]); else a list, played in its order.
+    pub story_order: bool,
     /// The way finder of the fleet, when it plays quests.
     pub ways: Option<WayFinder>,
     /// The device of the course's recipes.
@@ -146,8 +125,16 @@ pub struct Kit {
     pub then: Option<Then>,
     /// Where each bot is set before its course ([`crate::setup::teleport_line`]).
     pub start_at: Option<[f32; 3]>,
+    /// The character level each bot gets before its course ([`crate::build::level_line`]).
+    pub start_level: Option<u32>,
+    /// The quests whose requirement each bot gets met before its course
+    /// ([`crate::setup::unlock_line`]).
+    pub unlock_quests: Vec<String>,
     /// The objectives each bot gets open before its course ([`crate::setup::quest_line`]).
     pub open_quests: Vec<String>,
+    /// Whether each bot with a build gets the top gear once it wears its build
+    /// ([`crate::build::gear_up_line`]).
+    pub top_gear: bool,
     /// The items each bot gets before its course ([`crate::build::give_line`]).
     pub give_items: Vec<String>,
     /// Each seat's build, when the fleet has a build table.
@@ -248,7 +235,10 @@ impl Kit {
             head,
             then,
             start_at: None,
+            start_level: None,
+            unlock_quests: Vec::new(),
             open_quests: Vec::new(),
+            top_gear: false,
             give_items: Vec::new(),
             builds: Vec::new(),
             items: None,
@@ -267,6 +257,7 @@ impl Kit {
             dungeon_difficulty: 0,
             dungeon_vote: false,
             quests: None,
+            story_order: false,
             ways: None,
         })
     }
@@ -332,7 +323,7 @@ impl Kit {
     }
 
     /// This kit with quests for each bot: those `pick` takes from the quest guides
-    /// ([`QuestGuide`]) of the content's levels folder `path`.
+    /// ([`nw_formats::quest_guide::QuestGuide`]) of the content's levels folder `path`.
     ///
     /// # Errors
     ///
@@ -357,12 +348,12 @@ impl Kit {
                 ));
             }
         }
-        let guides = level_guides(path)?;
+        let guides = LevelGuides::of_folder(path)?;
         let list = match pick {
             QuestPick::List(ids) => ids.clone(),
             QuestPick::Kind(kind) => guides
                 .get(OPEN_WORLD_LEVEL.folder)
-                .map(|guide| Quester::list_of_kind(guide, kind))
+                .map(|guide| Quester::list_of_kind(&guide, kind))
                 .unwrap_or_default(),
             QuestPick::Own => Vec::new(),
         };
@@ -374,6 +365,7 @@ impl Kit {
         }
         self.ways = Some(WayFinder::of_levels(path.to_path_buf())?);
         self.quests = Some((Arc::new(guides), list));
+        self.story_order = matches!(pick, QuestPick::Kind(_));
         Ok(self)
     }
 
@@ -381,6 +373,28 @@ impl Kit {
     #[must_use]
     pub const fn with_start(mut self, at: Option<[f32; 3]>) -> Self {
         self.start_at = at;
+        self
+    }
+
+    /// This kit with each bot set at character level `level` before its course.
+    #[must_use]
+    pub const fn with_start_level(mut self, level: Option<u32>) -> Self {
+        self.start_level = level;
+        self
+    }
+
+    /// This kit with the requirement of each quest of `unlock_quests` met on each bot before its
+    /// course.
+    #[must_use]
+    pub fn with_unlocked_quests(mut self, unlock_quests: Vec<String>) -> Self {
+        self.unlock_quests = unlock_quests;
+        self
+    }
+
+    /// This kit with the top gear on each bot with a build once it wears it (`top_gear`).
+    #[must_use]
+    pub const fn with_top_gear(mut self, top_gear: bool) -> Self {
+        self.top_gear = top_gear;
         self
     }
 
@@ -398,13 +412,15 @@ impl Kit {
         self
     }
 
-    /// The setup of a bot with `build`: the start teleport, then the build's lines, the given
-    /// items and the open quests; `None` with none of them.
+    /// The setup of a bot with `build`: the start teleport, then the start level, the build's
+    /// lines, the given items, the unlocked quests and the open quests; `None` with none of
+    /// them.
     fn setup(&self, build: Option<&Build>) -> Option<Setup> {
         let lines: Vec<_> = self
             .start_at
             .map(teleport_line)
             .into_iter()
+            .chain(self.start_level.map(level_line))
             .chain(build.map(Build::setup_lines).into_iter().flatten())
             .chain(self.give_items.iter().map(|item| {
                 let index = self
@@ -413,6 +429,13 @@ impl Kit {
                     .and_then(|table| table.item_indexes.get(item));
                 give_line(item, index.copied())
             }))
+            .chain(self.unlock_quests.iter().map(|quest| {
+                let guide = self
+                    .quests
+                    .as_ref()
+                    .and_then(|(guides, _)| guides.get(OPEN_WORLD_LEVEL.folder));
+                unlock_line(quest, guide.as_deref())
+            }))
             .chain(
                 self.open_quests
                     .iter()
@@ -420,6 +443,13 @@ impl Kit {
             )
             .collect();
         (!lines.is_empty()).then(|| Setup::new(lines))
+    }
+
+    /// The top gear step of a bot with `build`, after it wears the build: `!gearup` puts on
+    /// the best item of each worn kind, so the build's items must be on first; `None` without
+    /// a build or without [`Self::top_gear`].
+    fn top_gear(&self, build: Option<&Build>) -> Option<Setup> {
+        (self.top_gear && build.is_some()).then(|| Setup::new(vec![gear_up_line()]))
     }
 
     /// This kit with the player build table of the file `path`: each bot wears what is better
@@ -595,9 +625,9 @@ impl Kit {
             brain.keep(Wardrobe::new(Arc::clone(table), seat_seed));
         }
         if let Some((guides, list)) = &self.quests
-            && let Some(guide) = guides.values().next()
+            && let Some(guide) = guides.first()
         {
-            let quester = Quester::new(Arc::clone(guide), list.clone(), seat_seed)
+            let quester = Quester::new(guide, list.clone(), seat_seed)
                 .in_levels(Arc::clone(guides))
                 .in_fleet(
                     Arc::clone(&self.meetings),
@@ -606,6 +636,11 @@ impl Kit {
                 );
             let quester = if self.skip_tutorial {
                 quester.out_of_the_tutorial()
+            } else {
+                quester
+            };
+            let quester = if self.story_order {
+                quester.in_story_order()
             } else {
                 quester
             };
@@ -639,6 +674,7 @@ impl Kit {
             kit: Arc::clone(self),
             setup: self.setup(build.as_ref()),
             dress: build.as_ref().map(Dress::new),
+            top_gear: self.top_gear(build.as_ref()),
             build,
             seat,
             body: Body::new(self.device, self.head.clone()),
@@ -670,6 +706,8 @@ pub struct LightBot {
     build: Option<Build>,
     setup: Option<Setup>,
     dress: Option<Dress>,
+    /// The top gear line, once the bot wears its build ([`Kit::top_gear`]).
+    top_gear: Option<Setup>,
     seat: usize,
     body: Body,
     brain: Brain,
@@ -738,8 +776,23 @@ pub struct BotReport {
     pub areas: Vec<String>,
     /// Where its walks and the way map did not agree ([`crate::ways::Way::leads`]).
     pub ways: Vec<String>,
+    /// Each try to get a body that hung free ([`Hang::tries`]).
+    pub hang_tries: Vec<String>,
     /// What play brought the character ([`crate::growth`]).
     pub growth: Vec<String>,
+}
+
+impl LightBot {
+    /// Holds what the bot played, and what it had before a new login once it is in the game,
+    /// against its states at `now_ms`.
+    fn judge_played(&mut self, now_ms: u64) {
+        let back = self.kept.take_if(|_| self.body.world().in_game());
+        self.judge.look(
+            back.into_iter().chain(self.body.take_played()),
+            self.body.world(),
+            now_ms,
+        );
+    }
 }
 
 impl FleetBot for LightBot {
@@ -773,8 +826,15 @@ impl FleetBot for LightBot {
         let since_ms = u64::try_from(since.as_millis()).unwrap_or(u64::MAX);
         let now_ms = self.connected_ms.saturating_add(since_ms);
         self.now_ms = now_ms;
-        if let Some(why) = self.hang.look(self.body.world().own_state(), now_ms) {
+        let world = self.body.world();
+        if let Some(why) = self.hang.look(world.own_state(), world.messages(), now_ms) {
             return Err(BodyError::Hangs(why.to_owned()));
+        }
+        if let Some(recovery) = self.hang.take_due()
+            && let Some(place) = self.body.world().own_place()
+        {
+            self.brain
+                .recover(recovery, [place.x, place.y, place.z()], now_ms);
         }
         if self.body.world().in_game() {
             for area in self.areas.look(self.body.world(), now_ms) {
@@ -797,8 +857,17 @@ impl FleetBot for LightBot {
             None => false,
         };
         // Then the bot wears its gear and spends its points, as a player does on its screens.
+        // each equip is judged at once: the top gear after it takes it off again (live
+        // 2026-12-31 19:59:39 to 41: 8 equips done, judged after the `!gearup` of 19:59:43)
         if !setup_waits && let Some(dress) = self.dress.as_mut().filter(|dress| !dress.done()) {
             dress.step(&mut self.body, &self.kit.recipes, &self.kit.sends, now_ms)?;
+            self.judge_played(now_ms);
+            return self.body.tick(client, now_ms);
+        }
+        // the top gear only once the build is worn: the line upgrades what is on
+        if !setup_waits && let Some(top_gear) = self.top_gear.as_mut().filter(|top| !top.done()) {
+            top_gear.step(&mut self.body, client, now_ms)?;
+            self.judge_played(now_ms);
             return self.body.tick(client, now_ms);
         }
         self.brain.think(
@@ -814,12 +883,7 @@ impl FleetBot for LightBot {
             self.kit.pairs.post(self.seat, post);
         }
         self.sight.look(&self.kit.posts, self.body.world(), now_ms);
-        let back = self.kept.take_if(|_| self.body.world().in_game());
-        self.judge.look(
-            back.into_iter().chain(self.body.take_played()),
-            self.body.world(),
-            now_ms,
-        );
+        self.judge_played(now_ms);
         self.body.tick(client, now_ms)
     }
 
@@ -856,8 +920,9 @@ impl FleetBot for LightBot {
             setup_waited: self.setup.as_ref().and_then(Setup::wait_line),
             setup_refused: self
                 .setup
-                .as_ref()
-                .and_then(Setup::refusal)
+                .iter()
+                .chain(&self.top_gear)
+                .find_map(Setup::refusal)
                 .map(|refusal| format!("{}: {}", refusal.line, refusal.answer)),
             dress_refused: self
                 .dress
@@ -899,6 +964,7 @@ impl FleetBot for LightBot {
                 lines.map(str::to_owned).collect()
             },
             ways: self.brain.way_leads(),
+            hang_tries: self.hang.tries().to_vec(),
             growth: {
                 let masteries: Vec<&str> = self
                     .kit

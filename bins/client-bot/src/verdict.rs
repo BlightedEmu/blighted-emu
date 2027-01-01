@@ -1410,8 +1410,12 @@ fn of_recipe(recipe: &Recipe, world: &World) -> Vec<Expect> {
         }
         // CAP-0093 1794667584409 ms, 14 of 14, 201 ms.
         "dungeon_ask" => return came(Sign::State(PLAYER_ARENA_TYPE_INDEX)),
-        // `99a_msq_15` 1790416408041 ms, 14 of 14, 488 ms.
-        "dungeon_activate" | "dungeon_teleport" => return came(Sign::GroupActivity),
+        // `99a_msq_15` 1790416408041 ms: the own arena state changes 66 ms after 5037 + 946;
+        // CAP-0046 1793925495302 ms: 108 ms. No group activity flag follows in `99a_msq_15`.
+        // The door's Enter press (kind 72): `99a_msq_15` 1790416406074 ms, 52 ms.
+        "dungeon_activate" | "dungeon_teleport" | "door_enter" => {
+            return came(Sign::State(PLAYER_ARENA_TYPE_INDEX));
+        }
         // CAP-0033 1793676372519 ms, 50 ms; `storagecapture` 1786898190267 ms, 52 ms.
         "storage_put" | "storage_put_class" => return vec![Expect::Loss(world.held_items())],
         "drop_class" => return vec![Expect::Loss(world.held_items())],

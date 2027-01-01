@@ -268,6 +268,16 @@ fn next(task: &Task, world: &World) -> Next {
                 return Next::Done;
             }
             match bag_place(world.bag(), *index) {
+                // an earlier run's top gear beats the build's item: it stays on (live 2026-12-31
+                // 19:59:39 the build took off 8 `!gearup` items, and the `!gearup` of 19:59:43
+                // put them on again)
+                Some((_, item))
+                    if world
+                        .worn(*slot)
+                        .is_some_and(|worn| worn.gear_score > item.gear_score) =>
+                {
+                    Next::Done
+                }
                 Some((bag_slot, item)) => Next::Send {
                     action: EQUIP_ITEM,
                     sends: vec![OwnSend {
@@ -528,6 +538,44 @@ mod tests {
             (vec![1, 4], vec![1, 9]),
         );
         assert_eq!(attribute_spend(&[], 10), (vec![], vec![]));
+    }
+
+    #[test]
+    fn a_build_item_goes_on_unless_a_stronger_item_is_worn_there() {
+        const BUILD_ITEM: u32 = 31;
+        const WORN_ITEM: u32 = 32;
+        const SLOT: u32 = 3;
+        const BUILD_SCORE: u32 = 600;
+        let record = |item_index, gear_score, mark| ItemRecord {
+            item_index,
+            quantity: 1,
+            gear_score,
+            instance: [mark; RAW_ID_LEN],
+            ..ItemRecord::default()
+        };
+        let task = Task::Equip {
+            item: "build item".to_owned(),
+            index: Some(BUILD_ITEM),
+            slot: SLOT,
+        };
+        let wearing = |worn_score| {
+            World::with_items(
+                [(SLOT, record(WORN_ITEM, worn_score, 1))],
+                vec![record(BUILD_ITEM, BUILD_SCORE, 2)],
+            )
+        };
+        assert!(matches!(
+            next(&task, &wearing(BUILD_SCORE + 100)),
+            Next::Done
+        ));
+        assert!(matches!(
+            next(&task, &wearing(BUILD_SCORE)),
+            Next::Send { .. }
+        ));
+        assert!(matches!(
+            next(&task, &wearing(BUILD_SCORE - 100)),
+            Next::Send { .. }
+        ));
     }
 
     #[test]

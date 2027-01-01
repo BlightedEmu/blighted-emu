@@ -6149,6 +6149,7 @@ mod tests {
         const CLIP_S: f32 = 0.2;
         let layer = TimelineLayer {
             id: [id; UUID_SIZE],
+            name: String::new(),
             clips: clips
                 .iter()
                 .map(|&(start_s, action)| nw_world::level_script::TimelineClip {

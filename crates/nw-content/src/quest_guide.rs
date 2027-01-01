@@ -11,14 +11,16 @@
 //! - Its leaf tasks: the task tree under `Objectives.Task` through the `ObjectiveTasks.SubTask*`
 //!   cells (numbered order, depth first). A sub-task that is no row, or that is already one of its
 //!   own parents, is left out; a task with no sub-task left is a leaf.
-//! - Each task's places, east and north, in this order: its `OverrideLocation`, its map marker,
+//! - Each task's places, east and north, in this order: its `OverrideLocation` (one place or a
+//!   list of them, with or without height), its map marker,
 //!   the centres of the level's quest volumes of its `TP_TargetTag` or `POITag`, a spot of each
 //!   territory of its `POITag` and of its `TerritoryID`, the place of the NPC of a talk, and for a
 //!   kill with `EnforceLocationRequirement` the spawns of its enemy in the territories of its
 //!   `POITag`. Where the level's spawns give a kill or an item's enemy no place, the places are
 //!   those of the dungeon scripts of the task's game mode (of each mode of the level for a task
 //!   without one). At most [`MAX_TASK_PLACES`], the first ones; none where the data gives none.
-//!   The `OverrideLocation` and the volume centres among them keep their height (`floors`).
+//!   The `OverrideLocation` places that give a height, the volume centres and the dungeon script
+//!   places keep their height (`floors`).
 //! - Every vitals spawn of the mobs that count as the `KillEnemyType` of any other kill, by that
 //!   type ([`KillTypes::spawn_counts`], the sim's rule).
 //! - Each NPC that gives, takes or talks in an objective and has a place in the level: its
@@ -82,8 +84,13 @@ pub const MAX_TASK_PLACES: usize = 20;
 const DEFAULT_COUNT: u32 = 1;
 /// Separates the tags of one `POITag` cell (`spiritshrine_20312,fasttravel`).
 const POI_TAG_SEPARATOR: char = ',';
-/// Separates the numbers of an `OverrideLocation` cell (`x y z`).
+/// Separates the numbers of an `OverrideLocation` place (`x y z`).
 const LOCATION_SEPARATOR: char = ' ';
+/// Separates the places of an `OverrideLocation` cell (`876 663,853 724,869 803`), or the
+/// numbers of its one place (`1295,1424,930`).
+const LOCATION_LIST_SEPARATOR: char = ',';
+/// The numbers of a place with its height, east, north and height.
+const PLACE_WITH_HEIGHT: usize = 3;
 /// Ends the NPC id part of a conversation state id in a `UIScreenTag` (`01_Grace_State_1`).
 const CONVERSATION_STATE_MARK: &str = "_State_";
 
@@ -193,9 +200,10 @@ pub struct LevelRecords {
     pub stations: Vec<GuideStation>,
     /// The storage sheds and the project boards of the towns.
     pub services: Vec<GuideService>,
-    /// The towns, outposts and shrines: the landmark type, the place and the territories that
-    /// contain it.
-    pub landmarks: Vec<(u8, Place, Vec<u16>)>,
+    /// The towns, outposts and shrines: the landmark type, the place, the territories that
+    /// contain it and, for a town or an outpost, its area (`nw_world::travel_slices::town_area`),
+    /// which a fast travel to it names.
+    pub landmarks: Vec<(u8, Place, Vec<u16>, Option<u16>)>,
     /// The slice name and the object of each capital, for the game mode entrances among them.
     pub capital_slices: Vec<(String, GuideObject)>,
     /// The vitals spawns of the levels of the game modes.
@@ -208,6 +216,17 @@ pub struct LevelRecords {
     pub courses: HashMap<String, CoursePath>,
     /// the mobs that the level's dungeon scripts spawn, each with its game mode's `GameModeID`
     pub script_spawns: Vec<(String, LevelSpawn)>,
+    /// The lowercase ids of the gatherables that a player gathers by touch
+    /// ([`nw_formats::quest_guide::GuideGatherable::touch`]).
+    pub touched: HashSet<String>,
+    /// The lowercase ids of the tasks with no `GameModeID` that have a [`table_places`] place in no
+    /// region of the open world: their places are of another level (the tutorial
+    /// `01_SoleSurvivor` of `ftue_v2`). A level other than the open world takes a task's table
+    /// places only for these tasks and for the tasks of its own game modes.
+    pub table_places_here: HashSet<String>,
+    /// How long each cutscene shows, s, by its lowercase name
+    /// (`nw_world::level_script::cutscene_seconds` of `timelines/igc/**/<name>.timeline`).
+    pub cutscene_seconds: HashMap<String, f32>,
 }
 
 /// The path of a quick course.
@@ -321,12 +340,18 @@ pub struct PlacedSlice {
     pub place: Place,
     /// Its variant, empty for none.
     pub variant: String,
+    /// Its slice path (`slices/characters/mission/npc_1102_magistrate`).
+    pub slice: String,
 }
 
 /// The level joins the guide reads: places by NPC, territory, volume tag and enemy.
 struct LevelIndex<'a> {
     npc_places: HashMap<u32, Place>,
     actors: HashMap<[i64; 3], Vec<&'a PlacedSlice>>,
+    /// The spawned slices, by their square of [`NPC_CAPITAL_REACH_M`].
+    slices_near: HashMap<[i64; 2], Vec<&'a PlacedSlice>>,
+    /// The `NPCId` of each `VariationData` row that names one, both in lower case.
+    npc_of_variant: HashMap<String, String>,
     /// The capitals that are no plot, by their square of [`NPC_CAPITAL_REACH_M`].
     capitals: HashMap<[i64; 2], Vec<&'a (String, GuideObject)>>,
     territory_spots: HashMap<u32, Place>,
@@ -337,6 +362,12 @@ struct LevelIndex<'a> {
     course_rules: QuickCourseRules,
     courses: &'a HashMap<String, CoursePath>,
     script_spawns: &'a [(String, LevelSpawn)],
+    /// Whether the level is the open world.
+    open_world: bool,
+    /// The lowercase `GameModeID`s of the modes the level holds ([`modes_of_level`]).
+    level_modes: HashSet<String>,
+    table_places_here: &'a HashSet<String>,
+    cutscene_seconds: &'a HashMap<String, f32>,
 }
 
 impl<'a> LevelIndex<'a> {
@@ -364,20 +395,27 @@ impl<'a> LevelIndex<'a> {
         for (npc, place) in &level.npcs {
             npc_places.entry(*npc).or_insert(*place);
         }
-        let npc_of_variant: HashMap<String, &str> = tables
+        let npc_of_variant: HashMap<String, String> = tables
             .variation_data
             .iter()
             .flat_map(|table| &table.rows)
             .filter_map(|row| {
                 Some((
                     filled(row.variant_id.as_ref())?.to_lowercase(),
-                    filled(row.npc_id.as_ref())?,
+                    filled(row.npc_id.as_ref())?.to_lowercase(),
                 ))
             })
             .collect();
-        for (variant, place) in &level.variant_capitals {
+        // a swap slice of a variant places its NPC too (`fish_perronelle`)
+        let variant_places = level.variant_capitals.iter().cloned().chain(
+            level
+                .slices
+                .iter()
+                .map(|slice| (slice.variant.clone(), slice.place)),
+        );
+        for (variant, place) in variant_places {
             if let Some(npc) = npc_of_variant.get(&variant.to_lowercase()) {
-                npc_places.entry(lowercase_crc32(npc)).or_insert(*place);
+                npc_places.entry(lowercase_crc32(npc)).or_insert(place);
             }
         }
         let mut territory_spots = HashMap::new();
@@ -399,9 +437,14 @@ impl<'a> LevelIndex<'a> {
             spawns[at].1.push(spawn);
         }
         let mut actors: HashMap<[i64; 3], Vec<&PlacedSlice>> = HashMap::new();
+        let mut slices_near: HashMap<[i64; 2], Vec<&PlacedSlice>> = HashMap::new();
         for slice in &level.slices {
             actors
                 .entry(place_cell(slice.place))
+                .or_default()
+                .push(slice);
+            slices_near
+                .entry(reach_square(slice.place))
                 .or_default()
                 .push(slice);
         }
@@ -419,6 +462,8 @@ impl<'a> LevelIndex<'a> {
         Self {
             npc_places,
             actors,
+            slices_near,
+            npc_of_variant,
             capitals,
             territory_spots,
             volumes: &level.volumes,
@@ -427,7 +472,22 @@ impl<'a> LevelIndex<'a> {
             course_rules: QuickCourseRules::from_tables(tables),
             courses: &level.courses,
             script_spawns: &level.script_spawns,
+            open_world: level.level == OPEN_WORLD_LEVEL,
+            level_modes: modes_of_level(tables, &level.level),
+            table_places_here: &level.table_places_here,
+            cutscene_seconds: &level.cutscene_seconds,
         }
+    }
+
+    /// whether the level takes the [`table_places`] of task `row`: the open world takes every one,
+    /// another level those of a task of its own game modes, or of a task with no game mode whose
+    /// place lies in no region of the open world (`table_places_here`)
+    fn takes_table_places(&self, row: &ObjectiveTasks) -> bool {
+        self.open_world
+            || match filled(row.game_mode_id.as_ref()) {
+                Some(mode) => self.level_modes.contains(&mode.to_lowercase()),
+                None => self.table_places_here.contains(&row.task_id.to_lowercase()),
+            }
     }
 
     /// the level's spawns of the mobs that count as `enemy`
@@ -441,22 +501,17 @@ impl<'a> LevelIndex<'a> {
     }
 
     /// where the level's dungeon scripts of game mode `mode` (of each mode without one) spawn a
-    /// mob that counts as `enemy` in the territories `wanted`, each place once, at most
-    /// [`MAX_TASK_PLACES`]
-    fn script_places(
-        &self,
-        enemy: &str,
-        mode: Option<&str>,
-        wanted: Option<&[u32]>,
-    ) -> Vec<[f32; 2]> {
-        let mut places: Vec<[f32; 2]> = Vec::new();
+    /// mob that counts as `enemy` in the territories `wanted`, with the height of the spawn's
+    /// location or encounter, each place once, at most [`MAX_TASK_PLACES`]
+    fn script_places(&self, enemy: &str, mode: Option<&str>, wanted: Option<&[u32]>) -> Vec<Place> {
+        let mut places: Vec<Place> = Vec::new();
         for (own, spawn) in self.script_spawns {
             if places.len() == MAX_TASK_PLACES {
                 break;
             }
-            let place = flat(spawn.place);
+            let place = spawn.place;
             if mode.is_none_or(|mode| own.eq_ignore_ascii_case(mode))
-                && !places.contains(&place)
+                && !places.iter().any(|known| flat(*known) == flat(place))
                 && self
                     .kill_types
                     .spawn_counts(enemy, spawn.vitals, spawn.category)
@@ -490,15 +545,49 @@ impl<'a> LevelIndex<'a> {
     /// than one is there and none has its name.
     fn actor(&self, npc: &str, place: Place) -> Option<u64> {
         let Some(here) = self.actors.get(&place_cell(place)) else {
-            return self.capital_actor(npc, place);
+            return self
+                .named_slice_actor(npc, place)
+                .or_else(|| self.capital_actor(npc, place));
         };
         let named = here
             .iter()
-            .find(|slice| slice.variant.eq_ignore_ascii_case(npc));
-        match (named, here.as_slice()) {
-            (Some(slice), _) | (None, [slice]) => Some(slice.id),
-            _ => None,
-        }
+            .find(|slice| self.is_variant_of(&slice.variant, npc));
+        // two variants of one swap share a cell and an id (`1438_cultist_generic_03_01`, `_02`)
+        let shared = here
+            .iter()
+            .all(|slice| slice.id == here[0].id)
+            .then_some(here[0].id);
+        named.map(|slice| slice.id).or(shared)
+    }
+
+    /// Whether `variant` is the NPC `npc`: its id, or a `VariationData` row that names it
+    /// (`npc_03976_aelstrom_01` is `NPC_03976`).
+    fn is_variant_of(&self, variant: &str, npc: &str) -> bool {
+        variant.eq_ignore_ascii_case(npc)
+            || self
+                .npc_of_variant
+                .get(&variant.to_lowercase())
+                .is_some_and(|of| of.eq_ignore_ascii_case(npc))
+    }
+
+    /// The id of the only spawned slice within [`NPC_CAPITAL_REACH_M`] of `place` whose slice path
+    /// holds the NPC's id: a town NPC's slice stands off its `npcData` point
+    /// (`slices/characters/mission/npc_1102_magistrate`, 0.77 m off `1102_Magistrate`, from the
+    /// `region.slicedata` spawner of `r_+06_+03`).
+    fn named_slice_actor(&self, npc: &str, place: Place) -> Option<u64> {
+        let [east, north] = reach_square(place);
+        let wanted = npc.to_lowercase();
+        let mut named = (east - 1..=east + 1)
+            .flat_map(|east| (north - 1..=north + 1).map(move |north| [east, north]))
+            .filter_map(|square| self.slices_near.get(&square))
+            .flatten()
+            .filter(|slice| {
+                (slice.place[0] - place[0]).hypot(slice.place[1] - place[1]) <= NPC_CAPITAL_REACH_M
+                    && slice.slice.to_lowercase().contains(&wanted)
+            })
+            .map(|slice| slice.id);
+        let first = named.next()?;
+        named.all(|id| id == first).then_some(first)
     }
 
     /// The id of the capital within [`NPC_CAPITAL_REACH_M`] of `place` that is the NPC `npc`, an
@@ -797,7 +886,7 @@ pub fn from_tables(tables: &Tables, level: &LevelRecords) -> QuestGuide {
         .flat_map(|table| &table.rows)
         .map(|row| objective(row, None, &index, &places, &sources))
         .filter(|objective| {
-            level.level == OPEN_WORLD_LEVEL || plays_in(objective, &places, &sources)
+            places.open_world || plays_in(objective, &places, &sources, &places.level_modes)
         })
         .collect();
     let npcs = named_npcs(&objectives, &index, &places);
@@ -904,6 +993,11 @@ pub fn from_tables(tables: &Tables, level: &LevelRecords) -> QuestGuide {
         .flat_map(|objective| [&objective.required_achievement, &objective.achievement])
         .flatten()
         .chain(level.area_switches().map(|switch| &switch.needed))
+        .chain(
+            recipes
+                .iter()
+                .filter_map(|recipe| recipe.required_achievement.as_ref()),
+        )
         .flat_map(|cell| achievement_ids(cell))
         .filter_map(|id| Some((id.to_lowercase(), indexes.index(id)?)))
         .collect();
@@ -961,7 +1055,7 @@ fn add_script_places<'t>(
             }
             let own = places.script_places(&enemy, task.mode.as_deref(), None);
             let known = scripted.entry(enemy).or_default();
-            for place in own {
+            for place in own.into_iter().map(flat) {
                 if !known.contains(&place) {
                     known.push(place);
                 }
@@ -1060,20 +1154,40 @@ fn songs<'a>(
         .collect()
 }
 
-/// Whether a player does a part of `objective` in the level of `places`: a task has a place there,
-/// an NPC of it stands there, or it asks for a game mode.
+/// The lowercase `GameModeID`s whose maps include the level folder `level`.
+fn modes_of_level(tables: &Tables, level: &str) -> HashSet<String> {
+    InstanceCatalog::from_tables(tables)
+        .modes()
+        .filter(|mode| {
+            mode.maps()
+                .any(|map| map.folder.eq_ignore_ascii_case(level))
+        })
+        .map(|mode| mode.id.to_lowercase())
+        .collect()
+}
+
+/// Whether a player does a part of `objective` in the level of `places`: a task has a place there
+/// or is done in a game mode of the level (`level_modes`; the expedition step
+/// `FM_06_EXP_02_leg_A_task` of `DungeonAmrine` has no place), or an NPC of it stands there. A
+/// task that asks for a game mode of another level plays in that level and in the open world,
+/// where the player queues for it.
 fn plays_in(
     objective: &GuideObjective,
     places: &LevelIndex<'_>,
     sources: &SourceIndex<'_>,
+    level_modes: &HashSet<String>,
 ) -> bool {
     objective
         .givers
         .iter()
         .chain(&objective.turn_in)
         .any(|npc| places.npc(npc).is_some())
+        || objective.tasks.iter().any(|task| {
+            task.mode
+                .as_ref()
+                .is_some_and(|mode| level_modes.contains(&mode.to_lowercase()))
+        })
         || objective.tasks.iter().any(|task| match &task.kind {
-            TaskKind::Play => true,
             TaskKind::Kill {
                 enemy,
                 bound: false,
@@ -1084,7 +1198,10 @@ fn plays_in(
 
 /// The landmarks of `level` whose territory has an achievement for its discovery: the smallest
 /// area around it that has one (Inferred: the point of interest, whose id retail's 3713 names for
-/// a shrine).
+/// a shrine). A town or an outpost names its own area instead, as retail's 3713 does (type 1,
+/// territory 50257, `captures/own/travel-shrines-settlements-mount`): the server puts a town
+/// travel at the town point of that area, and the level landmark of a town can lie under the
+/// ground (area 30155: the live bot sent 9010 and fell under the town on 2026-12-31).
 fn landmarks(tables: &Tables, level: &LevelRecords) -> Vec<GuideLandmark> {
     let indexes = AchievementIndexes::from_tables(tables);
     let discovered: HashMap<u16, (bool, u32)> = tables
@@ -1105,14 +1222,14 @@ fn landmarks(tables: &Tables, level: &LevelRecords) -> Vec<GuideLandmark> {
     level
         .landmarks
         .iter()
-        .filter_map(|(kind, place, territories)| {
+        .filter_map(|(kind, place, territories, town_area)| {
             let (territory, (_, bit)) = territories
                 .iter()
                 .filter_map(|territory| Some((*territory, *discovered.get(territory)?)))
                 .min_by_key(|(_, (is_territory, _))| *is_territory)?;
             Some(GuideLandmark {
                 kind: *kind,
-                territory,
+                territory: town_area.unwrap_or(territory),
                 place: *place,
                 discovered: bit,
             })
@@ -1349,6 +1466,18 @@ fn objective(
     sources: &SourceIndex<'_>,
 ) -> GuideObjective {
     let owned = |cell: Option<&String>| filled(cell).map(str::to_owned);
+    let leaves = index.leaves(&row.task);
+    let tasks = leaves
+        .iter()
+        .map(|(task, choices)| GuideTask {
+            choices: choices.clone(),
+            ..match mission {
+                Some(mission) => guide_task(&of_mission(task, mission), index, places, sources),
+                None => guide_task(task, index, places, sources),
+            }
+        })
+        .collect();
+    let given = leaves.iter().map(|(task, _)| *task);
     GuideObjective {
         id: row.objective_id.clone(),
         kind: row.r#type.clone(),
@@ -1371,18 +1500,102 @@ fn objective(
             .map(|npc| (*npc).to_owned())
             .collect(),
         turn_in: owned(row.npc_destination_id.as_ref()),
-        tasks: index
-            .leaves(&row.task)
-            .into_iter()
-            .map(|(task, choices)| GuideTask {
-                choices,
-                ..match mission {
-                    Some(mission) => guide_task(&of_mission(task, mission), index, places, sources),
-                    None => guide_task(task, index, places, sources),
-                }
-            })
-            .collect(),
+        tasks: server_gives(share_drops(tasks), given, sources),
     }
+}
+
+/// The task types with which the server gives the player an item (`ItemName`).
+const GIVE_TYPES: [&str; 2] = ["TaskGiveItem", "TaskGiveAndTakeItem"];
+/// The task type whose start fires a game event (`KillEnemyType`).
+const TRIGGER_EVENT_TYPE: &str = "TaskTriggerGameEvent";
+
+/// `tasks` of one objective (of the leaf rows `rows`), where a task that wants an item and has
+/// no source waits for the task of the objective that gives it ([`GuideSource::Given`]): a give
+/// task, an event whose reward is the item (`C10A_Q1_Lottery` gives a work order ticket), or a
+/// fishing task that catches it (`0423_0101_d_01_TaskFishSnail` before the snail's salvage).
+fn server_gives<'r>(
+    mut tasks: Vec<GuideTask>,
+    rows: impl Iterator<Item = &'r ObjectiveTasks>,
+    joins: &SourceIndex<'_>,
+) -> Vec<GuideTask> {
+    let rows: Vec<&ObjectiveTasks> = rows.collect();
+    let giver = |item: &str| {
+        rows.iter().find_map(|row| {
+            let named =
+                filled(row.item_name.as_ref()).is_some_and(|name| name.eq_ignore_ascii_case(item));
+            let gives = if GIVE_TYPES
+                .iter()
+                .any(|kind| row.r#type.eq_ignore_ascii_case(kind))
+            {
+                named
+            } else if row.r#type.eq_ignore_ascii_case(TRIGGER_EVENT_TYPE) {
+                filled(row.kill_enemy_type.as_ref())
+                    .is_some_and(|event| joins.event_gives(event, item))
+            } else {
+                false
+            };
+            gives.then(|| row.task_id.clone())
+        })
+    };
+    let caught: Vec<(String, String)> = tasks
+        .iter()
+        .filter_map(|task| match &task.kind {
+            TaskKind::Fish {
+                item: Some(item), ..
+            } => Some((item.to_lowercase(), task.id.clone())),
+            _ => None,
+        })
+        .collect();
+    for task in &mut tasks {
+        let item = match &task.kind {
+            TaskKind::Have { item: Some(item) }
+            | TaskKind::UseItem { item }
+            | TaskKind::Salvage { item }
+            | TaskKind::Equip { item } => item.clone(),
+            _ => continue,
+        };
+        if !task.sources.is_empty() {
+            continue;
+        }
+        let fished = caught
+            .iter()
+            .find(|(fish, _)| fish.eq_ignore_ascii_case(&item))
+            .map(|(_, task)| task.clone());
+        if let Some(by) = giver(&item).or(fished) {
+            task.sources = vec![GuideSource::Given { task: by }];
+        }
+    }
+    tasks
+}
+
+/// `tasks` of one objective, where a task that wants an item and names no drop of it gets the
+/// drops of the other tasks of the objective that want the same item: a quest drops its items
+/// only while one of its tasks runs (`0625_0101_d_02_02_01_Have_5_DeliciousTruffles` counts the
+/// truffles that `0625_0101_d_02_01_GatherAndReturn_5_DeliciousTruffles` names the bushes of).
+fn share_drops(mut tasks: Vec<GuideTask>) -> Vec<GuideTask> {
+    let wanted = |task: &GuideTask| match &task.kind {
+        TaskKind::Have { item: Some(item) } => Some(item.to_lowercase()),
+        _ => None,
+    };
+    let mut drops: HashMap<String, Vec<GuideSource>> = HashMap::new();
+    for task in &tasks {
+        if let Some(item) = wanted(task) {
+            let known = drops.entry(item).or_default();
+            for source in &task.sources {
+                if !known.contains(source) {
+                    known.push(source.clone());
+                }
+            }
+        }
+    }
+    for task in &mut tasks {
+        if task.sources.is_empty()
+            && let Some(shared) = wanted(task).and_then(|item| drops.get(&item))
+        {
+            task.sources.clone_from(shared);
+        }
+    }
+    tasks
 }
 
 /// The guide entry of leaf task `row`.
@@ -1395,12 +1608,11 @@ fn guide_task(
     let mut kind = task_kind(row, index, places, joins);
     let mut found = Vec::new();
     let mut floors: Vec<Place> = Vec::new();
-    if let Some(location) = filled(row.override_location.as_ref()).and_then(location_of) {
-        found.push(flat(location));
-        floors.push(location);
-    }
-    if let Some(marker) = map_marker(row) {
-        found.push(marker);
+    if places.takes_table_places(row) {
+        for (east_north, height) in table_locations(row) {
+            found.push(east_north);
+            floors.extend(height.map(|height| [east_north[0], east_north[1], height]));
+        }
     }
     let poi_tags: Vec<&str> = filled(row.poi_tag.as_ref())
         .into_iter()
@@ -1452,8 +1664,10 @@ fn guide_task(
                 .filter(|spawn| in_territories(spawn, kill_territories))
                 .map(|spawn| flat(spawn.place))
                 .peekable();
-            if spawned.peek().is_none() {
-                let mode = filled(row.game_mode_id.as_ref());
+            // a kill of a game mode is done in its script, also where the level spawns the mob:
+            // `Dynasty_Empress` of `DungeonEbonscale00` stands in the open world's spawns too
+            let mode = filled(row.game_mode_id.as_ref());
+            if spawned.peek().is_none() || mode.is_some() {
                 scripted = places.script_places(enemy, mode, kill_territories);
             }
             // the guide lists the spawns of every other kill by its type
@@ -1466,7 +1680,9 @@ fn guide_task(
     // a script's places keep the game mode sources of a task that has no other place
     let unplaced = found.is_empty();
     let mut unique: Vec<[f32; 2]> = Vec::new();
-    for place in found.into_iter().chain(scripted) {
+    // a script's place keeps its height (`EncounterEmpress` of `DungeonEbonscale00` at 83.7 m)
+    floors.extend(scripted.iter().copied());
+    for place in found.into_iter().chain(scripted.into_iter().map(flat)) {
         if unique.len() < MAX_TASK_PLACES && !unique.contains(&place) {
             unique.push(place);
         }
@@ -1642,7 +1858,10 @@ fn task_kind(
         "taskopenuiscreen" => {
             owned(row.ui_screen_tag.as_ref()).map(|screen| TaskKind::Screen { screen })
         }
-        "taskcutscenecomplete" => item().map(|name| TaskKind::Cutscene { name }),
+        "taskcutscenecomplete" => item().map(|name| TaskKind::Cutscene {
+            seconds: places.cutscene_seconds.get(&name.to_lowercase()).copied(),
+            name,
+        }),
         "taskcinematicstart" => item().map(|name| TaskKind::CinematicStart { name }),
         "taskcinematiccomplete" => item().map(|name| TaskKind::CinematicEnd { name }),
         "taskhavelevel" => count(row.target_qty).map(|target| TaskKind::Level {
@@ -1684,18 +1903,40 @@ fn task_kind(
     known.unwrap_or_else(other)
 }
 
-/// The place of a location cell `x y z`; `None` when it is not three numbers.
-fn location_of(cell: &str) -> Option<Place> {
-    let mut numbers = cell
-        .split(LOCATION_SEPARATOR)
-        .filter(|part| !part.is_empty())
-        .map(str::parse::<f32>);
-    let place = [
-        numbers.next()?.ok()?,
-        numbers.next()?.ok()?,
-        numbers.next()?.ok()?,
-    ];
-    numbers.next().is_none().then_some(place)
+/// The places of an `OverrideLocation` cell, east and north with the height when the cell gives
+/// it: one place (`x y z`, `x y`, `x,y,z`) or a list of places (`x y z,x y z`, `x y,x y`). A
+/// place of all zeros is an empty slot of a list (`Quest_18000_Task_2`: `... 75.419998,0.000000
+/// 0.000000 0.000000`). `None` when a part is no number or a place has another count of them
+/// (`42.65.24`, `1`).
+fn locations_of(cell: &str) -> Option<Vec<([f32; 2], Option<f32>)>> {
+    let numbers_of = |part: &str| -> Option<Vec<f32>> {
+        part.split(LOCATION_SEPARATOR)
+            .filter(|number| !number.is_empty())
+            .map(|number| number.trim().parse::<f32>().ok())
+            .collect()
+    };
+    let parts = cell
+        .split(LOCATION_LIST_SEPARATOR)
+        .map(numbers_of)
+        .collect::<Option<Vec<_>>>()?;
+    let one_number_each = parts.iter().all(|numbers| numbers.len() == 1);
+    let places = if one_number_each && parts.len() == PLACE_WITH_HEIGHT {
+        vec![parts.concat()]
+    } else {
+        parts
+    };
+    let mut found = Vec::new();
+    for numbers in places {
+        let place = match numbers[..] {
+            [east, north, height] => ([east, north], Some(height)),
+            [east, north] => ([east, north], None),
+            _ => return None,
+        };
+        if numbers.iter().any(|number| *number != 0.0) {
+            found.push(place);
+        }
+    }
+    Some(found)
 }
 
 /// The map marker of `row` (`MapMarkerWorldPositionX` and `Y`) when it has both cells.
@@ -1707,6 +1948,28 @@ fn map_marker(row: &ObjectiveTasks) -> Option<[f32; 2]> {
         .parse::<f32>()
         .ok()?;
     Some([east, north])
+}
+
+/// The places that the cells of task `row` give, east and north: its `OverrideLocation` places and
+/// its map marker. The cells name no level: a level other than the open world takes them by
+/// [`LevelRecords::table_places_here`] and the task's game mode.
+#[must_use]
+pub fn table_places(row: &ObjectiveTasks) -> Vec<[f32; 2]> {
+    table_locations(row)
+        .into_iter()
+        .map(|(east_north, _)| east_north)
+        .collect()
+}
+
+/// the [`table_places`] of `row`, each with its height when the cell gives one (the map marker
+/// gives none)
+fn table_locations(row: &ObjectiveTasks) -> Vec<([f32; 2], Option<f32>)> {
+    let locations = filled(row.override_location.as_ref()).and_then(locations_of);
+    locations
+        .into_iter()
+        .flatten()
+        .chain(map_marker(row).map(|marker| (marker, None)))
+        .collect()
 }
 
 /// The territory of `row`'s `TerritoryID` cell (`0` names none).
@@ -2093,11 +2356,13 @@ mod tests {
                     id: TALKER_ACTOR,
                     place: TALKER_PLACE,
                     variant: TALKER.to_lowercase(),
+                    ..PlacedSlice::default()
                 },
                 PlacedSlice {
                     id: TALKER_ACTOR + 1,
                     place: TALKER_PLACE,
                     variant: "npc_hidden".to_owned(),
+                    ..PlacedSlice::default()
                 },
             ],
             ..LevelRecords::default()
@@ -2146,6 +2411,11 @@ mod tests {
         let guide = from_tables(&tables, &level);
         let tasks = &guide.objective("01_Intro").expect("the objective").tasks;
         assert_eq!(tasks[0].places, [at]);
+        assert_eq!(
+            tasks[0].floors,
+            [STAGE_PLACE],
+            "the script's place keeps its height"
+        );
         let kill = GuideSource::Kill {
             enemy: BOSS.to_owned(),
         };
@@ -2165,6 +2435,12 @@ mod tests {
             guide.spawns_of(BOSS),
             [[GIVER_PLACE[0], GIVER_PLACE[1]]],
             "a spawn of the level stands for the script's"
+        );
+        let kill = &guide.objective("01_Intro").expect("the objective").tasks[0];
+        assert_eq!(
+            (kill.places.as_slice(), kill.floors.as_slice()),
+            ([at].as_slice(), [STAGE_PLACE].as_slice()),
+            "the kill of a mode is done in the mode's script"
         );
     }
 
@@ -2195,6 +2471,35 @@ mod tests {
             "each place of its own script once"
         );
         assert!(script_enemies(&level, "QuestMedea").is_empty());
+    }
+
+    /// `FM_06_EXP_02_leg_A_task` (`TaskHaveItems`, `GameModeId` `DungeonAmrine`) has no place and
+    /// no NPC in `nw_dungeon_windsward_00`: it plays there because it runs in a mode of the level
+    #[test]
+    fn an_objective_of_a_mode_of_the_level_plays_in_the_level() {
+        let tables = tables();
+        let level = level();
+        let places = LevelIndex::new(&level, &tables);
+        let sources = SourceIndex::new(
+            &tables,
+            &level,
+            &places.kill_types,
+            shop_sellers(&tables, &TableIndex::new(&tables), &places),
+        );
+        let expedition = GuideObjective {
+            id: "FM_06_EXP_02_objective".to_owned(),
+            tasks: vec![GuideTask {
+                id: "FM_06_EXP_02_leg_A_task".to_owned(),
+                kind: TaskKind::Have { item: None },
+                mode: Some("DungeonAmrine".to_owned()),
+                ..GuideTask::default()
+            }],
+            ..GuideObjective::default()
+        };
+        let amrine = HashSet::from(["dungeonamrine".to_owned()]);
+        assert!(plays_in(&expedition, &places, &sources, &amrine));
+        let other = HashSet::from(["dungeonreekwater00".to_owned()]);
+        assert!(!plays_in(&expedition, &places, &sources, &other));
     }
 
     #[test]
@@ -2300,8 +2605,164 @@ mod tests {
         );
     }
 
+    /// The open world's `region.slicedata` spawners: `npc_1102_magistrate` 0.77 m off
+    /// A town travel names the town's own area, as retail's 3713 does (type 1, territory 50257,
+    /// `captures/own/travel-shrines-settlements-mount`), even when only its market area has a
+    /// discovery achievement (area 30155 and market 9010: the live bot sent 9010 on 2026-12-31
+    /// and fell under the town); a shrine keeps its point of interest
+    #[test]
+    fn a_town_landmark_names_its_own_area() {
+        const MARKET: u16 = 9_010;
+        const AREA: u16 = 30_155;
+        const SHRINE: u16 = 20_422;
+        const MARKET_BIT: u32 = 7;
+        const SHRINE_BIT: u32 = 8;
+        const TOWN_PLACE: Place = [1.0, 2.0, 3.0];
+        const SHRINE_PLACE: Place = [4.0, 5.0, 6.0];
+        let tables = Tables {
+            achievement_data: table(vec![
+                row(json!({ "achievement_id": "Market_Found", "achievement_index": MARKET_BIT })),
+                row(json!({ "achievement_id": "Shrine_Found", "achievement_index": SHRINE_BIT })),
+            ]),
+            territory_definition: table(vec![
+                row(json!({ "territory_id": MARKET, "discovered_achievement": "Market_Found" })),
+                row(json!({ "territory_id": AREA })),
+                row(json!({ "territory_id": SHRINE, "discovered_achievement": "Shrine_Found" })),
+            ]),
+            ..Tables::default()
+        };
+        let level = LevelRecords {
+            landmarks: vec![
+                (1, TOWN_PLACE, vec![3, MARKET, AREA], Some(AREA)),
+                (27, SHRINE_PLACE, vec![SHRINE], None),
+            ],
+            ..LevelRecords::default()
+        };
+        let found: Vec<_> = landmarks(&tables, &level)
+            .into_iter()
+            .map(|landmark| (landmark.kind, landmark.territory, landmark.discovered))
+            .collect();
+        assert_eq!(found, [(1, AREA, MARKET_BIT), (27, SHRINE, SHRINE_BIT)]);
+    }
+
+    /// The `OverrideLocation` cells of `ObjectiveTasks` (build 25810808): one place with or without
+    /// its height, a list of places, one place with commas, an empty slot, and cells that are no
+    /// place.
+    #[test]
+    fn an_override_location_cell_gives_each_place_it_lists() {
+        assert_eq!(
+            locations_of("3350.946045 6586.538574 125.157303"),
+            Some(vec![([3_350.946, 6_586.538_6], Some(125.157_3))])
+        );
+        assert_eq!(
+            locations_of("7939 1961"),
+            Some(vec![([7_939.0, 1_961.0], None)])
+        );
+        assert_eq!(
+            locations_of("876 663,853 724,869 803"),
+            Some(vec![
+                ([876.0, 663.0], None),
+                ([853.0, 724.0], None),
+                ([869.0, 803.0], None)
+            ])
+        );
+        assert_eq!(
+            locations_of("1295,1424,930"),
+            Some(vec![([1_295.0, 1_424.0], Some(930.0))])
+        );
+        assert_eq!(
+            locations_of("10897.500000 3295.949951 75.419998,0.000000 0.000000 0.000000"),
+            Some(vec![([10_897.5, 3_295.95], Some(75.42))])
+        );
+        assert_eq!(locations_of("9578.88 2310.97 42.65.24"), None);
+        assert_eq!(locations_of("1"), None);
+    }
+
+    /// `1102_Magistrate`'s point, the swaps `1438_cultist_generic_03_01` and `_02` on one cell
+    /// with one id, `npc_03976_aelstrom_01` (a `VariationData` row of `NPC_03976`) beside a walkaway
+    /// on its cell, and `fish_perronelle`, a swap that is the only record of `Fish_Perronelle`.
+    #[test]
+    fn an_npc_has_the_id_of_the_spawned_slice_that_is_it() {
+        const MAGISTRATE: &str = "1102_Magistrate";
+        const MAGISTRATE_PLACE: Place = [13_169.499, 6_961.538, 149.151_63];
+        const MAGISTRATE_SLICE: u64 = 0xee69_2a1b_31ec_dc97;
+        const CULTIST: &str = "1438_Cultist_Generic_03";
+        const CULTIST_PLACE: Place = [11_488.643, 7_136.325, 271.534_52];
+        const CULTIST_SLICE: u64 = 0xaf0a_1f1b_e06b_382f;
+        const AELSTROM: &str = "NPC_03976";
+        const AELSTROM_PLACE: Place = [9_613.356, 2_329.267_3, 42.431_717];
+        const AELSTROM_SWAP: u64 = 0xaf48_5509_1949_635f;
+        const FISHER: &str = "Fish_Perronelle";
+        const FISHER_PLACE: Place = [7_690.117, 2_972.588_4, 86.765_76];
+        const FISHER_SLICE: u64 = 0x9508_ad8b_9ca7_828f;
+        let slice = |id, place, variant: &str, path: &str| PlacedSlice {
+            id,
+            place,
+            variant: variant.to_owned(),
+            slice: path.to_owned(),
+        };
+        let mut level = level();
+        level.slices = vec![
+            slice(
+                MAGISTRATE_SLICE,
+                [13_170.194, 6_961.876_5, 149.036_09],
+                "",
+                "slices/characters/mission/npc_1102_magistrate",
+            ),
+            slice(
+                1,
+                [13_163.709, 6_980.451, 149.038],
+                "11_outfitter",
+                "npc_variantmaster",
+            ),
+            slice(
+                CULTIST_SLICE,
+                CULTIST_PLACE,
+                "1438_cultist_generic_03_01",
+                "swap",
+            ),
+            slice(
+                CULTIST_SLICE,
+                CULTIST_PLACE,
+                "1438_cultist_generic_03_02",
+                "swap",
+            ),
+            slice(2, AELSTROM_PLACE, "01_aelstromww_01", "walkaway"),
+            slice(
+                AELSTROM_SWAP,
+                AELSTROM_PLACE,
+                "npc_03976_aelstrom_01",
+                "swap",
+            ),
+            slice(FISHER_SLICE, FISHER_PLACE, "fish_perronelle", "swap"),
+        ];
+        let mut tables = tables();
+        tables.variation_data = table(
+            [
+                ("1438_cultist_generic_03_01", CULTIST),
+                ("1438_cultist_generic_03_02", "1438_Cultist_Generic_03_01"),
+                ("01_aelstromww_01", "01_AelstromWW_01"),
+                ("npc_03976_aelstrom_01", AELSTROM),
+                ("fish_perronelle", FISHER),
+            ]
+            .map(|(variant, npc)| row(json!({ "variant_id": variant, "npc_id": npc })))
+            .to_vec(),
+        );
+        let places = LevelIndex::new(&level, &tables);
+        assert_eq!(
+            places.actor(MAGISTRATE, MAGISTRATE_PLACE),
+            Some(MAGISTRATE_SLICE),
+            "the slice that names it, off its point"
+        );
+        assert_eq!(places.actor(CULTIST, CULTIST_PLACE), Some(CULTIST_SLICE));
+        assert_eq!(places.actor(AELSTROM, AELSTROM_PLACE), Some(AELSTROM_SWAP));
+        assert_eq!(places.npc(FISHER), Some(FISHER_PLACE), "the swap places it");
+        assert_eq!(places.actor(FISHER, FISHER_PLACE), Some(FISHER_SLICE));
+    }
+
     /// `99F_MSQ_ER_MeetWiseman_Puzzle`: the gongs of `PuzzleMSQGong` are the quest gatherables
-    /// whose variants discover `99F_MSQ_02_Puzzle`, and weapon hits strike them.
+    /// whose variants discover `99F_MSQ_02_Puzzle`, and weapon hits strike them; a touch mark
+    /// comes only from the level's touched gatherables.
     #[test]
     fn a_puzzle_step_has_the_placed_objects_its_script_discovers() {
         const PUZZLE: &str = "99F_Puzzle";
@@ -2355,7 +2816,12 @@ mod tests {
         );
         let placed = guide.gatherable(GONG).expect("the gong");
         assert!(placed.strike);
+        assert!(!placed.touch);
         assert_eq!(placed.objects.len(), 1);
+        // a gatherable whose slice gathers by touch (`MSQ_AbominableLiang_TalismanPile`)
+        level.touched = HashSet::from([GONG.to_lowercase()]);
+        let guide = from_tables(&tables, &level);
+        assert!(guide.gatherable(GONG).expect("the gong").touch);
     }
 
     /// `C10A_M3_OxenListenedTo` sets `C10A_ListenToOxen`, which a task of `C10A_M1` waits for.
@@ -2424,6 +2890,136 @@ mod tests {
             objective: objective.to_owned(),
         };
         assert_eq!(staff.sources, [quest(FORGE), quest(LATER)]);
+    }
+
+    /// `9401_TutorialFood`: the mount food recipe needs `AwardAchievement_Mount_Horse_1`, which
+    /// the salvage of the box of `9401_BefriendHorse` grants (rows of build 25810808).
+    #[test]
+    fn a_recipe_that_needs_an_achievement_names_what_grants_it() {
+        const NEEDS: &str = "05_HaveGruel";
+        const GRUEL: &str = "MountConsum_GruelT1";
+        const HORSE: &str = "AwardAchievement_Mount_Horse_1";
+        const BOX: &str = "MountItem_MountReward_Box_1";
+        const OPENED: &str = "Reward_MountReward_Box_1";
+        const CAMP: &str = "camp1";
+        let mut tables = tables_with(task(
+            NEEDS,
+            "TaskHaveItems",
+            json!({ "item_name": GRUEL, "target_qty": 1 }),
+        ));
+        tables.crafting_recipe_data.extend(table(vec![row(json!({
+            "recipe_id": GRUEL, "item_id": GRUEL, "output_qty": 1,
+            "station_type1": "cooking2", "station_type2": CAMP,
+            "required_achievement_id": HORSE
+        }))]));
+        tables.master_item_definitions.extend(table(vec![row(json!({
+            "item_id": BOX, "salvage_game_event_id": OPENED
+        }))]));
+        tables.game_event_data.extend(table(vec![row(json!({
+            "event_id": OPENED, "achievement_id": HORSE
+        }))]));
+        let mut level = level();
+        level.stations.push(GuideStation {
+            kinds: vec![CAMP.to_owned()],
+            names: vec![CAMP.to_owned()],
+            object: GuideObject::default(),
+        });
+        let guide = from_tables(&tables, &level);
+        let recipe = guide.recipe(GRUEL).expect("the gruel recipe");
+        assert_eq!(recipe.required_achievement.as_deref(), Some(HORSE));
+        assert_eq!(
+            recipe.unlocked_by,
+            [GuideSource::Salvage {
+                item: BOX.to_owned()
+            }]
+        );
+        let sources = |id: &str| {
+            guide
+                .items
+                .iter()
+                .find(|item| item.id.eq_ignore_ascii_case(id))
+                .map(|item| item.sources.clone())
+        };
+        assert_eq!(
+            sources(GRUEL),
+            Some(vec![GuideSource::Craft {
+                recipe: GRUEL.to_owned()
+            }])
+        );
+        assert!(sources(BOX).is_some(), "the box to salvage is in the guide");
+    }
+
+    /// `06A_MSQ_09_DefeatCommander` (a give task), `C10A_Q1_Build` (a lottery event) and the
+    /// truffles of `0625_0101_truffles` (a sister task names the drop), rows of build 25810808.
+    #[test]
+    fn a_task_wants_an_item_that_another_task_of_its_objective_gives_or_drops() {
+        const ROOT: &str = "07_Root";
+        const LETTER: &str = "06A_MSQ_08_medeaLetter";
+        const TICKET: &str = "C10A_Q1_Ticket_A";
+        const LOTTERY: &str = "10A_Q1_Lottery";
+        const TRUFFLE: &str = "0625_0101_Truffle";
+        let mut tables = tables_with(task(
+            ROOT,
+            "ConsecutiveTaskContainer",
+            json!({ "sub_task": { "1": "07_GiveLetter", "2": "07_HaveLetter", "3": "07_Lottery",
+                                  "4": "07_HaveTicket", "5": "07_KillForTruffle",
+                                  "6": "07_HaveTruffle" } }),
+        ));
+        tables.objective_tasks[0].rows.extend([
+            task(
+                "07_GiveLetter",
+                "TaskGiveAndTakeItem",
+                json!({ "item_name": LETTER, "target_qty": 1 }),
+            ),
+            task(
+                "07_HaveLetter",
+                "TaskHaveAndReturnItems",
+                json!({ "item_name": LETTER, "target_qty": 1 }),
+            ),
+            task(
+                "07_Lottery",
+                "TaskTriggerGameEvent",
+                json!({ "kill_enemy_type": LOTTERY }),
+            ),
+            task(
+                "07_HaveTicket",
+                "TaskHaveAndReturnItems",
+                json!({ "item_name": TICKET, "target_qty": 1 }),
+            ),
+            task(
+                "07_KillForTruffle",
+                "TaskHaveAndReturnItems",
+                json!({ "item_name": TRUFFLE, "target_qty": 5, "item_drop_vc": ENEMY,
+                        "item_drop_probability": 100 }),
+            ),
+            task(
+                "07_HaveTruffle",
+                "TaskHaveItems",
+                json!({ "item_name": TRUFFLE, "target_qty": 5 }),
+            ),
+        ]);
+        tables.game_event_data = table(vec![row(json!({
+            "event_id": LOTTERY, "item_reward": TICKET
+        }))]);
+        let guide = from_tables(&tables, &level());
+        let objective = guide.objective(ROOT).expect("the objective");
+        let sources = |id: &str| {
+            objective
+                .tasks
+                .iter()
+                .find(|task| task.id == id)
+                .map(|task| task.sources.clone())
+                .expect("the task")
+        };
+        let given = |task: &str| {
+            vec![GuideSource::Given {
+                task: task.to_owned(),
+            }]
+        };
+        assert_eq!(sources("07_HaveLetter"), given("07_GiveLetter"));
+        assert_eq!(sources("07_HaveTicket"), given("07_Lottery"));
+        assert!(!sources("07_KillForTruffle").is_empty());
+        assert_eq!(sources("07_HaveTruffle"), sources("07_KillForTruffle"));
     }
 
     fn tables_with(only: ObjectiveTasks) -> Tables {
@@ -2566,6 +3162,66 @@ mod tests {
             "a missing row and a task that is its own parent are left out"
         );
         assert!(guide.objective("02_next").expect("listed").tasks.is_empty());
+    }
+
+    /// `nw_arena01` held 755 of its 901 objectives only by an `OverrideLocation` or a map marker,
+    /// cells that name no level (round 4 guide of build 25810808): another level takes them for a
+    /// task of its own game modes, or of no game mode with a place in no region of the open world
+    #[test]
+    fn a_cutscene_task_has_the_length_of_its_timeline() {
+        const CUTSCENE: &str = "99a_MSQ_15_YonasTheAltarRitual_IGC";
+        const SECONDS: f32 = 22.3;
+        let mut tables = tables();
+        for row in &mut tables.objective_tasks[0].rows {
+            if row.task_id == "01_Intro_Kill" {
+                "TaskCutsceneComplete".clone_into(&mut row.r#type);
+                row.kill_enemy_type = None;
+                row.item_name = Some(CUTSCENE.to_owned());
+            }
+        }
+        let seconds = |level: &LevelRecords| {
+            let guide = from_tables(&tables, level);
+            let tasks = &guide.objective("01_Intro").expect("the objective").tasks;
+            let task = tasks.iter().find(|task| task.id == "01_Intro_Kill");
+            match task.map(|task| &task.kind) {
+                Some(TaskKind::Cutscene { seconds, .. }) => *seconds,
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(seconds(&level()), None, "no timeline");
+        let mut timed = level();
+        timed.cutscene_seconds = HashMap::from([(CUTSCENE.to_lowercase(), SECONDS)]);
+        assert_eq!(seconds(&timed), Some(SECONDS));
+    }
+
+    #[test]
+    fn a_small_level_takes_the_table_places_of_its_own_tasks_only() {
+        let area = |level: &LevelRecords| {
+            from_tables(&tables(), level)
+                .objective("01_Intro")
+                .and_then(|objective| {
+                    objective
+                        .tasks
+                        .iter()
+                        .find(|task| task.id == "01_Intro_Area")
+                        .map(|task| task.places.clone())
+                })
+        };
+        let open = area(&level()).expect("the open world has the objective");
+        assert!(!open.is_empty());
+        let mut arena = level();
+        arena.level = "nw_arena01".to_owned();
+        assert_eq!(
+            area(&arena),
+            Some(vec![flat(VOLUME_CENTRE)]),
+            "the level's own volume only"
+        );
+        arena.table_places_here = HashSet::from(["01_intro_area".to_owned()]);
+        assert_eq!(
+            area(&arena),
+            Some(open),
+            "a place in no region of the open world"
+        );
     }
 
     #[test]

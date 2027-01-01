@@ -59,8 +59,9 @@ pub const ATTRIBUTE_SHARE_POINTS: u32 = 100;
 const ARMOR_SLOTS: [u32; 5] = [slot::HEAD, slot::CHEST, slot::HANDS, slot::LEGS, slot::FEET];
 
 /// The game master lines of the setup (the sim's chat commands `!level <level>`,
-/// `!mastery <mastery id> <rank>` and `!give <item id> <quantity>`).
+/// `!mastery <mastery id> <rank>`, `!give <item id> <quantity>` and `!gearup`).
 const LEVEL_COMMAND: &str = "!level";
+const GEAR_UP_COMMAND: &str = "!gearup";
 const MASTERY_COMMAND: &str = "!mastery";
 const GIVE_COMMAND: &str = "!give";
 /// How many of each item the setup gives.
@@ -192,8 +193,8 @@ impl Build {
     /// weapons, the shield and the armor, in that order.
     #[must_use]
     pub fn setup_lines(&self) -> Vec<SetupLine> {
-        let no_item = |text| SetupLine { text, held: None };
-        let level = no_item(format!("{LEVEL_COMMAND} {}", self.level));
+        let no_item = |text| SetupLine::new(text, None);
+        let level = level_line(self.level);
         let ranks = self
             .weapons
             .iter()
@@ -451,14 +452,29 @@ impl<'a> Tree<'a> {
     }
 }
 
+/// The game master line that sets the bot at character `level` (as the client shows it); a
+/// character at that level or over it is left out.
+#[must_use]
+pub fn level_line(level: u32) -> SetupLine {
+    SetupLine::new(format!("{LEVEL_COMMAND} {level}"), Some(Held::Level(level)))
+}
+
+/// The game master line that puts on the bot the best item of the kind of each worn item, at
+/// its highest gear score and with its perks rolled (the sim's `gear_up`): only after the bot
+/// wears its build ([`crate::dress::Dress`]).
+#[must_use]
+pub fn gear_up_line() -> SetupLine {
+    SetupLine::new(GEAR_UP_COMMAND.to_owned(), None)
+}
+
 /// The game master line that gives the bot one `item`, whose client item index is `index`
 /// (`None`: unknown, the line always goes out).
 #[must_use]
 pub fn give_line(item: &str, index: Option<u32>) -> SetupLine {
-    SetupLine {
-        text: format!("{GIVE_COMMAND} {item} {GIVEN_QUANTITY}"),
-        held: index.map(Held::Item),
-    }
+    SetupLine::new(
+        format!("{GIVE_COMMAND} {item} {GIVEN_QUANTITY}"),
+        index.map(Held::Item),
+    )
 }
 
 #[cfg(test)]
@@ -602,10 +618,7 @@ mod tests {
         const INDEX: u32 = 41;
         assert_eq!(
             give_line(ARTIFACT, Some(INDEX)),
-            SetupLine {
-                text: format!("!give {ARTIFACT} 1"),
-                held: Some(Held::Item(INDEX)),
-            }
+            SetupLine::new(format!("!give {ARTIFACT} 1"), Some(Held::Item(INDEX)))
         );
     }
 
@@ -762,9 +775,15 @@ mod tests {
             .into_iter()
             .map(|(item, _)| build.item_indexes.get(item).copied().map(Held::Item))
             .collect();
-        let line_items: Vec<Option<Held>> = lines.iter().map(|line| line.held).collect();
-        assert_eq!(line_items[..3], [None; 3], "level and ranks give no item");
+        let line_items: Vec<Option<Held>> = lines.iter().map(|line| line.held.clone()).collect();
+        assert_eq!(line_items[0], Some(Held::Level(MAX_LEVEL)));
+        assert_eq!(line_items[1..3], [None, None], "the ranks give no item");
         assert_eq!(line_items[3..], give_items, "each give names its item");
+    }
+
+    #[test]
+    fn the_gear_up_line_always_goes_out() {
+        assert_eq!(gear_up_line(), SetupLine::new("!gearup".to_owned(), None));
     }
 
     #[test]

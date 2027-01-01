@@ -21,12 +21,12 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
-use nw_formats::way_map::{
-    AUTO_STEP_UP_M, Cell, FloorRef, GroundKind, STEPS, WayDoor, WayGap, WayMap,
-};
+use nw_formats::objectstream::lowercase_crc32;
+use nw_formats::way_map::{AUTO_STEP_UP_M, Cell, FloorRef, GroundKind, STEPS, WayDoor, WayMap};
 use nw_messages::level_info::OPEN_WORLD_LEVEL;
 
 use crate::brain::distance;
+use crate::climb::{Climb, Ledge};
 use crate::errand::USE_REACH_M;
 use crate::rng::Rng;
 use crate::run_map::{Layout, RunMap};
@@ -86,6 +86,9 @@ const LANDED_M: f32 = 1.5;
 /// A bot that came no farther for this long stands at an edge that its body does not go up bit by
 /// bit, ms (Inferred: a run passes a cell of the map in 0.2 s).
 const HELD_MS: u64 = 600;
+/// A bot that runs at the face of a mantle and comes less than this nearer to it in [`HELD_MS`] is
+/// held at the face, m (Inferred: a run comes 3 m nearer in that time).
+const HELD_GAIN_M: f32 = 0.1;
 /// A bot that came no farther for this long on a way the map calls open jumps, as a player does at a
 /// low rock, ms (our choice; live 2026-12-25 18:25:42 UTC: a bot ran 10 s against a rock of 0.5 m
 /// that the map does not have).
@@ -109,6 +112,9 @@ const PAUSE_MS: u64 = 1_000;
 const MAX_LOOKED_AT: usize = 2_000_000;
 /// How far around a place with no floor the nearest floor is looked for, cells.
 const SNAP_CELLS: i32 = 4;
+/// The feet stand on a floor of their cell or of the eight cells around it: the middle of a corner
+/// cell is at most this far from them, cells.
+const START_SIDE_CELLS: f32 = 1.5 * std::f32::consts::SQRT_2;
 /// A goal nearer than this needs no way, m, and a goal that near with a way left that is more than
 /// [`ROUND_M`] long is behind a wall.
 const DIRECT_M: f32 = 3.0;
@@ -183,6 +189,8 @@ const PIECE_END_CELLS: f32 = 2.0;
 
 /// A map that no bot asked for in this time leaves the memory when another one comes.
 const MAP_IDLE: Duration = Duration::from_mins(5);
+/// The open chunks a map keeps past the ones of the last question: about 9 KiB each.
+const OPEN_CHUNKS_KEPT: usize = 2048;
 
 /// The ground a bot walks on.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
@@ -303,6 +311,10 @@ pub struct WayPoint {
     pub height_m: f32,
     /// What leads here from the point before.
     pub by: By,
+    /// The gate that holds its floor, by the CRC-32 of its lowercase name: the floor stands
+    /// only once the gate is open ([`nw_formats::way_map::HeldFloors`]); `None` for a floor that
+    /// stands for good.
+    pub held_by: Option<u32>,
 }
 
 /// The one way finder of a fleet.
@@ -354,6 +366,7 @@ impl WayFinder {
                         let _ = answer.send(open);
                     }
                 }
+                maps.close_unread();
             }
         });
         Ok(Self { questions })
@@ -415,14 +428,22 @@ impl Maps {
         *asked = now;
         map.as_ref()
     }
+
+    /// Closes the chunks that the last question did not read, past [`OPEN_CHUNKS_KEPT`].
+    fn close_unread(&mut self) {
+        for map in self.0.values_mut().filter_map(|(_, map)| map.as_mut()) {
+            map.close_unread(OPEN_CHUNKS_KEPT);
+        }
+    }
 }
 
 /// The way map of `ground` in the levels folder `levels`; `None` for a level without one that
 /// reads, where the bots walk straight. The file of a level that is made of tiles holds each tile
 /// once.
 fn read_map(levels: &Path, ground: &Ground) -> Option<WayMap> {
-    let bytes = std::fs::read(levels.join(&ground.level).join(WAY_MAP_FILE)).ok()?;
-    let map = WayMap::from_bytes(&bytes).ok()?;
+    // read as it streams: the open world's file is 82 MB
+    let file = std::fs::File::open(levels.join(&ground.level).join(WAY_MAP_FILE)).ok()?;
+    let map = WayMap::read_packed(std::io::BufReader::new(file)).ok()?;
     Some(match &ground.tiles {
         Some(tiles) => tiles.way_map(&map),
         None => map,
@@ -508,11 +529,32 @@ fn floor_beside(
     far_m: f32,
     off_m: f32,
 ) -> Option<FloorRef> {
+    let floor_in = |cell| {
+        map.nearest_floor(cell, height_m).filter(|floor| {
+            floor_leads_on(map, *floor)
+                && map
+                    .floor(*floor)
+                    .is_some_and(|floor| (floor.height_m() - height_m).abs() <= off_m)
+        })
+    };
     let cell = nearest_cell(map, at, |cell| {
-        distance(map.middle(cell), at) <= far_m && leads_on(map, cell)
+        distance(map.middle(cell), at) <= far_m && floor_in(cell).is_some()
     })?;
-    let floor = map.nearest_floor(cell, height_m)?;
-    ((map.floor(floor)?.height_m() - height_m).abs() <= off_m).then_some(floor)
+    floor_in(cell)
+}
+
+/// The floor that the feet `from` stand on: the one at their height in their cell or a cell
+/// beside it, else the nearest floor of the nearest cell that leads on. A cell holds the floors
+/// of its middle, so feet at the foot of a ledge can stand in a cell that has the ledge top only
+/// (live 2026-12-31 09:34:57 UTC: feet at 41.3 m in a cell with one floor at 44.0 m planned from
+/// the top, and the bot stood at (6337.5, 724.1) until it stopped).
+fn start_floor(map: &WayMap, from: [f32; 3]) -> Option<FloorRef> {
+    let at = [from[0], from[1]];
+    let far_m = START_SIDE_CELLS * map.cell_m();
+    floor_beside(map, at, from[2], far_m, AUTO_STEP_UP_M).or_else(|| {
+        nearest_cell(map, at, |cell| leads_on(map, cell))
+            .and_then(|cell| map.nearest_floor(cell, from[2]))
+    })
 }
 
 /// Whether a player walks on from a floor of `cell`.
@@ -524,24 +566,12 @@ fn leads_on(map: &WayMap, cell: Cell) -> bool {
 
 /// Whether a player walks on from the floor `at`.
 fn floor_leads_on(map: &WayMap, at: FloorRef) -> bool {
-    map.floor(at).is_some_and(|floor| floor.steps != 0) || !gaps_from(map, at).is_empty()
+    map.floor(at).is_some_and(|floor| floor.steps != 0) || !map.gaps_from(at).is_empty()
 }
 
 /// The floor that `goal` stands on; `None` when its height is not known or no floor is there.
 fn floor_of(map: &WayMap, goal: Goal) -> Option<FloorRef> {
-    let height_m = goal.height_m?;
-    let floor_in = |cell| {
-        map.nearest_floor(cell, height_m).filter(|at| {
-            floor_leads_on(map, *at)
-                && map
-                    .floor(*at)
-                    .is_some_and(|floor| (floor.height_m() - height_m).abs() <= GOAL_FLOOR_M)
-        })
-    };
-    let cell = nearest_cell(map, goal.place, |cell| {
-        distance(map.middle(cell), goal.place) <= DIRECT_M && floor_in(cell).is_some()
-    })?;
-    floor_in(cell)
+    floor_beside(map, goal.place, goal.height_m?, DIRECT_M, GOAL_FLOOR_M)
 }
 
 /// Whether a hole that no way leads out of lies beside the slanted step `step` from `at`: a bot
@@ -555,14 +585,9 @@ fn hole_beside(map: &WayMap, at: FloorRef, step: usize) -> bool {
     [[column + east, row], [column, row + north]]
         .into_iter()
         .filter_map(|cell| map.nearest_floor(cell, foot.height_m()))
-        .filter(|side| gaps_from(map, *side).is_empty())
+        .filter(|side| map.gaps_from(*side).is_empty())
         .filter_map(|side| map.floor(side))
         .any(|side| side.height_m() < foot.height_m() && side.steps == 0 && side.climbs == 0)
-}
-
-/// The narrow openings from the floor `from` of `map`.
-fn gaps_from(map: &WayMap, from: FloorRef) -> &[WayGap] {
-    map.gaps().get(&from).map_or(&[], Vec::as_slice)
 }
 
 /// Whether `map` lets a player walk from the feet `from` to the feet `to`, some metres away.
@@ -603,9 +628,7 @@ fn search(
     let closed: HashSet<Cell> = closed.iter().map(|place| map.cell_at(*place)).collect();
     let links = links(map);
     let leads_on = |cell: Cell| leads_on(map, cell);
-    let Some(start) = nearest_cell(map, [from[0], from[1]], leads_on)
-        .and_then(|cell| map.nearest_floor(cell, from[2]))
-    else {
+    let Some(start) = start_floor(map, from) else {
         return Vec::new();
     };
     let end_floor = floor_of(map, to);
@@ -670,7 +693,8 @@ fn search(
             };
             Some((map.climb(at, step)?, extra))
         });
-        let gaps = gaps_from(map, at)
+        let gaps = map
+            .gaps_from(at)
             .iter()
             .filter(|gap| {
                 !gap.through
@@ -713,6 +737,7 @@ fn search(
         }
     }
     let height_of = |at| map.floor(at).map_or(from[2], |floor| floor.height_m());
+    let held_by = |at| map.held_by(at).map(lowercase_crc32);
     let mut points = Vec::new();
     let mut at = nearest.1;
     while at != start {
@@ -724,7 +749,8 @@ fn search(
             .find(|(next, _)| *next == at);
         let climb = (0..STEPS.len()).any(|step| map.climb(before, step) == Some(at));
         let walked = (0..STEPS.len()).any(|step| map.next(before, step) == Some(at));
-        let narrow = gaps_from(map, before)
+        let narrow = map
+            .gaps_from(before)
             .iter()
             .find(|gap| gap.to == at && link.is_none() && !walked);
         points.push(WayPoint {
@@ -736,12 +762,14 @@ fn search(
                 None if climb => By::Climb,
                 None => By::Walk,
             },
+            held_by: held_by(at),
         });
         if let Some(gap) = narrow {
             points.extend(gap.through.iter().rev().map(|corner| WayPoint {
                 place: *corner,
                 height_m: height_of(at),
                 by: By::Narrow,
+                held_by: held_by(at),
             }));
         }
         at = before;
@@ -750,6 +778,7 @@ fn search(
         place: map.middle(start.cell),
         height_m: height_of(start),
         by: By::Walk,
+        held_by: held_by(start),
     });
     points.reverse();
     points
@@ -764,8 +793,8 @@ pub enum Heading {
     Toward([f32; 2]),
     /// Use this door, under the interaction id: the bot stands at it.
     Pass(WayDoor, u64),
-    /// Climb over the edge to this place, east, north and up, m: the bot stands at its foot.
-    Climb([f32; 3]),
+    /// Climb over this edge: the bot finds its face, or it is held at it.
+    Climb(Ledge),
     /// Jump on the run toward this place, east and north, m: something low bars the way.
     Hop([f32; 2]),
     /// Jump off the pad under the bot toward this landing, east and north, m.
@@ -801,6 +830,8 @@ pub struct Way {
     hopped_ms: Option<u64>,
     /// When the bot stood under the foot of its climb last, ms.
     fell_ms: Option<u64>,
+    /// The face of the mantle the bot runs at, the nearest it came to it, m, and when, ms.
+    run_at: Option<([f32; 2], f32, u64)>,
     /// When the bot asked for its way last, ms.
     asked_ms: u64,
     /// The near goal the bot goes straight to, and since when, ms.
@@ -832,6 +863,7 @@ impl Way {
             stepped_ms: None,
             hopped_ms: None,
             fell_ms: None,
+            run_at: None,
             asked_ms: 0,
             direct: None,
             piece: None,
@@ -928,11 +960,24 @@ impl Way {
 
     /// The next points of the way the bot follows, east and north, m.
     pub fn ahead(&self) -> impl Iterator<Item = [f32; 2]> {
-        self.points
-            .iter()
-            .skip(self.at.0)
-            .take(POINTS_AHEAD)
-            .map(|point| point.place)
+        self.points_ahead().map(|point| point.place)
+    }
+
+    /// The gates that hold the floors of [`Self::ahead`], by the CRC-32 of their lowercase names,
+    /// nearest first, each once.
+    pub fn gates_ahead(&self) -> Vec<u32> {
+        let mut gates: Vec<u32> = Vec::new();
+        for gate in self.points_ahead().filter_map(|point| point.held_by) {
+            if !gates.contains(&gate) {
+                gates.push(gate);
+            }
+        }
+        gates
+    }
+
+    /// The next points of the way the bot follows.
+    fn points_ahead(&self) -> impl Iterator<Item = &WayPoint> {
+        self.points.iter().skip(self.at.0).take(POINTS_AHEAD)
     }
 
     /// Lays the tiles of `run`, the map of the level the bot is in.
@@ -1038,6 +1083,22 @@ impl Way {
             [self.closed.as_slice(), &self.walls].concat(),
             self.deaths_here(),
         ));
+    }
+
+    /// The body hung at `feet` on this way ([`crate::hang::Recovery::NewWay`]): the bot closes
+    /// the next place of the way, a wall to both sides, and asks for a way round it.
+    pub fn round_hang(&mut self, feet: [f32; 3]) {
+        let Some(goal) = self.goal else {
+            return;
+        };
+        let here = [feet[0], feet[1]];
+        let blocked = self
+            .points
+            .get(self.at.0 + 1)
+            .or_else(|| self.points.get(self.at.0))
+            .map_or(here, |point| point.place);
+        self.close(here, blocked, true);
+        self.ask(feet, goal);
     }
 
     /// Closes `blocked`, where the bot at `here` came no farther; a `wall` that stopped it often
@@ -1180,13 +1241,15 @@ impl Way {
             && self
                 .stepped_ms
                 .is_none_or(|stepped_ms| now_ms.saturating_sub(stepped_ms) > STEP_UP_AGAIN_MS)
-            && let Some(edge) = self.points[index..]
-                .iter()
+            && let Some(edge) = (index..self.points.len())
                 .take(2)
-                .find(|point| steps_up(feet, point))
+                .find(|at| steps_up(feet, &self.points[*at]))
         {
             self.stepped_ms = Some(now_ms);
-            return Heading::Climb(top_of(edge));
+            let foot = edge
+                .checked_sub(1)
+                .map_or(here, |before| self.points[before].place);
+            return Heading::Climb(Ledge::between(foot, top_of(&self.points[edge])));
         }
         if let Some(place) = corner.or(next) {
             let hops = now_ms.saturating_sub(self.at.1) > HOP_AFTER_MS
@@ -1202,17 +1265,21 @@ impl Way {
         let Some(point) = act else {
             return Heading::Toward(goal.place);
         };
+        let ledge = Ledge::between(foot, top_of(&point));
+        let mantle = point.by == By::Climb && !steps_up(feet, &point);
         let (at, reach_m, answer_ms) = match point.by {
             By::Walk | By::Narrow => return Heading::Toward(point.place),
-            By::Climb if steps_up(feet, &point) => (foot, CLIMB_REACH_M, STEP_UP_AGAIN_MS),
-            By::Climb => (foot, CLIMB_REACH_M, CLIMB_ANSWER_MS),
+            By::Climb if mantle => (foot, CLIMB_REACH_M, CLIMB_ANSWER_MS),
+            By::Climb => (foot, CLIMB_REACH_M, STEP_UP_AGAIN_MS),
             By::Leap { pad, .. } => (pad, LEAP_REACH_M, LEAP_ANSWER_MS),
             By::Door(door) => {
                 let [x, y, _] = door.place;
                 ([x, y], USE_REACH_M, DOOR_ANSWER_MS)
             }
         };
-        if distance(here, at) > reach_m {
+        // A bot on its run from the foot to the face of a mantle is at the foot.
+        let at_face = mantle && distance(here, ledge.face) <= distance(at, ledge.face);
+        if distance(here, at) > reach_m && !at_face {
             return Heading::Toward(at);
         }
         if self
@@ -1226,11 +1293,37 @@ impl Way {
                 Heading::Wait
             };
         }
+        let ledge = if mantle && self.held_at(here, ledge.face, now_ms) {
+            ledge.held()
+        } else {
+            ledge
+        };
+        // A client finds the face of a mantle near it, never from the side or from afar: the bot
+        // runs at the top until the face is in reach or holds its body.
+        if mantle && !Climb::onto(feet, ledge).near() {
+            return Heading::Toward(point.place);
+        }
         self.used_ms = Some(now_ms);
+        self.run_at = None;
         match point.by {
             By::Door(door) => Heading::Pass(door, self.ids.next()),
             By::Leap { .. } => Heading::Leap(point.place),
-            By::Walk | By::Narrow | By::Climb => Heading::Climb(top_of(&point)),
+            By::Walk | By::Narrow | By::Climb => Heading::Climb(ledge),
+        }
+    }
+
+    /// Whether the bot at `here`, which runs at the face `face`, is held there: it came less than
+    /// [`HELD_GAIN_M`] nearer to it in the last [`HELD_MS`].
+    fn held_at(&mut self, here: [f32; 2], face: [f32; 2], now_ms: u64) -> bool {
+        let off_m = distance(here, face);
+        match self.run_at {
+            Some((at, nearest_m, since_ms)) if at == face && off_m > nearest_m - HELD_GAIN_M => {
+                now_ms.saturating_sub(since_ms) >= HELD_MS
+            }
+            _ => {
+                self.run_at = Some((face, off_m, now_ms));
+                false
+            }
         }
     }
 }
@@ -1333,9 +1426,10 @@ fn whole_metres([x, y, z]: [f32; 3]) -> String {
 #[cfg(test)]
 mod tests {
     use nw_formats::tile_ways::{TILE_CELL_M, TILE_M, sheet_centre};
-    use nw_formats::way_map::{CHUNK_SIDE, DoorName, Floor, WayPad, cells_of};
+    use nw_formats::way_map::{CHUNK_SIDE, DoorName, Floor, HeldFloors, WayGap, WayPad, cells_of};
 
     use super::*;
+    use crate::climb::MANTLE_RANGE_M;
 
     const CELL_M: f32 = 2.0;
     const FLOOR_M: f32 = 10.0;
@@ -1702,6 +1796,7 @@ mod tests {
                 place: *place,
                 height_m: FLOOR_M,
                 by: By::Walk,
+                held_by: None,
             };
             places.iter().map(point).collect()
         };
@@ -1768,6 +1863,80 @@ mod tests {
         map
     }
 
+    /// A gorge over the columns [`GORGE`] has no floor; with `bridge`, the gate [`BRIDGE_GATE`]
+    /// holds a floor over it on the row of [`FROM`].
+    fn gorge(bridge: bool) -> WayMap {
+        const BRIDGE_ROW: i32 = 2;
+        let over = |[column, row]: Cell| GORGE.contains(&column) && !(bridge && row == BRIDGE_ROW);
+        let cells: Vec<Vec<Floor>> = cells_of([0, 0])
+            .map(|cell| {
+                let floor = Floor::at(FLOOR_M, GroundKind::Land).with_steps(u8::MAX);
+                if over(cell) { Vec::new() } else { vec![floor] }
+            })
+            .collect();
+        let mut map = WayMap::new(CELL_M);
+        map.put_chunk([0, 0], &cells);
+        let held = GORGE
+            .map(|column| FloorRef {
+                cell: [column, BRIDGE_ROW],
+                floor: 0,
+            })
+            .collect();
+        let gates = vec![HeldFloors {
+            gate: BRIDGE_GATE.to_owned(),
+            floors: held,
+        }];
+        if bridge { map.with_held(gates) } else { map }
+    }
+
+    /// The columns of the gorge of [`gorge`].
+    const GORGE: std::ops::Range<i32> = 8..12;
+    /// The gate that holds the bridge of [`gorge`].
+    const BRIDGE_GATE: &str = "LightBridge";
+
+    #[test]
+    fn a_way_crosses_a_hole_that_its_gate_holds_a_floor_over_and_no_hole_without_one() {
+        let bridged = gorge(true);
+        let way = find_way(&bridged, FROM, TO, &[], &[]);
+        assert_eq!(way.last().map(|point| point.place), Some(TO));
+        let gates: Vec<u32> = way.iter().filter_map(|point| point.held_by).collect();
+        assert_eq!(gates.len(), GORGE.len(), "each floor of the bridge");
+        assert!(
+            gates
+                .iter()
+                .all(|gate| *gate == lowercase_crc32(BRIDGE_GATE))
+        );
+        let open = find_way(&gorge(false), FROM, TO, &[], &[]);
+        let end = open.last().expect("the way to the edge");
+        assert!(distance(end.place, TO) > CELL_M, "no way over the gorge");
+        assert!(open.iter().all(|point| point.held_by.is_none()));
+    }
+
+    /// A cell holds the floors of its middle: feet at the foot of a ledge can stand in a cell that
+    /// has the ledge top only (live 2026-12-31 09:34:57 UTC, at (6337.5, 724.1)).
+    #[test]
+    fn feet_under_a_ledge_cell_start_on_the_low_floor_beside_it() {
+        let cells: Vec<Vec<Floor>> = cells_of([0, 0])
+            .map(|[column, _]| {
+                let up = if column < LEDGE { 0.0 } else { LEDGE_M };
+                vec![Floor::at(FLOOR_M + up, GroundKind::Land).with_steps(u8::MAX)]
+            })
+            .collect();
+        let mut map = WayMap::new(CELL_M);
+        map.put_chunk([0, 0], &cells);
+        const EDGE_M: f32 = 0.2;
+        let x = f32::from(i16::try_from(LEDGE).expect("a column")) * CELL_M + EDGE_M;
+        let start_m = |height_m| {
+            let start = start_floor(&map, [x, FROM[1], height_m]).expect("a floor");
+            (
+                start.cell[0],
+                map.floor(start).map(|floor| floor.height_m()),
+            )
+        };
+        assert_eq!(start_m(FLOOR_M), (LEDGE - 1, Some(FLOOR_M)));
+        assert_eq!(start_m(FLOOR_M + LEDGE_M), (LEDGE, Some(FLOOR_M + LEDGE_M)));
+    }
+
     #[test]
     fn a_bot_climbs_the_ledge_that_no_way_goes_round() {
         let map = ledge();
@@ -1785,14 +1954,16 @@ mod tests {
             match way.heading(OPEN_WORLD_LEVEL.folder, feet, TO, tick * 30) {
                 Heading::Wait => std::thread::sleep(std::time::Duration::from_millis(1)),
                 Heading::Toward(at) => feet[0] += (at[0] - feet[0]).clamp(-0.2, 0.2),
-                Heading::Climb(top) => {
-                    let foot = map.middle([LEDGE - 1, 2])[0];
-                    assert!((feet[0] - foot).abs() <= CLIMB_REACH_M, "at its foot");
+                Heading::Climb(ledge) => {
+                    let face = map.middle([LEDGE, 2])[0] - CELL_M / 2.0;
+                    assert_eq!(ledge.face[0], face, "on the edge of the cells");
+                    assert!((face - feet[0]).abs() <= MANTLE_RANGE_M, "at its face");
                     assert!(
-                        (top[2] - FLOOR_M - LEDGE_M).abs() < 0.05,
-                        "its top: {top:?}"
+                        (ledge.top[2] - FLOOR_M - LEDGE_M).abs() < 0.05,
+                        "its top: {:?}",
+                        ledge.top
                     );
-                    feet = top;
+                    feet = ledge.top;
                 }
                 Heading::Pass(..) | Heading::Leap(_) | Heading::Hop(_) => {
                     panic!("no door, pad or rock is there")
@@ -1944,6 +2115,40 @@ mod tests {
     }
 
     #[test]
+    fn a_way_on_which_the_body_hung_closes_its_next_place_and_asks_again() {
+        let levels = tempfile::tempdir().expect("a folder");
+        let mut way = way_on(levels.path(), &land(&[]));
+        let feet = [20.0, 10.0, 0.0];
+        way.round_hang(feet);
+        assert!(way.closed.is_empty(), "no walk, no way to close");
+        let goal = Goal {
+            place: [30.0, 10.0],
+            height_m: None,
+        };
+        let next = WayPoint {
+            place: [21.0, 10.0],
+            height_m: 0.0,
+            by: By::Walk,
+            held_by: None,
+        };
+        way.goal = Some(goal);
+        way.points = vec![
+            next,
+            WayPoint {
+                place: [22.0, 10.0],
+                ..next
+            },
+        ];
+        way.at = (0, 0);
+        way.round_hang(feet);
+        assert_eq!(way.closed, [[22.0, 10.0]]);
+        assert!(
+            way.points.is_empty() && way.search.is_some(),
+            "it asks again"
+        );
+    }
+
+    #[test]
     fn a_wall_that_stops_a_bot_again_and_again_closes_to_both_sides() {
         const SIDE_M: f32 = 1.0;
         let levels = tempfile::tempdir().expect("a folder");
@@ -1977,6 +2182,43 @@ mod tests {
         let map = ledge();
         let [x, y] = map.middle([LEDGE - 1, 2]);
         assert!(tries_at(&map, [x, y, FLOOR_M], TO) > 1);
+    }
+
+    /// Live 2026-12-31 21:13:28 UTC: a bot jumped at a face of 2.4 m from 1.5 to 2.9 m away, and
+    /// from the side, and no jump named the mantle.
+    #[test]
+    fn a_bot_runs_at_the_face_of_a_mantle_and_climbs_once_it_is_held_there() {
+        const TICK_MS: u64 = 30;
+        let map = ledge();
+        let levels = tempfile::tempdir().expect("a folder");
+        let mut way = way_on(levels.path(), &map);
+        let [x, y] = map.middle([LEDGE - 1, 2]);
+        let face = x + CELL_M / 2.0;
+        // A rock holds the body farther from the face than the map puts it.
+        let held = [face - MANTLE_RANGE_M - 0.5, y, FLOOR_M];
+        let mut ran_ms = None;
+        for tick in 0..400 {
+            std::thread::sleep(Duration::from_millis(1));
+            let now_ms = tick * TICK_MS;
+            match way.heading(OPEN_WORLD_LEVEL.folder, held, TO, now_ms) {
+                Heading::Wait => {}
+                Heading::Toward(at) => {
+                    assert!(at[0] > held[0], "toward the top");
+                    ran_ms.get_or_insert(now_ms);
+                }
+                Heading::Climb(ledge) => {
+                    let since_ms = ran_ms.expect("it ran at the face first");
+                    assert!(now_ms - since_ms >= HELD_MS, "held there first");
+                    assert!(ledge.held);
+                    assert_eq!(ledge.face, [face, y]);
+                    return;
+                }
+                Heading::Pass(..) | Heading::Leap(_) | Heading::Hop(_) => {
+                    panic!("no door, pad or rock is there")
+                }
+            }
+        }
+        panic!("no climb from {held:?}");
     }
 
     #[test]
@@ -2118,9 +2360,10 @@ mod tests {
                         feet[0] = to;
                     }
                 }
-                Heading::Climb(top) => {
+                Heading::Climb(ledge) => {
                     let since_ms = held_ms.expect("only at the edge");
                     assert!(now_ms - since_ms >= HELD_MS - TICK_MS, "it was held first");
+                    let top = ledge.top;
                     assert!((top[2] - FLOOR_M - STEP_M).abs() < 0.05, "its top: {top:?}");
                     feet = top;
                 }

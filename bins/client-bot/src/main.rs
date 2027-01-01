@@ -28,6 +28,13 @@ use nw_rep_client::creation::bot_creation_params;
 use nw_rep_client::login::host_overrides;
 use nw_rep_client::rep::RepClient;
 
+/// The allocator of the process: it gives freed memory back to the system. The start reads
+/// the retail capture ledgers (3.1 GB, one at a time) and the open-world way map; with the
+/// system's allocator the freed part stayed resident (530 MiB before the first bot, measured on
+/// the PC 2026-12-31).
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 const SECONDS_PER_MINUTE: u64 = 60;
 /// The captures folder when `NW_CAPTURES_DIR` is not set.
 const DEFAULT_CAPTURES_DIR: &str = "local-data/captures";
@@ -228,6 +235,8 @@ fn fleet(config_path: &Path, bots: Option<usize>) -> Result<(), String> {
     let settings = Arc::new(fleet_settings(&config, bots, password)?);
     let then = config.fleet.then()?;
     let start = config.fleet.start()?;
+    let start_level = config.fleet.level_boost()?;
+    let top_gear = config.fleet.gear_up()?;
     let kit = Kit::load(
         &config.recipes_dir,
         &config.captures_dir,
@@ -284,6 +293,9 @@ fn fleet(config_path: &Path, bots: Option<usize>) -> Result<(), String> {
             None => kit,
         }
         .with_start(start)
+        .with_start_level(start_level)
+        .with_top_gear(top_gear)
+        .with_unlocked_quests(config.fleet.unlock_quests.clone())
         .with_open_quests(config.fleet.open_quests.clone())
         .with_given_items(config.fleet.give_items.clone()),
     );
@@ -444,6 +456,9 @@ fn print_run(
         }
         for lead in &bot.ways {
             println!("bot {seat} way lead: {lead}");
+        }
+        for hang_try in &bot.hang_tries {
+            println!("bot {seat} hang {hang_try}");
         }
         for grown in &bot.growth {
             println!("bot {seat} grew: {grown}");

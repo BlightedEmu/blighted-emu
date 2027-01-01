@@ -118,8 +118,8 @@ pub const fn flat(bag: &TrackedLoot) -> [f32; 2] {
 
 #[cfg(test)]
 mod tests {
-    use nw_messages::ItemRecord;
     use nw_messages::loot::{LOOT_CREATURE, LOOT_ROLLED, LOOT_TAKEN};
+    use nw_messages::{ItemRecord, MAX_CONTAINER_SLOTS, STARTER_BAG_SLOTS};
 
     use super::*;
 
@@ -185,11 +185,24 @@ mod tests {
         };
         let with_room = World::with_loot(vec![near], vec![item(1), item(0)]);
         assert_eq!(Looter::new(7).nearest(&with_room, [0.0, 0.0]), Some(near));
-        let full = World::with_loot(vec![near], vec![item(1), item(2)]);
+        let full = World::with_loot(vec![near], vec![item(1); MAX_CONTAINER_SLOTS]);
         assert_eq!(
             Looter::new(7).nearest(&full, [0.0, 0.0]),
             None,
             "a full bag takes no loot"
         );
+    }
+
+    /// live 2026-12-31: 5 full slots of a growing bag left 3 quest bags behind
+    #[test]
+    fn a_bag_whose_slots_are_all_used_grows_and_takes_the_own_kill_s_loot() {
+        let near = bag(1, 3.0, LOOT_ROLLED);
+        let used = ItemRecord {
+            quantity: 1,
+            ..ItemRecord::default()
+        };
+        let world = World::with_loot(vec![near], vec![used; STARTER_BAG_SLOTS]);
+        assert!(!world.bag_full());
+        assert_eq!(Looter::new(7).nearest(&world, [0.0, 0.0]), Some(near));
     }
 }

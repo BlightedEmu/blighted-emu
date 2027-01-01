@@ -2819,6 +2819,8 @@ pub struct TimelineClip {
 pub struct TimelineLayer {
     /// Its id.
     pub id: [u8; UUID_SIZE],
+    /// Its name (`Camera_Activate_Deactivate`); empty when it has none.
+    pub name: String,
     /// Its clips, by start.
     pub clips: Vec<TimelineClip>,
 }
@@ -2843,6 +2845,10 @@ pub fn timeline_asset_layers(root: &Element) -> Result<Vec<TimelineLayer>, Level
         let Some(id) = layer.child(names.id).and_then(uuid) else {
             continue;
         };
+        let name = layer
+            .child(names.name)
+            .map_or(Ok(""), Element::as_string)?
+            .to_owned();
         let mut clips = Vec::new();
         for clip in layer
             .child(TIMELINE_CLIPS_NAME)
@@ -2871,9 +2877,26 @@ pub fn timeline_asset_layers(root: &Element) -> Result<Vec<TimelineLayer>, Level
             });
         }
         clips.sort_by(|one, other| one.start_s.total_cmp(&other.start_s));
-        layers.push(TimelineLayer { id, clips });
+        layers.push(TimelineLayer { id, name, clips });
     }
     Ok(layers)
+}
+
+/// The layer of a cutscene timeline (`timelines/igc/`) whose clips turn its camera on and off.
+pub const CUTSCENE_CAMERA_LAYER: &str = "Camera_Activate_Deactivate";
+
+/// How long the cutscene of the timeline with `layers` shows, seconds: the end of the last clip
+/// of its [`CUTSCENE_CAMERA_LAYER`] that turns the camera on; `None` without one. Observed:
+/// `99a_msq_15_yonasthealtarritual_igc` turns it on from 0 to 22.3 s and off from 22.3 to 23 s,
+/// and the retail cutscene ran 22.316 s (188161 to 210477 ms).
+pub fn cutscene_seconds(layers: &[TimelineLayer]) -> Option<f32> {
+    layers
+        .iter()
+        .filter(|layer| layer.name == CUTSCENE_CAMERA_LAYER)
+        .flat_map(|layer| &layer.clips)
+        .filter(|clip| clip.action == ClipAction::Activate)
+        .map(|clip| clip.end_s)
+        .reduce(f32::max)
 }
 
 fn entity(element: &Element, names: &Names) -> Result<ScriptEntity, LevelScriptError> {
@@ -5348,6 +5371,7 @@ pub(crate) mod tests {
             vec![
                 TimelineLayer {
                     id: LAYER,
+                    name: String::new(),
                     clips: vec![
                         clip_of(STARTS[0], ClipAction::Deactivate),
                         clip_of(STARTS[1], ClipAction::Activate),
@@ -5355,6 +5379,7 @@ pub(crate) mod tests {
                 },
                 TimelineLayer {
                     id: OTHER_LAYER,
+                    name: String::new(),
                     clips: vec![
                         clip_of(OTHER_START, ClipAction::Other),
                         clip_of(TRIGGER_START, ClipAction::Trigger { to_children: true }),
@@ -5373,6 +5398,37 @@ pub(crate) mod tests {
         ] {
             assert_eq!(crc, lowercase_crc32(name), "{name}");
         }
+    }
+
+    #[test]
+    fn a_cutscene_lasts_until_its_camera_layer_last_turns_the_camera_on() {
+        const ON_END_S: f32 = 22.3;
+        const OFF_END_S: f32 = 23.0;
+        let clip = |start_s, end_s, action| TimelineClip {
+            start_s,
+            end_s,
+            action,
+        };
+        let layer = |name: &str, clips| TimelineLayer {
+            id: [0; UUID_SIZE],
+            name: name.to_owned(),
+            clips,
+        };
+        let layers = [
+            layer(
+                CUTSCENE_CAMERA_LAYER,
+                vec![
+                    clip(0.0, ON_END_S, ClipAction::Activate),
+                    clip(ON_END_S, OFF_END_S, ClipAction::Deactivate),
+                ],
+            ),
+            layer(
+                "CameraMan_Anim",
+                vec![clip(0.0, OFF_END_S + 1.0, ClipAction::Activate)],
+            ),
+        ];
+        assert_eq!(cutscene_seconds(&layers), Some(ON_END_S));
+        assert_eq!(cutscene_seconds(&layers[1..]), None, "no camera layer");
     }
 
     /// A level slice's main script, a puzzle under it and the puzzle's piece, in a file order

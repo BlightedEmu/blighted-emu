@@ -339,14 +339,17 @@ impl Fellows {
                 arrived,
             },
         );
-        if let Some(next) = self.flag_up(scene) {
-            return Ok(Step::goes(next));
-        }
+        // The flag goes on in the area only: a flagged bot on its way there fights every
+        // flagged foe it meets (live 2026-12-31 09:32:02 UTC: two bots of one fleet fought at
+        // (6377, 747), 1,000 m before the citadel, and a kill there does not count).
         if let Some(at) = area.filter(|_| !arrived) {
             return Ok(Step::goes(QuestNext::Walk {
                 to: at.into(),
                 arrive_m: AREA_REACH_M,
             }));
+        }
+        if let Some(next) = self.flag_up(scene) {
+            return Ok(Step::goes(next));
         }
         let Some((foe, foe_ask)) = board.foe_of(seat) else {
             self.trade = None;
@@ -918,6 +921,27 @@ mod tests {
                 arrive_m: AREA_REACH_M
             }),
             "out of the territory: it walks in"
+        );
+        let unflagged = player(
+            PvpFlags {
+                faction: RED,
+                ..PvpFlags::default()
+            },
+            0,
+            free_for_all(),
+            EDGE,
+            "b",
+        );
+        let step = second.trade_kills(&scene(&unflagged, OUTSIDE, 0), TASK, Some(FAR), false);
+        assert!(
+            matches!(
+                step,
+                Ok(Step {
+                    next: QuestNext::Walk { .. },
+                    ..
+                })
+            ),
+            "no flag on the way: {step:?}"
         );
         let step = first.trade_kills(&scene(&first_world, EDGE, 1), TASK, Some(FAR), false);
         assert_eq!(

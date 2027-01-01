@@ -5,6 +5,14 @@
 //! and what opens each gate (from retail captures). The server's state of the gate in view says
 //! whether it is closed: its gatherable is whole until the gate opened.
 //!
+//! A gate's solids say in which state it stands in the way: most stand while whole, but a fog
+//! wall of a boss arena may stand only once it is spent ([`shut_state`]). The bot measures how
+//! far a gate is to its solids, as a wide fog wall holds the bot far from the gate's place.
+//!
+//! A gate also bars the way when the way map says that it holds a floor ahead
+//! ([`nw_formats::way_map::HeldFloors`]): the floor of a light bridge stands only once its gate
+//! is open, and the bridge may not be in view before then.
+//!
 //! At a closed gate on its way the bot does what opens it, in the guide's order: it uses the
 //! gate, the lever or the lock (a lock may ask for a key, which the bot gets first), steps on the
 //! plate, or wins the fight. Where no capture shows the opener, it uses the gate itself, and else
@@ -18,14 +26,16 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use nw_formats::objectstream::lowercase_crc32;
-use nw_formats::quest_guide::{GateOpener, GateWork, GuideGate, GuideGates};
+use nw_formats::quest_guide::{GateOpener, GateState, GateWork, GuideGate, GuideGates};
 use nw_messages::client_input::TALK_KIND;
 use nw_messages::conversation_client::{FINISHED_TOPICS_TYPE_INDEX, REQUEST_TOPIC_TYPE_INDEX};
+use nw_messages::{DEPLETED_GATHERABLE, HEALTHY_GATHERABLE, LOCKED_GATHERABLE};
 
 use crate::brain::distance;
 use crate::errand::{Errands, OBJECT_MATCH_M, ObjectUse, Scene};
 use crate::quest::{QuestNext, TOPIC_RECIPE, flat};
 use crate::sends::Fill;
+use crate::world::World;
 
 /// A closed gate this near the bot is one it stands at, m.
 pub const GATE_AHEAD_M: f32 = 8.0;
@@ -145,31 +155,35 @@ impl GateKeeper {
     }
 
     /// The step that opens the closed gate of `script` on the way `ahead` (east and north, m)
-    /// from the bot's place, until it is open; `None` when no gate bars it or nothing is left to
-    /// try.
+    /// from the bot's place, or the gate that holds a floor of it (`held`, by the CRC-32 of its
+    /// lowercase name), until it is open; `None` when no gate bars it or nothing is left to try.
     pub fn step(
         &mut self,
         script: &GuideGates,
         errands: &mut Errands,
         scene: &Scene<'_>,
         ahead: &[[f32; 2]],
+        held: &[u32],
     ) -> Option<QuestNext> {
         if let Some(talk) = self.talk_to_perseus(errands, scene) {
             return Some(talk);
         }
         self.in_hand.retain(|name| {
-            gate_of(script, name)
-                .is_some_and(|gate| !scene.world.spent_at(gate.place, OBJECT_MATCH_M))
+            gate_of(script, name).is_some_and(|gate| !is_open(script, gate, scene.world))
         });
         let ahead_of_bot = nearest(
             scene.here,
             script.gates.iter().filter(|gate| {
-                gate.work != GateWork::Step
+                let bar = bar_of(gate, scene.here);
+                let in_view_ahead = gate.work != GateWork::Step
+                    && distance(scene.here, bar) <= GATE_AHEAD_M
+                    && off_way(bar, scene.here, ahead) <= GATE_WIDTH_M
+                    && is_closed(script, gate, scene.world);
+                let holds_way = held.contains(&lowercase_crc32(&gate.name))
+                    && !scene.world.spent_at(gate.place, OBJECT_MATCH_M);
+                (in_view_ahead || holds_way)
                     && !self.in_hand.contains(&gate.name)
                     && !self.is_out(&gate.name, scene.now_ms)
-                    && distance(scene.here, flat(gate.place)) <= GATE_AHEAD_M
-                    && off_way(flat(gate.place), scene.here, ahead) <= GATE_WIDTH_M
-                    && scene.world.whole_at(gate.place, OBJECT_MATCH_M)
             }),
         );
         self.in_hand
@@ -249,7 +263,8 @@ impl GateKeeper {
         asked: &mut Vec<String>,
     ) -> Option<QuestNext> {
         let is_own = lever.name == gate.name;
-        if !is_own && scene.world.spent_at(lever.place, OBJECT_MATCH_M) {
+        // A lever that is used up or locked opens nothing now: the next opener does.
+        if scene.world.spent_at(lever.place, OBJECT_MATCH_M) {
             return None;
         }
         let place = flat(lever.place);
@@ -320,6 +335,76 @@ fn gate_of<'g>(script: &'g GuideGates, name: &str) -> Option<&'g GuideGate> {
     script.gates.iter().find(|gate| gate.name == name)
 }
 
+/// Whether `gate` of `script` bars the way in `world`: it is in its [`shut_state`] or locked, or a
+/// later lever of its own openers is whole. Retail `EXP-The-Dynasty-Shipyard`: the keg by the Ebonscale door
+/// spent at 183667 ms, the rockets in view at 183699 ms and used at 200363 ms, the blown door in
+/// view at 203535 ms, the player through it at 210997 ms; the courtyard gates locked up to
+/// 605314 ms.
+fn is_closed(script: &GuideGates, gate: &GuideGate, world: &World) -> bool {
+    let shut = gatherable_of(shut_state(gate));
+    world
+        .gatherable_at(gate.place, OBJECT_MATCH_M)
+        .is_some_and(|state| state == shut || state == LOCKED_GATHERABLE)
+        || gate.opened_by.iter().any(|opener| {
+            matches!(opener, GateOpener::Gate(name) if *name != gate.name
+                && gate_of(script, name)
+                    .is_some_and(|lever| world.whole_at(lever.place, OBJECT_MATCH_M)))
+        })
+}
+
+/// Whether `gate` of `script` is in view and open in `world`. A gate out of view may still be
+/// closed.
+fn is_open(script: &GuideGates, gate: &GuideGate, world: &World) -> bool {
+    world.gatherable_at(gate.place, OBJECT_MATCH_M).is_some() && !is_closed(script, gate, world)
+}
+
+/// The state in which `gate` stands in the way. A gate that a player works is spent by the use,
+/// so it is shut while whole; so is a gate whose whole state has solids, or whose solids are not
+/// known. A gate that the level script sets and whose solids stand only once it is spent is shut
+/// then. The Heartforge `BossFogwallTemp` has its solids only in the spent state: the level
+/// script spends it when a player comes into the boss area and makes it whole again when the
+/// fight ends (`heartforgescript`, state `StateDefeatBoss`). On our server it held a bot that
+/// walked out of the arena while the fight still ran (director log 2026-12-31 20:01:36 to
+/// 20:02:22 UTC). The Ebonscale powder kegs also have their solids only in the spent state, but
+/// a player uses them and walks on past them (retail `EXP-The-Dynasty-Shipyard`, 210997 ms).
+fn shut_state(gate: &GuideGate) -> GateState {
+    let spent_only = !gate.solids.is_empty()
+        && gate
+            .solids
+            .iter()
+            .all(|solids| solids.state == GateState::Depleted);
+    if gate.work == GateWork::None && spent_only {
+        GateState::Depleted
+    } else {
+        GateState::Healthy
+    }
+}
+
+/// The gatherable state that the server sends for `state`.
+const fn gatherable_of(state: GateState) -> u8 {
+    match state {
+        GateState::Healthy => HEALTHY_GATHERABLE,
+        GateState::Depleted => DEPLETED_GATHERABLE,
+    }
+}
+
+/// Where `gate` bars the way nearest to `here` (east and north, m): the nearest point of the box
+/// around its solids of its [`shut_state`], or its place where it has none.
+fn bar_of(gate: &GuideGate, here: [f32; 2]) -> [f32; 2] {
+    let shut = shut_state(gate);
+    gate.solids
+        .iter()
+        .filter(|solids| solids.state == shut)
+        .map(|solids| {
+            [
+                here[0].clamp(solids.low[0], solids.high[0]),
+                here[1].clamp(solids.low[1], solids.high[1]),
+            ]
+        })
+        .min_by(|a, b| distance(here, *a).total_cmp(&distance(here, *b)))
+        .unwrap_or_else(|| flat(gate.place))
+}
+
 /// What may open `gate`: what the guide names, or else the gate itself when a player works it,
 /// and then the levers and plates of `script` near it, the nearest first.
 fn openers_of(script: &GuideGates, gate: &GuideGate) -> Vec<GateOpener> {
@@ -354,8 +439,8 @@ fn nearest<'g>(
 mod tests {
     use std::sync::Arc;
 
-    use nw_formats::quest_guide::{GuideGatherable, QuestGuide};
-    use nw_messages::{DEPLETED_GATHERABLE, HEALTHY_GATHERABLE, RAW_ID_LEN};
+    use nw_formats::quest_guide::{GateSolids, GuideGatherable, QuestGuide};
+    use nw_messages::RAW_ID_LEN;
 
     use super::*;
     use crate::errand::USE_REACH_M;
@@ -378,12 +463,14 @@ mod tests {
                     place: DOOR_PLACE,
                     work: GateWork::None,
                     opened_by,
+                    solids: Vec::new(),
                 },
                 GuideGate {
                     name: LEVER.to_owned(),
                     place: LEVER_PLACE,
                     work,
                     opened_by: Vec::new(),
+                    solids: Vec::new(),
                 },
             ],
         }
@@ -427,7 +514,13 @@ mod tests {
             to: LEVER_PLACE.into(),
             arrive_m: USE_REACH_M,
         });
-        let first = keeper.step(&script, &mut errands, &scene(&closed, START, 0), &AHEAD);
+        let first = keeper.step(
+            &script,
+            &mut errands,
+            &scene(&closed, START, 0),
+            &AHEAD,
+            &[],
+        );
         assert_eq!(first, to_lever);
         let far_from_the_door = scene(&closed, [0.0, 20.0], 1);
         assert_eq!(
@@ -435,7 +528,8 @@ mod tests {
                 &script,
                 &mut errands,
                 &far_from_the_door,
-                &[flat(LEVER_PLACE)]
+                &[flat(LEVER_PLACE)],
+                &[]
             ),
             to_lever,
             "the door stays in hand"
@@ -445,6 +539,7 @@ mod tests {
                 &script,
                 &mut errands,
                 &scene(&closed, flat(LEVER_PLACE), 2),
+                &[],
                 &[]
             ),
             Some(QuestNext::Play { .. })
@@ -455,6 +550,7 @@ mod tests {
                 &script,
                 &mut errands,
                 &scene(&used, flat(LEVER_PLACE), 3),
+                &[],
                 &[]
             ),
             Some(QuestNext::Stand),
@@ -462,7 +558,7 @@ mod tests {
         );
         let open = world(DEPLETED_GATHERABLE, DEPLETED_GATHERABLE);
         assert_eq!(
-            keeper.step(&script, &mut errands, &scene(&open, START, 4), &AHEAD),
+            keeper.step(&script, &mut errands, &scene(&open, START, 4), &AHEAD, &[]),
             None
         );
         assert!(!keeper.at_work());
@@ -481,7 +577,13 @@ mod tests {
         let script = GuideGates::default();
         let mut errands = errands();
         let mut step = |keeper: &mut GateKeeper, world: &World, here: [f32; 2], now_ms: u64| {
-            keeper.step(&script, &mut errands, &scene(world, here, now_ms), &AHEAD)
+            keeper.step(
+                &script,
+                &mut errands,
+                &scene(world, here, now_ms),
+                &AHEAD,
+                &[],
+            )
         };
         let mut keeper = GateKeeper::default();
         assert_eq!(step(&mut keeper, &World::default(), START, 0), None);
@@ -509,6 +611,69 @@ mod tests {
     }
 
     #[test]
+    fn a_spent_keg_by_a_closed_door_sends_the_bot_to_the_lever_that_its_blast_brings() {
+        let script = GuideGates {
+            modes: vec!["DungeonEbonscale00".to_owned()],
+            gates: vec![
+                GuideGate {
+                    name: DOOR.to_owned(),
+                    place: DOOR_PLACE,
+                    work: GateWork::Gather(LEVER_GATHERABLE.to_owned()),
+                    opened_by: vec![
+                        GateOpener::Gate(DOOR.to_owned()),
+                        GateOpener::Gate(LEVER.to_owned()),
+                    ],
+                    solids: Vec::new(),
+                },
+                GuideGate {
+                    name: LEVER.to_owned(),
+                    place: LEVER_PLACE,
+                    work: GateWork::Gather(LEVER_GATHERABLE.to_owned()),
+                    opened_by: Vec::new(),
+                    solids: Vec::new(),
+                },
+            ],
+        };
+        let (mut keeper, mut errands) = (GateKeeper::default(), errands());
+        let to_lever = Some(QuestNext::Walk {
+            to: LEVER_PLACE.into(),
+            arrive_m: USE_REACH_M,
+        });
+        let spent = world(DEPLETED_GATHERABLE, HEALTHY_GATHERABLE);
+        assert_eq!(
+            keeper.step(&script, &mut errands, &scene(&spent, START, 0), &AHEAD, &[]),
+            to_lever
+        );
+        let blown = world(DEPLETED_GATHERABLE, DEPLETED_GATHERABLE);
+        assert_eq!(
+            keeper.step(&script, &mut errands, &scene(&blown, START, 1), &AHEAD, &[]),
+            None
+        );
+        assert!(!keeper.at_work());
+    }
+
+    #[test]
+    fn a_locked_door_on_the_way_sends_the_bot_to_its_fight() {
+        const FIGHT: [f32; 3] = [0.0, -40.0, 0.0];
+        let script = script(
+            GateWork::Gather(LEVER_GATHERABLE.to_owned()),
+            vec![GateOpener::Fight(FIGHT), GateOpener::Gate(DOOR.to_owned())],
+        );
+        let locked = world(LOCKED_GATHERABLE, HEALTHY_GATHERABLE);
+        let mut keeper = GateKeeper::default();
+        assert_eq!(
+            keeper.step(
+                &script,
+                &mut errands(),
+                &scene(&locked, START, 0),
+                &AHEAD,
+                &[]
+            ),
+            Some(QuestNext::Fight { at: flat(FIGHT) })
+        );
+    }
+
+    #[test]
     fn a_door_off_the_way_stays_closed() {
         let script = script(GateWork::Step, vec![GateOpener::Gate(LEVER.to_owned())]);
         let closed = world(HEALTHY_GATHERABLE, HEALTHY_GATHERABLE);
@@ -518,7 +683,8 @@ mod tests {
                 &script,
                 &mut errands(),
                 &scene(&closed, START, 0),
-                &[[-12.0, 0.0]]
+                &[[-12.0, 0.0]],
+                &[]
             ),
             None
         );
@@ -530,7 +696,13 @@ mod tests {
         let closed = world(HEALTHY_GATHERABLE, HEALTHY_GATHERABLE);
         let (mut keeper, mut errands) = (GateKeeper::default(), errands());
         let mut step = |here: [f32; 2], now_ms: u64| {
-            keeper.step(&script, &mut errands, &scene(&closed, here, now_ms), &AHEAD)
+            keeper.step(
+                &script,
+                &mut errands,
+                &scene(&closed, here, now_ms),
+                &AHEAD,
+                &[],
+            )
         };
         assert_eq!(
             step(START, 0),
@@ -555,8 +727,144 @@ mod tests {
         let script = script(GateWork::None, vec![GateOpener::Fight(FIGHT)]);
         let closed = world(HEALTHY_GATHERABLE, HEALTHY_GATHERABLE);
         assert_eq!(
-            GateKeeper::default().step(&script, &mut errands(), &scene(&closed, START, 0), &AHEAD),
+            GateKeeper::default().step(
+                &script,
+                &mut errands(),
+                &scene(&closed, START, 0),
+                &AHEAD,
+                &[]
+            ),
             Some(QuestNext::Fight { at: flat(FIGHT) })
+        );
+    }
+
+    /// A gate of one fight, as the Heartforge `BossFogwallTemp`: its place lies 11 m from the
+    /// near side of its solids, and the bot stands in them.
+    fn arena(work: GateWork, solids: &[GateState]) -> GuideGates {
+        GuideGates {
+            modes: vec!["DungeonHeartforge".to_owned()],
+            gates: vec![GuideGate {
+                name: FOG_WALL.to_owned(),
+                place: FOG_WALL_PLACE,
+                work,
+                opened_by: vec![GateOpener::Fight(ARENA_FIGHT)],
+                solids: solids
+                    .iter()
+                    .map(|state| GateSolids {
+                        state: *state,
+                        low: [-9.0, -1.0, 0.0],
+                        high: [9.0, 7.0, 30.0],
+                    })
+                    .collect(),
+            }],
+        }
+    }
+
+    const FOG_WALL: &str = "BossFogwallTemp";
+    const FOG_WALL_PLACE: [f32; 3] = [0.0, -12.0, 0.0];
+    const ARENA_FIGHT: [f32; 3] = [1.0, -14.0, 0.0];
+
+    fn arena_step(script: &GuideGates, state: u8) -> Option<QuestNext> {
+        let world = World::with_gatherables(&[(FOG_WALL_PLACE, state)]);
+        GateKeeper::default().step(
+            script,
+            &mut errands(),
+            &scene(&world, START, 0),
+            &AHEAD,
+            &[],
+        )
+    }
+
+    #[test]
+    fn a_fog_wall_that_stands_once_spent_keeps_the_bot_fighting_the_encounter() {
+        let script = arena(GateWork::None, &[GateState::Depleted]);
+        assert!(distance(START, flat(FOG_WALL_PLACE)) > GATE_AHEAD_M);
+        assert_eq!(
+            arena_step(&script, DEPLETED_GATHERABLE),
+            Some(QuestNext::Fight {
+                at: flat(ARENA_FIGHT)
+            })
+        );
+        assert_eq!(arena_step(&script, HEALTHY_GATHERABLE), None);
+    }
+
+    #[test]
+    fn the_bot_lets_go_of_a_fog_wall_once_it_is_whole_again() {
+        let script = arena(GateWork::None, &[GateState::Depleted]);
+        let mut keeper = GateKeeper::default();
+        let mut step = |state: u8, now_ms: u64| {
+            let world = World::with_gatherables(&[(FOG_WALL_PLACE, state)]);
+            keeper.step(
+                &script,
+                &mut errands(),
+                &scene(&world, START, now_ms),
+                &AHEAD,
+                &[],
+            )
+        };
+        assert!(matches!(
+            step(DEPLETED_GATHERABLE, 0),
+            Some(QuestNext::Fight { .. })
+        ));
+        assert_eq!(step(HEALTHY_GATHERABLE, 1), None);
+        assert!(!keeper.at_work());
+    }
+
+    #[test]
+    fn a_spent_gate_with_no_known_solids_or_one_that_a_player_used_is_open() {
+        let unknown = arena(GateWork::None, &[]);
+        assert_eq!(arena_step(&unknown, DEPLETED_GATHERABLE), None);
+        let keg = arena(
+            GateWork::Gather(LEVER_GATHERABLE.to_owned()),
+            &[GateState::Depleted],
+        );
+        assert_eq!(arena_step(&keg, DEPLETED_GATHERABLE), None);
+        let door = arena(GateWork::None, &[GateState::Healthy, GateState::Depleted]);
+        assert_eq!(arena_step(&door, DEPLETED_GATHERABLE), None);
+        assert_eq!(
+            arena_step(&door, HEALTHY_GATHERABLE),
+            Some(QuestNext::Fight {
+                at: flat(ARENA_FIGHT)
+            }),
+            "the bot stands in its solids"
+        );
+    }
+
+    /// The Amrine light bridge is not in view before its pressure glyph opens it, and the way map
+    /// holds its floor by it.
+    #[test]
+    fn a_gate_that_holds_the_way_ahead_is_opened_though_it_is_not_in_view() {
+        let script = script(GateWork::Step, vec![GateOpener::Gate(LEVER.to_owned())]);
+        let unseen = World::default();
+        let off_way = [[-12.0, 0.0]];
+        let step = |held: &[u32]| {
+            GateKeeper::default().step(
+                &script,
+                &mut errands(),
+                &scene(&unseen, START, 0),
+                &off_way,
+                held,
+            )
+        };
+        assert_eq!(
+            step(&[lowercase_crc32(DOOR)]),
+            Some(QuestNext::Walk {
+                to: flat(LEVER_PLACE).into(),
+                arrive_m: PLATE_ARRIVE_M
+            })
+        );
+        assert_eq!(step(&[]), None, "no gate holds the way");
+        let open = world(DEPLETED_GATHERABLE, DEPLETED_GATHERABLE);
+        assert_eq!(
+            GateKeeper::default().step(
+                &script,
+                &mut errands(),
+                &scene(&open, START, 0),
+                &off_way,
+                &[lowercase_crc32(DOOR)],
+            ),
+            None,
+            "it is open"
         );
     }
 }

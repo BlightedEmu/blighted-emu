@@ -185,6 +185,7 @@ mod tests {
             TIMELINE_PATH.to_owned(),
             vec![TimelineLayer {
                 id: LAYER,
+                name: String::new(),
                 clips: vec![TimelineClip {
                     start_s: CLIP_S,
                     end_s: CLIP_S,

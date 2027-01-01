@@ -26,9 +26,15 @@ use nw_content::container::{
 };
 use nw_content::layout::{COLLISION, ContentLayout};
 use nw_formats::rigid::{Vec3, cross, dot, sub};
+use nw_messages::DYNAMIC_SLICE_SUB_ID;
 use serde::{Deserialize, Serialize};
 
 pub use nw_formats::rnr::{Affine, IDENTITY_AFFINE};
+
+/// A gate's slice has its origin this near the gate's place, m (Observed, level-collision note
+/// 5.2: 288 deferred slices of 11 captured expeditions lie within 0.5 m of a gate of the gates
+/// file, and the sim matches them so).
+pub const GATE_SLICE_M: f32 = 0.5;
 
 /// First 4 bytes of every collision file.
 pub const COLLISION_MAGIC: [u8; 4] = *b"NWCO";
@@ -528,6 +534,12 @@ impl LevelCollision {
             .filter(|(distance, _)| *distance <= within)
             .min_by(|a, b| a.0.total_cmp(&b.0))
             .map(|(_, deferred)| deferred)
+    }
+
+    /// The deferred slice of the gate whose slice asset is `asset` and whose place is `at`: the
+    /// dynamic slice nearest it, at most [`GATE_SLICE_M`] away.
+    pub fn gate_slice(&self, asset: [u8; 16], at: Vec3) -> Option<&DeferredSlice> {
+        self.deferred_at(asset, DYNAMIC_SLICE_SUB_ID, at, GATE_SLICE_M)
     }
 
     /// The GDE id of the level entity that places body `body` of [`Self::bodies`]; `None` for a
@@ -1147,6 +1159,17 @@ mod tests {
                 .deferred_at([0x81; 16], 2, [1.0, 2.0, 3.0], 1.0)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn a_gate_s_slice_is_the_dynamic_slice_of_its_asset_at_its_place() {
+        let mut level = sample();
+        let origin = level.deferred[0].origin;
+        assert!(level.gate_slice([0x81; 16], origin).is_none(), "sub id 200");
+        level.deferred[0].sub_id = DYNAMIC_SLICE_SUB_ID;
+        assert!(level.gate_slice([0x81; 16], origin).is_some());
+        let away = [origin[0] + GATE_SLICE_M * 2.0, origin[1], origin[2]];
+        assert!(level.gate_slice([0x81; 16], away).is_none());
     }
 
     #[test]

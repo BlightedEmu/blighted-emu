@@ -17,7 +17,10 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-use nw_capture::{ConnectionId, connection_messages, is_retail_capture_path};
+use nw_capture::{
+    CLIENT_TO_SERVER, ConnectionId, connection_messages, connection_messages_sent,
+    is_retail_capture_path,
+};
 use nw_messages::item_calls::{ItemRef, SET_LOCK_STATE_TYPE_INDEX};
 use nw_messages::{
     BodyCodec, ClientActivity, ClientControls, ClientInputMsg, ClientKey, FacetHeader, InputDevice,
@@ -739,7 +742,8 @@ pub fn retail_head(recipe: &Recipe, captures: &Path) -> Result<InputHead, String
         .proof
         .connection_id()
         .map_err(|error| error.to_string())?;
-    let messages = connection_messages(&bytes, id).map_err(|error| error.to_string())?;
+    let messages = connection_messages_sent(&bytes, id, CLIENT_TO_SERVER)
+        .map_err(|error| error.to_string())?;
     let within = recipe.proof.from_ms..=recipe.proof.to_ms;
     client_sends(&messages.messages)
         .into_iter()

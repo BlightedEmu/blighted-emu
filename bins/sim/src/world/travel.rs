@@ -1378,14 +1378,18 @@ impl SimWorld {
             return;
         }
         self.send_loading_screen(entity, number);
-        if let Some(mut player) = self.world.get_mut::<Player>(entity) {
-            // The places behind the player are far away now.
-            player.travel.breadcrumbs.clear();
-        }
+        self.forget_trail(entity);
         let to = channel.to;
         tracing::info!(player = number, x = to.x, y = to.y, "fast travel arrives");
         self.mount_teleported(entity, now_ms);
         self.place_player(entity, to, channel.facing, Placement::Drop, now_ms);
+    }
+
+    /// The places behind player `entity` are far away now: an unstuck does not go back to them.
+    pub(super) fn forget_trail(&mut self, entity: Entity) {
+        if let Some(mut player) = self.world.get_mut::<Player>(entity) {
+            player.travel.breadcrumbs.clear();
+        }
     }
 
     /// Adds `azoth` to the azoth balance of player `entity`, up to its cap.
@@ -3563,6 +3567,51 @@ mod tests {
         );
         let saved = world.departures()[0].progression.clone().expect("saved");
         assert!(saved.travel.unstuck_ready_ms > 0, "the cooldown is saved");
+    }
+
+    /// live 2026-12-31: an unstuck after a `!tp` sent the player back to its place before it
+    #[test]
+    fn a_gm_teleport_forgets_the_breadcrumbs() {
+        let mut world = world();
+        let entity = entity(&mut world);
+        let crumbs = |world: &SimWorld| {
+            world
+                .world
+                .get::<Player>(entity)
+                .expect("player")
+                .travel
+                .breadcrumbs
+                .len()
+        };
+        stand_at(&mut world, HERE, NOW);
+        tick(&mut world, NOW);
+        assert_eq!(crumbs(&world), 1, "the trail before the teleport");
+        let [x, y, z] = SHRINE;
+        let gm_teleport = nw_bus::AdminAction::TeleportPlayer {
+            entity: PLAYER,
+            to: Point { x, y, z },
+            layer: None,
+        };
+        assert_eq!(
+            world.admin_action(&gm_teleport, NOW + 1),
+            nw_bus::AdminReply::Done
+        );
+        assert_eq!(crumbs(&world), 0);
+        let unstuck = TravelClientMsg::Unstuck {
+            header: header(component::UNSTUCK, PLAYER),
+        };
+        call(&mut world, unstuck, NOW + 2);
+        let answers = travel_answers(&mut world, NOW + 3);
+        assert!(
+            answers.iter().any(|answer| matches!(
+                answer,
+                TravelServerMsg::UnstuckDenied {
+                    reason: UnstuckDenial::NoBreadcrumbs,
+                    ..
+                }
+            )),
+            "{answers:?}"
+        );
     }
 
     /// The wait is the fact the lists' `Unstuck_Teleport` reads (`IfUnstuckTeleporting`): it

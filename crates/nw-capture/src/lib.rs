@@ -31,5 +31,5 @@ pub use places::{
 };
 pub use raw::{
     CONNECTION_SEPARATOR, ConnectionId, ConnectionMessages, ConnectionSpan, NOT_RETAIL_PARTS,
-    RawMessage, connection_messages, connections, is_retail_capture_path,
+    RawMessage, connection_messages, connection_messages_sent, connections, is_retail_capture_path,
 };

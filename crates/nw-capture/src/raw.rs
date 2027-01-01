@@ -159,12 +159,35 @@ pub fn connection_messages(
     ledger: &[u8],
     id: ConnectionId,
 ) -> Result<ConnectionMessages, CaptureError> {
+    messages_of(ledger, id, None)
+}
+
+/// [`connection_messages`] of the one direction `direction` ([`crate::SERVER_TO_CLIENT`] or
+/// [`crate::CLIENT_TO_SERVER`]): a reader of the client's sends holds none of the server's.
+///
+/// # Errors
+///
+/// Returns [`CaptureError`] when a record of the ledger is broken.
+pub fn connection_messages_sent(
+    ledger: &[u8],
+    id: ConnectionId,
+    direction: u32,
+) -> Result<ConnectionMessages, CaptureError> {
+    messages_of(ledger, id, Some(direction))
+}
+
+/// The messages of connection `id`, of the direction `direction` alone when one is given.
+fn messages_of(
+    ledger: &[u8],
+    id: ConnectionId,
+    direction: Option<u32>,
+) -> Result<ConnectionMessages, CaptureError> {
     let mut walk = ConnectionWalk::default();
     let mut out = ConnectionMessages::default();
     for (number, record) in ledger_records(ledger).enumerate() {
         let record = record?;
         let (at, output) = walk.step(&record);
-        if at != id {
+        if at != id || direction.is_some_and(|direction| direction != record.direction) {
             continue;
         }
         let number = u32::try_from(number).unwrap_or(u32::MAX);
@@ -308,6 +331,23 @@ mod tests {
                 .envelope,
             ping()
         );
+    }
+
+    #[test]
+    fn the_sent_messages_are_those_of_one_direction() {
+        let ledger = two_connections();
+        let all = connection_messages(&ledger, first()).expect("messages");
+        for direction in [CLIENT_TO_SERVER, SERVER_TO_CLIENT] {
+            let sent = connection_messages_sent(&ledger, first(), direction).expect("messages");
+            let of_direction: Vec<_> = all
+                .messages
+                .iter()
+                .filter(|message| message.direction == direction)
+                .cloned()
+                .collect();
+            assert_eq!(sent.messages, of_direction);
+            assert_eq!(sent.messages.len(), 1);
+        }
     }
 
     #[test]

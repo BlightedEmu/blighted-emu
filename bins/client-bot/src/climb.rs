@@ -23,10 +23,12 @@ const HIGH_MANTLE: u8 = 6;
 const HIGH_STEP_UP_M: f32 = 0.7;
 const MANTLE_M: f32 = 1.2;
 const HIGH_MANTLE_M: f32 = 2.25;
-/// How near the middle of the floor over the edge the feet are when the climb is named, m. The
-/// client looks for a mantle 1 m ahead (`m_mantleDetectionRange`), so the place it looks at is on
-/// that floor; the rest is Inferred (the floor is a cell of 1 m).
-const NEAR_M: f32 = 1.2;
+/// How far ahead of the feet the client finds the face of a mantle, m (`m_mantleDetectionRange`
+/// 1.0; the server casts its sphere that far too, `nw_sim_core::traversal`).
+pub const MANTLE_RANGE_M: f32 = 1.0;
+/// How far ahead of the feet the client finds the face of a step-up, m (`m_stepUpDetectionRange`
+/// 0.75).
+const STEP_UP_RANGE_M: f32 = 0.75;
 /// The turn from the way of the body to the face: none, the middle of the range (Inferred from the
 /// middle of the retail turns; the bot runs straight at the edge).
 const NO_TURN: u16 = 1 << 15;
@@ -37,6 +39,41 @@ const NO_LANDING: u16 = 0;
 /// The kind and the bytes of a climb in an input record.
 pub type ClimbName = (u8, [u8; AFTER_POSITION_LEN]);
 
+/// An edge on a way: its face and the floor on top of it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Ledge {
+    /// Where the face is, east and north, m: on the edge between the cell of the foot and the
+    /// cell over it, as the way map knows it to one cell.
+    pub face: [f32; 2],
+    /// The middle of the floor on top, east, north and up, m.
+    pub top: [f32; 3],
+    /// Whether the body is held at the face: the client finds the face there, wherever in the
+    /// cell it is.
+    pub held: bool,
+}
+
+impl Ledge {
+    /// The edge from the middle `foot` of a cell to the middle `top` of the cell beside it: its
+    /// face lies on the edge the two cells share, half way between their middles.
+    #[must_use]
+    pub fn between(foot: [f32; 2], top: [f32; 3]) -> Self {
+        Self {
+            face: [
+                f32::midpoint(foot[0], top[0]),
+                f32::midpoint(foot[1], top[1]),
+            ],
+            top,
+            held: false,
+        }
+    }
+
+    /// The same edge, with the body held at its face.
+    #[must_use]
+    pub const fn held(self) -> Self {
+        Self { held: true, ..self }
+    }
+}
+
 /// A climb over an edge ahead.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Climb {
@@ -44,30 +81,35 @@ pub struct Climb {
     edge: [f32; 3],
     /// How high the edge is over the feet, m.
     rise_m: f32,
-    /// How far off the middle of the floor over it is, m.
-    off_m: f32,
+    /// How far ahead the face is, m.
+    ahead_m: f32,
+    /// Whether the body is held at the face.
+    held: bool,
 }
 
 impl Climb {
-    /// The climb of the feet at `feet` to `top`, the middle of the floor over the edge. The edge
-    /// lies half way (Inferred: the way map knows it to one cell).
+    /// The climb of the feet at `feet` over `ledge`.
     #[must_use]
-    pub fn onto(feet: [f32; 3], top: [f32; 3]) -> Self {
+    pub fn onto(feet: [f32; 3], ledge: Ledge) -> Self {
+        let [x, y] = ledge.face;
         Self {
-            edge: [
-                f32::midpoint(feet[0], top[0]),
-                f32::midpoint(feet[1], top[1]),
-                top[2],
-            ],
-            rise_m: top[2] - feet[2],
-            off_m: (top[0] - feet[0]).hypot(top[1] - feet[1]),
+            edge: [x, y, ledge.top[2]],
+            rise_m: ledge.top[2] - feet[2],
+            ahead_m: (x - feet[0]).hypot(y - feet[1]),
+            held: ledge.held,
         }
     }
 
-    /// Whether the client finds the edge from here.
+    /// Whether the client finds the face from here: it is within the reach of the climb's
+    /// detection, or the body is held at it.
     #[must_use]
     pub fn near(&self) -> bool {
-        self.off_m <= NEAR_M
+        let range_m = if self.jumps() {
+            MANTLE_RANGE_M
+        } else {
+            STEP_UP_RANGE_M
+        };
+        self.held || self.ahead_m <= range_m
     }
 
     /// Whether the player presses jump for it, from the ground: a mantle. A step-up comes on the
@@ -110,7 +152,12 @@ mod tests {
     #[test]
     fn a_climb_is_named_as_the_retail_client_names_it() {
         // `newchar-linux-2026-09-12` at 1792415348301 ms: feet at 20.70 m, move 6, height 7332.
-        let climb = Climb::onto([599.45, 402.03, 20.70], [598.61, 399.99, 23.07]);
+        let ledge = Ledge {
+            face: [599.03, 401.01],
+            top: [598.61, 399.99, 23.07],
+            held: false,
+        };
+        let climb = Climb::onto([599.45, 402.03, 20.70], ledge);
         assert!(climb.jumps());
         let (kind, bytes) = climb.named(true).expect("a place in the world");
         assert_eq!((kind, bytes[0]), (MANTLE, HIGH_MANTLE));
@@ -124,7 +171,10 @@ mod tests {
     #[test]
     fn the_height_of_the_edge_picks_the_move() {
         let to = |rise_m: f32| {
-            let climb = Climb::onto([5.0, 5.0, 30.0], [6.0, 5.0, 30.0 + rise_m]);
+            let climb = Climb::onto(
+                [5.0, 5.0, 30.0],
+                Ledge::between([5.0, 5.0], [6.0, 5.0, 30.0 + rise_m]),
+            );
             let (kind, bytes) = climb.named(climb.jumps()).expect("a place in the world");
             (kind, bytes[0], climb.jumps())
         };
@@ -132,5 +182,24 @@ mod tests {
         assert_eq!(to(1.0), (STEP_UP, HIGH_STEP_UP, false));
         assert_eq!(to(1.6), (MANTLE, LOW_MANTLE, true));
         assert_eq!(to(2.6), (MANTLE, HIGH_MANTLE, true));
+    }
+
+    /// Live 2026-12-31 21:13:28 UTC: a bot held 0.8 m before a face of 2.4 m stood 1.6 m from the
+    /// middle of the cell on top, and its jumps named no mantle.
+    #[test]
+    fn the_face_of_a_mantle_is_found_within_its_range_or_where_the_body_is_held() {
+        const FOOT: [f32; 2] = [9267.0, 2419.0];
+        const TOP: [f32; 3] = [9267.0, 2417.0, 116.1];
+        const FEET_Z: f32 = 113.8;
+        let ledge = Ledge::between(FOOT, TOP);
+        assert_eq!(ledge.face, [9267.0, 2418.0], "on the edge the cells share");
+        let at = |y: f32, ledge: Ledge| Climb::onto([9267.0, y, FEET_Z], ledge);
+        assert!(at(2418.0 + MANTLE_RANGE_M, ledge).near());
+        assert!(
+            !at(2419.4, ledge).near(),
+            "the face is farther than the range"
+        );
+        assert!(at(2419.4, ledge.held()).near(), "held at it");
+        assert!(at(2419.4, ledge).jumps());
     }
 }

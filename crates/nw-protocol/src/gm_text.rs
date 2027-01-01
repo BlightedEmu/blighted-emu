@@ -26,3 +26,8 @@ pub fn company_made(name: &str) -> String {
         "Company {name} made; you are its governor. Give it a territory: !owner <territory id> {name}"
     )
 }
+
+/// The head of the first answer line to `!unlock <id>`: the line starts with it.
+pub fn unlock_head(id: &str) -> String {
+    format!("unlock {id}:")
+}

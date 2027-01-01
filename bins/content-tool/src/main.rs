@@ -1817,7 +1817,7 @@ fn print_line_objects(objects: &LineObjects) {
 
 fn print_way_map(report: &WayMapReport) {
     println!(
-        "{}: {} bytes, cells of {} m, {} floors ({} with no step, {} road, {} water), {} climbs, {} gaps, {} doors, {} jump pads with {} landings",
+        "{}: {} bytes, cells of {} m, {} floors ({} with no step, {} road, {} water), {} climbs, {} gaps, {} doors, {} jump pads with {} landings, {} gates holding {} floors",
         report.path.display(),
         report.bytes,
         report.cell_m,
@@ -1829,7 +1829,9 @@ fn print_way_map(report: &WayMapReport) {
         report.gaps,
         report.doors,
         report.pads,
-        report.landings
+        report.landings,
+        report.gates,
+        report.held
     );
 }
 
